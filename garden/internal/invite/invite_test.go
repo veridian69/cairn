@@ -212,6 +212,26 @@ func TestCodeCarriesIdentityHints(t *testing.T) {
 	}
 }
 
+// mcp is the generic MCP client harness: a token identity, like claude, codex and opencode.
+func TestGenericMCPHarnessIsATokenHarness(t *testing.T) {
+	c := newCode(t)
+	c.Name, c.Harness = "worker", "mcp"
+	text, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Decode(text); err != nil || got.Harness != "mcp" {
+		t.Fatalf("mcp hint lost: %+v, %v", got, err)
+	}
+	r, err := Seal(c.Secret, token, "worker", "mcp", "p", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Open(c.Secret, time.Now()); err != nil || got != token {
+		t.Fatalf("mcp record does not open to its token: %v", err)
+	}
+}
+
 // A cli invite carries only a passphrase-sealed identity, never a plain token.
 func TestCLIInviteCarriesOnlyASealedIdentity(t *testing.T) {
 	c := newCode(t)

@@ -16,6 +16,7 @@ from cairn.transports.memory.models import (
     RecallRequest,
     RelationshipResult,
     RememberRequest,
+    RememberResult,
     ResolveRequest,
 )
 from cairn.transports.memory.proposal_models import (
@@ -44,7 +45,7 @@ from cairn.transports.memory.suggestion_models import (
     SuggestRequest,
 )
 from cairn.transports.v1.operations import OperationEntry
-from cairn.transports.v1.responses import IngestResult, InvalidateResult, PromoteResult
+from cairn.transports.v1.responses import InvalidateResult, PromoteResult
 from cairn.transports.v1.wire import SuccessEnvelope
 
 OPERATIONS: tuple[OperationEntry, ...] = (
@@ -52,7 +53,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_SUGGEST,
         "suggest",
         "post",
-        "/memory/v1/suggest",
+        "/memory/v2/suggest",
         "Read bounded attributed suggestions; no persistence or automatic follow-up action. Omissions and empty results do not prove absence of duplicates.",
         SuggestRequest,
         SuggestionResultBody,
@@ -63,7 +64,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_DIAGNOSE,
         "diagnose",
         "post",
-        "/memory/v1/diagnose",
+        "/memory/v2/diagnose",
         "Inspect authenticated identity, memory contracts and current grants for exact scope/classification; not a promise of operation success.",
         DiagnoseRequest,
         DiagnoseBody,
@@ -74,7 +75,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_REMEMBER,
         "remember",
         "post",
-        "/memory/v1/remember",
+        "/memory/v2/remember",
         (
             "Save authenticated observations as candidate agent claims. Keep "
             "independently changeable details separate: changing capacity must "
@@ -90,19 +91,74 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "order. Call history for the saved IDs and match each returned "
             "fact_id with its body before reporting labels or using an ID in "
             "a correction. If read-back is missing, report the mapping as "
-            "unverified; never guess or write again to obtain another ID."
+            "unverified; never guess or write again to obtain another ID. "
+            "When a new fact replaces facts you have read, put their IDs in "
+            "that fact's supersedes: one call saves it and corrects them, "
+            "with superseded_by set to the new fact, under correct's rules, "
+            "or saves nothing. The result's supersessions then pairs each "
+            "new fact_id with the IDs it superseded, so no read-back is "
+            "needed for that link. On a PostgreSQL store each fact may also "
+            "carry subject, questions and identifiers: search keys stored "
+            "with it, shown in history, never in recall hits and never part "
+            "of the body; a SQLite store refuses them. On PostgreSQL every "
+            "newly committed result, a plain remember's included, carries "
+            "advice: descriptors_absent for each new fact saved without "
+            "questions, [] when none; a replay returns the stored result."
         ),
         RememberRequest,
-        IngestResult,
-        SuccessEnvelope[IngestResult],
+        RememberResult,
+        SuccessEnvelope[RememberResult],
         True,
     ),
     OperationEntry(
         Operation.MEMORY_RECALL,
         "recall",
         "post",
-        "/memory/v1/recall",
-        "Recall authorised, attributed memories with deterministic fading.",
+        "/memory/v2/recall",
+        (
+            "Recall authorised, attributed memories, ranked deterministically; "
+            "policy names the ranking (fused/v1) and the lists active for the "
+            "request. relevance_score is the displayed score in [0, 1] and does "
+            "not rise down the hits. Optional intent (see its field): history "
+            "may add facts that the first three ranked hits directly "
+            "superseded, each flagged superseded_by; lookup is for identifier "
+            "queries. "
+            "Word the query as the statement you expect to find, not as a "
+            "question; keep history words and set intent for an identifier "
+            "lookup or for history, because rewording can change the intent "
+            "the server infers. Put no credential or other secret value in "
+            "the query: name it by a safe label. A question-shaped query is "
+            "refused (invalid_request, detail reason question_shaped_query, "
+            "with a fixed remedy; checked after authentication and before the "
+            "query is used, and audited with the same denial event as a wire "
+            "refusal) unless "
+            "as_given is true: reword it, or set as_given to insist. "
+            "Optional max_hit_bytes caps each body: a longer body comes back "
+            "as excerpt, its best window by content words (it can miss common "
+            "words of the query), with body_bytes and no body. An excerpt "
+            "changes a hit's size by the JSON-encoded body bytes it leaves out "
+            "against the fields it adds (excerpt with its offsets, body_bytes), "
+            "so a cap can increase or decrease how many hits fit. history "
+            "charges the whole record, so to read an "
+            "excerpted fact give it a budget comfortably above body_bytes and "
+            "retry larger if the fact is missing. omitted "
+            "counts eligible memories (in scope, passing the filters; with "
+            "relevant_only false also non-matches) not returned and how "
+            "many did not fit the budget; skipped_higher_ranked true means hit "
+            "positions are not ranks; folded names near duplicates of a higher "
+            "hit left out and counted there; superseded_by hits are never "
+            "counted. Not returned is not absent: to read further eligible "
+            "memories in whole records, call recall-page with the same query, "
+            "trust_filters "
+            "and relevant_only (its default is true) and follow next_cursor, "
+            "raising the budget to minimum_budget on page_budget_too_small. "
+            "selection_complete false means over 4,096 were eligible and only "
+            "the first 4,096 can be paged: repeat the first page's request at "
+            "the same scope without the cursor, changing only relevant_only to "
+            "true if it was false, or dropping at least one allowed trust class while keeping "
+            "one (omitted or empty trust_filters allows every class), as "
+            "rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
+        ),
         RecallRequest,
         RecallBody,
         RecallBody,
@@ -112,14 +168,24 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_RECALL_PAGE,
         "recall-page",
         "post",
-        "/memory/v1/recall-page",
+        "/memory/v2/recall-page",
         (
             "Recall currently valid, attributed memories in relevance (default, "
             "relevant_only true), newest or oldest order, in whole-record pages "
             "with an opaque next_cursor. Source time is a caller-supplied "
             "observation claim; unavailable source times are ordered last and "
-            "labelled. Recent is not truer. Restart the query after corrections; "
-            "selection_complete false means narrow the query."
+            "labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. "
+            "selection_complete false means over 4,096 were eligible: repeat "
+            "the first page's request at the same scope without the cursor, "
+            "changing one thing only: relevant_only to true if it was false, "
+            "or drop at least one allowed trust class while keeping one; "
+            "omitted or empty trust_filters allows every class. A different "
+            "query is a new search, which can admit other memories as well as "
+            "leave some out; with relevant_only true and one trust class, the "
+            "selection cannot be narrowed further. As with recall, a "
+            "first page whose query is worded as a question is refused with "
+            "question_shaped_query unless as_given is true; a continuation "
+            "skips the question check and does not accept as_given."
         ),
         RecallPageRequest,
         RecallPageBody,
@@ -130,7 +196,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_EVIDENCE_WINDOW,
         "evidence-window",
         "post",
-        "/memory/v1/evidence-window",
+        "/memory/v2/evidence-window",
         (
             "Read a bounded, byte-exact excerpt of one integrity-checked evidence "
             "payload by literal query (literal-terms/v1) or byte offset; continue "
@@ -146,7 +212,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_HISTORY,
         "history",
         "post",
-        "/memory/v1/history",
+        "/memory/v2/history",
         (
             "Read bounded, currently authorised facts and correction history. "
             "Use returned fact objects to verify exact fact_id/body mappings "
@@ -166,7 +232,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_DISAGREE,
         "disagree",
         "post",
-        "/memory/v1/disagree",
+        "/memory/v2/disagree",
         "Record an attributed disagreement without changing either belief.",
         DisagreeRequest,
         RelationshipResult,
@@ -177,7 +243,7 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_RESOLVE,
         "resolve",
         "post",
-        "/memory/v1/resolve",
+        "/memory/v2/resolve",
         "Record an evidence-backed judgement with promotion authority.",
         ResolveRequest,
         RelationshipResult,
@@ -188,10 +254,12 @@ OPERATIONS: tuple[OperationEntry, ...] = (
         Operation.MEMORY_CORRECT,
         "correct",
         "post",
-        "/memory/v1/correct",
+        "/memory/v2/correct",
         (
             "Invalidate whole facts with current authority, retaining history. "
-            "This does NOT edit selected words or create a replacement. For "
+            "This does NOT edit selected words or create a replacement. To "
+            "save a replacement and supersede the old fact in one step, use "
+            "remember with supersedes instead. Otherwise, for "
             "a correction with a replacement: read the old fact's exact body; "
             "remember the replacement with source evidence; verify the new "
             "ID/body by history; then set superseded_by to that verified new "
@@ -200,7 +268,11 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "invalidating it. Never drop date, time or venue when changing "
             "only capacity. Omitting superseded_by or setting null means "
             "withdrawal WITHOUT a replacement link; use that only for an "
-            "intentional withdrawal. Finally read the old fact's history to "
+            "intentional withdrawal. Without invalidate authority you may "
+            "still supersede candidate facts you remembered yourself: "
+            "superseded_by is then required and must name another live fact "
+            "you remembered at the same scope; you must still be allowed to "
+            "write both facts' classifications. Finally read the old fact's history to "
             "verify the link. Report incomplete steps honestly; do not retry "
             "an uncertain mutation under a new key."
         ),
@@ -215,7 +287,7 @@ OPERATIONS += tuple(
         operation,
         name,
         "post",
-        f"/memory/v1/{name}",
+        f"/memory/v2/{name}",
         description,
         request,
         SessionSnapshotBody,
@@ -286,7 +358,7 @@ OPERATIONS += (
         Operation.MEMORY_PROPOSE,
         "propose",
         "post",
-        "/memory/v1/propose",
+        "/memory/v2/propose",
         "Record a source-scoped proposal; does not publish facts.",
         ProposeRequest,
         ProposalRecordedBody,
@@ -297,7 +369,7 @@ OPERATIONS += (
         Operation.MEMORY_PROPOSAL_LIST,
         "proposal-list",
         "post",
-        "/memory/v1/proposal-list",
+        "/memory/v2/proposal-list",
         "List currently readable proposals at one exact source. Pagination is not a snapshot.",
         ListProposalsRequest,
         ProposalPageBody,
@@ -308,7 +380,7 @@ OPERATIONS += (
         Operation.MEMORY_PROPOSAL_READ,
         "proposal-read",
         "post",
-        "/memory/v1/proposal-read",
+        "/memory/v2/proposal-read",
         "Read a source-scoped proposal. Null references mean absent or unreadable.",
         ReadProposalRequest,
         ProposalSnapshotBody,
@@ -319,7 +391,7 @@ OPERATIONS += (
         Operation.MEMORY_PROPOSAL_ACCEPT,
         "proposal-accept",
         "post",
-        "/memory/v1/proposal-accept",
+        "/memory/v2/proposal-accept",
         "Explicitly publish through normal promotion and atomically record acceptance.",
         AcceptProposalRequest,
         PromoteResult,
@@ -330,7 +402,7 @@ OPERATIONS += (
         Operation.MEMORY_PROPOSAL_REJECT,
         "proposal-reject",
         "post",
-        "/memory/v1/proposal-reject",
+        "/memory/v2/proposal-reject",
         "Record rejection without invalidating the source.",
         RejectProposalRequest,
         ProposalRecordedBody,

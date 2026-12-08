@@ -1,14 +1,16 @@
-"""Issue #43 reproducer: what existing identities already pin after correction.
+"""Reproducer: what existing identities already pin after correction.
 
-Evidence for ``docs/evidence/2026-11-08-recall-pinning-investigation.md``.
-Provider-free and in-process against a disposable catalogue. These tests pin
-the properties that document's no-change decision relies on: a fact identity
+Evidence for the recall pinning investigation, which decided that no change
+was needed. Provider-free and in-process against a disposable catalogue.
+These tests pin the properties that decision relies on: a fact identity
 names immutable content, that content stays recoverable after correction or
 withdrawal, and a read's audit event names the disclosed identities without
-any packet digest. They also pin why a server-recomputed recall packet is not
-a stable object: the same request at a later instant yields different bytes
-with no catalogue change. If ranking or audit semantics change deliberately,
-update the evidence document with these tests.
+any packet digest. Before fused ranking they also pinned why a
+server-recomputed recall packet was not a stable object: a recency term made
+the same request at a later instant yield different bytes. Fused scores have
+no time term, so that reason is gone; recency now only breaks ties. If
+ranking or audit semantics change deliberately, update the investigation's
+record with these tests.
 """
 
 import hashlib
@@ -18,6 +20,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from support.catalogue_fixture import Catalogue
 from test_memory import _memory, _recall, _seed
 from test_retrieval import (
     _CORRELATION_ID,
@@ -82,6 +85,7 @@ def _correct(path: Path, old: UUID, new: UUID, *, now: datetime) -> None:
 
 
 def test_fact_identity_pins_immutable_content_after_correction(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path)
@@ -131,6 +135,7 @@ def test_fact_identity_pins_immutable_content_after_correction(
 
 
 def test_withdrawal_without_replacement_keeps_the_version_recoverable(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path)
@@ -153,7 +158,10 @@ def test_withdrawal_without_replacement_keeps_the_version_recoverable(
     assert [(c.fact_id, c.superseded_by) for c in history.corrections] == [(fact, None)]
 
 
-def test_catalogue_refuses_to_rewrite_a_consumed_fact(tmp_path: Path) -> None:
+@pytest.mark.sqlite_only
+def test_catalogue_refuses_to_rewrite_a_consumed_fact(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
     (fact,) = _ingest_facts(tmp_path, bodies=("deploy window is Tuesday 14:00",))
     connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
@@ -167,7 +175,9 @@ def test_catalogue_refuses_to_rewrite_a_consumed_fact(tmp_path: Path) -> None:
         connection.close()
 
 
-def test_read_audit_names_disclosed_identities_but_no_packet(tmp_path: Path) -> None:
+def test_read_audit_names_disclosed_identities_but_no_packet(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
     first, second = _ingest_facts(
         tmp_path, bodies=("deploy window is Tuesday", "deploy owner is Ana")
@@ -212,18 +222,27 @@ def test_read_audit_names_disclosed_identities_but_no_packet(tmp_path: Path) -> 
         )
 
 
-def test_recall_packet_bytes_change_with_time_alone(tmp_path: Path) -> None:
+def test_recall_scores_carry_no_time_term_and_recency_breaks_ties(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
-    (fact,) = _ingest_facts(tmp_path, bodies=("deploy window is Tuesday",))
+    (older,) = _ingest_facts(tmp_path, bodies=("deploy window is Tuesday",))
+    (newer,) = _ingest_facts(
+        tmp_path,
+        bodies=("deploy window moved",),
+        now=_NOW + timedelta(minutes=1),
+    )
 
     early = _recall(tmp_path, "deploy window", now=_T_RECALL)
     late = _recall(tmp_path, "deploy window", now=_T_RECALL + timedelta(days=30))
 
-    assert [h.fact.fact_id for h in early.hits] == [fact]
-    assert [h.fact.fact_id for h in late.hits] == [fact]
+    # Both share the same two content tokens, so both hold equal fused
+    # scores; the order's tie-break is newest first, then id.
+    assert [h.fact.fact_id for h in early.hits] == [newer, older]
+    assert [h.fact.fact_id for h in late.hits] == [newer, older]
     assert early.policy == late.policy
-    assert _content_bytes(early.hits[0].fact) == _content_bytes(late.hits[0].fact)
-    # The legacy recency term moves the disclosed score, so the canonical
-    # packet differs although nothing in the catalogue changed.
-    assert early.hits[0].relevance_score != late.hits[0].relevance_score
-    assert _json(memory_value(early)) != _json(memory_value(late))
+    # Body-words counts 2 and 2: ranks 1 and 2 (distinct ranks for equal
+    # counts), 10^6 * 61/61 and round(10^6 * 61/62) = 983,871 units.
+    assert [h.relevance_score for h in early.hits] == [1.0, 0.983871]
+    # No time term: thirty days later the packet is the same, byte for byte.
+    assert _json(memory_value(early)) == _json(memory_value(late))

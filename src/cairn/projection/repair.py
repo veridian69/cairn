@@ -1,4 +1,4 @@
-"""#204 (I-99): targeted repair of retrieval-index coverage.
+"""I-99: targeted repair of retrieval-index coverage.
 
 The deliverer deletes an outbox row once ``project`` returns, and SQLite
 records that durably. FalkorDB can still lose its last writes in a host
@@ -29,8 +29,7 @@ partial repair spends money without reopening the gate — and says so.
 Until a startup audit completes within the cap and every fact it found
 torn or absent has projected, the server keeps the index unverified and semantic search fails closed: an
 absent fact passes both gates, and graded memory recall does not read the
-outbox, so nothing else would reveal the gap (Sol review P1s, same ruling;
-the drain condition from the Codex review of PR #207).
+outbox, so nothing else would reveal the gap.
 
 Both run with nothing else writing the graph: startup repair inside the
 delivery task before its first drain, and the CLI under the instance
@@ -142,6 +141,37 @@ def repair_index(
         over_cap=over_cap,
         affected=frozenset(affected),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageCounts:
+    """Catalogue facts by what the audit found for them: ``indexed``,
+    ``missing`` (absent from the index) and ``defective``."""
+
+    indexed: int
+    missing: int
+    defective: int
+
+
+def coverage_counts(
+    transactions: CatalogueTransactions, auditor: CoverageAuditor
+) -> CoverageCounts:
+    """The audit ``repair_index`` makes, counted and not acted on: the same
+    catalogue snapshot, in a transaction that only reads, and each
+    partition's ``coverage_audit``. Nothing is enqueued."""
+    indexed = missing = defective = 0
+    for partition, (facts, _) in sorted(
+        transactions.execute_compound(_snapshot).items()
+    ):
+        audit = auditor.coverage_audit(partition)
+        for fact_id in facts:
+            if fact_id not in audit.present:
+                missing += 1
+            elif fact_id in audit.defective:
+                defective += 1
+            else:
+                indexed += 1
+    return CoverageCounts(indexed, missing, defective)
 
 
 def rows_remain(transactions: CatalogueTransactions, fact_ids: frozenset[str]) -> bool:

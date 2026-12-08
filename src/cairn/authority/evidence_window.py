@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
 from uuid import UUID
 
 from cairn.authority.evidence_read import _read_verified
@@ -21,6 +20,7 @@ from cairn.authority.memory_codec import memory_value
 from cairn.authority.memory_page_types import PageBudgetTooSmall, PageRejected
 from cairn.authority.retrieval import MAX_BUDGET_BYTES
 from cairn.catalogue.audit import ActionKind, Outcome, Scope
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -268,7 +268,7 @@ def offset_window(
 
 
 def evidence_window(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     command: EvidenceWindow,
@@ -314,7 +314,7 @@ def evidence_window(
         return None
 
     verified = _read_verified(
-        data_path,
+        store,
         transactions,
         actor,
         command.scope,

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/veridian69/cairn/garden/internal/gardenauth"
+	"github.com/veridian69/cairn/garden/internal/invite"
 )
 
 // Config binds a single daemon and storage directory to Cairn authority.
@@ -30,6 +31,8 @@ type Config struct {
 	Principals     map[string]string `json:"principals"`
 	// InvitesDir holds sealed invites that POST /enrol redeems; empty disables enrolment.
 	InvitesDir string `json:"invites_dir,omitempty"`
+	// LoginsDir holds approval requests and sealed credentials; empty disables login.
+	LoginsDir string `json:"logins_dir,omitempty"`
 	// LoopGuard bounds agent-to-agent attention; zero fields take the defaults.
 	LoopGuard LoopGuard `json:"loop_guard,omitempty"`
 	// Version is the build's release version, reported as the MCP server
@@ -118,6 +121,14 @@ func (c Config) validate() error {
 	// Existence is checked per request, so a missing directory answers 503 rather than blocking start.
 	if c.InvitesDir != "" && !filepath.IsAbs(c.InvitesDir) {
 		return errors.New("Garden invites_dir must be absolute")
+	}
+	if c.LoginsDir != "" {
+		if !filepath.IsAbs(c.LoginsDir) {
+			return errors.New("Garden logins_dir must be absolute")
+		}
+		if invite.CheckEndpoint(c.PublicEndpoint) != nil || c.TLSCertFile == "" {
+			return errors.New("Garden logins_dir requires an HTTPS public_endpoint ending in /mcp and a TLS certificate chain")
+		}
 	}
 	if len(c.Principals) == 0 || len(c.Principals) > 1000 {
 		return errors.New("Garden requires 1..1000 principals")

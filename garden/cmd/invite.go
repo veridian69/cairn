@@ -27,7 +27,6 @@ import (
 func init() { rootCmd.AddCommand(newInviteCommand()) }
 
 const (
-	maxChainBytes       = 1 << 20
 	inviteRevokeReason  = "garden_invite_failed"
 	reissueRevokeReason = "garden_invite_reissued"
 	reloadTimeout       = 60 * time.Second
@@ -74,16 +73,21 @@ func newInviteCommand() *cobra.Command {
 		},
 	}
 	f := command.Flags()
-	f.StringVar(&o.harness, "harness", "", "Make the identity the default for claude, codex, opencode or cli")
+	f.StringVar(&o.harness, "harness", "", "Make the identity the default for claude, codex, opencode, mcp or cli (mcp: upgrade and restart the gateway, and upgrade the joining garden, first)")
+	f.DurationVar(&o.ttl, "ttl", 24*time.Hour, "How long the invite stays redeemable; at most 168h")
+	addIssuanceFlags(command, &o)
+	_ = command.MarkFlagRequired("admin-token-file")
+	return command
+}
+
+func addIssuanceFlags(command *cobra.Command, o *inviteOptions) {
+	f := command.Flags()
 	f.StringVar(&o.adminTokenFile, "admin-token-file", "", "Cairn administrator credential file (mode 0600, owned by you), or - to read it from standard input")
 	f.StringVar(&o.gatewayConfig, "gateway-config", "/etc/garden/garden.json", "Gateway configuration to update")
 	f.StringVar(&o.cairnURL, "cairn-url", "", "Cairn admin API origin (default: scheme and host of auth.endpoint)")
-	f.DurationVar(&o.ttl, "ttl", 24*time.Hour, "How long the invite stays redeemable; at most 168h")
 	f.StringVar(&o.expires, "expires", "", "Credential and grant expiry: a duration such as 8760h, or an RFC3339 time (default one year)")
 	f.StringVar(&o.reloadUnit, "reload-unit", "garden-mcp.service", "Unit to reload after the update; empty skips the reload")
 	f.BoolVar(&o.reissue, "reissue", false, "Issue a new credential for NAME, which must already be mapped, and revoke the earlier ones recorded in the ledger")
-	_ = command.MarkFlagRequired("admin-token-file")
-	return command
 }
 
 // issuance records what the admin API has created so far, so that a failure can revoke it.
@@ -96,9 +100,10 @@ type issuance struct {
 	grantUnknown      bool
 	credentialUnknown bool
 	recordPath        string
+	withdrawApproval  func() error
 }
 
-// fail removes the invite record, revokes the credential and then the grant, best effort, and
+// fail withdraws delivery, revokes the credential and then the grant, best effort, and
 // returns err with every ID so that the operator can check Cairn.
 func (i *issuance) fail(err error) error {
 	var notes []string
@@ -107,6 +112,11 @@ func (i *issuance) fail(err error) error {
 			notes = append(notes, "invite record removed")
 		} else {
 			notes = append(notes, "invite record not removed: "+rerr.Error())
+		}
+	}
+	if i.withdrawApproval != nil {
+		if rerr := i.withdrawApproval(); rerr != nil {
+			notes = append(notes, "could not withdraw the login approval: "+rerr.Error())
 		}
 	}
 	if i.credential != "" {
@@ -136,10 +146,21 @@ func idOrNone(id string, unknown bool) string {
 	}
 }
 
-func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
-	ctx := context.Background()
-	errOut := cmd.ErrOrStderr()
+// credentialDelivery stages a sealed record before calling commit to write the mapping and ledger.
+type credentialDelivery struct {
+	expiry      time.Time
+	isLogin     bool
+	beforeIssue func() error
+	stage       func(invite.Credential, *issuance, func(*os.File) error) error
+	finish      func()
+}
 
+func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
+	releaseOperation, err := lockOperation(filepath.Dir(o.gatewayConfig))
+	if err != nil {
+		return err
+	}
+	defer releaseOperation()
 	cfg, err := garden.LoadConfig(o.gatewayConfig)
 	if err != nil {
 		return fmt.Errorf("gateway configuration: %w", err)
@@ -151,6 +172,79 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 		return errors.New("the gateway configuration needs tls_cert_file")
 	case cfg.InvitesDir == "":
 		return errors.New("the gateway configuration needs invites_dir")
+	case o.ttl <= 0 || o.ttl > invite.MaxTTL:
+		return fmt.Errorf("--ttl must be more than zero and at most %s", invite.MaxTTL)
+	}
+	if err := invite.CheckEndpoint(cfg.PublicEndpoint); err != nil {
+		return err
+	}
+	endpoint, _ := url.Parse(cfg.PublicEndpoint)
+	ca, err := invite.LoadGatewayCA(cfg.TLSCertFile, endpoint.Hostname())
+	if err != nil {
+		return err
+	}
+	secret, err := invite.NewSecret()
+	if err != nil {
+		return err
+	}
+	defer clear(secret)
+	codeText, err := (invite.Code{Endpoint: cfg.PublicEndpoint, CASHA256: invite.CADigest(ca), Secret: secret, Name: o.name, Harness: o.harness}).Encode()
+	if err != nil {
+		return err
+	}
+
+	recordExpiry := now.Add(o.ttl)
+	var passphrase []byte
+	defer func() { wipeBytes(passphrase) }()
+	return issueIdentity(cmd, o, cfg, now, credentialDelivery{
+		expiry: recordExpiry,
+		beforeIssue: func() error {
+			pruned, err := invite.Prune(cfg.InvitesDir, now)
+			if err != nil {
+				return err
+			}
+			if pruned > 0 {
+				fmt.Fprintf(cmd.ErrOrStderr(), "removed %d expired invite(s)\n", pruned)
+			}
+			if o.harness == "cli" {
+				passphrase, err = readPassphrase(fmt.Sprintf("passphrase for %s: ", o.name), true)
+				if err != nil {
+					return fmt.Errorf("passphrase for the cli identity: %w (an invite for a cli identity needs an interactive terminal; under ssh, use ssh -t)", err)
+				}
+			}
+			return nil
+		},
+		stage: func(cred invite.Credential, issued *issuance, commit func(*os.File) error) error {
+			var record invite.Record
+			var err error
+			if o.harness == "cli" {
+				record, err = sealCLIInvite(secret, cred.Plaintext, o.name, issued.principal, recordExpiry, passphrase)
+			} else {
+				record, err = invite.Seal(secret, cred.Plaintext, o.name, o.harness, issued.principal, recordExpiry)
+			}
+			if err != nil {
+				return fmt.Errorf("seal invite: %w", err)
+			}
+			record.GrantID = issued.grant
+			record.CredentialID = cred.ID
+			issued.recordPath = filepath.Join(cfg.InvitesDir, record.ID+".json")
+			if err := invite.Write(cfg.InvitesDir, record); err != nil {
+				return fmt.Errorf("write invite: %w", err)
+			}
+			return commit(nil)
+		},
+		finish: func() { fmt.Fprintln(cmd.OutOrStdout(), codeText) },
+	})
+}
+
+// issueIdentity is shared by invite and approve. The caller holds the gateway's operation lock
+// from before loading the configuration through publication, reload and any earlier revocations.
+func issueIdentity(cmd *cobra.Command, o inviteOptions, cfg garden.Config, now time.Time, delivery credentialDelivery) error {
+	ctx := cmd.Context()
+	errOut := cmd.ErrOrStderr()
+	action, noun, install := "invite", "invite", "join"
+	if delivery.isLogin {
+		action, noun, install = "approve", "login request", "login"
 	}
 	label, err := invite.CheckName(o.name)
 	if err != nil {
@@ -163,7 +257,7 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 		}
 	}
 	if o.reissue && mappedPrincipal == "" {
-		return fmt.Errorf("%s is not mapped in %s, so there is no identity to reissue; run garden invite without --reissue to add it", o.name, o.gatewayConfig)
+		return fmt.Errorf("%s is not mapped in %s, so there is no identity to reissue; run garden %s without --reissue to add it", o.name, o.gatewayConfig, action)
 	}
 	if !o.reissue && mappedPrincipal != "" {
 		return fmt.Errorf("%s is already mapped in %s; use --reissue to issue a new credential for it and revoke the earlier ones", o.name, o.gatewayConfig)
@@ -174,41 +268,19 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 	if !invite.ValidHarness(o.harness) {
 		return fmt.Errorf("--harness must be empty or one of %s", strings.Join(invite.Harnesses, ", "))
 	}
-	if o.ttl <= 0 || o.ttl > invite.MaxTTL {
-		return fmt.Errorf("--ttl must be more than zero and at most %s", invite.MaxTTL)
-	}
 	expires, err := parseExpiry(o.expires, now)
 	if err != nil {
 		return err
 	}
-	if !expires.After(now.Add(o.ttl)) {
-		return errors.New("--expires must be later than the invite expiry (now plus --ttl), or a late join gets a dead credential")
+	if !expires.After(delivery.expiry) {
+		return fmt.Errorf("--expires must be later than the %s expiry", noun)
 	}
 	if o.reloadUnit != "" && !unitPattern.MatchString(o.reloadUnit) {
 		return errors.New("--reload-unit is not a valid unit name")
 	}
-	if err := invite.CheckDir(cfg.InvitesDir); err != nil {
-		return err
-	}
-	pruned, err := invite.Prune(cfg.InvitesDir, now)
-	if err != nil {
-		return err
-	}
-	if pruned > 0 {
-		fmt.Fprintf(errOut, "removed %d expired invite(s)\n", pruned)
-	}
-	// The issuance ledger is read and validated under the directory lock before any admin call,
-	// for every invite: a malformed or untrusted ledger must not be discovered after credentials exist.
+	// Validate the ledger before any admin call, while the operation lock prevents another
+	// issuance from racing the principal lookup or revoking the same earlier credentials.
 	ledgerPath := invite.LedgerPath(o.gatewayConfig)
-	// One invite operation at a time, from this ledger read to the last revocation: two
-	// overlapping re-issues would otherwise both revoke the same earlier credential and leave
-	// both replacements live (Val's review, 8 November 2026). It refuses rather than waits,
-	// because the running invite may be waiting for someone to type a passphrase.
-	releaseOperation, err := lockOperation(filepath.Dir(o.gatewayConfig))
-	if err != nil {
-		return err
-	}
-	defer releaseOperation()
 	unlockLedger, err := lockDirectory(filepath.Dir(o.gatewayConfig))
 	if err != nil {
 		return err
@@ -223,27 +295,6 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 		earlier = invite.PendingFor(ledgerEntries, mappedPrincipal)
 	}
 
-	endpoint, err := url.Parse(cfg.PublicEndpoint)
-	if err != nil {
-		return errors.New("public_endpoint is not a URL")
-	}
-	chain, err := readChain(cfg.TLSCertFile)
-	if err != nil {
-		return err
-	}
-	ca, err := invite.PinCA(chain, endpoint.Hostname())
-	if err != nil {
-		return err
-	}
-	secret, err := invite.NewSecret()
-	if err != nil {
-		return err
-	}
-	// Encoding here checks public_endpoint against the invite format before any admin call.
-	codeText, err := invite.Code{Endpoint: cfg.PublicEndpoint, CASHA256: invite.CADigest(ca), Secret: secret, Name: o.name, Harness: o.harness}.Encode()
-	if err != nil {
-		return err
-	}
 	token, err := invite.LoadAdminToken(o.adminTokenFile)
 	if err != nil {
 		return err
@@ -261,20 +312,14 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 		return err
 	}
 
-	// A cli identity is sealed under a passphrase here, at invite time, so that the plain token
-	// never leaves this host. The passphrase is asked before any admin call.
-	var passphrase []byte
-	if o.harness == "cli" {
-		passphrase, err = readPassphrase(fmt.Sprintf("passphrase for %s: ", o.name), true)
-		if err != nil {
-			return fmt.Errorf("passphrase for the cli identity: %w (an invite for a cli identity needs an interactive terminal; under ssh, use ssh -t)", err)
+	if delivery.beforeIssue != nil {
+		if err := delivery.beforeIssue(); err != nil {
+			return err
 		}
-		defer wipeBytes(passphrase)
 	}
 
 	realm := cfg.Auth.Scope.Realm
 	classification := cfg.Auth.Classification
-	inviteExpires := now.Add(o.ttl).UTC().Truncate(time.Second)
 	issued := &issuance{admin: admin, realm: realm}
 
 	principalID := mappedPrincipal
@@ -314,39 +359,41 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 		return issued.fail(fmt.Errorf("check credential: %w", err))
 	}
 
-	var record invite.Record
-	if o.harness == "cli" {
-		record, err = sealCLIInvite(secret, cred.Plaintext, o.name, principalID, inviteExpires, passphrase)
-	} else {
-		record, err = invite.Seal(secret, cred.Plaintext, o.name, o.harness, principalID, inviteExpires)
-	}
-	if err != nil {
-		return issued.fail(fmt.Errorf("seal invite: %w", err))
-	}
-	record.GrantID = grantID
-	record.CredentialID = cred.ID
-	issued.recordPath = filepath.Join(cfg.InvitesDir, record.ID+".json")
-	if err := invite.Write(cfg.InvitesDir, record); err != nil {
-		return issued.fail(fmt.Errorf("write invite: %w", err))
-	}
-
-	// The configuration update and the ledger line share one directory lock, so no other invite
-	// can interleave between them. The lock is not held across any admin call.
-	unlock, err := lockDirectory(filepath.Dir(o.gatewayConfig))
-	if err != nil {
-		return issued.fail(fmt.Errorf("lock gateway configuration directory: %w", err))
-	}
-	if !o.reissue {
-		if err = replaceGatewayPrincipal(o.gatewayConfig, principalID, o.name); err != nil {
-			unlock()
-			return issued.fail(fmt.Errorf("update gateway configuration: %w", err))
+	commit := func(lockedDir *os.File) error {
+		unlock, err := lockIssuanceDirectory(filepath.Dir(o.gatewayConfig), lockedDir)
+		if err != nil {
+			return fmt.Errorf("lock gateway configuration directory: %w", err)
 		}
+		defer unlock()
+		rollback := func(cause error) error {
+			if delivery.isLogin && !o.reissue {
+				if err := updateGatewayPrincipal(o.gatewayConfig, principalID, o.name, true); err != nil {
+					return errors.Join(cause, fmt.Errorf("remove the failed login's principal mapping: %w", err))
+				}
+			}
+			return cause
+		}
+		if !o.reissue {
+			if err := replaceGatewayPrincipal(o.gatewayConfig, principalID, o.name); err != nil {
+				cause := fmt.Errorf("update gateway configuration: %w", err)
+				if errors.Is(err, errConfigCommitted) {
+					return rollback(cause)
+				}
+				return cause
+			}
+		}
+		if err := invite.AppendLedger(ledgerPath, invite.NewLedgerEntry(o.name, principalID, grantID, cred.ID, now, expires)); err != nil {
+			cause := fmt.Errorf("record the issuance in the ledger: %w", err)
+			if !delivery.isLogin {
+				return fmt.Errorf("the gateway configuration may already map the principal; check it: %w", cause)
+			}
+			return rollback(cause)
+		}
+		return nil
 	}
-	if err = invite.AppendLedger(ledgerPath, invite.NewLedgerEntry(o.name, principalID, grantID, cred.ID, now, expires)); err != nil {
-		unlock()
-		return issued.fail(fmt.Errorf("record the issuance in the ledger (the gateway configuration may already map the principal; check it): %w", err))
+	if err := delivery.stage(cred, issued, commit); err != nil {
+		return issued.fail(err)
 	}
-	unlock()
 
 	fmt.Fprintf(errOut, "name: %s\n", o.name)
 	fmt.Fprintf(errOut, "principal: %s\n", principalID)
@@ -356,29 +403,35 @@ func runInvite(cmd *cobra.Command, o inviteOptions, now time.Time) error {
 	}
 	fmt.Fprintf(errOut, "harness default: %s\n", harness)
 	fmt.Fprintf(errOut, "credential expires: %s\n", expires.Format(time.RFC3339))
-	fmt.Fprintf(errOut, "invite expires: %s\n", inviteExpires.Format(time.RFC3339))
-	fmt.Fprintf(errOut, "single use: redeem the code once on the client with garden join\n")
-	if o.harness == "cli" {
-		fmt.Fprintln(errOut, "cli identity: the code yields only the passphrase-sealed key; the passphrase you just set is needed to use it, and the plain token is never shown")
+	fmt.Fprintf(errOut, "%s expires: %s\n", noun, delivery.expiry.UTC().Format(time.RFC3339))
+	if !delivery.isLogin {
+		fmt.Fprintln(errOut, "single use: redeem the code once on the client with garden join")
+		if o.harness == "cli" {
+			fmt.Fprintln(errOut, "cli identity: the code yields only the passphrase-sealed key; the passphrase you just set is needed to use it, and the plain token is never shown")
+		}
 	}
 
 	var reissueErr error
 	if o.reissue {
 		fmt.Fprintln(errOut, "reissued: the gateway configuration and the gateway are unchanged, so no reload is needed")
-		fmt.Fprintf(errOut, "on the client, remove identities/%s.token or identities/%s.sealed before garden join, or join refuses the new token\n", o.name, o.name)
-		reissueErr = revokeEarlier(ctx, admin, realm, filepath.Dir(o.gatewayConfig), ledgerPath, earlier, now, errOut)
+		fmt.Fprintf(errOut, "on the client, remove identities/%s.token or identities/%s.sealed before garden %s, or it refuses the new token\n", o.name, o.name, install)
+		reissueErr = revokeEarlier(ctx, admin, realm, filepath.Dir(o.gatewayConfig), ledgerPath, earlier, now, errOut, action, noun)
 	} else if o.reloadUnit == "" {
-		fmt.Fprintln(errOut, "gateway not reloaded: send SIGHUP to the gateway process before the code is redeemed")
+		fmt.Fprintln(errOut, "gateway not reloaded: send SIGHUP to the gateway process to admit the identity")
 	} else {
 		rctx, cancel := context.WithTimeout(ctx, reloadTimeout)
 		_, rerr := runCommand(rctx, "systemctl", "reload", o.reloadUnit)
 		cancel()
 		if rerr != nil {
 			fmt.Fprintf(errOut, "warning: systemctl reload %s failed (%v)\n", o.reloadUnit, rerr)
-			fmt.Fprintf(errOut, "the invite is still valid, but the gateway answers not_ready until it is reloaded: systemctl reload %s\n", o.reloadUnit)
+			if delivery.isLogin {
+				fmt.Fprintf(errOut, "login remains pending on the client until the gateway is reloaded: systemctl reload %s\n", o.reloadUnit)
+			} else {
+				fmt.Fprintf(errOut, "the invite is still valid, but the gateway answers not_ready until it is reloaded: systemctl reload %s\n", o.reloadUnit)
+			}
 		}
 	}
-	fmt.Fprintln(cmd.OutOrStdout(), codeText)
+	delivery.finish()
 	return reissueErr
 }
 
@@ -408,7 +461,7 @@ func markLedgerHalf(configDir, ledgerPath, half, id string, at time.Time) error 
 // successful revocation, so that a failed half is retried by the next reissue and a finished half
 // is never sent again. A rejected revocation is a failure: Cairn answers an already-revoked
 // credential or grant with the same generic error. The new invite is valid whatever happens here.
-func revokeEarlier(ctx context.Context, admin *invite.AdminClient, realm, configDir, ledgerPath string, earlier []invite.LedgerEntry, now time.Time, errOut io.Writer) error {
+func revokeEarlier(ctx context.Context, admin *invite.AdminClient, realm, configDir, ledgerPath string, earlier []invite.LedgerEntry, now time.Time, errOut io.Writer, action, noun string) error {
 	if len(earlier) == 0 {
 		fmt.Fprintln(errOut, "no earlier credentials are recorded in the issuance ledger for this identity; any it has (identities issued before the ledger existed) stay valid until they are revoked by hand")
 		return nil
@@ -444,10 +497,10 @@ func revokeEarlier(ctx context.Context, admin *invite.AdminClient, realm, config
 		problems = append(problems, fmt.Sprintf("revoked in Cairn but unrecorded: %s; mark each by hand in %s: set credential_revoked_at (for a credential) or grant_revoked_at (for a grant) on its entry to the revocation time", strings.Join(unrecorded, ", "), ledgerPath))
 	}
 	if len(live) > 0 {
-		problems = append(problems, fmt.Sprintf("these earlier IDs are still live; a repeated garden invite --reissue retries them, or revoke them by hand: %s", strings.Join(live, ", ")))
+		problems = append(problems, fmt.Sprintf("these earlier IDs are still live; a repeated garden %s --reissue retries them, or revoke them by hand: %s", action, strings.Join(live, ", ")))
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("the new invite is valid, but %s", strings.Join(problems, "; "))
+		return fmt.Errorf("the new %s is valid, but %s", noun, strings.Join(problems, "; "))
 	}
 	return nil
 }
@@ -472,22 +525,6 @@ func parseExpiry(raw string, now time.Time) (time.Time, error) {
 	return t, nil
 }
 
-func readChain(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("TLS chain file: %w", err)
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxChainBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("TLS chain file: %w", err)
-	}
-	if len(data) > maxChainBytes {
-		return nil, errors.New("TLS chain file is too large")
-	}
-	return data, nil
-}
-
 // errConfigCommitted reports that the gateway configuration was renamed into place but could not
 // be confirmed afterwards. The principal may already be mapped, so the caller treats it as a
 // failure to roll back, and the operator is told to check the file.
@@ -509,6 +546,10 @@ func addGatewayPrincipal(path, principalID, name string) error {
 // lock. The new file is written beside the original with the original owner, group and mode,
 // validated, then renamed over it, so the gateway never sees a half-written or invalid file.
 func replaceGatewayPrincipal(path, principalID, name string) error {
+	return updateGatewayPrincipal(path, principalID, name, false)
+}
+
+func updateGatewayPrincipal(path, principalID, name string, remove bool) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -521,15 +562,22 @@ func replaceGatewayPrincipal(path, principalID, name string) error {
 	if err != nil {
 		return err
 	}
-	if _, exists := cfg.Principals[principalID]; exists {
-		return errors.New("the principal is already in the gateway configuration")
-	}
-	for _, mapped := range cfg.Principals {
-		if mapped == name {
-			return fmt.Errorf("%s is already mapped in the gateway configuration", name)
+	if remove {
+		if cfg.Principals[principalID] != name {
+			return errors.New("the failed login's principal mapping has changed")
 		}
+		delete(cfg.Principals, principalID)
+	} else {
+		if _, exists := cfg.Principals[principalID]; exists {
+			return errors.New("the principal is already in the gateway configuration")
+		}
+		for _, mapped := range cfg.Principals {
+			if mapped == name {
+				return fmt.Errorf("%s is already mapped in the gateway configuration", name)
+			}
+		}
+		cfg.Principals[principalID] = name
 	}
-	cfg.Principals[principalID] = name
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -579,10 +627,29 @@ func replaceGatewayPrincipal(path, principalID, name string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errConfigCommitted, err)
 	}
-	if confirmed.Principals[principalID] != name {
-		return fmt.Errorf("%w: the principal is not mapped to %s", errConfigCommitted, name)
+	_, exists := confirmed.Principals[principalID]
+	if (remove && exists) || (!remove && confirmed.Principals[principalID] != name) {
+		return fmt.Errorf("%w: the principal mapping for %s did not update", errConfigCommitted, name)
 	}
 	return nil
+}
+
+// lockIssuanceDirectory reuses the login store lock when the config is in that directory.
+func lockIssuanceDirectory(dir string, lockedDir *os.File) (func(), error) {
+	if lockedDir != nil {
+		held, err := lockedDir.Stat()
+		if err != nil {
+			return nil, err
+		}
+		target, err := os.Stat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if os.SameFile(held, target) {
+			return func() {}, nil
+		}
+	}
+	return lockDirectory(dir)
 }
 
 func syncDirectory(dir string) error {

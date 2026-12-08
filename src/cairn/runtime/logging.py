@@ -2,11 +2,17 @@ import json
 import logging
 import math
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TextIO
 from uuid import UUID
+
+from cairn.runtime.lease import shown_detail
 
 _EXCEPTION_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 # An adapter error's safe ``code`` identifier (I-32): lower-case snake,
@@ -36,11 +42,46 @@ def is_safe_outbox_identity(value: str) -> bool:
     return type(value) is str and _OUTBOX_WORK_ID.fullmatch(value) is not None
 
 
+# Slice 7, S5 restated (2 December 2026): one sample per time a request
+# reaches PostgreSQL's ``Event.wait()`` for its query vector, the monotonic
+# time elapsed around that wait in milliseconds; a near-zero sample is
+# typical when the vector is already there, since it includes the caller's
+# own scheduling. The foundation middleware sets a fresh list per request
+# and logs the sum on ``request_completed``: present, 0.0 included, whenever
+# the request reached that wait; absent otherwise (semantic off, SQLite with
+# or without Graphiti, a refusal before the index step, or one of the index
+# refusals ``PostgresIndex._query_vector`` lists). A list, not a value: the
+# authority runs in an ``anyio.to_thread`` worker on a copy of the
+# request's context, which a set would not leave but an append does. Both
+# MCP mounts are stateless, so each HTTP request starts its own server
+# task in this context; a stateful mount would attribute waits to the
+# request that opened the session, so revisit this if one is ever added.
+# Unset outside a request (the CLI, offline tools), so nothing is recorded.
+QUERY_EMBEDDING_WAITS: ContextVar[list[float] | None] = ContextVar(
+    "cairn_query_embedding_waits", default=None
+)
+
+
+def record_query_embedding_wait(milliseconds: float) -> None:
+    """The only writer: a value the logger would refuse raises here, in
+    the request, rather than at the log call after the response."""
+    safe = _validate_optional_duration(milliseconds, "query_embedding_wait_ms")
+    if safe is None:
+        raise TypeError("query_embedding_wait_ms must be a number")
+    waits = QUERY_EMBEDDING_WAITS.get()
+    if waits is not None:
+        waits.append(safe)
+
+
 class LogEvent(StrEnum):
     CATALOGUE_VERIFIED = "catalogue_verified"
     RUNTIME_START_FAILED = "runtime_start_failed"
     RUNTIME_STARTED = "runtime_started"
     RUNTIME_STOPPED = "runtime_stopped"
+    # Plan slice 4, PR D: the server's PostgreSQL lease failed its
+    # heartbeat, and a failure to release the store at shutdown.
+    LEASE_LOST = "lease_lost"
+    STORE_RELEASE_FAILED = "store_release_failed"
     REQUEST_COMPLETED = "request_completed"
     EVIDENCE_DELIVERY_COMPLETED = "evidence_delivery_completed"
     EVIDENCE_DIGEST_MISMATCH = "evidence_digest_mismatch"
@@ -49,12 +90,20 @@ class LogEvent(StrEnum):
     EVIDENCE_FETCH_FAILED = "evidence_fetch_failed"
     EVIDENCE_OUTBOX_AGE_UNREADABLE = "evidence_outbox_age_unreadable"
     EVIDENCE_DELIVERY_FAILED = "evidence_delivery_failed"
+    # Slice 5, design note 5: a payload the search repair left without a
+    # search row (decision 10), and a repair pass that raised.
+    EVIDENCE_SEARCH_NOT_INDEXED = "evidence_search_not_indexed"
+    EVIDENCE_SEARCH_REPAIR_FAILED = "evidence_search_repair_failed"
     PROJECTION_DELIVERY_COMPLETED = "projection_delivery_completed"
     PROJECTION_OUTBOX_ROW_UNREADABLE = "projection_outbox_row_unreadable"
     PROJECTION_OUTBOX_AGE_UNREADABLE = "projection_outbox_age_unreadable"
     PROJECTION_DELIVERY_FAILED = "projection_delivery_failed"
     PROJECTION_BULK_DEMOTED = "projection_bulk_demoted"
     STALE_INDEX_CANDIDATE = "stale_index_candidate"
+    # Retrieve on PostgreSQL answered without search by meaning
+    # because the query could not be embedded.
+    RETRIEVE_SEMANTIC_DEGRADED = "retrieve_semantic_degraded"
+    RECALL_SEMANTIC_DEGRADED = "recall_semantic_degraded"
     # P-90 remediation ruling R4 (29 August 2026): the projection cache's
     # four events, carrying only the closed CacheKind/CacheReason enums
     # and the bounded cache_hits/cache_misses/cache_rows counters.
@@ -64,7 +113,24 @@ class LogEvent(StrEnum):
     PROJECTION_EMBEDDING_CACHE_BATCH = "projection_embedding_cache_batch"
     EDGE_BATCH_ITEM_MISSING = "edge_batch_item_missing"
     SEMANTIC_REBUILD_NEEDED = "semantic_rebuild_needed"
-    # #281 (I-101): the same search refusal while a projection is in flight.
+    SEMANTIC_INDEX_REFUSED = "semantic_index_refused"
+    SEMANTIC_INDEX_RETRYING = "semantic_index_retrying"
+    SEMANTIC_INDEX_RECOVERED = "semantic_index_recovered"
+    # The embedding drift check (configured compatible provider): references
+    # taken at start, a confirmed drift, drift recorded earlier that a start
+    # found still holding (until rebuild-index), a drift row (pending or
+    # confirmed) the store refused to keep (retried), a mismatch the next
+    # round did not repeat, a mismatch whose confirming round went
+    # unanswered (kept and checked again soon), and a check the provider
+    # could not answer.
+    EMBEDDING_REFERENCES_TAKEN = "embedding_references_taken"
+    EMBEDDING_DRIFT_DETECTED = "embedding_drift_detected"
+    EMBEDDING_DRIFT_HELD = "embedding_drift_held"
+    EMBEDDING_DRIFT_UNSAVED = "embedding_drift_unsaved"
+    EMBEDDING_DRIFT_UNCONFIRMED = "embedding_drift_unconfirmed"
+    EMBEDDING_DRIFT_SUSPECTED = "embedding_drift_suspected"
+    EMBEDDING_DRIFT_CHECK_FAILED = "embedding_drift_check_failed"
+    # I-101: the same search refusal while a projection is in flight.
     SEMANTIC_PROJECTION_IN_FLIGHT = "semantic_projection_in_flight"
     PROJECTION_REPAIR_ENQUEUED = "projection_repair_enqueued"
     PROJECTION_REPAIR_OVER_CAP = "projection_repair_over_cap"
@@ -157,6 +223,9 @@ class RuntimeFailureCode(StrEnum):
     CREDENTIALS_UNAVAILABLE = "credentials_unavailable"
     DATA_UNAVAILABLE = "data_unavailable"
     INSTANCE_MISMATCH = "instance_mismatch"
+    # A start-up refusal of the PostgreSQL store. Its closed code, such as
+    # store_not_activated, reaches the log in the detail field.
+    STORE_INVALID = "store_invalid"
 
 
 class BulkDemotionShape(StrEnum):
@@ -172,6 +241,27 @@ class BulkDemotionShape(StrEnum):
     ANSWER_NOT_A_TUPLE = "answer_not_a_tuple"
     ANSWER_LENGTH_MISMATCH = "answer_length_mismatch"
     ANSWER_ELEMENT_INVALID = "answer_element_invalid"
+
+
+class QueryEmbeddingCode(StrEnum):
+    """Why a query could not be embedded: the closed codes of
+    ``PostgresIndex``'s query embedding error. Any other code is reported
+    as ``QUERY_EMBEDDING_UNRECOGNISED`` and never verbatim."""
+
+    EMBEDDING_UNAVAILABLE = "embedding_unavailable"
+    EMBEDDING_INVALID = "embedding_invalid"
+    EMBEDDING_ENVIRONMENT_REFUSED = "embedding_environment_refused"
+    EMBEDDING_SDK_INCOMPATIBLE = "embedding_sdk_incompatible"
+    EMBEDDING_KEY_REFUSED = "embedding_key_refused"
+    EMBEDDING_TLS_REFUSED = "embedding_tls_refused"
+    EMBEDDING_INPUT_REFUSED = "embedding_input_refused"
+    EMBEDDING_SPACE_REBUILD_REQUIRED = "embedding_space_rebuild_required"
+    EMBEDDING_DRIFT = "embedding_drift"
+    EMBEDDING_UNSTABLE = "embedding_unstable"
+    QUERY_EMBEDDING_BUSY = "query_embedding_busy"
+    QUERY_EMBEDDING_UNAVAILABLE = "query_embedding_unavailable"
+    VECTOR_INVALID = "vector_invalid"
+    QUERY_EMBEDDING_UNRECOGNISED = "query_embedding_unrecognised"
 
 
 class CacheKind(StrEnum):
@@ -203,8 +293,10 @@ class _LogPayload:
     transport: str | None
     outcome_code: str | None
     duration_ms: float | None
+    query_embedding_wait_ms: float | None
     dependency: str | None
     failure_code: str | None
+    detail: str | None
     failure_shape: str | None
     adapter_code: str | None
     retry_attempt: int | None
@@ -225,6 +317,25 @@ class _LogPayload:
     item: int | None
     size: int | None
     answered: int | None
+    similarity: float | None
+    canary: int | None
+    drift_state: str | None
+
+
+# The events that may carry ``similarity`` and ``canary``: a cosine of two
+# vectors of fixed public texts, and a position among those texts, 0 to 3 on
+# the query side and 4 to 7 on the document side (four canaries, two sides;
+# a test holds this to ``EMBEDDING_CANARIES``).
+_DRIFT_EVENTS = frozenset(
+    {
+        LogEvent.EMBEDDING_REFERENCES_TAKEN,
+        LogEvent.EMBEDDING_DRIFT_DETECTED,
+        LogEvent.EMBEDDING_DRIFT_HELD,
+        LogEvent.EMBEDDING_DRIFT_UNCONFIRMED,
+        LogEvent.EMBEDDING_DRIFT_SUSPECTED,
+    }
+)
+CANARY_POSITIONS = 8
 
 
 class _SafeJsonFormatter(logging.Formatter):
@@ -256,8 +367,10 @@ class SafeLogger:
         transport: Transport | None,
         outcome_code: OutcomeCode | None = None,
         duration_ms: float | None = None,
+        query_embedding_wait_ms: float | None = None,
         dependency: Dependency | None = None,
         failure_code: RuntimeFailureCode | None = None,
+        detail: str | None = None,
         failure_shape: BulkDemotionShape | None = None,
         adapter_code: str | None = None,
         retry_attempt: int | None = None,
@@ -278,6 +391,9 @@ class SafeLogger:
         item: int | None = None,
         size: int | None = None,
         answered: int | None = None,
+        similarity: float | None = None,
+        canary: int | None = None,
+        drift_state: str | None = None,
     ) -> None:
         if type(event) is not LogEvent:
             raise TypeError("event must be a LogEvent")
@@ -298,11 +414,19 @@ class SafeLogger:
             raise TypeError("transport must be a Transport")
         if outcome_code is not None and type(outcome_code) is not OutcomeCode:
             raise TypeError("outcome_code must be an OutcomeCode")
-        safe_duration_ms = _validate_optional_duration(duration_ms)
+        safe_duration_ms = _validate_optional_duration(duration_ms, "duration_ms")
+        safe_wait_ms = _validate_optional_duration(
+            query_embedding_wait_ms, "query_embedding_wait_ms"
+        )
+        if safe_wait_ms is not None and event is not LogEvent.REQUEST_COMPLETED:
+            raise TypeError("query_embedding_wait_ms is for request_completed only")
         if dependency is not None and type(dependency) is not Dependency:
             raise TypeError("dependency must be a Dependency")
         if failure_code is not None and type(failure_code) is not RuntimeFailureCode:
             raise TypeError("failure_code must be a RuntimeFailureCode")
+        if detail is not None and shown_detail(detail) is None:
+            # The closed start-up refusal code of a store, and nothing else.
+            raise TypeError("detail must be a store start-up refusal code")
         if failure_shape is not None and type(failure_shape) is not BulkDemotionShape:
             raise TypeError("failure_shape must be a BulkDemotionShape")
         if adapter_code is not None and (
@@ -342,6 +466,25 @@ class SafeLogger:
         _validate_optional_count(item, "item")
         _validate_optional_count(size, "size")
         _validate_optional_count(answered, "answered")
+        if canary is not None and (
+            type(canary) is not int or not 0 <= canary < CANARY_POSITIONS
+        ):
+            raise TypeError("canary must be a canary position, 0 to 7")
+        if similarity is not None and (
+            type(similarity) is not float
+            or not math.isfinite(similarity)
+            or not -1.0 <= similarity <= 1.0
+        ):
+            raise TypeError("similarity must be a finite float in [-1, 1]")
+        if (similarity is not None or canary is not None) and (
+            event not in _DRIFT_EVENTS
+        ):
+            raise TypeError("similarity and canary are for the drift events only")
+        if drift_state is not None and (
+            drift_state not in ("pending", "confirmed")
+            or event is not LogEvent.EMBEDDING_DRIFT_HELD
+        ):
+            raise TypeError("drift_state is pending or confirmed, on the held event")
         _validate_edge_batch_item_missing_shape(
             event,
             item=item,
@@ -354,8 +497,10 @@ class SafeLogger:
                 transport,
                 outcome_code,
                 duration_ms,
+                query_embedding_wait_ms,
                 dependency,
                 failure_code,
+                detail,
                 failure_shape,
                 adapter_code,
                 retry_attempt,
@@ -390,8 +535,10 @@ class SafeLogger:
                 transport,
                 outcome_code,
                 duration_ms,
+                query_embedding_wait_ms,
                 dependency,
                 failure_code,
+                detail,
                 failure_shape,
                 adapter_code,
                 retry_attempt,
@@ -412,6 +559,9 @@ class SafeLogger:
                 item,
                 size,
                 answered,
+                similarity,
+                canary,
+                drift_state,
             )
         ):
             raise TypeError("semantic refusal events accept no payload fields")
@@ -428,8 +578,10 @@ class SafeLogger:
                 transport=transport.value if transport is not None else None,
                 outcome_code=(outcome_code.value if outcome_code is not None else None),
                 duration_ms=safe_duration_ms,
+                query_embedding_wait_ms=safe_wait_ms,
                 dependency=dependency.value if dependency is not None else None,
                 failure_code=(failure_code.value if failure_code is not None else None),
+                detail=detail,
                 failure_shape=(
                     failure_shape.value if failure_shape is not None else None
                 ),
@@ -452,21 +604,25 @@ class SafeLogger:
                 item=item,
                 size=size,
                 answered=answered,
+                similarity=(round(similarity, 6) if similarity is not None else None),
+                canary=canary,
+                drift_state=drift_state,
             ),
         )
 
 
-def _validate_optional_duration(value: float | None) -> float | None:
+def _validate_optional_duration(value: float | None, field: str) -> float | None:
     if value is None:
         return None
+    refusal = f"{field} must be a finite non-negative number"
     if type(value) not in {int, float}:
-        raise TypeError("duration_ms must be a finite non-negative number")
+        raise TypeError(refusal)
     try:
         safe_value = float(value)
     except OverflowError:
-        raise TypeError("duration_ms must be a finite non-negative number") from None
+        raise TypeError(refusal) from None
     if not math.isfinite(safe_value) or safe_value < 0:
-        raise TypeError("duration_ms must be a finite non-negative number")
+        raise TypeError(refusal)
     return safe_value
 
 
@@ -511,17 +667,93 @@ def _validate_optional_stack_location(value: str | None) -> None:
         raise TypeError("stack_location must be a basename and line number")
 
 
+def contain_dependency_loggers() -> None:
+    """Quarantine the dependencies that log outside Cairn's vocabulary.
+
+    graphiti-core logs outside Cairn's safe event vocabulary: its FalkorDB
+    driver includes arbitrary exception messages, Cypher and complete query
+    parameters, while other children emit unstructured warnings during
+    normal extraction. Parameters can contain fact bodies and retrieval
+    queries, and I-32 permits application-owned structured events only. The
+    OpenAI SDK and its transports log provider-controlled values: the
+    x-request-id, the reason phrase and the response headers. Each namespace
+    root gets a NullHandler and stops propagating; a NullHandler alone is
+    insufficient while propagation remains enabled. Children propagate to
+    their contained root. A handler someone installs on a child logger
+    directly is not removed: that is a deliberate act, not an accident.
+    Idempotent, so whatever builds a dependency client may call it first.
+    """
+    for name in ("graphiti_core", "openai", "httpx2", "httpcore2"):
+        dependency = logging.getLogger(name)
+        dependency.handlers = [logging.NullHandler()]
+        dependency.propagate = False
+
+
+_quiet_driver_logs = ContextVar("quiet_postgres_driver_logs", default=False)
+_quiet_pool = ContextVar("quiet_postgres_pool", default=False)
+_driver_filter_lock = threading.Lock()
+_driver_filter_users = 0
+_filtered_driver_loggers: set[logging.Logger] = set()
+_RESTORE_POOL = "cairn-restore-catalogue"
+_PROVISIONING_LOGGERS = ("psycopg", "psycopg.transaction")
+
+
+def _allow_driver_log(record: logging.LogRecord) -> bool:
+    return not (
+        _quiet_driver_logs.get()
+        and (_quiet_pool.get() or record.name in _PROVISIONING_LOGGERS)
+    )
+
+
+def _allow_pool_log(record: logging.LogRecord) -> bool:
+    # close() can time out waiting for a worker. Keep filtering that pool's
+    # threads even if they outlive its close and the restore's context.
+    return not threading.current_thread().name.startswith(_RESTORE_POOL + "-")
+
+
+def postgres_pool_name() -> str:
+    return _RESTORE_POOL if _quiet_pool.get() else "cairn-catalogue"
+
+
+@contextmanager
+def quiet_postgres_driver(*, include_workers: bool = False) -> Iterator[None]:
+    """Filter at the source, before direct or buffering handlers run."""
+    global _driver_filter_users
+    with _driver_filter_lock:
+        loggers = {logging.getLogger(name) for name in _PROVISIONING_LOGGERS}
+        if include_workers:
+            # Pool workers start in their own context. The installed pool
+            # logs connection errors on psycopg.pool, with the error as an arg.
+            loggers.update(
+                logger
+                for name, logger in logging.Logger.manager.loggerDict.copy().items()
+                if name.split(".")[0] in {"psycopg", "psycopg_pool"}
+                and isinstance(logger, logging.Logger)
+            )
+            for logger in loggers:
+                logger.addFilter(_allow_pool_log)
+        for logger in loggers - _filtered_driver_loggers:
+            logger.addFilter(_allow_driver_log)
+        _filtered_driver_loggers.update(loggers)
+        _driver_filter_users += 1
+    token = _quiet_driver_logs.set(True)
+    pool_token = _quiet_pool.set(include_workers or _quiet_pool.get())
+    try:
+        yield
+    finally:
+        _quiet_pool.reset(pool_token)
+        _quiet_driver_logs.reset(token)
+        with _driver_filter_lock:
+            _driver_filter_users -= 1
+            if _driver_filter_users == 0:
+                for logger in _filtered_driver_loggers:
+                    logger.removeFilter(_allow_driver_log)
+                _filtered_driver_loggers.clear()
+
+
 def configure_logging(stream: TextIO) -> SafeLogger:
-    # graphiti-core logs outside Cairn's safe event vocabulary: its FalkorDB
-    # driver includes arbitrary exception messages, Cypher and complete query
-    # parameters, while other children emit unstructured warnings during
-    # normal extraction. Parameters can contain fact bodies and retrieval
-    # queries, and I-32 permits application-owned structured events only. Own
-    # the whole dependency namespace before composition constructs the adapter;
-    # a NullHandler alone is insufficient while propagation remains enabled.
-    dependency = logging.getLogger("graphiti_core")
-    dependency.handlers = [logging.NullHandler()]
-    dependency.propagate = False
+    # Own the dependency namespaces before composition constructs anything.
+    contain_dependency_loggers()
 
     handler = logging.StreamHandler(stream)
     handler.setFormatter(_SafeJsonFormatter())

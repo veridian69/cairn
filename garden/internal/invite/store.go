@@ -42,7 +42,7 @@ func Write(dir string, r Record) error {
 	if err := CheckDir(dir); err != nil {
 		return err
 	}
-	if !idPattern.MatchString(r.ID) {
+	if !idPattern.MatchString(r.ID) || r.Payload == PayloadLoginCLI {
 		return errors.New("invalid Garden invite record")
 	}
 	data, err := json.MarshalIndent(r, "", "  ")

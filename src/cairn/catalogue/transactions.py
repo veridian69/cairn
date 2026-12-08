@@ -1,6 +1,5 @@
 import hashlib
 import json
-import sqlite3
 from _thread import LockType
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -8,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from cairn.catalogue.audit import (
@@ -20,7 +20,15 @@ from cairn.catalogue.audit import (
     canonical_audit_bytes,
     hash_audit_event,
 )
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreCommitUnknown,
+    StoreContention,
+    StoreError,
+    StoreFenced,
+    StoreWriteConnection,
+)
 
 
 class CatalogueTransactionError(Exception):
@@ -29,72 +37,18 @@ class CatalogueTransactionError(Exception):
         super().__init__(f"catalogue transaction error: {code}")
 
 
-class CommitAmbiguity(Exception):
-    """Injected or driver-reported loss of commit acknowledgement."""
+# Loss of commit acknowledgement, injected or reported by the store. It
+# is the seam's exception; the older name stays for the callers and tests
+# that raise it.
+CommitAmbiguity = StoreCommitUnknown
 
 
-class CatalogueContention(Exception):
-    """A busy or locked timeout around the write transaction, typed (I-49).
-
-    Every writer runs ``BEGIN IMMEDIATE`` under the 5,000 ms busy timeout;
-    a contender that outlasts it — at the ``BEGIN``, at a statement, at
-    the commit or at the rollback (see ``_write_transaction``) — surfaces
-    as this rather than as a raw
-    ``sqlite3.OperationalError``. The path first became reachable with the
-    P-65 backup barrier — the in-process ``_writer_gate`` serialises every
-    writer inside one server, so only a second process contending for the
-    write lock can trip it. No denial audit event accompanies this
-    failure, because appending one needs the very lock that was contended;
-    the transports render ``contention_failure`` directly instead.
-    """
+# The typed busy or locked timeout (I-49). It is the seam's exception; the
+# older name stays for the callers and transports that render it.
+CatalogueContention = StoreContention
 
 
 CONTENTION_MESSAGE = "The catalogue is briefly unavailable for writes."
-
-_BUSY_PRIMARY_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
-
-
-@contextmanager
-def _write_transaction(data_path: Path) -> Iterator[sqlite3.Connection]:
-    """A write connection whose busy/locked failures are I-49 contention,
-    wherever inside the transaction they arise.
-
-    ``BEGIN IMMEDIATE`` is where contention normally lands, but it is not
-    the only place: a checkpointer or a second process can make a
-    statement, the commit or even the rollback time out, and I-49's
-    promise is about the busy timeout, not about one statement. Mapping
-    only the ``BEGIN`` left those paths raising a raw
-    ``sqlite3.OperationalError``, which the REST middleware renders as
-    the 500 I-49 exists to eliminate. The primary result code still
-    decides, and any other ``OperationalError`` still passes through
-    untouched.
-
-    ``_resolve_commit_ambiguity`` deliberately does not use this: an
-    ambiguous commit's honest signal is ``commit_outcome_unknown``, not
-    "retry after a delay".
-    """
-    with _open_write_connection(data_path, create=False) as connection:
-        try:
-            yield connection
-        except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode & 0xFF in _BUSY_PRIMARY_CODES:
-                raise CatalogueContention() from error
-            raise
-
-
-def _begin_immediate(connection: sqlite3.Connection) -> None:
-    """Opens the write transaction, mapping the busy/locked timeout to
-    ``CatalogueContention``. The primary result code decides — extended
-    codes such as ``SQLITE_BUSY_SNAPSHOT`` carry the primary in their low
-    byte — and any other ``OperationalError`` stays raw: it is not
-    contention and pretending it were retryable would mislabel a defect.
-    """
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode & 0xFF in _BUSY_PRIMARY_CODES:
-            raise CatalogueContention() from error
-        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +65,24 @@ class AuditReceipt:
 class MutationReceipt:
     mutation_id: UUID
     command_digest: bytes
+
+
+def invalidation_command_digest(
+    fact_ids: Sequence[str], reason: str, superseded_by: str | None
+) -> bytes:
+    document = {
+        "command": "invalidate",
+        "schema": "cairn.authority/v1",
+        # A reordered batch is a different command.
+        "fact_ids": list(fact_ids),
+        "reason": reason,
+        "superseded_by": superseded_by,
+    }
+    return hashlib.sha256(
+        json.dumps(
+            document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+    ).digest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,8 +192,40 @@ class MutationRejection(Exception):
         super().__init__("mutation rejected")
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredMutation:
+    command_digest: object
+    result_schema: object
+    result_bytes: object
+    result_digest: object
+    mutation_id: object
+
+    def replay[T](
+        self,
+        command_digest: bytes,
+        result_schema: str,
+        decode: Callable[[bytes], tuple[T, MutationReceipt]],
+    ) -> tuple[T, MutationReceipt]:
+        if (
+            self.command_digest != command_digest
+            or self.result_schema != result_schema
+            or type(self.result_bytes) is not bytes
+            or type(self.result_digest) is not bytes
+            or hashlib.sha256(self.result_bytes).digest() != self.result_digest
+            or type(self.mutation_id) is not str
+        ):
+            raise CatalogueTransactionError("idempotency_record_corrupt")
+        value, receipt = decode(self.result_bytes)
+        if (
+            receipt.command_digest != command_digest
+            or str(receipt.mutation_id) != self.mutation_id
+        ):
+            raise CatalogueTransactionError("idempotency_result_corrupt")
+        return value, receipt
+
+
 class _GuardedTransaction:
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(self, connection: StoreWriteConnection) -> None:
         self._connection = connection
         self._active = True
 
@@ -241,8 +245,52 @@ class _GuardedTransaction:
         self._require_active()
         return tuple(self._connection.execute(sql, parameters).fetchall())
 
+    def replay_child[T](
+        self,
+        *,
+        principal_id: UUID,
+        operation: str,
+        key: UUID,
+        command_digest: bytes,
+        result_schema: str,
+        decode: Callable[[bytes], tuple[T, MutationReceipt]],
+    ) -> T:
+        """Read a matching child receipt under its parent's writer lock."""
+        self._require_active()
+
+        def missing() -> T:
+            raise CatalogueTransactionError("idempotency_record_corrupt")
+
+        return CatalogueTransactions._mutate_idempotent(
+            self._connection,
+            principal_id,
+            operation,
+            key,
+            on_stored=lambda stored: stored.replay(
+                command_digest, result_schema, decode
+            )[0],
+            on_new=missing,
+        )
+
+    @contextmanager
+    def attempt(self) -> Iterator[None]:
+        """The connection's savepoint: a constraint violation inside undoes
+        only what ran inside and leaves the transaction usable. Authority
+        is checked when the attempt is entered, not when it is made."""
+        self._require_active()
+        with self._connection.attempt():
+            yield
+
     def expire(self) -> None:
         self._active = False
+
+
+@dataclass(frozen=True, slots=True)
+class _MutationRecord:
+    draft: AuditDraft
+    operation: str
+    result_schema: str
+    result_bytes: bytes
 
 
 class _MutationTransaction(_GuardedTransaction):
@@ -252,16 +300,58 @@ class _MutationTransaction(_GuardedTransaction):
     written after the fact, and the identity is fixed before the callback
     runs."""
 
-    def __init__(self, connection: sqlite3.Connection, mutation_id: UUID) -> None:
+    def __init__(
+        self,
+        connection: StoreWriteConnection,
+        mutation_id: UUID,
+        uuid_factory: Callable[[], UUID],
+    ) -> None:
         super().__init__(connection)
         self.mutation_id = mutation_id
+        self._uuid_factory = uuid_factory
+        self.deferred_mutations: list[_MutationRecord] = []
+
+    def defer_mutation[T](
+        self,
+        draft: AuditDraft,
+        *,
+        operation: str,
+        command_digest: bytes,
+        result_schema: str,
+        value: T,
+        encode: Callable[[T, MutationReceipt], bytes],
+    ) -> tuple[UUID, MutationReceipt]:
+        """Stage an individual mutation's audit event and idempotency record
+        after the primary event, under the same commit. The server allocates
+        the key because this mutation has no separate request. Its receipt
+        identifies any rows the caller writes on its behalf. Its event names
+        this transaction's own mutation as its parent."""
+        self._require_active()
+        receipt = MutationReceipt(self._uuid_factory(), command_digest)
+        key = self._uuid_factory()
+        self.deferred_mutations.append(
+            _MutationRecord(
+                replace(
+                    draft,
+                    idempotency_key=key,
+                    mutation_id=receipt.mutation_id,
+                    command_digest=command_digest,
+                    replay_of_mutation_id=None,
+                    parent_mutation_id=self.mutation_id,
+                ),
+                operation,
+                result_schema,
+                encode(value, receipt),
+            )
+        )
+        return key, receipt
 
 
 class CompoundTransaction(_GuardedTransaction):
     def __init__(
         self,
-        connection: sqlite3.Connection,
-        append: Callable[[sqlite3.Connection, AuditDraft], AuditReceipt],
+        connection: StoreWriteConnection,
+        append: Callable[[StoreWriteConnection, AuditDraft], AuditReceipt],
     ) -> None:
         super().__init__(connection)
         self._append = append
@@ -274,23 +364,37 @@ class CompoundTransaction(_GuardedTransaction):
 class CatalogueTransactions:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         *,
         writer_gate: LockType,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
-        commit: Callable[[sqlite3.Connection], None] | None = None,
+        commit: Callable[[StoreWriteConnection], None] | None = None,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
+        # The data directory, where the store is SQLite. Tests that tamper
+        # with the catalogue file behind a transaction read it from here.
+        self._data_path: Path | None = getattr(self._store, "data_path", None)
         self._writer_gate = writer_gate
         self._clock = clock
         self._uuid_factory = uuid_factory
         self._commit = _commit if commit is None else commit
 
+    @property
+    def store(self) -> CatalogueStore:
+        """The store every transaction of this object runs on, for a
+        reader that must see the same catalogue it writes."""
+        return self._store
+
+    @property
+    def dialect(self) -> Literal["sqlite", "postgres"]:
+        """The store's dialect, for a caller whose path differs by backend."""
+        return self._store.dialect
+
     def append_audit(self, draft: AuditDraft) -> AuditReceipt:
         with self._writer_gate:
-            with _write_transaction(self._data_path) as connection:
-                return self._append_in_transaction(connection, draft)
+            with self._store.write() as connection:
+                return self._append_in_transaction(connection, draft, begin=False)
 
     def reject(
         self,
@@ -314,6 +418,7 @@ class CatalogueTransactions:
         decode: Callable[[bytes], tuple[T, MutationReceipt]],
         restate_identities: Callable[[AuditDraft, T], AuditDraft] | None = None,
         reauthorise: Callable[[_GuardedTransaction], None] | None = None,
+        authorise_replay: Callable[[_GuardedTransaction, T], None] | None = None,
     ) -> MutationOutcome[T]:
         """``restate_identities`` rewrites the *replay* event's identity fields
         from the decoded stored result. Any caller whose draft names identities
@@ -324,10 +429,11 @@ class CatalogueTransactions:
         before both fresh mutation and replay lookup. Memory/v1 uses this to
         close revocation races on replay; existing v1 callers retain their
         accepted outer-gate and mutation-callback behaviour unchanged.
+        ``authorise_replay`` is also under the write lock, after a matching
+        receipt is decoded, for checks that need its original identities.
         """
         with self._writer_gate:
-            with _write_transaction(self._data_path) as connection:
-                _begin_immediate(connection)
+            with self._store.write() as connection:
                 try:
                     if reauthorise is not None:
                         guard = _GuardedTransaction(connection)
@@ -335,7 +441,7 @@ class CatalogueTransactions:
                             reauthorise(guard)
                         finally:
                             guard.expire()
-                    outcome = self._mutate_idempotent(
+                    outcome = self._apply_idempotent(
                         connection,
                         draft,
                         principal_id=principal_id,
@@ -347,19 +453,16 @@ class CatalogueTransactions:
                         encode=encode,
                         decode=decode,
                         restate_identities=restate_identities,
+                        authorise_replay=authorise_replay,
                     )
-                    self._commit(connection)
-                    return outcome
-                except CommitAmbiguity:
-                    connection.rollback()
-                    return self._resolve_commit_ambiguity(
-                        draft,
-                        outcome,
-                        principal_id=principal_id,
-                        operation=operation,
-                        idempotency_key=idempotency_key,
-                        command_digest=command_digest,
-                    )
+                    # Only the commit's own loss is resolved: one raised
+                    # by the callbacks above is handled as any failure.
+                    try:
+                        self._commit(connection)
+                    except CommitAmbiguity:
+                        pass
+                    else:
+                        return outcome
                 except MutationRejection as rejection:
                     connection.rollback()
                     return Rejected(
@@ -367,19 +470,33 @@ class CatalogueTransactions:
                         audit_receipt=self._append_in_transaction(
                             connection,
                             rejection.denial_draft,
+                            begin=True,
                         ),
                     )
                 except BaseException:
                     connection.rollback()
                     raise
+                # The commit was lost. On SQLite this ends the transaction
+                # it may have left open; a PostgreSQL store has closed the
+                # connection already, and this sends nothing.
+                connection.rollback()
+            # The failed write's block has been left, so its connection is
+            # back with the store, and the writer gate is still held.
+            return self._resolve_commit_ambiguity(
+                draft,
+                outcome,
+                principal_id=principal_id,
+                operation=operation,
+                idempotency_key=idempotency_key,
+                command_digest=command_digest,
+            )
 
     def execute_compound[T](
         self,
         work: Callable[[CompoundTransaction], T],
     ) -> T:
         with self._writer_gate:
-            with _write_transaction(self._data_path) as connection:
-                _begin_immediate(connection)
+            with self._store.write() as connection:
                 transaction = CompoundTransaction(connection, self._append)
                 try:
                     result = work(transaction)
@@ -404,49 +521,97 @@ class CatalogueTransactions:
         idempotency_key: UUID,
         command_digest: bytes,
     ) -> MutationOutcome[T]:
-        with _open_write_connection(self._data_path, create=False) as connection:
-            if isinstance(outcome, Committed):
-                row = connection.execute(
-                    "SELECT command_digest, mutation_id, original_event_id "
-                    "FROM idempotency_records WHERE principal_id = ? "
-                    "AND operation = ? AND idempotency_key = ?",
-                    (str(principal_id), operation, str(idempotency_key)),
-                ).fetchone()
-                if row == (
-                    command_digest,
-                    str(outcome.mutation_receipt.mutation_id),
-                    str(outcome.audit_receipt.event_id),
-                ):
-                    return outcome
-            _begin_immediate(connection)
-            try:
-                self._append(
-                    connection,
-                    replace(
-                        draft,
-                        principal_id=principal_id,
-                        outcome=Outcome.ERROR,
-                        reason_code="commit_ambiguous",
-                        idempotency_key=idempotency_key,
-                        mutation_id=None,
-                        command_digest=command_digest,
-                        replay_of_mutation_id=None,
-                        # P-16 permits evidence fields only on a data-plane
-                        # allow event; see _replay_or_reject for why turning
-                        # an allow draft into a non-allow one must clear them.
-                        evidence_reference=None,
-                        evidence_digest=None,
-                    ),
-                )
-                connection.commit()
-            except BaseException:
-                connection.rollback()
+        """A commit whose outcome is unknown, resolved in one transaction
+        of ``resolve()``, after the failed write's block was left and under
+        the writer gate.
+
+        Only a fresh commit is proved, by its idempotency row read under the
+        store's write lock, which the failed writer held until its commit or
+        its abort ended: the row must hold the command digest, the mutation
+        and the original audit event as that commit wrote them. A replay or
+        a conflict is never proved from the row, which exists either way.
+        Otherwise, if the store's owner is still this process, the ERROR
+        event ``commit_ambiguous`` is appended and committed, and then the
+        caller gets ``commit_outcome_unknown``, whatever became of that.
+
+        Not getting the lock is ``StoreContention``, raised by the
+        transaction's admission, as before the seam: retrying with the same
+        idempotency key is safe, because it replays a commit that took
+        effect and performs one that did not. Any other failure to begin the
+        transaction, any failure once it has begun, contention included,
+        and any failure of its end is ``commit_outcome_unknown``: a store
+        raises only the seam's exceptions from ``resolve()``, and a store
+        that no longer owns the catalogue refuses the commit as well.
+        """
+        ambiguous = replace(
+            draft,
+            principal_id=principal_id,
+            outcome=Outcome.ERROR,
+            reason_code="commit_ambiguous",
+            idempotency_key=idempotency_key,
+            mutation_id=None,
+            command_digest=command_digest,
+            replay_of_mutation_id=None,
+            # P-16 permits evidence fields only on a data-plane allow
+            # event; see _replay_or_reject for why turning an allow draft
+            # into a non-allow one must clear them.
+            evidence_reference=None,
+            evidence_digest=None,
+        )
+        admitted = proved = False
+        try:
+            with self._store.resolve() as connection:
+                admitted = True
+                if isinstance(outcome, Committed):
+                    row = connection.execute(
+                        "SELECT command_digest, mutation_id, original_event_id "
+                        "FROM idempotency_records WHERE principal_id = ? "
+                        "AND operation = ? AND idempotency_key = ?",
+                        (str(principal_id), operation, str(idempotency_key)),
+                    ).fetchone()
+                    proved = row is not None and tuple(row) == (
+                        command_digest,
+                        str(outcome.mutation_receipt.mutation_id),
+                        str(outcome.audit_receipt.event_id),
+                    )
+                if not proved and connection.owned:
+                    self._append(connection, ambiguous)
+                    connection.commit()
+        except StoreContention:
+            if not admitted:
                 raise
+        except (
+            StoreError,
+            StoreFenced,
+            StoreCommitUnknown,
+            CatalogueTransactionError,
+        ):
+            pass
+        if proved:
+            return outcome
         raise CatalogueTransactionError("commit_outcome_unknown")
 
+    @staticmethod
     def _mutate_idempotent[T](
+        connection: StoreWriteConnection,
+        principal_id: UUID,
+        operation: str,
+        key: UUID,
+        *,
+        on_stored: Callable[[_StoredMutation], T],
+        on_new: Callable[[], T],
+    ) -> T:
+        row = connection.execute(
+            "SELECT command_digest, result_schema, result_bytes, result_digest, "
+            "mutation_id FROM idempotency_records "
+            "WHERE principal_id = ? AND operation = ? AND idempotency_key = ?",
+            (str(principal_id), operation, str(key)),
+        ).fetchone()
+        return on_new() if row is None else on_stored(_StoredMutation(*row))
+
+    def _apply_idempotent[T](
         self,
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         draft: AuditDraft,
         *,
         principal_id: UUID,
@@ -458,14 +623,9 @@ class CatalogueTransactions:
         encode: Callable[[T, MutationReceipt], bytes],
         decode: Callable[[bytes], tuple[T, MutationReceipt]],
         restate_identities: Callable[[AuditDraft, T], AuditDraft] | None,
+        authorise_replay: Callable[[_GuardedTransaction, T], None] | None,
     ) -> MutationOutcome[T]:
-        existing = connection.execute(
-            "SELECT command_digest, result_schema, result_bytes, result_digest, "
-            "mutation_id FROM idempotency_records "
-            "WHERE principal_id = ? AND operation = ? AND idempotency_key = ?",
-            (str(principal_id), operation, str(idempotency_key)),
-        ).fetchone()
-        if existing is not None:
+        def replay(existing: _StoredMutation) -> Replayed[T] | Rejected:
             return self._replay_or_reject(
                 connection,
                 draft,
@@ -476,28 +636,61 @@ class CatalogueTransactions:
                 result_schema=result_schema,
                 decode=decode,
                 restate_identities=restate_identities,
+                authorise_replay=authorise_replay,
             )
 
-        mutation_receipt = MutationReceipt(
-            mutation_id=self._uuid_factory(),
-            command_digest=command_digest,
+        def commit_new() -> Committed[T]:
+            mutation_receipt = MutationReceipt(
+                mutation_id=self._uuid_factory(),
+                command_digest=command_digest,
+            )
+            effective_draft = replace(
+                draft,
+                principal_id=principal_id,
+                idempotency_key=idempotency_key,
+                mutation_id=mutation_receipt.mutation_id,
+                command_digest=command_digest,
+                replay_of_mutation_id=None,
+            )
+            transaction = _MutationTransaction(
+                connection, mutation_receipt.mutation_id, self._uuid_factory
+            )
+            try:
+                value = mutation(transaction)
+            finally:
+                transaction.expire()
+            audit_receipt = self._record_mutation(
+                connection,
+                _MutationRecord(
+                    effective_draft,
+                    operation,
+                    result_schema,
+                    encode(value, mutation_receipt),
+                ),
+            )
+            for record in transaction.deferred_mutations:
+                self._record_mutation(connection, record)
+            return Committed(
+                value=value,
+                mutation_receipt=mutation_receipt,
+                audit_receipt=audit_receipt,
+            )
+
+        return self._mutate_idempotent(
+            connection,
+            principal_id,
+            operation,
+            idempotency_key,
+            on_stored=replay,
+            on_new=commit_new,
         )
-        effective_draft = replace(
-            draft,
-            principal_id=principal_id,
-            idempotency_key=idempotency_key,
-            mutation_id=mutation_receipt.mutation_id,
-            command_digest=command_digest,
-            replay_of_mutation_id=None,
-        )
-        transaction = _MutationTransaction(connection, mutation_receipt.mutation_id)
-        try:
-            value = mutation(transaction)
-        finally:
-            transaction.expire()
-        result_bytes = encode(value, mutation_receipt)
-        _validate_result_bytes(result_bytes)
-        audit_receipt = self._append(connection, effective_draft)
+
+    def _record_mutation(
+        self, connection: StoreWriteConnection, record: _MutationRecord
+    ) -> AuditReceipt:
+        draft = record.draft
+        _validate_result_bytes(record.result_bytes)
+        audit_receipt = self._append(connection, draft)
         connection.execute(
             "INSERT INTO idempotency_records ("
             "principal_id, operation, idempotency_key, command_digest, "
@@ -505,41 +698,35 @@ class CatalogueTransactions:
             "original_event_id, created_at"
             ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                str(principal_id),
-                operation,
-                str(idempotency_key),
-                command_digest,
-                result_schema,
-                result_bytes,
-                hashlib.sha256(result_bytes).digest(),
-                str(mutation_receipt.mutation_id),
+                str(draft.principal_id),
+                record.operation,
+                str(draft.idempotency_key),
+                draft.command_digest,
+                record.result_schema,
+                record.result_bytes,
+                hashlib.sha256(record.result_bytes).digest(),
+                str(draft.mutation_id),
                 str(audit_receipt.event_id),
                 canonical_timestamp(audit_receipt.recorded_at),
             ),
         )
-        return Committed(
-            value=value,
-            mutation_receipt=mutation_receipt,
-            audit_receipt=audit_receipt,
-        )
+        return audit_receipt
 
     def _replay_or_reject[T](
         self,
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         draft: AuditDraft,
         *,
-        existing: tuple[object, ...],
+        existing: _StoredMutation,
         principal_id: UUID,
         idempotency_key: UUID,
         command_digest: bytes,
         result_schema: str,
         decode: Callable[[bytes], tuple[T, MutationReceipt]],
         restate_identities: Callable[[AuditDraft, T], AuditDraft] | None,
+        authorise_replay: Callable[[_GuardedTransaction, T], None] | None,
     ) -> Replayed[T] | Rejected:
-        stored_digest, stored_schema, result_bytes, result_digest, mutation_id = (
-            existing
-        )
-        if stored_digest != command_digest:
+        if existing.command_digest != command_digest:
             failure = StableFailure(
                 code=FailureCode.IDEMPOTENCY_CONFLICT,
                 safe_message="The idempotency key was used for another request.",
@@ -589,20 +776,13 @@ class CatalogueTransactions:
                 failure=failure,
                 audit_receipt=self._append(connection, conflict_draft),
             )
-        if (
-            stored_schema != result_schema
-            or type(result_bytes) is not bytes
-            or type(result_digest) is not bytes
-            or hashlib.sha256(result_bytes).digest() != result_digest
-            or type(mutation_id) is not str
-        ):
-            raise CatalogueTransactionError("idempotency_record_corrupt")
-        value, mutation_receipt = decode(result_bytes)
-        if (
-            mutation_receipt.command_digest != command_digest
-            or str(mutation_receipt.mutation_id) != mutation_id
-        ):
-            raise CatalogueTransactionError("idempotency_result_corrupt")
+        value, mutation_receipt = existing.replay(command_digest, result_schema, decode)
+        if authorise_replay is not None:
+            guard = _GuardedTransaction(connection)
+            try:
+                authorise_replay(guard, value)
+            finally:
+                guard.expire()
         replay_draft = replace(
             draft,
             principal_id=principal_id,
@@ -634,13 +814,23 @@ class CatalogueTransactions:
 
     def _append_in_transaction(
         self,
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         draft: AuditDraft,
+        *,
+        begin: bool,
     ) -> AuditReceipt:
-        _begin_immediate(connection)
+        if begin:
+            connection.begin()
         try:
             receipt = self._append(connection, draft)
-            connection.commit()
+            # An audit-only append has no idempotency row to prove its
+            # commit by, so a lost one is not resolved: the caller is told
+            # the event may or may not exist. Only the commit's own loss
+            # is reported so.
+            try:
+                connection.commit()
+            except CommitAmbiguity as error:
+                raise CatalogueTransactionError("commit_outcome_unknown") from error
             return receipt
         except BaseException:
             connection.rollback()
@@ -648,7 +838,7 @@ class CatalogueTransactions:
 
     def _append(
         self,
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         draft: AuditDraft,
     ) -> AuditReceipt:
         head = connection.execute(
@@ -746,7 +936,7 @@ class CatalogueTransactions:
 
     @staticmethod
     def _verify_inserted_event(
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         event: AuditEvent,
         canonical_event: bytes,
         event_hash: bytes,
@@ -803,7 +993,7 @@ class CatalogueTransactions:
 
     @staticmethod
     def _insert_scope(
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         event: AuditEvent,
         role: ScopeRole,
         scope: Scope | None,
@@ -837,7 +1027,7 @@ class CatalogueTransactions:
         )
 
 
-def _commit(connection: sqlite3.Connection) -> None:
+def _commit(connection: StoreWriteConnection) -> None:
     connection.commit()
 
 

@@ -11,6 +11,7 @@ against a second transcription of them.
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from starlette.routing import Route
 
 import cairn.runtime.composition as composition_module
@@ -28,6 +30,7 @@ from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
     AuditEvent,
+    AuditValueError,
     ChainKind,
     Classification,
     ClassificationTransition,
@@ -37,6 +40,7 @@ from cairn.catalogue.audit import (
     TrustClass,
     TrustTransition,
     canonical_audit_bytes,
+    parse_canonical_audit_bytes,
 )
 from cairn.catalogue.transactions import FailureCode, RetryClass
 from cairn.runtime.composition import build_application
@@ -168,6 +172,22 @@ def test_the_committed_digest_names_the_artefact_in_sha256sum_format() -> None:
     assert DIGEST_FILE.read_text(encoding="utf-8") == (f"{expected}  {ARTEFACT.name}\n")
 
 
+@pytest.mark.parametrize(
+    ("surface", "name"),
+    [
+        ("REST", "cairn-openapi-v1.json"),
+        ("MCP", "cairn-mcp-tools-v1.json"),
+    ],
+)
+def test_client_guide_pins_the_generated_contract_digest(
+    surface: str, name: str
+) -> None:
+    guide = (REPOSITORY_ROOT / "docs/clients.md").read_text(encoding="utf-8")
+    digest = (ARTEFACT.parent / f"{name}.sha256").read_text(encoding="utf-8").split()[0]
+    (row,) = [line for line in guide.splitlines() if line.startswith(f"| {surface} |")]
+    assert row.split("|")[3].strip() == f"`{digest}`"
+
+
 def test_the_document_carries_no_environment_derived_content() -> None:
     """I-76: no timestamps, hostnames or environment-derived content. The
     product version is the live case — it comes from ``git describe``, so
@@ -206,7 +226,7 @@ def test_the_documented_routes_are_exactly_the_applications_v1_routes(
         (method.lower(), route.path)
         for route in application.routes
         if isinstance(route, Route)
-        if not route.path.startswith("/memory/v1/")
+        if not route.path.startswith("/memory/v2/")
         for method in (route.methods or set())
         if method not in {"HEAD", "OPTIONS"}
     }
@@ -235,8 +255,7 @@ def test_the_mcp_digest_is_optional_and_not_nullable() -> None:
     but a plain string, never null and defaulting to nothing. The first
     publication was ``string | null`` with a ``default: null``, which
     licenses an explicitly null digest no instance can honestly serve: an
-    instance that cannot read its packaged manifest refuses to start
-    (Val's gate review of ``5b6a5ec``, finding 5)."""
+    instance that cannot read its packaged manifest refuses to start."""
     instance = schemas()["InstanceResult"]
     digest = instance["properties"]["mcp_contract_digest"]
 
@@ -366,21 +385,53 @@ def test_the_audit_event_schema_matches_the_canonical_document() -> None:
     document it claims to describe."""
     event_schema = schemas()["AuditEvent"]
     canonical = json.loads(canonical_audit_bytes(_event()))
+    memory_read = json.loads(canonical_audit_bytes(_memory_read_event()))
 
-    assert set(event_schema["properties"]) == set(canonical)
+    assert set(event_schema["properties"]) == set(memory_read)
     assert event_schema["additionalProperties"] is False
-    assert event_schema["properties"]["schema"]["const"] == canonical["schema"]
+    assert event_schema["properties"]["schema"]["enum"] == [
+        canonical["schema"],
+        memory_read["schema"],
+    ]
     assert event_schema["properties"]["action_kind"]["enum"] == [
         kind.value for kind in ActionKind
     ]
     assert event_schema["properties"]["outcome"]["enum"] == [
         outcome.value for outcome in Outcome
     ]
-    # I-54's every-key-present guarantee, stated the way JSON Schema
-    # states it. The inverted reading — "no optional members, so nothing
-    # to require" — shipped an all-optional object that validated `{}`,
-    # and was caught by the Task 10 correctness review.
+    # Every key for each version is required, with a closed schema.
     assert event_schema["required"] == sorted(canonical)
+    assert event_schema["if"] == {
+        "properties": {"schema": {"const": memory_read["schema"]}}
+    }
+    extra = sorted(set(memory_read) - set(canonical))
+    assert extra == ["parent_mutation_id", "referenced_fact_ids"]
+    # A version-two event has both keys and uses one: a read lists the
+    # predecessors it emitted, a child correction names its parent.
+    assert event_schema["then"] == {
+        "required": extra,
+        "if": {"properties": {"parent_mutation_id": {"type": "null"}}},
+        "then": {"properties": {"referenced_fact_ids": {"minItems": 1}}},
+        "else": {
+            "properties": {
+                "referenced_fact_ids": {"maxItems": 0},
+                "chain_kind": {"const": "realm"},
+                "action_kind": {"const": "data"},
+                "action_code": {"const": "invalidate"},
+                "outcome": {"const": "allow"},
+                "mutation_id": {"type": "string"},
+                "replay_of_mutation_id": {"type": "null"},
+            }
+        },
+    }
+    assert event_schema["else"] == {
+        "not": {"anyOf": [{"required": [key]} for key in extra]}
+    }
+    assert memory_read["parent_mutation_id"] is None
+    assert event_schema["properties"]["parent_mutation_id"]["type"] == [
+        "string",
+        "null",
+    ]
 
 
 def test_the_audit_event_schema_reads_the_documents_own_null_form() -> None:
@@ -444,12 +495,64 @@ def test_real_audit_documents_satisfy_the_published_schema() -> None:
     """
     event_schema = schemas()["AuditEvent"]
 
-    for event in (_event(), _populated_event()):
+    for event in (_event(), _populated_event(), _memory_read_event()):
         document = json.loads(canonical_audit_bytes(event))
 
-        assert set(document) == set(event_schema["properties"])
+        expected = set(event_schema["required"])
+        if document["schema"] == "cairn.audit/v2":
+            expected.update(event_schema["then"]["required"])
+        assert set(document) == expected
         for name, value in document.items():
             _satisfies(value, event_schema["properties"][name], name)
+
+
+def _child_correction_event() -> AuditEvent:
+    event = _populated_event()
+    return replace(
+        event,
+        draft=replace(
+            event.draft,
+            action_code="invalidate",
+            reason_code="facts_invalidated",
+            evidence_reference=None,
+            evidence_digest=None,
+            replay_of_mutation_id=None,
+            parent_mutation_id=UUID("16161616-1616-4161-8161-161616161616"),
+        ),
+    )
+
+
+def test_the_schema_refuses_the_linked_corrections_the_parser_refuses() -> None:
+    """A linked correction is a realm data allow ``invalidate`` with its own
+    mutation and no replay. The published schema says as much as a schema
+    can, so a reader validating against it is not told that a denied or
+    replayed event may name a parent."""
+    validator = Draft202012Validator(schemas()["AuditEvent"])
+    child = json.loads(canonical_audit_bytes(_child_correction_event()))
+    for event in (_event(), _populated_event(), _memory_read_event()):
+        validator.validate(json.loads(canonical_audit_bytes(event)))
+    validator.validate(child)
+    assert child["schema"] == "cairn.audit/v2"
+    assert child["referenced_fact_ids"] == []
+
+    read = json.loads(canonical_audit_bytes(_memory_read_event()))
+    for document in (
+        {**child, "outcome": "deny"},
+        {**child, "action_code": "ingest"},
+        {**child, "action_kind": "administration"},
+        {**child, "chain_kind": "instance"},
+        {**child, "mutation_id": None},
+        {**child, "replay_of_mutation_id": child["mutation_id"]},
+        {**child, "referenced_fact_ids": read["referenced_fact_ids"]},
+        {**child, "parent_mutation_id": None},
+        {**child, "schema": "cairn.audit/v1"},
+        {**read, "referenced_fact_ids": []},
+    ):
+        assert not validator.is_valid(document), document
+        with pytest.raises(AuditValueError):
+            parse_canonical_audit_bytes(
+                json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+            )
 
 
 def _satisfies(value: object, spec: Any, where: str) -> None:
@@ -530,6 +633,21 @@ def _populated_event() -> AuditEvent:
         event_id=UUID("13131313-1313-4131-8131-131313131313"),
         recorded_at=NOW,
         previous_hash=bytes(range(32)),
+    )
+
+
+def _memory_read_event() -> AuditEvent:
+    event = _populated_event()
+    return replace(
+        event,
+        draft=replace(
+            event.draft,
+            action_code="memory-recall",
+            reason_code="memory_read_completed",
+            evidence_reference=None,
+            evidence_digest=None,
+            referenced_fact_ids=(UUID("15151515-1515-4151-8151-151515151515"),),
+        ),
     )
 
 

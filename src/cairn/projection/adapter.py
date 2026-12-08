@@ -72,7 +72,7 @@ class ProjectionFailed:
 
 @dataclass(frozen=True, slots=True)
 class CoverageAudit:
-    """#204: what one partition's coverage gates see, per episode.
+    """Startup repair: what one partition's coverage gates see, per episode.
 
     ``present`` is every episode identity found, valid or not;
     ``defective`` the subset some gate refuses. ``unidentified`` counts
@@ -98,13 +98,19 @@ class CoverageAuditor(Protocol):
     The deliverer's startup repair and ``repair-index`` use it when the
     adapter has it and skip repair when it does not.
 
-    ``set_coverage_verified(False)`` makes semantic search fail closed, as
-    a refused coverage gate does, until a startup audit has shown nothing
-    is owed beyond what outbox rows already declare (I-99, Sol P1s)."""
+    On Graphiti ``set_coverage_verified(False)`` makes semantic search fail
+    closed, as a refused coverage gate does, until a startup audit has shown
+    nothing is owed beyond what outbox rows already declare (I-99).
+    ``PostgresIndex`` accepts it and never reads it: there a fact that is
+    owed is missed by meaning and search stays on (slice 6, rulings 2, 3)."""
 
     def coverage_audit(self, partition_key: str) -> CoverageAudit: ...
 
     def set_coverage_verified(self, verified: bool) -> None: ...
+
+
+class QueryEmbeddingError(Exception):
+    """The index could not obtain a usable query embedding."""
 
 
 class IndexAdapter(Protocol):
@@ -156,6 +162,9 @@ class IndexAdapter(Protocol):
         the realm root starve the request's own scope. This paragraph
         exists because its absence let exactly that ship through two
         reviews.
+
+        ``QueryEmbeddingError`` identifies failure to embed the query so
+        PostgreSQL Retrieve can continue with the catalogue and Attic.
         """
         ...
 

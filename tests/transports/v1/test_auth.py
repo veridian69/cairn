@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support.store import catalogue_store
 
 from cairn.authority.credentials import CredentialAuthenticator, mint_token
 from cairn.authority.gate import Actor
@@ -121,7 +122,7 @@ def _uuid_seq(start: int) -> Callable[[], UUID]:
 
 def make_transactions(data_path: Path) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: NOW,
         uuid_factory=_uuid_seq(0x40000000),
@@ -151,7 +152,7 @@ def make_stub_application(
     """A stub route wired exactly as a real mutation route will be: the
     P-27 sequence — authenticate, admit, screen addressing — in front of a
     recording list standing in for the application pipeline."""
-    authenticator = CredentialAuthenticator(data_path, lambda: NOW)
+    authenticator = CredentialAuthenticator(catalogue_store(data_path), lambda: NOW)
     transactions = make_transactions(data_path)
     screen = SecretScreen()
     application_calls: list[dict[str, object]] = []
@@ -163,7 +164,7 @@ def make_stub_application(
             request.headers,
             authenticator=authenticator,
             transactions=transactions,
-            data_path=data_path,
+            store=catalogue_store(data_path),
             action_code="ingest",
             action_kind=ActionKind.DATA,
             correlation_id=CORRELATION_ID,
@@ -176,7 +177,7 @@ def make_stub_application(
             screen=screen,
             actor=outcome,
             transactions=transactions,
-            data_path=data_path,
+            store=catalogue_store(data_path),
             action_code="ingest",
             action_kind=ActionKind.DATA,
             correlation_id=CORRELATION_ID,
@@ -554,7 +555,7 @@ def test_every_addressing_location_is_screened(
         screen=SecretScreen(),
         actor=ACTOR,
         transactions=transactions,
-        data_path=tmp_path,
+        store=catalogue_store(tmp_path),
         action_code="ingest",
         action_kind=ActionKind.DATA,
         correlation_id=CORRELATION_ID,
@@ -586,7 +587,7 @@ def test_the_first_hostile_field_in_documented_order_is_reported(
         screen=SecretScreen(),
         actor=ACTOR,
         transactions=make_transactions(tmp_path),
-        data_path=tmp_path,
+        store=catalogue_store(tmp_path),
         action_code="ingest",
         action_kind=ActionKind.DATA,
         correlation_id=CORRELATION_ID,
@@ -612,7 +613,7 @@ def test_mis_shaped_addressing_is_left_to_model_validation(tmp_path: Path) -> No
         screen=SecretScreen(),
         actor=ACTOR,
         transactions=make_transactions(tmp_path),
-        data_path=tmp_path,
+        store=catalogue_store(tmp_path),
         action_code="ingest",
         action_kind=ActionKind.DATA,
         correlation_id=CORRELATION_ID,
@@ -630,7 +631,7 @@ def test_clean_addressing_passes_without_an_event(tmp_path: Path) -> None:
         screen=SecretScreen(),
         actor=ACTOR,
         transactions=make_transactions(tmp_path),
-        data_path=tmp_path,
+        store=catalogue_store(tmp_path),
         action_code="ingest",
         action_kind=ActionKind.DATA,
         correlation_id=CORRELATION_ID,

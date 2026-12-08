@@ -16,7 +16,7 @@ import (
 // DefaultUpstreamURL is the canonical Cairn MCP endpoint. Every command and the
 // benchmark resolve their upstream default from here, so a retarget is a
 // one-line change rather than a hunt through duplicated constants.
-const DefaultUpstreamURL = "https://cairn.example.invalid/memory/v1/mcp"
+const DefaultUpstreamURL = "https://cairn.example.invalid/memory/v2/mcp"
 
 // Credential file names inside the configuration directory.
 const (

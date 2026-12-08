@@ -2,7 +2,7 @@
 
 Cairn can run a local, disposable server in the foreground on macOS without
 systemd or a Docker daemon. This mode provides the catalogue-backed
-`/memory/v1` API and exact Attic evidence storage on numeric loopback. It does
+`/memory/v2` API and exact Attic evidence storage on numeric loopback. It does
 not enable semantic graph search and needs no model-provider credential.
 
 The foreground implementation passed hosted acceptance on macOS 26.6.1 Intel
@@ -87,7 +87,7 @@ curl --disable --silent --show-error --fail \
   http://127.0.0.1:8000/v1/instance
 ```
 
-Use the [`/memory/v1` client contract](../shared-memory-client.md) for remember,
+Use the [`/memory/v2` client contract](../shared-memory-client.md) for remember,
 recall, disagreement, history and correction operations. The administrator's
 root grant covers child scopes in the local realm. Keep independently changing
 facts separate, use a fresh idempotency key for each new mutation, and verify

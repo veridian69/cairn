@@ -1,15 +1,22 @@
-"""Strict validation for decoded memory/v1 success documents."""
+"""Strict validation for decoded memory/v2 success documents."""
 
 from __future__ import annotations
 
 import json
 import math
 import re
+from datetime import datetime
 from typing import cast
 from uuid import RFC_4122, UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER
 from cairn.authority.custody import SourceType
+from cairn.authority.memory_types import (
+    BODY_MAX_BYTES,
+    MAX_FACT_SUPERSEDES,
+    MAX_OMITTED_FOLDED,
+)
+from cairn.catalogue import descriptors as descriptor_rules
 from cairn.catalogue.audit import (
     AuditValueError,
     Classification,
@@ -93,6 +100,31 @@ _PAGE_FIELDS = _RECALL_FIELDS | frozenset(
         "selection_complete",
     }
 )
+_ORDERING_FIELDS = frozenset({"order", "time_basis", "policy"})
+_EXCERPT_FIELDS = frozenset({"text", "start", "end"})
+_HISTORY_FIELDS = frozenset(
+    {
+        "facts",
+        "corrections",
+        "disagreements",
+        "resolutions",
+        "budget_consumed",
+        "budget_exhausted",
+    }
+)
+_CORRECTION_FIELDS = frozenset(
+    {"fact_id", "superseded_by", "principal_id", "reason", "invalidated_at"}
+)
+_DESCRIPTOR_FIELDS = frozenset(
+    {
+        "fact_id",
+        "principal_id",
+        "subject",
+        "questions",
+        "identifiers",
+        "recorded_at",
+    }
+)
 # Recall-page vocabulary, shared with the client methods and the CLI.
 ORDERS = frozenset({"relevance", "newest", "oldest"})
 TIME_BASES = frozenset({"source", "recorded"})
@@ -118,6 +150,192 @@ def _object(value: object, fields: frozenset[str]) -> dict[str, object]:
     if frozenset(result) != fields:
         raise ValueError("object_fields")
     return result
+
+
+def _fact_object(
+    value: object,
+    fields: frozenset[str],
+    max_hit_bytes: int | None = None,
+    *,
+    flagged: bool = False,
+) -> dict[str, object]:
+    """A disclosed fact: exactly ``fields``, and ``supersedes`` only when the
+    fact replaced others (a server older than the field never sends it).
+
+    With ``max_hit_bytes``, which only a recall that sent it passes, a body
+    longer than the cap may instead arrive as ``excerpt`` and ``body_bytes``.
+    With ``flagged``, which only recall passes, ``superseded_by`` may mark a
+    predecessor shown in history intent.
+    """
+    if type(value) is not dict:
+        raise ValueError("not_object")
+    result = cast(dict[str, object], value)
+    if max_hit_bytes is not None and "excerpt" in result:
+        fields = (fields - {"body"}) | {"excerpt", "body_bytes"}
+        _excerpt(result, max_hit_bytes)
+    optional = {"supersedes", "superseded_by"} if flagged else {"supersedes"}
+    if frozenset(result) - optional != fields:
+        raise ValueError("object_fields")
+    if "supersedes" in result:
+        identities = [_uuid(item) for item in _list(result["supersedes"])]
+        if (
+            not 1 <= len(identities) <= MAX_FACT_SUPERSEDES
+            or len(set(identities)) != len(identities)
+            or result["fact_id"] in identities
+        ):
+            raise ValueError("invalid_supersedes")
+    return result
+
+
+def _excerpt(fact: dict[str, object], max_hit_bytes: int) -> None:
+    """An excerpt is whole UTF-8 text of at most the cap, inside the body."""
+    excerpt = _object(fact["excerpt"], _EXCERPT_FIELDS)
+    total, start, end = fact.get("body_bytes"), excerpt["start"], excerpt["end"]
+    text = _text(excerpt["text"])
+    assert text is not None
+    if (
+        type(total) is not int
+        or type(start) is not int
+        or type(end) is not int
+        or not max_hit_bytes < total <= BODY_MAX_BYTES
+        or not 0 <= start < end <= total
+        or end - start > max_hit_bytes
+        or len(text.encode("utf-8")) != end - start
+    ):
+        raise ValueError("invalid_excerpt")
+
+
+_OMITTED_FIELDS = frozenset({"not_returned", "budget_skipped", "skipped_higher_ranked"})
+_OMITTED_SELECTION = frozenset({"folded", "subject_capped"})
+
+
+def _omitted(
+    value: object,
+    *,
+    returned: int,
+    exhausted: bool,
+    hit_ids: frozenset[str],
+    selection: bool,
+) -> None:
+    """What the server's budget loop can produce: skips are a subset of
+    the eligible facts not returned; a skip sets budget_exhausted; a skipped
+    higher-ranked fact needs a skip and a returned hit below it. ``returned``
+    counts eligible hits only: a predecessor shown in history intent is not
+    an eligible fact.
+
+    Public recall has no other cause of exhaustion but relationship context
+    cut to fit, and context exists only for returned hits: with no hit,
+    budget_exhausted true needs a skip.
+
+    With ``selection`` (a fused packet) ``folded`` and ``subject_capped`` are
+    required, and without it (a legacy packet) refused. Folded facts are
+    distinct, are not hits, and are counted in ``not_returned`` apart from
+    the budget skips. ``subject_capped`` is 0: this server assigns no
+    subjects, so its subject cap never moves a fact."""
+    omitted = _object(
+        value, _OMITTED_FIELDS | _OMITTED_SELECTION if selection else _OMITTED_FIELDS
+    )
+    not_returned = omitted["not_returned"]
+    skipped = omitted["budget_skipped"]
+    higher = omitted["skipped_higher_ranked"]
+    if (
+        type(not_returned) is not int
+        or type(skipped) is not int
+        or type(higher) is not bool
+        or not 0 <= skipped <= not_returned
+        or (skipped > 0 and not exhausted)
+        or (exhausted and returned == 0 and skipped == 0)
+        or (higher and (skipped == 0 or returned == 0))
+    ):
+        raise ValueError("invalid_omitted")
+    if selection:
+        folded = [_uuid(item) for item in _list(omitted["folded"])]
+        capped = omitted["subject_capped"]
+        if (
+            len(folded) > MAX_OMITTED_FOLDED
+            or len(set(folded)) != len(folded)
+            or not hit_ids.isdisjoint(folded)
+            or len(folded) + skipped > not_returned
+            or (folded and not hit_ids)
+            or type(capped) is not int
+            or capped != 0
+        ):
+            raise ValueError("invalid_omitted")
+
+
+_PREDECESSOR_HITS = 3
+_NO_PREDECESSOR_INTENTS = frozenset({"current", "lookup"})
+
+
+def _fused_hits(hits: list[object], *, intent: str | None) -> int:
+    """A fused packet's hits: every ``relevance_score`` in [0, 1] and never
+    higher than the hit above it. A hit with ``superseded_by`` is an
+    invalidated fact that directly follows its successor or another
+    predecessor of the same successor, shows the successor's score, and
+    names one of the first three unflagged hits, whose ``supersedes`` must
+    name it unless that list holds 16 ids (it may then be truncated); with
+    an explicit ``current`` or ``lookup`` intent there is none. At most 16
+    follow one successor, newest first and, on equal ``recorded_at``, by
+    fact id ascending. Returns the unflagged (eligible) hits."""
+    eligible = 0
+    successor: tuple[str, object, list[object]] | None = None
+    # The successor's predecessors so far, and the last one's order key.
+    group = 0
+    last: tuple[datetime, str] | None = None
+    above: float | None = None
+    for raw in hits:
+        hit = cast(dict[str, object], raw)
+        score = float(cast(int | float, hit["relevance_score"]))
+        if score > 1 or (above is not None and score > above):
+            raise ValueError("invalid_relevance_score")
+        above = score
+        if "superseded_by" in hit:
+            named = _uuid(hit["superseded_by"])
+            # The timestamp validator accepts either separator case, so
+            # compare instants; ids are canonical lower case, so text order
+            # is id order.
+            key = (
+                parse_timestamp(cast(str, hit["recorded_at"])),
+                cast(str, hit["fact_id"]),
+            )
+            group += 1
+            if (
+                intent in _NO_PREDECESSOR_INTENTS
+                or successor is None
+                or named != successor[0]
+                or hit["relevance_score"] != successor[1]
+                or hit["invalidated_at"] is None
+                or (
+                    len(successor[2]) < MAX_FACT_SUPERSEDES
+                    and hit["fact_id"] not in successor[2]
+                )
+                or group > MAX_FACT_SUPERSEDES
+                or (
+                    last is not None
+                    and (key[0] > last[0] or (key[0] == last[0] and key[1] < last[1]))
+                )
+            ):
+                raise ValueError("invalid_superseded_by")
+            last = key
+        else:
+            group = 0
+            last = None
+            eligible += 1
+            successor = (
+                (
+                    cast(str, hit["fact_id"]),
+                    hit["relevance_score"],
+                    _list(hit.get("supersedes", [])),
+                )
+                if eligible <= _PREDECESSOR_HITS
+                else None
+            )
+    return eligible
+
+
+def _fused(policy: object) -> bool:
+    """The fused/v1 family; every other policy is a legacy one."""
+    return type(policy) is str and policy.startswith("fused/v1")
 
 
 def _list(value: object) -> list[object]:
@@ -201,13 +419,21 @@ def _source_type(value: object) -> str | None:
 
 
 def _fact(
-    value: object, fields: frozenset[str] = _FACT_FIELDS
+    value: object,
+    fields: frozenset[str] = _FACT_FIELDS,
+    max_hit_bytes: int | None = None,
+    *,
+    flagged: bool = False,
 ) -> tuple[str, bool, bool]:
-    fact = _object(value, fields)
+    fact = _fact_object(value, fields, max_hit_bytes, flagged=flagged)
     identity = _uuid(fact["fact_id"])
     assert identity is not None
-    body = _text(fact["body"])
-    assert body is not None
+    if "body" in fact:
+        body = _text(fact["body"])
+        assert body is not None
+        # A capped request gets every longer body as an excerpt.
+        if max_hit_bytes is not None and len(body.encode("utf-8")) > max_hit_bytes:
+            raise ValueError("body_over_cap")
     _scope(fact["scope"])
     _member(fact["classification"], Classification)
     _member(fact["trust"], TrustClass)
@@ -284,15 +510,59 @@ def _resolution(value: object) -> tuple[str, str, str | None]:
     return identity, disagreement, selected
 
 
-def validate_recall(value: object, *, budget: int) -> dict[str, object]:
-    """Validate the complete current recall packet without discarding fields."""
-    return _validate_packet(
-        _object(value, _RECALL_FIELDS), budget=budget, fact_fields=_FACT_FIELDS
+def validate_recall(
+    value: object,
+    *,
+    budget: int,
+    max_hit_bytes: int | None = None,
+    intent: str | None = None,
+) -> dict[str, object]:
+    """Validate the complete current recall packet without discarding fields.
+
+    A packet whose policy is of the fused/v1 family must carry ``omitted``
+    with all five keys and meets ``_fused_hits``; ``intent`` is the one the
+    request sent, if any. A legacy packet keeps the legacy rules: ``omitted``
+    is checked when present and accepted when absent, from a server older
+    than the field, and neither ``superseded_by`` nor ``omitted``'s
+    ``folded`` and ``subject_capped`` may appear. Excerpts are accepted only
+    when the request sent ``max_hit_bytes``.
+    """
+    fused = type(value) is dict and _fused(value.get("policy"))
+    reported = type(value) is dict and "omitted" in value
+    if fused and not reported:
+        raise ValueError("invalid_omitted")
+    document = _object(
+        value, _RECALL_FIELDS | {"omitted"} if reported else _RECALL_FIELDS
     )
+    _validate_packet(
+        document,
+        budget=budget,
+        fact_fields=_FACT_FIELDS,
+        max_hit_bytes=max_hit_bytes,
+        flagged=fused,
+    )
+    hits = _list(document["hits"])
+    returned = _fused_hits(hits, intent=intent) if fused else len(hits)
+    if reported:
+        _omitted(
+            document["omitted"],
+            returned=returned,
+            exhausted=document["budget_exhausted"] is True,
+            hit_ids=frozenset(
+                cast(str, cast(dict[str, object], hit)["fact_id"]) for hit in hits
+            ),
+            selection=fused,
+        )
+    return document
 
 
 def _validate_packet(
-    document: dict[str, object], *, budget: int, fact_fields: frozenset[str]
+    document: dict[str, object],
+    *,
+    budget: int,
+    fact_fields: frozenset[str],
+    max_hit_bytes: int | None = None,
+    flagged: bool = False,
 ) -> dict[str, object]:
     """Recall-packet checks shared by legacy recall and ordered pages."""
     consumed = document["budget_consumed"]
@@ -306,7 +576,10 @@ def _validate_packet(
     if type(document["semantic_degraded"]) is not bool:
         raise ValueError("invalid_semantic_degraded")
 
-    facts = [_fact(item, fact_fields) for item in _list(document["hits"])]
+    facts = [
+        _fact(item, fact_fields, max_hit_bytes, flagged=flagged)
+        for item in _list(document["hits"])
+    ]
     fact_ids = {identity for identity, _, _ in facts}
     if len(fact_ids) != len(facts):
         raise ValueError("duplicate_fact")
@@ -371,9 +644,7 @@ def validate_recall_page(
     hits (with their time fields), disagreements and resolutions.
     """
     document = _object(value, _PAGE_FIELDS)
-    ordering = _object(
-        document["ordering"], frozenset({"order", "time_basis", "policy"})
-    )
+    ordering = _object(document["ordering"], _ORDERING_FIELDS)
     _choice(ordering["order"], ORDERS)
     _choice(ordering["time_basis"], TIME_BASES, nullable=True)
     if ordering["policy"] != "memory-order/v1" or (
@@ -397,7 +668,7 @@ def validate_recall_page(
     if len(hits) > limit:
         raise ValueError("page_limit_exceeded")
     for hit in hits:
-        item = _object(hit, _PAGED_FACT_FIELDS)
+        item = _fact_object(hit, _PAGED_FACT_FIELDS)
         observed = _timestamp(item["observed_at"], nullable=True)
         _choice(item["source_time_status"], frozenset({"available", "unavailable"}))
         if (item["source_time_status"] == "available") != (observed is not None):
@@ -511,28 +782,25 @@ def validate_history(value: object, *, budget: int) -> dict[str, object]:
     can withhold its replacement and reason, and the byte budget can omit it.
     A disclosed correction, however, must name only disclosed endpoints.
     """
+    # ``descriptors`` only when a disclosed fact has any (a server older
+    # than the field, or a SQLite one, never sends it).
+    described = type(value) is dict and "descriptors" in cast(dict[str, object], value)
     document = _object(
-        value,
-        frozenset(
-            {
-                "facts",
-                "corrections",
-                "disagreements",
-                "resolutions",
-                "budget_consumed",
-                "budget_exhausted",
-            }
-        ),
+        value, _HISTORY_FIELDS | {"descriptors"} if described else _HISTORY_FIELDS
     )
     consumed = document["budget_consumed"]
     if type(consumed) is not int or not 0 <= consumed <= budget:
         raise ValueError("invalid_budget_consumed")
     corrections = _list(document["corrections"])
-    correction_fields = frozenset(
-        {"fact_id", "superseded_by", "principal_id", "reason", "invalidated_at"}
-    )
-    checked = [_object(item, correction_fields) for item in corrections]
+    checked = [_object(item, _CORRECTION_FIELDS) for item in corrections]
     correction_size = sum(_canonical_size(item) for item in checked)
+    descriptors = [
+        _object(item, _DESCRIPTOR_FIELDS)
+        for item in (_list(document["descriptors"]) if described else [])
+    ]
+    if described and not descriptors:
+        raise ValueError("invalid_descriptors")
+    correction_size += sum(_canonical_size(item) for item in descriptors)
     # Recall's primitives also enforce duplicate identities, relationship
     # endpoints, provenance, flags and canonical disclosed-record accounting.
     validate_recall(
@@ -550,7 +818,7 @@ def validate_history(value: object, *, budget: int) -> dict[str, object]:
     facts = {
         item["fact_id"]: item
         for raw in _list(document["facts"])
-        for item in [_object(raw, _FACT_FIELDS)]
+        for item in [_fact_object(raw, _FACT_FIELDS)]
     }
     disagreements = {
         item["relationship_id"]: item
@@ -594,13 +862,43 @@ def validate_history(value: object, *, budget: int) -> dict[str, object]:
             raise ValueError("undisclosed_correction_endpoint")
         if facts[identity]["invalidated_at"] != invalidated_at:
             raise ValueError("inconsistent_correction_timestamp")
+    described_ids: set[str] = set()
+    for entry in descriptors:
+        identity = _uuid(entry["fact_id"])
+        principal = _uuid(entry["principal_id"])
+        recorded_at = _timestamp(entry["recorded_at"])
+        if descriptor_rules.shape_failure(
+            entry["subject"], _list(entry["questions"]), _list(entry["identifiers"])
+        ):
+            raise ValueError("invalid_descriptors")
+        if identity not in facts or identity in described_ids:
+            raise ValueError("undisclosed_descriptor_fact")
+        assert identity is not None
+        described_ids.add(identity)
+        # Written in the fact's own transaction by its own writer: the
+        # author is the fact's ingesting principal, at its recorded time.
+        fact = facts[identity]
+        if (
+            fact["assertion_id"] is None
+            or principal != fact["source_principal_id"]
+            or recorded_at != fact["recorded_at"]
+        ):
+            raise ValueError("inconsistent_descriptor_attribution")
     return document
 
 
 def validate_remember_success(
-    value: object, *, fact_count: int, realm: str, evidence_supplied: bool = False
+    value: object,
+    *,
+    fact_count: int,
+    realm: str,
+    evidence_supplied: bool = False,
+    supersedes: tuple[tuple[UUID, ...], ...] = (),
 ) -> dict[str, object]:
-    """Validate a remember receipt strongly enough to claim persistence."""
+    """Validate a remember receipt strongly enough to claim persistence.
+
+    ``supersedes`` is what the request's superseding facts named, in order:
+    the receipt must pair a distinct saved fact with exactly each."""
     document = _object(
         value,
         frozenset({"audit_receipt", "mutation_receipt", "outcome", "result"}),
@@ -608,13 +906,51 @@ def validate_remember_success(
     if document["outcome"] not in {"committed", "replayed"}:
         raise ValueError("invalid_outcome")
 
-    result = _object(
-        document["result"], frozenset({"assertion_id", "evidence_id", "fact_ids"})
-    )
+    fields = frozenset({"assertion_id", "evidence_id", "fact_ids"})
+    if supersedes:
+        fields |= {"supersessions"}
+    # ``advice`` on any receipt from a PostgreSQL server that saved a fact
+    # without questions; never from SQLite, an older server or a replay of
+    # a receipt stored before the field.
+    raw = document["result"]
+    if type(raw) is dict and "advice" in cast(dict[str, object], raw):
+        fields |= {"advice"}
+    result = _object(raw, fields)
     _uuid(result["assertion_id"])
     facts = [_uuid(item) for item in _list(result["fact_ids"])]
     if len(facts) != fact_count or len(set(facts)) != len(facts):
         raise ValueError("invalid_fact_receipts")
+    if supersedes:
+        pairs = _list(result["supersessions"])
+        replacements: list[str | None] = []
+        for raw, asked in zip(pairs, supersedes, strict=False):
+            pair = _object(raw, frozenset({"fact_id", "supersedes"}))
+            replacements.append(_uuid(pair["fact_id"]))
+            named = [_uuid(item) for item in _list(pair["supersedes"])]
+            if named != sorted(str(identity) for identity in asked):
+                raise ValueError("invalid_supersessions")
+        if (
+            len(pairs) != len(supersedes)
+            or len(set(replacements)) != len(replacements)
+            or not set(replacements) <= set(facts)
+        ):
+            raise ValueError("invalid_supersessions")
+    if "advice" in result:
+        advised = [
+            _object(item, frozenset({"fact_id", "codes"}))
+            for item in _list(result["advice"])
+        ]
+        identities = [_uuid(item["fact_id"]) for item in advised]
+        # [] from a PostgreSQL server when every new fact has questions.
+        if (
+            len(set(identities)) != len(identities)
+            or not set(identities) <= set(facts)
+            or any(
+                item["codes"] != [descriptor_rules.DESCRIPTORS_ABSENT]
+                for item in advised
+            )
+        ):
+            raise ValueError("invalid_advice")
     if evidence_supplied:
         _uuid(result["evidence_id"])
     elif result["evidence_id"] is not None:

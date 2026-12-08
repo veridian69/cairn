@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "drystane-cairn"
 # A release has the same identity in source and history-free exports.
-version = "0.11.6"
+version = "2.0.0"
 description = "A scoped, evidence-aware memory authority"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -16,6 +16,8 @@ dependencies = [
   # anyio.to_thread from runtime code, and a runtime import must not rest on
   # Starlette's transitive pin. Same locked version, not a new dependency.
   "anyio==4.16.0",
+  # The PostgreSQL provisioning command generates its TLS bundle in process.
+  "cryptography==50.0.0",
   "detect-secrets==1.5.0",
   "fastapi==0.165.0",
   # The P-39 retrieval index: pinned exact, with the FalkorDB driver extra.
@@ -54,13 +56,18 @@ dependencies = [
   "uvloop==0.23.0",
   # MCP 1.30 retains the accepted 2025-11-25 protocol and low-level API.
   # MCP 2.2 eagerly imports OAuth endpoint modules and fails P-49's runtime
-  # import boundary. Keep 1.x until that security contract is satisfied;
-  # see docs/m1/cairn-v0.5-dependency-decisions.md. Cairn uses a stateless
+  # import boundary. Keep 1.x until that security contract is satisfied.
+  # Cairn uses a stateless
   # manager, so 1.30's new stateful idle/session limits are inactive.
   # The AST allow-list and runtime OAuth endpoint exclusion remain tested
   # in tests/transports/mcp/test_import_boundary.py.
   "mcp==1.30.0",
   "prometheus-client==0.26.0",
+  # psycopg promoted from the dev group for the PostgreSQL store: the
+  # catalogue's PostgreSQL modules import it. Same locked versions;
+  # LGPL-3.0-only, reviewed in the release inventory.
+  "psycopg[binary]==3.3.9",
+  "psycopg-pool==3.3.3",
   "pydantic==2.14.4",
   "PyYAML==6.0.4",
   "uvicorn==0.54.0",
@@ -100,8 +107,10 @@ packages = ["src/cairn", "src/cairn_install"]
 required-version = "==0.12.14"
 
 [tool.pytest.ini_options]
-addopts = "--strict-config --strict-markers --cov=cairn --cov=cairn_install --cov-branch --cov-report=term-missing"
+addopts = "--strict-config --strict-markers --cov=cairn --cov=cairn_install --cov-branch --cov-report=term-missing -p support.postgres"
 testpaths = ["tests"]
+# tests/support holds the helpers shared across test directories.
+pythonpath = ["tests"]
 filterwarnings = [
   "error::ResourceWarning",
   "error::pytest.PytestUnraisableExceptionWarning",
@@ -110,6 +119,9 @@ markers = [
   "host_isolation: requires actual host namespace/Bubblewrap execution (manual GitHub diagnostics)",
   "anyio: asynchronous test run by AnyIO",
   "scenario(id): §6.6 conformance scenario identity (tests/conformance/)",
+  "postgres: needs the test PostgreSQL (tests/support/postgres.py)",
+  "tamper: a both-backend catalogue test that stays on SQLite: it writes what a store connection refuses (slice 3, PR E)",
+  "sqlite_only: a both-backend catalogue test that stays on SQLite: it tests the engine or its files",
 ]
 
 [tool.coverage.run]

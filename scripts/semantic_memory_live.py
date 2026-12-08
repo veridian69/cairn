@@ -293,7 +293,7 @@ async def evaluate(root: Path, port: int, duration: int, owner: str) -> dict[str
                 if event["kind"] == "fact":
                     result = await call(
                         admin,
-                        "/memory/v1/remember",
+                        "/memory/v2/remember",
                         {
                             "scope": scope if value["scope"] == "job" else sibling,
                             "classification": "internal",
@@ -304,7 +304,7 @@ async def evaluate(root: Path, port: int, duration: int, owner: str) -> dict[str
                 else:
                     await call(
                         admin,
-                        "/memory/v1/correct",
+                        "/memory/v2/correct",
                         {
                             "fact_ids": [facts[value["source"]]],
                             "superseded_by": facts[value["replacement"]],
@@ -327,11 +327,12 @@ async def evaluate(root: Path, port: int, duration: int, owner: str) -> dict[str
                 tick = monotonic()
                 packet = await call(
                     reader,
-                    "/memory/v1/recall",
+                    "/memory/v2/recall",
                     {
                         "scope": scope,
                         "query": query["query"],
                         "budget": 65536,
+                        "as_given": True,
                         "relevant_only": True,
                     },
                     mutation=False,
@@ -377,7 +378,7 @@ async def evaluate(root: Path, port: int, duration: int, owner: str) -> dict[str
                     break
                 packet = await call(
                     reader,
-                    "/memory/v1/history",
+                    "/memory/v2/history",
                     {
                         "scope": scope,
                         "fact_id": facts[correction["replacement"]],

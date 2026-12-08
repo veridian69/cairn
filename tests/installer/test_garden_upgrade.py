@@ -30,14 +30,32 @@ PHASES = [
     "verified",
     "complete",
 ]
+V1 = "http://127.0.0.1:8000/memory/v1/diagnose"
+V2 = "http://127.0.0.1:8000/memory/v2/diagnose"
+REPO = Path(__file__).resolve().parents[2]
 
 
-def checkout(path: Path, version: str, content: str) -> Path:
+# gardenauth/auth.go as releases before diagnose_path.txt shipped it.
+V1_AUTH_GO = (
+    "\t// Endpoint is the complete /memory/v1/diagnose URL.\n"
+    '\tif err != nil || u.Path != "/memory/v1/diagnose" {\n'
+)
+
+
+def checkout(
+    path: Path, version: str, content: str, memory: str = "/memory/v2/diagnose"
+) -> Path:
+    """A release checkout; v1 releases predate gardenauth/diagnose_path.txt."""
     (path / "src/cairn").mkdir(parents=True, exist_ok=True)
-    (path / "garden").mkdir(exist_ok=True)
+    (path / "garden/internal/gardenauth").mkdir(parents=True, exist_ok=True)
     (path / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
     (path / "src/cairn/__init__.py").write_text("# Cairn\n")
     (path / "garden/main.go").write_text(content)
+    auth = path / "garden/internal/gardenauth"
+    if memory == "/memory/v1/diagnose":
+        (auth / "auth.go").write_text(V1_AUTH_GO)
+    else:
+        (auth / "diagnose_path.txt").write_text(memory + "\n")
     return path
 
 
@@ -234,7 +252,16 @@ class Env:
             ctx.state["resources"]["docker"] = {
                 "garden_image": {"reference": "owned:old", "id": "sha256:" + "a" * 64}
             }
+            self.host = ctx.root / "garden/host.json"
+            self.configure(ctx, V2)
             ctx.save()
+
+    def configure(self, ctx: Context, endpoint: str) -> None:
+        """Publish an owned host.json carrying endpoint, as prepare would."""
+        content = json.dumps({"gateway": {"auth": {"endpoint": endpoint}}}).encode()
+        atomic_write(self.host, content, 0o600)
+        ctx.state["owned_files"][str(self.host)] = hashlib.sha256(content).hexdigest()
+        ctx.save()
 
     @property
     def state_path(self) -> Path:
@@ -944,3 +971,166 @@ def test_native_space_boundary_before_journal(
         shutil, "disk_usage", lambda path: Usage(1000, 1000 - 2 * size, 2 * size)
     )
     env.run()
+
+
+def test_gate_reads_the_path_this_release_renders_and_requires() -> None:
+    required = upgrade._required_diagnose(REPO)
+    assert required == "/memory/v2/diagnose"
+    assert garden.CUTOVER.endswith("docs/operations/managed-garden.md")
+    heading = "### Move Garden to the memory v2 surface"
+    assert heading in (REPO / "docs/operations/managed-garden.md").read_text()
+
+
+STALE_COMMENT_GO = (
+    'const diagnosePath = "/memory/v2/diagnose"\n'
+    '// Before: if u.Path != "/memory/v1/diagnose" {\n'
+    "if u.Path != diagnosePath {\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("data", "auth", "expected"),
+    [
+        ("/memory/v2/diagnose\n", None, "/memory/v2/diagnose"),
+        # The data file wins over any stale path in Go source or comments.
+        ("/memory/v2/diagnose\n", V1_AUTH_GO, "/memory/v2/diagnose"),
+        (None, V1_AUTH_GO, "/memory/v1/diagnose"),
+        ("", None, "Malformed"),
+        ("/memory/v2/diagnose", None, "Malformed"),
+        ("/memory/v2/diagnose\n\n", None, "Malformed"),
+        (" /memory/v2/diagnose\n", None, "Malformed"),
+        ("/memory/v2/diagnose\n/memory/v1/diagnose\n", None, "Malformed"),
+        ("/v2/diagnose\n", None, "Malformed"),
+        (None, None, "Cannot determine"),
+        (None, "", "Cannot determine"),
+        # A literal moved into a constant, with the old check left in a comment.
+        (None, STALE_COMMENT_GO, "Cannot determine"),
+        (None, V1_AUTH_GO + V1_AUTH_GO, "Cannot determine"),
+        (None, V1_AUTH_GO + '"/memory/v2/diagnose"\n', "Cannot determine"),
+    ],
+)
+def test_required_diagnose_reads_the_release_value(
+    tmp_path: Path, data: str | None, auth: str | None, expected: str
+) -> None:
+    source = checkout(tmp_path / "new", "2.0.0", "new", "/memory/v1/diagnose")
+    root = source / "garden/internal/gardenauth"
+    (root / "auth.go").unlink()
+    if data is not None:
+        (root / "diagnose_path.txt").write_text(data)
+    if auth is not None:
+        (root / "auth.go").write_text(auth)
+    if expected.startswith("/"):
+        assert upgrade._required_diagnose(source) == expected
+    else:
+        with pytest.raises(InstallError, match=expected):
+            upgrade._required_diagnose(source)
+
+
+@pytest.mark.parametrize("pending", [None, *PHASES[:-1]])
+def test_v1_configuration_is_refused_at_every_forward_phase(
+    env: Env, monkeypatch: pytest.MonkeyPatch, pending: str | None
+) -> None:
+    with open_context(env.root, "demo") as ctx:
+        env.configure(ctx, V1)
+    if pending is not None:
+        # An installer without the check left this journal behind.
+        with monkeypatch.context() as older:
+            older.setattr(upgrade, "_require_memory_surface", lambda *args: None)
+            env.world.armed = "phase:" + pending
+            with pytest.raises(InstallError, match="injected"):
+                env.run()
+    host = env.host.read_bytes()
+    before = env.state_path.read_bytes()
+    running = env.world.running
+    env.world.calls.clear()
+    with pytest.raises(InstallError, match="managed-garden.md") as error:
+        env.run()
+    assert error.value.code == "memory_cutover_required"
+    assert "/memory/v2/diagnose" in str(error.value)
+    assert env.state_path.read_bytes() == before
+    assert env.host.read_bytes() == host
+    # Only context saves of unchanged state; no adapter hook ran.
+    assert env.world.running == running
+    assert not [call for call in env.world.calls if not call.startswith("phase:")]
+    if pending is None:
+        assert "Garden was not stopped" in str(error.value)
+        assert "upgrade" not in env.state()["garden"]
+        return
+    assert env.state()["garden"]["upgrade"]["phase"] == pending
+    assert f"unfinished upgrade is at phase {pending};" in str(error.value)
+    started = env.state()["garden"]["upgrade"]["new_started"]
+    back = "--rollback --restore-data" if started else "--rollback"
+    assert f"garden-upgrade --name demo {back} " in str(error.value)
+    # Rollback stays ungated and returns the v1 release with its v1 config.
+    result = env.run(rollback=True, restore_data=started)
+    assert result["status"] == "verified"
+    assert env.state()["garden"]["source"]["version"] == "1.0.0"
+    assert env.host.read_bytes() == host
+    assert env.world.running
+    if env.state()["mode"] == "native":
+        assert (env.host.parent / "bin/garden").read_bytes() == b"old"
+    else:
+        image = env.state()["resources"]["docker"]["garden_image"]
+        assert image["reference"] == "owned:old"
+
+
+def test_matching_v1_release_still_upgrades_a_v1_configuration(
+    env: Env, tmp_path: Path
+) -> None:
+    target = checkout(tmp_path / "v1", "2.0.0", "v1", "/memory/v1/diagnose")
+    with open_context(env.root, "demo") as ctx:
+        env.configure(ctx, V1)
+    host = env.host.read_bytes()
+    assert env.run(source=target)["status"] == "verified"
+    assert env.host.read_bytes() == host
+
+
+@pytest.mark.parametrize("change", ["contents", "unowned", "no endpoint"])
+def test_unproven_configuration_is_refused_before_garden_stops(
+    env: Env, change: str
+) -> None:
+    with open_context(env.root, "demo") as ctx:
+        if change == "contents":
+            env.host.write_text(
+                json.dumps({"gateway": {"auth": {"endpoint": V2}}}, indent=2)
+            )
+        elif change == "unowned":
+            ctx.state["owned_files"].pop(str(env.host))
+            ctx.save()
+        else:
+            content = json.dumps({"gateway": {}}).encode()
+            atomic_write(env.host, content, 0o600)
+            ctx.state["owned_files"][str(env.host)] = hashlib.sha256(
+                content
+            ).hexdigest()
+            ctx.save()
+    before = env.state_path.read_bytes()
+    with pytest.raises(InstallError) as error:
+        env.run()
+    assert error.value.code != "memory_cutover_required"
+    assert env.state_path.read_bytes() == before
+    assert env.world.running and "stop:after" not in env.world.calls
+
+
+def test_older_installer_failure_rolls_back_to_the_v1_configuration(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented recovery when an installer without the gate stopped Garden."""
+    with open_context(env.root, "demo") as ctx:
+        env.configure(ctx, V1)
+    host = env.host.read_bytes()
+    with monkeypatch.context() as older:
+        older.setattr(upgrade, "_require_memory_surface", lambda *args: None)
+        # The new binary refuses the v1 configuration, so its start fails.
+        env.world.armed = "start:after"
+        with pytest.raises(InstallError, match="injected"):
+            env.run()
+    assert env.state()["garden"]["upgrade"]["new_started"]
+    result = env.run(rollback=True, restore_data=True)
+    assert result["status"] == "verified"
+    record = env.state()["garden"]
+    assert record["source"]["version"] == "1.0.0"
+    assert record["upgrade"]["direction"] == "rollback"
+    assert env.host.read_bytes() == host
+    if env.state()["mode"] == "native":
+        assert (env.host.parent / "bin/garden").read_bytes() == b"old"

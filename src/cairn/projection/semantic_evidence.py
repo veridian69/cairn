@@ -8,12 +8,18 @@ No provider, index driver or authority implementation is imported here.
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
-from cairn.projection.models import EMBEDDING_DIMENSION, EMBEDDING_MODEL
+from cairn.projection.models import (
+    EMBEDDING_DIMENSION,
+    EMBEDDING_MODEL,
+    EmbeddingRecipe,
+)
 
 SEARCH_POLICY = "cairn.fact-local-search/v5"
+PG_RECALL_SEARCH_POLICY = "cairn.pg-recall-search/v1"
+INVALID_EVIDENCE_CODE = "semantic_evidence_invalid"
 GRADE_LIMIT = 256
 PARTITION_LIMIT = 17
 
@@ -22,7 +28,7 @@ class SemanticEvidenceError(Exception):
     """Closed input-free failure, including translated source failures."""
 
     def __init__(self) -> None:
-        super().__init__("semantic_evidence_invalid")
+        super().__init__(INVALID_EVIDENCE_CODE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,26 @@ class SemanticEvidence:
 class SemanticEvidenceSource(Protocol):
     def search_with_evidence(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> SemanticEvidence: ...
+
+
+@runtime_checkable
+class StagedEvidenceSource(Protocol):
+    """A source whose grades are cut over admitted facts in the disclosure
+    read's own snapshot: the query is embedded with no read
+    open, scored on the disclosure read's connection, and cut to
+    ``GRADE_LIMIT`` over the facts that read admitted. Each step raises
+    ``SemanticEvidenceError`` on any failure. Graphiti is not one yet
+    and keeps ``search_with_evidence``."""
+
+    def prepare_evidence(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> object: ...
+
+    def scored_evidence(self, connection: object, prepared: object) -> object: ...
+
+    def admitted_evidence(
+        self, scored: object, admitted: frozenset[UUID]
     ) -> SemanticEvidence: ...
 
 
@@ -109,14 +135,87 @@ def _utf8(value: str, limit: int) -> bytes:
     return raw
 
 
-def local_representation_sha256() -> str:
-    return _hash(local_representation_recipe())
+def local_representation_sha256(recipe: EmbeddingRecipe | None = None) -> str:
+    local = local_representation_recipe()
+    if recipe is not None and recipe.route == "compatible":
+        # Legacy fields describe historical batching and width. The
+        # configured recipe owns those parts of the representation.
+        for field in (
+            "model",
+            "dimension",
+            "dimension_truncation",
+            "base_chunk_bytes",
+            "max_base_chunks",
+            "batch_texts",
+            "batch_bytes",
+            "pool",
+        ):
+            del local[field]
+        local.update(
+            version="cairn.fact-local-vector/v6",
+            embedding_recipe_sha256=recipe.sha256,
+        )
+    return _hash(local)
 
 
-def local_body_fingerprint(body: str) -> str:
+QUESTION_SOURCE_AUTHOR = "author"
+
+
+def question_representation_sha256(
+    recipe: EmbeddingRecipe | None, pooled_sha256: str
+) -> str:
+    """The question vectors' recipe: a fact's descriptor questions, each
+    embedded as a document on its own. ``pooled_sha256`` is the pooled
+    representation's metadata hash, which names the embedding when no
+    compatible recipe is configured. Changing it changes the question
+    identity alone, never the body's."""
+    embedding = (
+        recipe.sha256
+        if recipe is not None and recipe.route == "compatible"
+        else pooled_sha256
+    )
     return _hash(
         {
-            "representation": local_representation_sha256(),
+            "version": "cairn.fact-question-vector/v1",
+            "embedding": embedding,
+            "role": "document",
+            "text": "each question as stored, LF replaced by a space, "
+            "one input per question, no chunking",
+        }
+    )
+
+
+def question_identity(space: str, representation_sha256: str) -> str:
+    """The identity a fact's question rows carry: the space and the
+    question recipe, apart from the body vectors' identity."""
+    return _hash({"space": space, "question": representation_sha256})
+
+
+def question_fingerprint(
+    representation_sha256: str, source: str, questions: tuple[str, ...]
+) -> str:
+    """The questions one source gave a fact, under one question recipe."""
+    listed = json.dumps(
+        list(questions), separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return _hash(
+        {
+            "representation": representation_sha256,
+            "source": source,
+            "questions_sha256": hashlib.sha256(listed).hexdigest(),
+        }
+    )
+
+
+def local_body_fingerprint(body: str, recipe: EmbeddingRecipe | None = None) -> str:
+    return body_fingerprint(body, local_representation_sha256(recipe))
+
+
+def body_fingerprint(body: str, representation_sha256: str) -> str:
+    """Fingerprint a body with the caller's precomputed representation."""
+    return _hash(
+        {
+            "representation": representation_sha256,
             "body_sha256": hashlib.sha256(_utf8(body, 65536)).hexdigest(),
         }
     )

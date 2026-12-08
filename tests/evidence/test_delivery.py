@@ -1,33 +1,38 @@
+"""Evidence delivery (P-15) on both backends (slice 5, PR 5.1c): the
+fixture's catalogue, with SQLite's Attic file beside it or ``PostgresAttic``
+in it. Every double is ``support.pg_custody.Double`` around the backend's
+real Attic, so that on PostgreSQL it offers ``store_in``; a test whose
+expectation differs by backend says why, by design note 1's rules."""
+
 import hashlib
 import itertools
 import json
 import threading
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
+
+import pytest
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
+from support.pg_custody import Double
+from support.store import catalogue_store
 
 from cairn.authority.credentials import GrantOperation, PrincipalKind
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority, IngestAssertion
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment, TrustClass
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection
 from cairn.catalogue.transactions import CatalogueTransactions, Committed
-from cairn.evidence.adapter import (
-    FetchedPayload,
-    PayloadAbsent,
-    PayloadCorrupt,
-    PayloadStored,
-)
-from cairn.evidence.attic import SqliteAttic
+from cairn.evidence import delivery
+from cairn.evidence.adapter import FetchedPayload, PayloadCorrupt, PayloadStored
+from cairn.evidence.attic import AtticStorageError, SqliteAttic
 from cairn.evidence.delivery import DeliveryReport, deliver_evidence_outbox
+from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics, OutboxQueue
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import LogEvent, configure_logging
 from cairn.screening import SecretScreen
 
@@ -40,218 +45,108 @@ _AGENT_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 _AGENT_CREDENTIAL_ID = UUID("aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaaa")
 _INGEST_GRANT_ID = UUID("eeeeeeee-1111-4eee-8eee-eeeeeeeeeeee")
 _CORRELATION_ID = UUID("88888888-8888-4888-8888-888888888888")
-# Both pass migration 0003's shape CHECK (length 36, GLOB-legal, charset
-# restricted to hex digits and dashes) but fail UUID() construction: the
-# CHECK's `?` wildcards accept a dash in a position UUID() requires to be
+# Both pass the shape CHECK (migration 0003; the baseline's has the same
+# shape on PostgreSQL: length 36, the dash, version and variant positions,
+# charset restricted to hex digits and dashes) but fail UUID() construction:
+# the CHECK's wildcards accept a dash in a position UUID() requires to be
 # hex. See the corrected column enumeration in the task-10 report follow-up.
 _HOSTILE_WORK_ID = "0000000--0000-4000-8000-000000000000"
 _HOSTILE_EVIDENCE_ID = "--------------4----8----------------"
 _ALL_CLASSIFICATIONS = frozenset(Classification)
 
 
-class _RaisingAttic:
-    """A test-local hostile adapter (I-69): raises on every ``store``,
-    per P-14's "adapter infrastructure failures raise"."""
-
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        raise RuntimeError("attic unreachable")
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
+def _real_attic(
+    catalogue: Catalogue, data_path: Path, transactions: CatalogueTransactions
+) -> Any:
+    """The backend's own Attic: a file of its own beside a SQLite catalogue,
+    the catalogue's own table on PostgreSQL."""
+    if catalogue.backend == "postgres":
+        return PostgresAttic(transactions)
+    return SqliteAttic(data_path)
 
 
-class _ReturnsGarbageAttic:
-    """A hostile adapter that breaks the ``AtticAdapter`` Protocol's
-    contract at runtime — mypy bounds the one in-repo implementation, but
-    the Protocol itself enforces nothing at runtime, and I-69 already
-    declares every adapter untrusted."""
-
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        return None  # type: ignore[return-value]
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
+def _attic(
+    catalogue: Catalogue,
+    data_path: Path,
+    transactions: CatalogueTransactions,
+    **options: Any,
+) -> Double:
+    return Double(_real_attic(catalogue, data_path, transactions), **options)
 
 
-class _AlwaysCorruptAttic:
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        return PayloadCorrupt()
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
+def _unreachable(catalogue: Catalogue) -> Exception:
+    """What an Attic that cannot be reached raises (P-14: adapter
+    infrastructure failures raise). On SQLite any exception from ``store()``
+    is ``attic_unavailable``. On PostgreSQL only the adapter's closed failure
+    is, ``AtticStorageError`` or the store's ``StoreError`` (design note 1,
+    rule 8); any other exception propagates and records nothing (rule 9,
+    ``test_pg_delivery.py::test_an_unexpected_exception_propagates_and_records_nothing``)."""
+    if catalogue.backend == "postgres":
+        return AtticStorageError("attic_store_failed")
+    return RuntimeError("attic unreachable")
 
 
-class _RecordingAttic:
-    """Delegates to a real ``SqliteAttic`` but records the payloads it was
-    asked to store, in call order."""
+def _raising(
+    catalogue: Catalogue, data_path: Path, transactions: CatalogueTransactions
+) -> Double:
+    """A test-local hostile adapter (I-69): raises on every store."""
+    error = _unreachable(catalogue)
 
-    def __init__(self, data_path: Path) -> None:
-        self._real = SqliteAttic(data_path)
-        self.stored_payloads: list[bytes] = []
+    def fail(tx: object, calls: int) -> None:
+        raise error
 
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        self.stored_payloads.append(payload)
-        return self._real.store(evidence_id, payload)
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        return self._real.fetch(evidence_id)
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
+    return _attic(catalogue, data_path, transactions, before=fail, write=False)
 
 
-class _BlockingAttic:
-    """Blocks the first ``store`` call until released, recording entry and
-    exit order — used to prove the delivery gate is held for the whole run."""
+def _racing(
+    catalogue: Catalogue,
+    data_path: Path,
+    transactions: CatalogueTransactions,
+    error: Exception | None = None,
+    **options: Any,
+) -> Double:
+    """A double whose store, between our own store and our confirming write,
+    bumps the retry state of the row of the identity delivery handed it,
+    through a session beside the store, as if another deliverer's confirm
+    had just landed, then raises ``error`` if given: models the P-15
+    defence-in-depth scenario on each of the three branches. On PostgreSQL
+    the hook runs inside the row's transaction, which holds no row lock the
+    bump waits for (design note 1, decision 2)."""
+    double = _attic(catalogue, data_path, transactions, **options)
+
+    def race(tx: object, calls: int) -> None:
+        with catalogue_rows.write(data_path) as connection:
+            connection.execute(
+                "UPDATE evidence_outbox SET attempts = attempts + 1, "
+                "last_attempt_at = ?, last_failure_code = 'attic_unavailable' "
+                "WHERE evidence_id = ?",
+                (_canonical_ts(_NOW), str(double.received[-1])),
+            )
+        if error is not None:
+            raise error
+
+    double.before = race
+    return double
+
+
+class _Blocking:
+    """Blocks the first store until released, recording entry and exit
+    order: used to prove the delivery gate is held for the whole run."""
 
     def __init__(self) -> None:
         self.order: list[str] = []
         self.entered = threading.Event()
         self.release = threading.Event()
 
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
+    def __call__(self, tx: object, calls: int) -> None:
         self.order.append("store-start")
         self.entered.set()
         assert self.release.wait(timeout=5), "release was never signalled"
         self.order.append("store-end")
-        return PayloadStored()
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
-
-
-class _RaceSimulatingAttic:
-    """Between the caller's batch-read and its confirming write, this
-    simulates a second deliverer already having won the row: it stores
-    successfully but also bumps the row's retry state directly, as if
-    another process's failure-confirm had just landed."""
-
-    def __init__(self, data_path: Path) -> None:
-        self._data_path = data_path
-
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        _simulate_lost_race(self._data_path, evidence_id)
-        return PayloadStored()
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
-
-
-class _RaceSimulatingCorruptAttic:
-    """The same race as ``_RaceSimulatingAttic``, but on the ``store``-
-    returns-``PayloadCorrupt`` branch: delivery routes both branches through
-    ``_confirm_failure``, but each is a textually distinct call site, so
-    proving the lost-race skip on the raise branch doesn't also prove it
-    here."""
-
-    def __init__(self, data_path: Path) -> None:
-        self._data_path = data_path
-
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        _simulate_lost_race(self._data_path, evidence_id)
-        return PayloadCorrupt()
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
-
-
-class _RaceSimulatingRaisingAttic:
-    """The same race again, but on the ``store``-raises branch — the third
-    and last of the three confirming-write call sites, each of which needs
-    its own proof that a lost race is skipped rather than mis-counted."""
-
-    def __init__(self, data_path: Path) -> None:
-        self._data_path = data_path
-
-    def store(
-        self, evidence_id: UUID, payload: bytes
-    ) -> PayloadStored | PayloadCorrupt:
-        _simulate_lost_race(self._data_path, evidence_id)
-        raise RuntimeError("attic unreachable")
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        raise NotImplementedError
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        raise NotImplementedError
-
-
-def _simulate_lost_race(data_path: Path, evidence_id: UUID) -> None:
-    """Between our own store() and our confirming write, bump the row's
-    retry state directly, as if another deliverer's confirm had just
-    landed — models the P-15 defence-in-depth scenario regardless of which
-    of the two failure branches (or the success branch) is calling it."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "UPDATE evidence_outbox SET attempts = attempts + 1, "
-            "last_attempt_at = ?, last_failure_code = 'attic_unavailable' "
-            "WHERE evidence_id = ?",
-            (_canonical_ts(_NOW), str(evidence_id)),
-        )
-        connection.commit()
 
 
 def _canonical_ts(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
 
 
 def _uuid_seq(start: int) -> Callable[[], UUID]:
@@ -269,8 +164,7 @@ def _idem(n: int) -> UUID:
 
 
 def _add_realm(data_path: Path) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (_REALM, _canonical_ts(_NOW)),
@@ -281,11 +175,12 @@ def _add_realm(data_path: Path) -> None:
             "VALUES ('realm', ?, 0, ?)",
             (_REALM, bytes(32)),
         )
-        connection.commit()
 
 
-def _seed_catalogue(data_path: Path) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
+def _seed_catalogue(catalogue: Catalogue, data_path: Path) -> None:
+    """The fixture makes the catalogue on both backends, so that
+    ``catalogue_rows`` and ``catalogue.tamper`` reach it by its path."""
+    catalogue.create_at(data_path, _INSTANCE_ID, _NOW)
     _add_realm(data_path)
 
 
@@ -299,8 +194,7 @@ def _insert_evidence_record_raw(
     """Inserts a catalogue evidence record whose evidence_id is itself the
     hostile string, purely so a hostile evidence_outbox row can satisfy the
     FK to it — external-custody form, no assertion needed."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO evidence_records (evidence_id, realm_id, scope_segments, "
             "classification, payload_digest, assertion_id, payload_length, "
@@ -315,7 +209,6 @@ def _insert_evidence_record_raw(
                 _canonical_ts(_NOW),
             ),
         )
-        connection.commit()
 
 
 def _insert_outbox_row_raw(
@@ -335,8 +228,7 @@ def _insert_outbox_row_raw(
     created_at satisfies the shape CHECK but not parse_timestamp, the same
     kind of gap as the identity columns above but on the column the gauge
     wiring reads."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO evidence_outbox (work_id, kind, evidence_id, mutation_id, "
             "payload, created_at, attempts) "
@@ -351,10 +243,10 @@ def _insert_outbox_row_raw(
                 else _canonical_ts(created_at),
             ),
         )
-        connection.commit()
 
 
 def _insert_outbox_row_bypassing_check(
+    catalogue: Catalogue,
     data_path: Path,
     *,
     work_id_raw: str,
@@ -363,14 +255,20 @@ def _insert_outbox_row_bypassing_check(
     payload: bytes,
     created_at: datetime = _NOW,
 ) -> None:
-    """Like ``_insert_outbox_row_raw``, but also disables CHECK enforcement
-    for the insert — models a row whose work_id doesn't even match the
-    shape the schema is supposed to guarantee, as a catalogue restored from
-    a pre-STRICT schema might carry. STRICT typing itself still applies
-    (the pragma only lifts CHECK, not column type affinity)."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("PRAGMA ignore_check_constraints = 1")
-        connection.execute("BEGIN IMMEDIATE")
+    """Like ``_insert_outbox_row_raw``, but with ``ck_evidence_outbox_work_id``
+    lifted for the one insert (``catalogue.tamper``'s ``unchecked``, on both
+    backends): models a row whose work_id doesn't even match the shape the
+    schema is supposed to guarantee, as a catalogue restored from a
+    pre-STRICT schema might carry. Every other CHECK, trigger and foreign
+    key, and the column types, still apply."""
+    name = catalogue.name_of(data_path)
+    assert name is not None
+    with catalogue.tamper(
+        name,
+        "unchecked",
+        table="evidence_outbox",
+        constraint="ck_evidence_outbox_work_id",
+    ) as connection:
         connection.execute(
             "INSERT INTO evidence_outbox (work_id, kind, evidence_id, mutation_id, "
             "payload, created_at, attempts) "
@@ -383,12 +281,10 @@ def _insert_outbox_row_bypassing_check(
                 _canonical_ts(created_at),
             ),
         )
-        connection.commit()
 
 
 def _seed_ingester(data_path: Path) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -422,14 +318,13 @@ def _seed_ingester(data_path: Path) -> None:
                 _canonical_ts(_NOW),
             ),
         )
-        connection.commit()
 
 
 def _transactions(
     data_path: Path, *, now: datetime = _NOW, uuid_seed: int = 0x10000000
 ) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(uuid_seed),
@@ -447,7 +342,7 @@ def _authority(
     # the same test would restart its audit event_id sequence from the same
     # point as the first and collide.
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         _transactions(data_path, now=now, uuid_seed=idempotency_seed),
         clock=lambda: now,
         uuid_factory=_uuid_seq(idempotency_seed),
@@ -493,55 +388,69 @@ def _ingest_evidence(
 
 
 def _outbox_rows(data_path: Path) -> list[tuple[object, ...]]:
-    with _open_write_connection(data_path, create=False) as connection:
-        return connection.execute(
-            "SELECT work_id, evidence_id, payload, attempts, last_attempt_at, "
-            "last_failure_code FROM evidence_outbox ORDER BY created_at"
-        ).fetchall()
+    return catalogue_rows.rows(
+        data_path,
+        "SELECT work_id, evidence_id, payload, attempts, last_attempt_at, "
+        "last_failure_code FROM evidence_outbox ORDER BY created_at",
+    )
 
 
 def _audit_event_count(data_path: Path) -> int:
-    with _open_write_connection(data_path, create=False) as connection:
-        row = connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()
-        return cast(int, row[0])
+    ((count,),) = catalogue_rows.rows(data_path, "SELECT COUNT(*) FROM audit_events")
+    return cast(int, count)
 
 
-def test_delivery_of_empty_outbox_returns_zero_report(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def _delete_outbox_rows(data_path: Path, evidence_id: UUID) -> None:
+    with catalogue_rows.write(data_path) as connection:
+        connection.execute(
+            "DELETE FROM evidence_outbox WHERE evidence_id = ?", (str(evidence_id),)
+        )
+
+
+def test_delivery_of_empty_outbox_returns_zero_report(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     transactions = _transactions(tmp_path)
+    attic = _raising(catalogue, tmp_path, transactions)
 
     report = deliver_evidence_outbox(
-        transactions, _RaisingAttic(), clock=lambda: _NOW, metrics=Metrics()
+        transactions, attic, clock=lambda: _NOW, metrics=Metrics()
     )
 
     assert report == DeliveryReport(delivered=0, failed=0, remaining=0)
 
 
 def test_pending_row_is_delivered_with_exact_bytes_and_confirmed(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     evidence_id = _ingest_evidence(tmp_path, b"exact evidence payload", 1)
     transactions = _transactions(tmp_path)
-    attic = _RecordingAttic(tmp_path)
+    attic = _attic(catalogue, tmp_path, transactions)
 
     report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
 
     assert report == DeliveryReport(delivered=1, failed=0, remaining=0)
-    assert attic.stored_payloads == [b"exact evidence payload"]
+    assert attic.payloads == [b"exact evidence payload"]
     assert _outbox_rows(tmp_path) == []
-    fetched = SqliteAttic(tmp_path).fetch(evidence_id)
+    fetched = attic.real.fetch(evidence_id)
     assert fetched == FetchedPayload(payload=b"exact evidence payload")
 
 
-def test_store_raising_marks_attic_unavailable_and_retains_row(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_store_raising_marks_attic_unavailable_and_retains_row(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """On PostgreSQL the adapter raises its closed failure (``_unreachable``,
+    design note 1, rules 8 and 9)."""
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1)
     transactions = _transactions(tmp_path)
+    attic = _raising(catalogue, tmp_path, transactions)
 
-    report = deliver_evidence_outbox(transactions, _RaisingAttic(), clock=lambda: _NOW)
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
 
     assert report == DeliveryReport(delivered=0, failed=1, remaining=1)
     rows = _outbox_rows(tmp_path)
@@ -555,15 +464,18 @@ def test_store_raising_marks_attic_unavailable_and_retains_row(tmp_path: Path) -
     assert last_failure_code == "attic_unavailable"
 
 
-def test_payload_corrupt_marks_attic_corruption_and_retains_row(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_payload_corrupt_marks_attic_corruption_and_retains_row(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1)
     transactions = _transactions(tmp_path)
-
-    report = deliver_evidence_outbox(
-        transactions, _AlwaysCorruptAttic(), clock=lambda: _NOW
+    attic = _attic(
+        catalogue, tmp_path, transactions, answer=PayloadCorrupt(), write=False
     )
+
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
 
     assert report == DeliveryReport(delivered=0, failed=1, remaining=1)
     rows = _outbox_rows(tmp_path)
@@ -578,16 +490,15 @@ def test_payload_corrupt_marks_attic_corruption_and_retains_row(tmp_path: Path) 
 
 
 def test_store_returning_an_unrecognised_result_is_treated_as_unavailable_not_delivered(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"irreplaceable payload", 1)
     transactions = _transactions(tmp_path)
+    attic = _attic(catalogue, tmp_path, transactions, answer=None, write=False)
 
-    report = deliver_evidence_outbox(
-        transactions, _ReturnsGarbageAttic(), clock=lambda: _NOW
-    )
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
 
     # Fail-closed: only an explicit PayloadStored counts as delivered.
     # Anything else — including a value the Protocol doesn't actually
@@ -606,15 +517,17 @@ def test_store_returning_an_unrecognised_result_is_treated_as_unavailable_not_de
 
 
 def test_pending_work_survives_restart_and_completes_on_second_run(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"durable payload", 1)
 
     first_run_transactions = _transactions(tmp_path)
     first_report = deliver_evidence_outbox(
-        first_run_transactions, _RaisingAttic(), clock=lambda: _NOW
+        first_run_transactions,
+        _raising(catalogue, tmp_path, first_run_transactions),
+        clock=lambda: _NOW,
     )
     assert first_report == DeliveryReport(delivered=0, failed=1, remaining=1)
 
@@ -622,17 +535,20 @@ def test_pending_work_survives_restart_and_completes_on_second_run(
     # restarted process would construct — not a same-connection read.
     second_run_transactions = _transactions(tmp_path)
     second_report = deliver_evidence_outbox(
-        second_run_transactions, _RecordingAttic(tmp_path), clock=lambda: _NOW
+        second_run_transactions,
+        _attic(catalogue, tmp_path, second_run_transactions),
+        clock=lambda: _NOW,
     )
 
     assert second_report == DeliveryReport(delivered=1, failed=0, remaining=0)
     assert _outbox_rows(tmp_path) == []
 
 
+@pytest.mark.sqlite_only
 def test_crash_between_store_and_confirmation_recovers_via_idempotent_restore(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     evidence_id = _ingest_evidence(tmp_path, b"crash-recovery payload", 1)
 
@@ -650,51 +566,61 @@ def test_crash_between_store_and_confirmation_recovers_via_idempotent_restore(
     assert _outbox_rows(tmp_path) == []
 
 
-def test_rows_deliver_oldest_first_and_limit_bounds_one_run(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_rows_deliver_oldest_first_and_limit_bounds_one_run(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"first", 1, now=_NOW)
     _ingest_evidence(tmp_path, b"second", 2, now=_NOW + timedelta(seconds=1))
     _ingest_evidence(tmp_path, b"third", 3, now=_NOW + timedelta(seconds=2))
     transactions = _transactions(tmp_path)
-    attic = _RecordingAttic(tmp_path)
+    attic = _attic(catalogue, tmp_path, transactions)
 
     report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW, limit=2)
 
     assert report == DeliveryReport(delivered=2, failed=0, remaining=1)
-    assert attic.stored_payloads == [b"first", b"second"]
+    assert attic.payloads == [b"first", b"second"]
     remaining_rows = _outbox_rows(tmp_path)
     assert len(remaining_rows) == 1
     assert remaining_rows[0][2] == b"third"
 
 
-def test_no_audit_event_is_appended_by_delivery(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_no_audit_event_is_appended_by_delivery(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1)
     transactions = _transactions(tmp_path)
     before = _audit_event_count(tmp_path)
+    attic = _attic(catalogue, tmp_path, transactions)
 
-    deliver_evidence_outbox(transactions, _RecordingAttic(tmp_path), clock=lambda: _NOW)
-
+    assert deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW) == (
+        DeliveryReport(delivered=1, failed=0, remaining=0)
+    )
     assert _audit_event_count(tmp_path) == before
 
 
 def test_conditional_write_defence_skips_a_row_another_deliverer_won(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
-    _ingest_evidence(tmp_path, b"contested payload", 1)
+    evidence_id = _ingest_evidence(tmp_path, b"contested payload", 1)
     transactions = _transactions(tmp_path)
+    attic = _racing(catalogue, tmp_path, transactions)
 
-    report = deliver_evidence_outbox(
-        transactions, _RaceSimulatingAttic(tmp_path), clock=lambda: _NOW
-    )
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
 
     # Our own store() succeeded, but by the time we tried to confirm, the
     # observed (work_id, attempts) pair had moved under us: skipped, not
-    # counted as delivered and not counted as failed.
+    # counted as delivered and not counted as failed. On PostgreSQL the
+    # store's write is rolled back with the confirmation that matched
+    # nothing (design note 1, decision 7), and the recorder's attempt is
+    # stale too (rule R2).
+    assert attic.received == [evidence_id]
+    assert attic.results == [PayloadStored()]
     assert report == DeliveryReport(delivered=0, failed=0, remaining=1)
     rows = _outbox_rows(tmp_path)
     assert len(rows) == 1
@@ -707,17 +633,19 @@ def test_conditional_write_defence_skips_a_row_another_deliverer_won(
 
 
 def test_conditional_write_defence_also_skips_on_the_payload_corrupt_path(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
-    _ingest_evidence(tmp_path, b"contested payload", 1)
+    evidence_id = _ingest_evidence(tmp_path, b"contested payload", 1)
     transactions = _transactions(tmp_path)
-
-    report = deliver_evidence_outbox(
-        transactions, _RaceSimulatingCorruptAttic(tmp_path), clock=lambda: _NOW
+    attic = _racing(
+        catalogue, tmp_path, transactions, answer=PayloadCorrupt(), write=False
     )
 
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
+
+    assert attic.received == [evidence_id]
     assert report == DeliveryReport(delivered=0, failed=0, remaining=1)
     rows = _outbox_rows(tmp_path)
     assert len(rows) == 1
@@ -730,17 +658,19 @@ def test_conditional_write_defence_also_skips_on_the_payload_corrupt_path(
 
 
 def test_conditional_write_defence_also_skips_on_the_raise_path(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
-    _ingest_evidence(tmp_path, b"contested payload", 1)
+    evidence_id = _ingest_evidence(tmp_path, b"contested payload", 1)
     transactions = _transactions(tmp_path)
-
-    report = deliver_evidence_outbox(
-        transactions, _RaceSimulatingRaisingAttic(tmp_path), clock=lambda: _NOW
+    attic = _racing(
+        catalogue, tmp_path, transactions, _unreachable(catalogue), write=False
     )
 
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
+
+    assert attic.received == [evidence_id]
     assert report == DeliveryReport(delivered=0, failed=0, remaining=1)
     rows = _outbox_rows(tmp_path)
     assert len(rows) == 1
@@ -752,14 +682,49 @@ def test_conditional_write_defence_also_skips_on_the_raise_path(
     assert last_failure_code == "attic_unavailable"
 
 
+class _ObservedGate:
+    """An observer around delivery's own gate: it records each caller
+    arriving, before the caller waits, and each one let through, and it
+    serialises nothing itself. Entering and leaving are the wrapped gate's,
+    so a production gate that excludes no one is seen as one."""
+
+    def __init__(self, gate: Any) -> None:
+        self.gate = gate
+        self.arrived = 0
+        self.passed = 0
+        self.second = threading.Event()
+
+    def __enter__(self) -> None:
+        self.arrived += 1
+        if self.arrived == 2:
+            self.second.set()
+        self.gate.__enter__()
+        self.passed += 1
+
+    def __exit__(self, *exc: object) -> None:
+        self.gate.__exit__(*exc)
+
+
 def test_second_delivery_run_blocks_on_the_delivery_gate_until_the_first_finishes(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _seed_catalogue(tmp_path)
+    """The second run is seen at the delivery gate itself, held there while
+    the first is inside its store, and so never reaches the writer lock of
+    ``execute_compound``, behind which it would also wait on PostgreSQL,
+    where the first run's store is inside a transaction."""
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"gated payload", 1)
     transactions = _transactions(tmp_path)
-    attic = _BlockingAttic()
+    gate = _Blocking()
+    attic = _attic(catalogue, tmp_path, transactions, before=gate)
+    # The observation below reads the gate's own state, so it holds only for
+    # the primitive delivery uses today: a native lock, whose ``locked()``
+    # and whose entry are one state. Anything else is refused here, not
+    # trusted to answer for itself.
+    assert type(delivery._DELIVERY_GATE) is type(threading.Lock())
+    delivery_gate = _ObservedGate(delivery._DELIVERY_GATE)
+    monkeypatch.setattr(delivery, "_DELIVERY_GATE", delivery_gate)
 
     first_reports: list[DeliveryReport] = []
     second_reports: list[DeliveryReport] = []
@@ -769,34 +734,45 @@ def test_second_delivery_run_blocks_on_the_delivery_gate_until_the_first_finishe
             deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
         )
     )
-    first_thread.start()
-    assert attic.entered.wait(timeout=5), "first run never entered store()"
-
     second_thread = threading.Thread(
         target=lambda: second_reports.append(
             deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW)
         )
     )
-    second_thread.start()
-    time.sleep(0.2)
-    # The second run must not have made any progress at all while the first
-    # is still inside its store() call: non-reentrant means blocked, not
-    # interleaved.
-    assert attic.order == ["store-start"]
+    try:
+        first_thread.start()
+        assert gate.entered.wait(timeout=5), "first run never entered store()"
+        second_thread.start()
+        # The second run must not have made any progress at all while the
+        # first is still inside its store() call: non-reentrant means
+        # blocked at the gate, not interleaved.
+        assert delivery_gate.second.wait(timeout=5), "second run never at the gate"
+        # The production gate itself is what holds the second run: it is
+        # held by the first, which is still inside its store.
+        assert delivery_gate.gate.locked()
+        assert delivery_gate.passed == 1
+        assert gate.order == ["store-start"]
+    finally:
+        gate.release.set()
+        for thread in (first_thread, second_thread):
+            # Only a thread that started can be joined; joining the other
+            # would replace the failure that kept it from starting.
+            if thread.ident is not None:
+                thread.join(timeout=5)
 
-    attic.release.set()
-    first_thread.join(timeout=5)
-    second_thread.join(timeout=5)
-
-    assert attic.order == ["store-start", "store-end"]
+    assert delivery_gate.passed == 2
+    assert gate.order == ["store-start", "store-end"]
+    assert attic.results == [PayloadStored()]
     assert first_reports == [DeliveryReport(delivered=1, failed=0, remaining=0)]
     # By the time the second run got the gate, the row was already
     # delivered and confirmed by the first run.
     assert second_reports == [DeliveryReport(delivered=0, failed=0, remaining=0)]
 
 
-def test_delivery_run_emits_one_safe_summary_log_event(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_delivery_run_emits_one_safe_summary_log_event(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"logged payload", 1)
     transactions = _transactions(tmp_path)
@@ -804,7 +780,10 @@ def test_delivery_run_emits_one_safe_summary_log_event(tmp_path: Path) -> None:
     logger = configure_logging(stream)
 
     deliver_evidence_outbox(
-        transactions, _RecordingAttic(tmp_path), clock=lambda: _NOW, logger=logger
+        transactions,
+        _attic(catalogue, tmp_path, transactions),
+        clock=lambda: _NOW,
+        logger=logger,
     )
 
     lines = stream.getvalue().splitlines()
@@ -817,15 +796,20 @@ def test_delivery_run_emits_one_safe_summary_log_event(tmp_path: Path) -> None:
     assert "logged payload" not in stream.getvalue()
 
 
-def test_gauge_reads_zero_after_delivery_empties_the_queue(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_gauge_reads_zero_after_delivery_empties_the_queue(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1)
     transactions = _transactions(tmp_path)
     metrics = Metrics()
 
     deliver_evidence_outbox(
-        transactions, _RecordingAttic(tmp_path), clock=lambda: _NOW, metrics=metrics
+        transactions,
+        _attic(catalogue, tmp_path, transactions),
+        clock=lambda: _NOW,
+        metrics=metrics,
     )
 
     rendered, _ = metrics.render()
@@ -837,8 +821,10 @@ def test_gauge_reads_zero_after_delivery_empties_the_queue(tmp_path: Path) -> No
     assert 'cairn_outbox_oldest_age_seconds{queue="evidence"} 0.0' in text
 
 
-def test_gauge_reflects_a_row_retained_by_a_failed_delivery(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_gauge_reflects_a_row_retained_by_a_failed_delivery(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1, now=_NOW)
     transactions = _transactions(tmp_path)
@@ -846,7 +832,10 @@ def test_gauge_reflects_a_row_retained_by_a_failed_delivery(tmp_path: Path) -> N
     sampled_at = _NOW + timedelta(seconds=45)
 
     report = deliver_evidence_outbox(
-        transactions, _RaisingAttic(), clock=lambda: sampled_at, metrics=metrics
+        transactions,
+        _raising(catalogue, tmp_path, transactions),
+        clock=lambda: sampled_at,
+        metrics=metrics,
     )
 
     # The row failed and was fail-closed rather than deleted, so it must
@@ -861,9 +850,9 @@ def test_gauge_reflects_a_row_retained_by_a_failed_delivery(tmp_path: Path) -> N
 
 
 def test_gauge_age_tracks_the_oldest_retained_row_not_the_newest(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"older", 1, now=_NOW)
     _ingest_evidence(tmp_path, b"newer", 2, now=_NOW + timedelta(seconds=10))
@@ -872,7 +861,10 @@ def test_gauge_age_tracks_the_oldest_retained_row_not_the_newest(
     sampled_at = _NOW + timedelta(seconds=30)
 
     report = deliver_evidence_outbox(
-        transactions, _RaisingAttic(), clock=lambda: sampled_at, metrics=metrics
+        transactions,
+        _raising(catalogue, tmp_path, transactions),
+        clock=lambda: sampled_at,
+        metrics=metrics,
     )
 
     assert report == DeliveryReport(delivered=0, failed=2, remaining=2)
@@ -885,7 +877,7 @@ def test_gauge_age_tracks_the_oldest_retained_row_not_the_newest(
 
 
 def test_a_future_dated_row_reports_zero_age_and_still_returns_a_report(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
     """A clock that has stepped backwards since the row was written makes the
     age negative, and ``set_outbox_state`` refuses a negative age with a
@@ -899,7 +891,7 @@ def test_a_future_dated_row_reports_zero_age_and_still_returns_a_report(
     waiting", and unlike an unreadable ``created_at`` it is a value, not a
     refusal, so no age-unreadable event is emitted.
     """
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1, now=_NOW)
     transactions = _transactions(tmp_path)
@@ -910,7 +902,7 @@ def test_a_future_dated_row_reports_zero_age_and_still_returns_a_report(
 
     report = deliver_evidence_outbox(
         transactions,
-        _RaisingAttic(),
+        _raising(catalogue, tmp_path, transactions),
         clock=lambda: sampled_at,
         metrics=metrics,
         logger=logger,
@@ -927,17 +919,13 @@ def test_a_future_dated_row_reports_zero_age_and_still_returns_a_report(
     ]
 
 
-def test_unreadable_oldest_created_at_degrades_gracefully(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_unreadable_oldest_created_at_degrades_gracefully(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     good_evidence_id = _ingest_evidence(tmp_path, b"good payload", 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM evidence_outbox WHERE evidence_id = ?",
-            (str(good_evidence_id),),
-        )
-        connection.commit()
+    _delete_outbox_rows(tmp_path, good_evidence_id)
     # Schema-legal (passes ck_evidence_outbox_created_at's shape CHECK,
     # confirmed against a real SQLite connection — see the task-11 report)
     # but not a real calendar timestamp, so parse_timestamp rejects it.
@@ -960,7 +948,7 @@ def test_unreadable_oldest_created_at_degrades_gracefully(tmp_path: Path) -> Non
 
     report = deliver_evidence_outbox(
         transactions,
-        _RaisingAttic(),
+        _raising(catalogue, tmp_path, transactions),
         clock=lambda: _NOW,
         metrics=metrics,
         logger=logger,
@@ -999,32 +987,28 @@ def test_unreadable_oldest_created_at_degrades_gracefully(tmp_path: Path) -> Non
     ]
 
 
-def test_no_metrics_seam_leaves_delivery_unaffected(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_no_metrics_seam_leaves_delivery_unaffected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     _ingest_evidence(tmp_path, b"payload one", 1)
     transactions = _transactions(tmp_path)
 
     report = deliver_evidence_outbox(
-        transactions, _RecordingAttic(tmp_path), clock=lambda: _NOW
+        transactions, _attic(catalogue, tmp_path, transactions), clock=lambda: _NOW
     )
 
     assert report == DeliveryReport(delivered=1, failed=0, remaining=0)
 
 
 def test_hostile_work_id_row_is_skipped_logged_and_does_not_stop_the_run(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     good_evidence_id = _ingest_evidence(tmp_path, b"good payload", 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM evidence_outbox WHERE evidence_id = ?",
-            (str(good_evidence_id),),
-        )
-        connection.commit()
+    _delete_outbox_rows(tmp_path, good_evidence_id)
     _insert_outbox_row_raw(
         tmp_path,
         work_id_raw=_HOSTILE_WORK_ID,
@@ -1037,7 +1021,7 @@ def test_hostile_work_id_row_is_skipped_logged_and_does_not_stop_the_run(
     # the hostile row doesn't stop the run from reaching it.
     _ingest_evidence(tmp_path, b"second payload", 2, now=_NOW + timedelta(seconds=1))
     transactions = _transactions(tmp_path)
-    attic = _RecordingAttic(tmp_path)
+    attic = _attic(catalogue, tmp_path, transactions)
     stream = StringIO()
     logger = configure_logging(stream)
 
@@ -1050,7 +1034,7 @@ def test_hostile_work_id_row_is_skipped_logged_and_does_not_stop_the_run(
     # it. It stays in the outbox (remaining), and the good row after it
     # still delivers normally.
     assert report == DeliveryReport(delivered=1, failed=0, remaining=1)
-    assert attic.stored_payloads == [b"second payload"]
+    assert attic.payloads == [b"second payload"]
     rows = _outbox_rows(tmp_path)
     assert len(rows) == 1
     assert rows[0][0] == _HOSTILE_WORK_ID
@@ -1079,8 +1063,10 @@ def test_hostile_work_id_row_is_skipped_logged_and_does_not_stop_the_run(
     ]
 
 
-def test_hostile_evidence_id_row_is_also_skipped_and_logged(tmp_path: Path) -> None:
-    _seed_catalogue(tmp_path)
+def test_hostile_evidence_id_row_is_also_skipped_and_logged(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(catalogue, tmp_path)
     _insert_evidence_record_raw(
         tmp_path,
         _HOSTILE_EVIDENCE_ID,
@@ -1099,7 +1085,10 @@ def test_hostile_evidence_id_row_is_also_skipped_and_logged(tmp_path: Path) -> N
     logger = configure_logging(stream)
 
     report = deliver_evidence_outbox(
-        transactions, _RaisingAttic(), clock=lambda: _NOW, logger=logger
+        transactions,
+        _raising(catalogue, tmp_path, transactions),
+        clock=lambda: _NOW,
+        logger=logger,
     )
 
     assert report == DeliveryReport(delivered=0, failed=0, remaining=1)
@@ -1117,24 +1106,19 @@ def test_hostile_evidence_id_row_is_also_skipped_and_logged(tmp_path: Path) -> N
 
 
 def test_pathological_work_id_is_omitted_from_the_log_rather_than_crashing(
-    tmp_path: Path,
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    _seed_catalogue(tmp_path)
+    _seed_catalogue(catalogue, tmp_path)
     _seed_ingester(tmp_path)
     good_evidence_id = _ingest_evidence(tmp_path, b"good payload", 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM evidence_outbox WHERE evidence_id = ?",
-            (str(good_evidence_id),),
-        )
-        connection.commit()
+    _delete_outbox_rows(tmp_path, good_evidence_id)
     # Not just non-UUID (that's the case above) — this doesn't even match
     # the schema's own shape CHECK, simulating a row that predates STRICT
     # or the CHECK itself. SafeLogger.emit's work_id validator would raise
     # TypeError on this exact value if handed it directly, which is the
     # failure mode this guard exists to prevent.
     _insert_outbox_row_bypassing_check(
+        catalogue,
         tmp_path,
         work_id_raw="not-a-uuid-at-all",
         evidence_id_raw=str(good_evidence_id),
@@ -1147,7 +1131,10 @@ def test_pathological_work_id_is_omitted_from_the_log_rather_than_crashing(
 
     # Must not raise.
     report = deliver_evidence_outbox(
-        transactions, _RaisingAttic(), clock=lambda: _NOW, logger=logger
+        transactions,
+        _raising(catalogue, tmp_path, transactions),
+        clock=lambda: _NOW,
+        logger=logger,
     )
 
     assert report == DeliveryReport(delivered=0, failed=0, remaining=1)

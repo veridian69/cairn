@@ -124,7 +124,7 @@ def _projection_begins_and_ends(adapter: Any) -> None:
 
 
 def test_search_refused_during_a_projection_logs_in_flight_not_rebuild() -> None:
-    """#281: the refusal is unchanged; the event no longer asks for a
+    """A projection in flight: the refusal is unchanged; the event no longer asks for a
     rebuild while a save is simply being projected."""
     assert _refused_search(_nothing, in_flight=1) == ["semantic_projection_in_flight"]
 
@@ -589,7 +589,7 @@ def test_a_bounded_driver_session_shares_the_same_bound() -> None:
     assert fake.peak <= 2
 
 
-# --- Issue #275: oversized bulk writes go out in slices ---
+# --- Oversized bulk writes go out in slices ---
 
 
 class _RecordingFalkorDB:

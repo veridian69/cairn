@@ -4,6 +4,9 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
 
 from cairn.authority import gate
 from cairn.authority.credentials import GrantOperation, PrincipalKind
@@ -17,14 +20,11 @@ from cairn.catalogue.audit import (
     Scope,
     canonical_audit_bytes,
 )
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, read_connection
 from cairn.catalogue.transactions import (
     FailureCode,
     MutationRejection,
     RetryClass,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
 _TS = "2026-08-05T10:11:12.123456Z"
 _NOW = datetime(2026, 8, 5, 10, 11, 12, 123456, tzinfo=UTC)
@@ -311,20 +311,9 @@ def test_instance_denial_draft_data_action_kind_tags_the_event_as_data() -> None
 # --- grant lookup (extracted, previously private) ----------------------------
 
 
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 def _seed_catalogue(data_path: Path) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    catalogue_rows.create_at(data_path, _INSTANCE_ID, _NOW)
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (_REALM, _TS)
         )
@@ -334,27 +323,22 @@ def _seed_catalogue(data_path: Path) -> None:
             "VALUES ('realm', ?, 0, ?)",
             (_REALM, bytes(32)),
         )
-        connection.commit()
 
 
 def _insert_principal(data_path: Path, principal_id: UUID | str, *, label: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (str(principal_id), PrincipalKind.HUMAN.value, label, _TS),
         )
-        connection.commit()
 
 
 def _insert_realm(data_path: Path, realm_id: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (realm_id, _TS)
         )
-        connection.commit()
 
 
 def _insert_grant(
@@ -377,8 +361,7 @@ def _insert_grant(
         if GrantOperation.GRANT_MANAGE.value in values
         else None
     )
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
             "operations, read_clearance, write_classifications, "
@@ -398,30 +381,25 @@ def _insert_grant(
                 _TS,
             ),
         )
-        connection.commit()
 
 
 def _revoke_grant(data_path: Path, grant_id: UUID, revoked_by: UUID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO grant_revocations "
             "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
             (str(grant_id), _TS, str(revoked_by), "superseded"),
         )
-        connection.commit()
 
 
 def _insert_credential(data_path: Path, credential_id: UUID, principal_id: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credentials "
             "(credential_id, principal_id, verifier, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, NULL)",
             (str(credential_id), principal_id, bytes(32), _TS),
         )
-        connection.commit()
 
 
 def _seed_manager(data_path: Path) -> None:
@@ -433,6 +411,7 @@ def _seed_manager(data_path: Path) -> None:
 
 
 def test_grants_for_principal_returns_only_that_principals_realm_grants(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The same principal holds a grant in a second realm. Seeding one realm
@@ -447,7 +426,7 @@ def test_grants_for_principal_returns_only_that_principals_realm_grants(
         principal_id=_MANAGER_ID,
         realm_id=_OTHER_REALM,
     )
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         grants = gate.grants_for_principal(fetch, _MANAGER_ID, _REALM)
     assert [g.grant_id for g in grants] == [_MANAGER_GRANT_ID]
@@ -457,7 +436,9 @@ def test_grants_for_principal_returns_only_that_principals_realm_grants(
     assert grants[0].revoked is False
 
 
-def test_grants_for_principal_any_realm_returns_both_realms(tmp_path: Path) -> None:
+def test_grants_for_principal_any_realm_returns_both_realms(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The baseline for the case above: the second grant is real, live and
     readable, so its absence there is the realm predicate's doing and not a
     seeding accident."""
@@ -470,7 +451,7 @@ def test_grants_for_principal_any_realm_returns_both_realms(tmp_path: Path) -> N
         principal_id=_MANAGER_ID,
         realm_id=_OTHER_REALM,
     )
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         grants = gate.grants_for_principal_any_realm(fetch, _MANAGER_ID)
     assert sorted(str(g.grant_id) for g in grants) == sorted(
@@ -479,21 +460,24 @@ def test_grants_for_principal_any_realm_returns_both_realms(tmp_path: Path) -> N
 
 
 def test_grants_for_principal_returns_nothing_for_unrelated_principal(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _OUTSIDER_ID, label="outsider")
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         grants = gate.grants_for_principal(fetch, _OUTSIDER_ID, _REALM)
     assert grants == ()
 
 
-def test_root_grant_manage_finds_the_live_realm_root_grant(tmp_path: Path) -> None:
+def test_root_grant_manage_finds_the_live_realm_root_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         manager = gate.root_grant_manage(fetch, _MANAGER_ID, _REALM, _NOW)
     assert manager is not None
@@ -501,6 +485,7 @@ def test_root_grant_manage_finds_the_live_realm_root_grant(tmp_path: Path) -> No
 
 
 def test_root_grant_manage_returns_none_without_a_grant_manage_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A grant the principal genuinely holds, live and at the realm root,
@@ -521,13 +506,14 @@ def test_root_grant_manage_returns_none_without_a_grant_manage_grant(
             GrantOperation.AUDIT_READ.value,
         ],
     )
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         manager = gate.root_grant_manage(fetch, _OUTSIDER_ID, _REALM, _NOW)
     assert manager is None
 
 
 def test_root_grant_manage_finds_that_same_grant_once_it_manages(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The baseline for the case above: identical seeding but for the
@@ -548,7 +534,7 @@ def test_root_grant_manage_finds_that_same_grant_once_it_manages(
             GrantOperation.GRANT_MANAGE.value,
         ],
     )
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         manager = gate.root_grant_manage(fetch, _OUTSIDER_ID, _REALM, _NOW)
     assert manager is not None
@@ -556,6 +542,7 @@ def test_root_grant_manage_finds_that_same_grant_once_it_manages(
 
 
 def test_root_grant_manage_ignores_an_expired_grant_manage_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Liveness, not merely holding. ``_seed_manager``'s grant never expires
@@ -569,7 +556,7 @@ def test_root_grant_manage_ignores_an_expired_grant_manage_grant(
         principal_id=_OUTSIDER_ID,
         expires_at=_TS,
     )
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         manager = gate.root_grant_manage(
             fetch, _OUTSIDER_ID, _REALM, _NOW + timedelta(seconds=1)
@@ -578,19 +565,21 @@ def test_root_grant_manage_ignores_an_expired_grant_manage_grant(
 
 
 def test_root_grant_manage_ignores_a_revoked_grant_manage_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
     _insert_principal(tmp_path, _OUTSIDER_ID, label="outsider")
     _insert_grant(tmp_path, grant_id=_REVOKED_GRANT_ID, principal_id=_OUTSIDER_ID)
     _revoke_grant(tmp_path, _REVOKED_GRANT_ID, _OUTSIDER_ID)
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         manager = gate.root_grant_manage(fetch, _OUTSIDER_ID, _REALM, _NOW)
     assert manager is None
 
 
 def test_credential_principal_refuses_an_unparseable_stored_identity(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """``credentials.principal_id`` carries no CHECK of its own, only a
@@ -601,7 +590,7 @@ def test_credential_principal_refuses_an_unparseable_stored_identity(
     _insert_principal(tmp_path, _MALFORMED_PRINCIPAL_ID, label="drifted")
     _insert_credential(tmp_path, _MANAGER_CREDENTIAL_ID, _MALFORMED_PRINCIPAL_ID)
 
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         with pytest.raises(AuditValueError) as caught:
             gate.credential_principal(fetch, _MANAGER_CREDENTIAL_ID)
@@ -609,6 +598,7 @@ def test_credential_principal_refuses_an_unparseable_stored_identity(
 
 
 def test_credential_principal_returns_a_parseable_stored_identity(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The baseline: identical seeding but for the credential's stored
@@ -618,7 +608,7 @@ def test_credential_principal_returns_a_parseable_stored_identity(
     _insert_principal(tmp_path, _MANAGER_ID, label="manager")
     _insert_credential(tmp_path, _MANAGER_CREDENTIAL_ID, str(_MANAGER_ID))
 
-    with read_connection(tmp_path) as connection:
+    with catalogue_store(tmp_path).read() as connection:
         fetch = gate.fetch_from(connection)
         principal_id = gate.credential_principal(fetch, _MANAGER_CREDENTIAL_ID)
     assert principal_id == _MANAGER_ID

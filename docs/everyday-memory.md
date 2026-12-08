@@ -97,7 +97,7 @@ Text limits are UTF-8 bytes. Query is
 | check | No stdin read | None |
 | browse | No stdin read; needs a terminal | None (see [Browsing in a terminal](#browsing-in-a-terminal)) |
 | arrive | query | budget, history_fact_ids (0..8 UUIDv4) |
-| recall | query | budget, relevant_only (boolean; default false) |
+| recall | query | budget, relevant_only (boolean; default true) |
 | recall-page | Exactly one: query or cursor | With query: order, time_basis (newest/oldest only), relevant_only (default true), budget, limit (1..100; default 20). With cursor: budget, limit only |
 | evidence-window | evidence_id (UUIDv4, e.g. a recall-page source_evidence_id) | At most one of query (literal terms) or start (UTF-8 byte offset, default 0); budget (default 16384). Continue with start: next_start_byte |
 | acknowledge-visit | visit_id | None |
@@ -256,6 +256,12 @@ attribution and provenance. Empty suggestions do not prove duplicates are absent
 No suggestion triggers a mutation. Any follow-up correction is a separate explicit
 command with its own authority and idempotency key. Correction remains restricted
 to the profile's exact scope, even under broad credentials, and retains history.
+Correction normally needs `invalidate`. A profile with only `retrieve` and
+`ingest` may still supersede candidate facts it remembered itself, provided
+`superseded_by` names a different live fact it also remembered at the same
+scope, both facts are already recorded, and its `ingest` grant still permits
+writing both classifications. It
+cannot withdraw a fact without a replacement or correct anyone else's.
 Correction does not require a session ID. If its acknowledgement is lost or an
 `internal_error` leaves the mutation unconfirmed (exit 3), resubmit the IDENTICAL
 correction with the SAME explicit `idempotency_key` and all original fields,
@@ -298,7 +304,7 @@ The five proposal commands require no session. The profile fixes the source
 scope and expected instance; stdin cannot override either. Reads never accept a
 proposal implicitly and reject `idempotency_key`. Mutations require a caller-owned
 stable key: a canonical lower-case hyphenated RFC 4122 variant UUID, with no
-version restriction (UUIDv5 is valid), as required by I-27. Non-RFC variants,
+version restriction (UUIDv5 is valid), as mutation idempotency requires. Non-RFC variants,
 including nil and all-`f` UUIDs, are not mutation keys. Proposal and source IDs
 are separate references; their admission rules do not define legal mutation
 keys. Keep the original input document for recovery. The command neither

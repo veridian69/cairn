@@ -249,7 +249,7 @@ def test_missing_contradiction_endpoints_are_quality_misses_not_invalid_requests
     async def missing_endpoints(self: AsyncClient, url: Any, **kwargs: Any) -> Response:
         response = await original_post(self, url, **kwargs)
         if (
-            url == "/memory/v1/recall"
+            url == "/memory/v2/recall"
             and kwargs["json"]["query"] == "archive retention duration"
             and response.status_code == 200
         ):
@@ -302,7 +302,7 @@ def test_fingerprint_drift_during_first_mode_refuses_evidence(
     ) -> Response:
         nonlocal changed
         response = await original_post(self, url, **kwargs)
-        if url == "/memory/v1/recall":
+        if url == "/memory/v2/recall":
             changed = True
         return response
 

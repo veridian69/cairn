@@ -175,7 +175,7 @@ def test_garden_recreates_namespace_after_cairn_replacement(
         ctx.running and ctx.central != first and ctx.namespace == "container:cairn-two"
     )
     config = json.loads((ctx.root / "garden" / "host.json").read_text())
-    assert config["gateway"]["cairn_url"] == "http://127.0.0.1:8000/memory/v1/diagnose"
+    assert config["gateway"]["cairn_url"] == "http://127.0.0.1:8000/memory/v2/diagnose"
     assert "token" not in (ctx.root / "garden" / "host.json").read_text()
     ctx.foreign = True
     before = len(ctx.commands)
@@ -310,9 +310,10 @@ def test_actual_compose_accepts_garden_and_excludes_it_by_default(
 
 
 # Digests of the renders produced by main 63030582 for these exact inputs,
-# re-pinned once for the deliberate switch to `restart: always` (#204's
-# restart change). Regenerate only from main; a mismatch means an existing
-# install would change.
+# re-pinned once for the deliberate switch to `restart: always` (so
+# that a host hard reset recovers). Regenerate only from main; a mismatch means an existing
+# install would change. host.json keeps main's digest; the test applies the
+# one authorised change, /memory/v1 to /memory/v2 in cairn_url, explicitly.
 MAIN_LEGACY_DIGESTS = {
     "plain compose": "174514654159cc8feab1e30146d40163e112f699540266cce6c2106c164bb8a7",
     "garden compose": "1bc576cc47308703d7cbd3bee06e084474fc9ad0a660bf2d0407078bab9266dc",
@@ -338,8 +339,11 @@ def test_legacy_renders_are_byte_identical_to_main(
     backend.prepare()
     assert _digest(ctx.root / "compose.yaml") == MAIN_LEGACY_DIGESTS["garden compose"]
     backend.garden_prepare()
+    rendered = (ctx.root / "garden" / "host.json").read_bytes()
+    v1, v2 = b"/memory/v1/diagnose", b"/memory/v2/diagnose"
+    assert rendered.count(v2) == 1 and v1 not in rendered
     assert (
-        _digest(ctx.root / "garden" / "host.json")
+        hashlib.sha256(rendered.replace(v2, v1)).hexdigest()
         == MAIN_LEGACY_DIGESTS["garden host.json"]
     )
 

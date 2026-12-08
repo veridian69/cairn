@@ -93,7 +93,7 @@ def test_launcher_retains_safe_partial_report_after_scratch_cleanup(
                     "scenarios": [
                         {
                             "name": "first",
-                            "policy": "lexical-graded/v2",
+                            "policy": "lexical-graded/v4",
                             "semantic_degraded": True,
                             "expectations_met": False,
                             "latency_ms": 123.5,
@@ -218,7 +218,7 @@ def test_launcher_complete_flags_bind_to_measured_outcomes(
                             "policy": (
                                 RELEVANT_POLICY + SEMANTIC_UNAVAILABLE
                                 if outcome == "degraded"
-                                else "lexical-graded/v2"
+                                else "lexical-graded/v4"
                             ),
                             "semantic_degraded": outcome == "degraded",
                             "expectations_met": outcome != "scenario_miss",
@@ -386,7 +386,7 @@ def test_graded_recall_returns_and_persists_partial_evidence_before_stopping(
     if TYPE_CHECKING:
         from cairn.projection.graphiti import GraphitiIndex as BoundedIndex
     else:
-        from scripts.semantic_memory_live import BoundedIndex
+        BoundedIndex = live.BoundedIndex
 
     class Controlled(BoundedIndex):
         def __init__(self) -> None:
@@ -509,8 +509,8 @@ def test_graded_recall_returns_and_persists_partial_evidence_before_stopping(
     rows = persisted["scenarios"]
     assert len(rows) == (fail_at or 3)
     assert all(r["latency_ms"] >= 0 for r in rows)
-    assert calls.count("/memory/v1/recall") == (fail_at or 3)
-    assert calls.count("/memory/v1/history") == (0 if fail_at else 1)
+    assert calls.count("/memory/v2/recall") == (fail_at or 3)
+    assert calls.count("/memory/v2/history") == (0 if fail_at else 1)
     assert persisted["complete"] is (fail_at is None)
     assert persisted["quality_expectations_met"] is (fail_at is None)
     assert persisted["unrun_queries"] == [f"q{n}" for n in range(fail_at or 3, 3)]
@@ -527,7 +527,16 @@ def test_graded_recall_returns_and_persists_partial_evidence_before_stopping(
         assert safe["unrun_history_checks"] == 1
         assert "query" not in safe["scenarios"][-1]
     else:
-        assert rows[-1]["policy"].startswith("lexical-graded/v2")
+        from cairn.authority import recall_pipeline
+
+        # Graded recall since fusion: BM25 body words fused with body vectors.
+        assert rows[-1]["policy"] == recall_pipeline.policy(
+            (recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS),
+            words_count=False,
+            lookup_tier=False,
+            relevant_only=True,
+            degraded=False,
+        )
 
 
 def test_provider_metadata_reports_available_partial_usage(

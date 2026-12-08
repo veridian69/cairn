@@ -7,7 +7,7 @@ from cairn.transports.v1.translation import validated
 
 
 def test_remember_forces_authenticated_candidate_claim() -> None:
-    command = remember_command(
+    command, supersedes, descriptors = remember_command(
         validated(
             RememberRequest,
             {
@@ -19,6 +19,8 @@ def test_remember_forces_authenticated_candidate_claim() -> None:
     )
     assert command.source_type.value == "agent-claim"
     assert command.requested_trust.value == "candidate"
+    assert supersedes == ()
+    assert descriptors == ()
 
 
 @pytest.mark.parametrize(

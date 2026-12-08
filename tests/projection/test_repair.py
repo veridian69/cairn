@@ -1,4 +1,4 @@
-"""#204 (I-99): targeted repair of retrieval-index coverage.
+"""I-99: targeted repair of retrieval-index coverage.
 
 Facts go through the real authority into a migrated catalogue, so the outbox
 rows and ``recorded_at`` stamps are the ones production writes. The index is a
@@ -18,6 +18,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from support.store import catalogue_store
 
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
@@ -170,7 +171,7 @@ def _seed(config: CairnConfig) -> None:
 
 def _transactions(data_path: Path, *, now: datetime = NOW) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=uuid4,
@@ -179,7 +180,7 @@ def _transactions(data_path: Path, *, now: datetime = NOW) -> CatalogueTransacti
 
 def _authority(data_path: Path, *, now: datetime = NOW) -> CairnAuthority:
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         _transactions(data_path, now=now),
         lambda: now,
         uuid4,
@@ -405,7 +406,7 @@ def test_over_the_cap_nothing_is_enqueued_and_the_pass_says_so(
 def test_the_cap_counts_what_is_owed_when_the_rows_are_written(
     tmp_path: Path,
 ) -> None:
-    """Sol review P2: a fact that gains a row while the graph is audited is
+    """A fact that gains a row while the graph is audited is
     no longer owed, so the pass falls back under the cap and repairs the
     rest instead of refusing on its stale snapshot count."""
     _three_absent_facts(tmp_path)
@@ -553,7 +554,7 @@ def test_a_non_callable_audit_attribute_is_not_the_capability() -> None:
 
 
 def test_an_index_that_cannot_fail_closed_is_not_repairable() -> None:
-    """#204 (P1): repair without the verification gate could leave semantic
+    """Repair without the verification gate could leave semantic
     search open while the graph is still unaudited, so an audit alone is not
     the capability. Both halves are required."""
 

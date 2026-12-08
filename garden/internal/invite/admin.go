@@ -36,6 +36,9 @@ var (
 	adminTokenPattern = regexp.MustCompile(`^cairn1\.[A-Za-z0-9_.-]+$`)
 )
 
+// NameRule describes the names that fit a Cairn label with the -garden suffix.
+const NameRule = "1 to 56 lowercase letters, digits or hyphens, starting with a letter"
+
 // CheckName returns the Cairn label, <name>-garden, that the admin API gives the principal.
 func CheckName(name string) (string, error) {
 	if !ValidName(name) {

@@ -137,7 +137,7 @@ func TestMissingIdentityTokenNamesOnlyHomeRelativePath(t *testing.T) {
 }
 
 // The CA decides whom the token is sent to, so a CA others could replace is refused before
-// dialling (issue #200), with a reason that names no path.
+// dialling, with a reason that names no path.
 func TestReplaceableTLSCAIsDisconnectedWithoutPaths(t *testing.T) {
 	dir := useHome(t, validHomeConfig)
 	for _, sub := range []string{"identities", "tls"} {

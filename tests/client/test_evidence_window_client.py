@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from support.store import catalogue_store
 from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import NoRead, cli, invoke, profile
 
@@ -91,7 +92,7 @@ def deliver_evidence(instance: Any) -> None:
     """Stand in for the Attic delivery loop, deterministically."""
     deliver_evidence_outbox(
         CatalogueTransactions(
-            instance.data_path,
+            catalogue_store(instance.data_path),
             writer_gate=threading.Lock(),
             clock=instance.clock,
             uuid_factory=uuid4,
@@ -306,7 +307,7 @@ async def test_request_bodies_omit_unset_fields() -> None:
         await client.evidence_window(evidence)
         await client.evidence_window(evidence, start=12, budget=9999)
     base = {"scope": _SCOPE_JSON, "evidence_id": _EVIDENCE}
-    assert recorder.paths == ["/memory/v1/evidence-window"] * 3
+    assert recorder.paths == ["/memory/v2/evidence-window"] * 3
     assert recorder.bodies == [
         {**base, "budget": 16384, "query": "port"},
         {**base, "budget": 16384},
@@ -467,7 +468,7 @@ class Capture(httpx.AsyncBaseTransport):
         self.windows: list[dict[str, object]] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/memory/v1/evidence-window":
+        if request.url.path == "/memory/v2/evidence-window":
             self.windows.append(json.loads(request.content))
         return await self.upstream.handle_async_request(request)
 

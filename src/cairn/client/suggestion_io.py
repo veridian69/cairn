@@ -71,7 +71,7 @@ async def request_suggestions(
     try:
         async with client._http.stream(
             "POST",
-            client._base_url.join("/memory/v1/suggest"),
+            client._base_url.join("/memory/v2/suggest"),
             json={
                 "scope": client._scope_json,
                 "expected_instance_id": str(client.expected_instance_id),

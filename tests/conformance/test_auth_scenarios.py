@@ -18,6 +18,7 @@ from conftest import (
     scenario,
     serve,
 )
+from support.catalogue_fixture import Catalogue
 
 from cairn.catalogue.sqlite import canonical_timestamp
 
@@ -27,10 +28,11 @@ from cairn.catalogue.sqlite import canonical_timestamp
 async def test_auth_01_valid_credential_and_matching_grant_permit(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A valid credential and a matching operation grant permit the
     request."""
-    instance = Instance(tmp_path, "AUTH-01")
+    instance = Instance(tmp_path, "AUTH-01", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
 
     async with serve(instance, transport) as running:
@@ -45,7 +47,9 @@ async def test_auth_01_valid_credential_and_matching_grant_permit(
 @scenario("AUTH-02")
 @pytest.mark.anyio
 async def test_auth_02_absent_credential_is_denied(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An absent credential is denied, with a durable instance-chain
     denial.
@@ -55,7 +59,7 @@ async def test_auth_02_absent_credential_is_denied(
     transport furniture and is asserted where I-73's header table is the
     subject, in ``tests/transports/rest/v1/test_errors.py``.
     """
-    instance = Instance(tmp_path, "AUTH-02")
+    instance = Instance(tmp_path, "AUTH-02", catalogue=catalogue)
 
     async with serve(instance, transport) as running:
         outcome = await running.client.ingest({}, credential=None)
@@ -70,12 +74,13 @@ async def test_auth_02_absent_credential_is_denied(
 async def test_auth_03_unknown_credential_denied_without_disclosure(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An unknown credential is denied without revealing whether a
     principal or grant exists: a well-formed token for a credential that
     was never issued and a wrong-secret token for a real credential fail
     identically apart from the correlation identity."""
-    instance = Instance(tmp_path, "AUTH-03")
+    instance = Instance(tmp_path, "AUTH-03", catalogue=catalogue)
     real = instance.add_actor(segments=[REPO], operations=["ingest"])
     # A structurally valid token whose credential identity was never
     # issued, and the real credential's identity with the wrong secret.
@@ -101,11 +106,13 @@ async def test_auth_03_unknown_credential_denied_without_disclosure(
 @scenario("AUTH-04")
 @pytest.mark.anyio
 async def test_auth_04_expired_credential_is_denied(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An expired credential is denied: valid before its expiry instant,
     denied after the clock passes it."""
-    instance = Instance(tmp_path, "AUTH-04")
+    instance = Instance(tmp_path, "AUTH-04", catalogue=catalogue)
     expiry = canonical_timestamp(NOW + timedelta(hours=1))
     principal_id = instance.add_principal()
     token = instance.add_credential(principal_id, expires_at=expiry)
@@ -122,10 +129,12 @@ async def test_auth_04_expired_credential_is_denied(
 
 @scenario("AUTH-05")
 @pytest.mark.anyio
-async def test_auth_05_expired_grant_is_denied(tmp_path: Path, transport: str) -> None:
+async def test_auth_05_expired_grant_is_denied(
+    tmp_path: Path, transport: str, catalogue: Catalogue
+) -> None:
     """An expired grant is denied: the same request succeeds while the
     grant is live and is refused once the clock passes its expiry."""
-    instance = Instance(tmp_path, "AUTH-05")
+    instance = Instance(tmp_path, "AUTH-05", catalogue=catalogue)
     principal_id = instance.add_principal()
     token = instance.add_credential(principal_id)
     expiry = canonical_timestamp(NOW + timedelta(hours=1))
@@ -149,9 +158,11 @@ async def test_auth_05_expired_grant_is_denied(tmp_path: Path, transport: str) -
 
 @scenario("AUTH-06")
 @pytest.mark.anyio
-async def test_auth_06_revoked_grant_is_denied(tmp_path: Path, transport: str) -> None:
+async def test_auth_06_revoked_grant_is_denied(
+    tmp_path: Path, transport: str, catalogue: Catalogue
+) -> None:
     """A revoked grant is denied."""
-    instance = Instance(tmp_path, "AUTH-06")
+    instance = Instance(tmp_path, "AUTH-06", catalogue=catalogue)
     principal_id = instance.add_principal()
     token = instance.add_credential(principal_id)
     grant_id = instance.add_grant(
@@ -173,10 +184,11 @@ async def test_auth_06_revoked_grant_is_denied(tmp_path: Path, transport: str) -
 async def test_auth_07_valid_credential_without_the_operation_is_denied(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A valid credential whose grant lacks the requested operation is
     denied — a promote-only grant cannot ingest."""
-    instance = Instance(tmp_path, "AUTH-07")
+    instance = Instance(tmp_path, "AUTH-07", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["promote"])
 
     async with serve(instance, transport) as running:

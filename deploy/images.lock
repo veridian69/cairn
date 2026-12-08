@@ -8,19 +8,25 @@
 
 # The Cairn image the base renders. NOT yet digest-pinned, and
 # deliberately so: nothing is published to a registry, the package
-# version is 0.11.6, and pinning a locally built digest
+# version is 2.0.0, and pinning a locally built digest
 # would rewrite every committed render on every rebuild — the render gate
 # would then fail for changes that have nothing to do with deployment.
-# The tag names the v0.11.6 source build. This source release publishes no Cairn
+# The tag names the v2.0.0 source build. This source release publishes no Cairn
 # image; the local build tag is not a registry release claim.
-CAIRN_IMAGE=cairn:v0.11.6
-CAIRN_EDGE_IMAGE=cairn-edge:v0.11.6
+CAIRN_IMAGE=cairn:v2.0.0
+CAIRN_EDGE_IMAGE=cairn-edge:v2.0.0
 
 # P-63: the per-instance FalkorDB workload, included by choice (I-91).
 # This deliberately impossible placeholder is never a published Cairn image.
 # A manual semantic deployment must replace it with its reviewed local runtime;
 # guided installs require and retain that runtime explicitly.
 FALKORDB_IMAGE=cairn.local/falkordb-runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+# The PostgreSQL of the single-host development and acceptance rig
+# (deploy/compose/compose.postgres.yaml): PostgreSQL 17 with pgvector, the
+# same digest the PostgreSQL tests pin (tests/support/postgres.py IMAGE). A
+# test holds the two equal.
+POSTGRES_IMAGE=pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
 
 # P-64: the cluster egress gateway realising I-93.
 EGRESS_PROXY_IMAGE=ubuntu/squid:7.2-26.04_edge@sha256:44eee73a21554c4732d6a5daee675f3a33395f36017d7bf7cc8ccb455b1f9665

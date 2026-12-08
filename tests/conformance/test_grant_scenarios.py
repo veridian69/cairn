@@ -21,6 +21,7 @@ from conftest import (
     scenario,
     serve,
 )
+from support.catalogue_fixture import Catalogue
 from transport import OperationOutcome
 
 NEAR_EXPIRY = "2026-12-01T00:00:00+00:00"
@@ -99,11 +100,13 @@ async def create_grant(
 @scenario("GRANT-01")
 @pytest.mark.anyio
 async def test_grant_01_within_envelope_succeeds(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A grant created wholly within its manager's delegation envelope
     succeeds, and the delegated grant is live."""
-    instance = Instance(tmp_path, "GRANT-01")
+    instance = Instance(tmp_path, "GRANT-01", catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:
@@ -161,6 +164,7 @@ async def test_grants_02_to_06_delegation_beyond_the_envelope_is_rejected(
     override: dict[str, object],
     reason_code: str,
     request: pytest.FixtureRequest,
+    catalogue: Catalogue,
 ) -> None:
     """GRANT-02 scope, GRANT-03 operation, GRANT-04 read clearance,
     GRANT-05 write classification, GRANT-06 expiry: each excess beyond
@@ -173,7 +177,7 @@ async def test_grants_02_to_06_delegation_beyond_the_envelope_is_rejected(
     leave all five rows green while proving one thing five times.
     """
     request.node.add_marker(pytest.mark.scenario(scenario_id))
-    instance = Instance(tmp_path, scenario_id)
+    instance = Instance(tmp_path, scenario_id, catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:
@@ -196,10 +200,11 @@ async def test_grants_02_to_06_delegation_beyond_the_envelope_is_rejected(
 async def test_grant_07_grant_manage_delegation_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """Delegation of grant-manage is rejected even for the realm-root
     manager: the operation is structurally non-delegable."""
-    instance = Instance(tmp_path, "GRANT-07")
+    instance = Instance(tmp_path, "GRANT-07", catalogue=catalogue)
     root_token, _, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:
@@ -217,10 +222,12 @@ async def test_grant_07_grant_manage_delegation_is_rejected(
 @scenario("GRANT-08")
 @pytest.mark.anyio
 async def test_grant_08_issuer_revokes_its_issued_grant(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A grant issuer may revoke the grant it issued."""
-    instance = Instance(tmp_path, "GRANT-08")
+    instance = Instance(tmp_path, "GRANT-08", catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:
@@ -250,10 +257,11 @@ async def test_grant_08_issuer_revokes_its_issued_grant(
 async def test_grant_09_realm_root_manager_recovery_revocation(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A realm-root grant manager may revoke a grant it did not issue —
     the recovery path."""
-    instance = Instance(tmp_path, "GRANT-09")
+    instance = Instance(tmp_path, "GRANT-09", catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:
@@ -283,10 +291,11 @@ async def test_grant_09_realm_root_manager_recovery_revocation(
 async def test_grant_10_any_other_revocation_attempt_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A manager that neither issued the grant nor holds realm-root
     grant-manage cannot revoke it."""
-    instance = Instance(tmp_path, "GRANT-10")
+    instance = Instance(tmp_path, "GRANT-10", catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 
     async with serve(instance, transport) as running:

@@ -32,10 +32,19 @@ FIELDS = {
     "check": (set(), set()),
     "browse": (set(), set()),
     "arrive": ({"query"}, {"budget", "history_fact_ids"}),
-    "recall": ({"query"}, {"budget", "relevant_only"}),
+    "recall": ({"query"}, {"budget", "relevant_only", "as_given"}),
     "recall-page": (
         set(),
-        {"query", "order", "time_basis", "relevant_only", "budget", "limit", "cursor"},
+        {
+            "query",
+            "order",
+            "time_basis",
+            "relevant_only",
+            "budget",
+            "limit",
+            "cursor",
+            "as_given",
+        },
     ),
     "evidence-window": ({"evidence_id"}, {"query", "start", "budget"}),
     "acknowledge-visit": ({"visit_id"}, set()),
@@ -169,7 +178,7 @@ class Input:
     right_fact_id: UUID | None = None
     query: str = ""
     budget: int = 16384
-    relevant_only: bool = False
+    relevant_only: bool = True
     history_fact_ids: tuple[UUID, ...] = ()
     turn_id: UUID | None = None
     attempt_id: UUID | None = None
@@ -193,6 +202,7 @@ class Input:
     time_basis: str | None = None
     cursor: str | None = None
     start: int | None = None
+    as_given: bool = False
 
 
 def proposal_identity(value: object) -> UUID:
@@ -291,7 +301,8 @@ def recall_page_input(document: dict[str, object]) -> Input:
     ):
         raise invalid()
     relevant_only = document.get("relevant_only", True)
-    if type(relevant_only) is not bool:
+    as_given = document.get("as_given", False)
+    if type(relevant_only) is not bool or type(as_given) is not bool:
         raise invalid()
     return Input(
         query=text(document["query"], 8192),
@@ -300,6 +311,7 @@ def recall_page_input(document: dict[str, object]) -> Input:
         relevant_only=relevant_only,
         budget=budget,
         limit=limit,
+        as_given=as_given,
     )
 
 
@@ -370,12 +382,15 @@ def parse(command: str, stream: BinaryIO) -> Input:
         raise invalid()
     if "relevant_only" in document and type(document["relevant_only"]) is not bool:
         raise invalid()
+    if "as_given" in document and type(document["as_given"]) is not bool:
+        raise invalid()
     return Input(
         query=text(document["query"], 8192) if "query" in document else "",
         budget=integer(
             document.get("budget", 16384), 65536 if command == "suggest" else 1048576
         ),
-        relevant_only=document.get("relevant_only") is True,
+        relevant_only=document.get("relevant_only", True) is True,
+        as_given=document.get("as_given", False) is True,
         history_fact_ids=identities(document["history_fact_ids"], 8, empty=True)
         if "history_fact_ids" in document
         else (),

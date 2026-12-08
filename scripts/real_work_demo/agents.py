@@ -70,7 +70,7 @@ def claude_mcp(
 ) -> dict[str, Any]:
     auth = {"Authorization": f"Bearer {token}"}
     servers: dict[str, dict[str, Any]] = {
-        "memory": {"type": "http", "url": cairn + "/memory/v1/mcp", "headers": auth},
+        "memory": {"type": "http", "url": cairn + "/memory/v2/mcp", "headers": auth},
         "cairn_low": {"type": "http", "url": cairn + "/v1/mcp", "headers": auth},
     }
     if turn.garden:
@@ -149,7 +149,7 @@ def codex_toml(
         "exclude_tmpdir_env_var = true",
         "",
         "[mcp_servers.memory]",
-        f"url = {q(cairn + '/memory/v1/mcp')}",
+        f"url = {q(cairn + '/memory/v2/mcp')}",
         'bearer_token_env_var = "CAIRN_TOKEN"',
         f"enabled_tools = {q(list(turn.memory_tools))}",
         "",

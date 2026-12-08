@@ -35,6 +35,16 @@ class SessionObservationBody(WireModel):
     observed_at: str | None = None
 
 
+class SessionObservationRecordBody(SessionObservationBody):
+    """An observation as a snapshot returns it: every key is always sent,
+    null when not set, so the response publishes all four as required. The
+    request keeps SessionObservationBody, whose times may be omitted."""
+
+    valid_from: str | None
+    valid_to: str | None
+    observed_at: str | None
+
+
 class PrepareTurnRequest(TurnRequest):
     attempt_id: str
     response: str = Field(max_length=32768)
@@ -66,7 +76,7 @@ class SessionSnapshotBody(WireModel):
     attempt_id: str | None
     replaces_turn_id: str | None
     response: str | None
-    observations: list[SessionObservationBody] = Field(max_length=8)
+    observations: list[SessionObservationRecordBody] = Field(max_length=8)
     abandonment_reason: str | None
     acknowledged_watermark: int = Field(ge=0, le=2**63 - 1)
     acknowledged_at: str | None

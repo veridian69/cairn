@@ -39,8 +39,8 @@ CONTRACT_TMP = $(CONTRACT).tmp
 MANIFEST = contracts/cairn-mcp-tools-v1.json
 PACKAGED_MANIFEST = src/cairn/contracts/cairn-mcp-tools-v1.json
 MANIFEST_TMP = $(MANIFEST).tmp
-MEMORY_CONTRACT = contracts/cairn-memory-openapi-v1.json
-MEMORY_MANIFEST = contracts/cairn-memory-mcp-tools-v1.json
+MEMORY_CONTRACT = contracts/cairn-memory-openapi-v2.json
+MEMORY_MANIFEST = contracts/cairn-memory-mcp-tools-v2.json
 MEMORY_PACKAGED = src/cairn/contracts
 
 export TMPDIR
@@ -181,7 +181,9 @@ check: check-cairn-mcp check-garden
 	$(MAKE) render
 	git diff --exit-code -- deploy/kustomize/rendered
 	$(MAKE) compose-config
-	uv run --locked pytest -n auto tests/conformance tests
+	# The release gate cannot pass by skipping the PostgreSQL tests: without
+	# Docker or the pinned image they fail (tests/support/postgres.py).
+	CAIRN_REQUIRE_POSTGRES=1 uv run --locked pytest -n auto tests/conformance tests
 	mkdir -p $(AUDIT_DIR)
 	uv export --quiet --locked --all-groups --no-emit-project \
 		--format pylock.toml --output-file $(AUDIT_LOCK)

@@ -33,8 +33,8 @@ def test_plan_is_deterministic_and_candidate_only() -> None:
 
 
 def test_plan_orders_labels_and_keys_differ_per_label() -> None:
-    steps = module.plan("cairn", ["spike-wsl", "val-wsl"], "2026-12-31T23:59:59Z")
-    assert [s["label"] for s in steps] == ["spike-wsl"] * 3 + ["val-wsl"] * 3
+    steps = module.plan("cairn", ["alpha-vps", "bravo-vps"], "2026-12-31T23:59:59Z")
+    assert [s["label"] for s in steps] == ["alpha-vps"] * 3 + ["bravo-vps"] * 3
     assert len({s["idempotency_key"] for s in steps}) == 6
 
 
@@ -137,10 +137,10 @@ def test_symlink_target_is_refused_and_untouched(tmp_path: pathlib.Path) -> None
     out.mkdir()
     victim = tmp_path / "victim"
     victim.write_text("keep")
-    (out / "spike-wsl").symlink_to(victim)
+    (out / "alpha-vps").symlink_to(victim)
     with pytest.raises(SystemExit) as exc:
-        run(tmp_path, "--label", "spike-wsl")
-    assert "spike-wsl" in str(exc.value)
+        run(tmp_path, "--label", "alpha-vps")
+    assert "alpha-vps" in str(exc.value)
     assert victim.read_text() == "keep"
 
 
@@ -170,7 +170,7 @@ def test_symlink_target_is_refused_before_any_request(tmp_path: pathlib.Path) ->
         "--expires-at",
         EXPIRES,
         "--label",
-        "spike-wsl",
+        "alpha-vps",
         "--label",
         "zen",
     ]

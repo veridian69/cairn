@@ -8,7 +8,10 @@ import httpx
 
 from cairn.client.diagnostics import _unique_object, safe_failure
 from cairn.client.errors import FailureMetadata, RecallFailure
-from cairn.transports.memory.models import PageFailureEnvelope
+from cairn.transports.memory.models import (
+    PageFailureEnvelope,
+    QuestionFailureEnvelope,
+)
 
 
 def _finite_float(value: str) -> float:
@@ -18,13 +21,25 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _page_failure(status_code: int, data: bytes, document: object) -> FailureMetadata:
+# The operation-local envelopes each operation can return (as published).
+_LOCAL_FAILURES: dict[
+    str, tuple[type[PageFailureEnvelope | QuestionFailureEnvelope], ...]
+] = {
+    "recall": (QuestionFailureEnvelope,),
+    "recall-page": (PageFailureEnvelope, QuestionFailureEnvelope),
+    "evidence-window": (PageFailureEnvelope,),
+}
+
+
+def _page_failure(
+    status_code: int, data: bytes, document: object, operation: str
+) -> FailureMetadata:
     """Safe metadata plus the operation-local detail when the envelope is exact.
 
     Code, retry and correlation keep the safe decoder's closed vocabulary; the
     server's prose is never kept. Detail is trusted only on the documented
-    refusal (HTTP 400, invalid_request, retry never); anything else falls back
-    to that decoder.
+    refusal (HTTP 400, invalid_request, retry never) and only in an envelope
+    the operation can return; anything else falls back to that decoder.
     """
     failure = safe_failure(httpx.Response(status_code, content=data))
     if failure.correlation_id is None or (status_code, failure.code, failure.retry) != (
@@ -33,12 +48,14 @@ def _page_failure(status_code: int, data: bytes, document: object) -> FailureMet
         "never",
     ):
         return failure
-    try:
-        envelope = PageFailureEnvelope.model_validate(document)
-    except ValueError:
-        return failure
-    detail = envelope.failure.detail.model_dump()
-    return replace(failure, detail=tuple(sorted(detail.items())))
+    for envelope_type in _LOCAL_FAILURES.get(operation, ()):
+        try:
+            envelope = envelope_type.model_validate(document)
+        except ValueError:
+            continue
+        detail = envelope.failure.detail.model_dump()
+        return replace(failure, detail=tuple(sorted(detail.items())))
+    return failure
 
 
 async def read_recall(
@@ -97,7 +114,7 @@ async def read_recall(
     if response.status_code != 200:
         raise RecallFailure(
             operation,
-            _page_failure(response.status_code, bytes(data), document)
+            _page_failure(response.status_code, bytes(data), document, operation)
             if page_failures
             else safe_failure(
                 httpx.Response(response.status_code, content=bytes(data))

@@ -1,0 +1,74 @@
+# The instance's `cairn.config/v1` document when its catalogue is the
+# `postgres` service of compose.postgres.yaml: bind-mounted read-only at
+# /etc/cairn/config.yaml, as config.example.yaml is. Copy it to the
+# instance's directory and give it the instance identifier the database was
+# provisioned with.
+#
+# Every key is written explicitly, as in config.example.yaml.
+schema_version: cairn.config/v1
+# REPLACE: the instance identifier the catalogue was provisioned with.
+# Deliberately not a valid UUID, so that forgetting is a refusal.
+instance_id: REPLACE_WITH_PROVISIONED_INSTANCE_UUID
+mode: production
+http:
+  # The container's own address; compose.yaml publishes it on 127.0.0.1.
+  host: 0.0.0.0
+  port: 8000
+paths:
+  # The project's data volume. With `store:` set the catalogue is not here,
+  # and nothing is created here for it.
+  data: /var/lib/cairn
+  # compose.yaml's adapter-credential mount, which the rig creates empty.
+  # The only file read from it with a PostgreSQL store is `openai-api-key`,
+  # and only when `semantic:` is enabled in production mode.
+  credentials: /var/run/secrets/cairn
+# The Attic keeps evidence payloads and their word search in the PostgreSQL
+# catalogue: no file under `paths.data` and no credential. Payloads are read
+# with `/v1/read-evidence`; `/v1/retrieve` needs `semantic:` too. Graphiti
+# is not supported with a PostgreSQL store, and `graphiti:` is omitted.
+attic:
+  enabled: true
+store:
+  # The service name on the project's network, verified against the
+  # server certificate's DNS:postgres with the rig's CA.
+  host: postgres
+  port: 5432
+  database: cairn
+  # The application role. The server never logs in as the owner role and
+  # never migrates.
+  user: cairn_app
+  # Both from the project's store-secrets volume, which
+  # compose.postgres.yaml mounts read-only.
+  password_file: /var/run/secrets/cairn-store/cairn_app
+  sslmode: verify-full
+  sslrootcert: /var/run/secrets/cairn-store/ca.crt
+# Search by meaning over fact vectors kept in the PostgreSQL catalogue.
+# Shipped off. In production mode, enabling it sends fact text and queries
+# to the embedding provider. To enable it:
+#   1. Stop Cairn and remove `openai-api-key` from the credentials directory
+#      ($CAIRN_CREDENTIALS_DIR); removing an absent key is harmless.
+#   2. Set `mode: production` and `semantic.enabled: true` here.
+#   3. Check that the stopped container's configured environment, including
+#      what the image and Compose set, leaves OPENAI_BASE_URL, OPENAI_ORG_ID,
+#      OPENAI_PROJECT_ID, OPENAI_ADMIN_KEY and OPENAI_CUSTOM_HEADERS unset.
+#      Cairn refuses to start with `embedding_environment_refused` when one
+#      is set to a value. After changing the image or Compose settings,
+#      recreate the container while Cairn is stopped and check again.
+#   4. Only then put the key back as `openai-api-key`, owned by 65532:0 with
+#      mode 0400, as "Optional semantic retrieval" in README.md shows; then
+#      start Cairn. Without a readable key it refuses to start, with
+#      `credential_missing` or `credential_unreadable`.
+# Under `mode: test` it uses a deterministic embedder, with no key and no
+# provider. The two embedders' vectors differ: switching between them on a
+# catalogue that already holds vectors needs an offline rebuild.
+semantic:
+  enabled: false
+delivery:
+  interval_seconds: 5
+  # The most facts the start-up repair queues for indexing without an
+  # operator (0 to 10000): those with no vector or a defective one and no
+  # work already queued. Above it nothing is queued and the log shows
+  # `projection_repair_over_cap`: the consent to embedding spend when
+  # `semantic:` is first enabled on an existing catalogue. 0 turns the
+  # start-up check off.
+  repair_cap: 50

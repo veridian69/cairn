@@ -196,19 +196,31 @@ func AppendLedger(path string, e LedgerEntry) error {
 	}
 	// A valid ledger may end without a newline (written by hand); appending straight after its
 	// closing brace would join two records on one line and corrupt it.
-	if info, err := f.Stat(); err == nil && info.Size() > 0 {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size > 0 {
 		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, info.Size()-1); err != nil {
+		if _, err := f.ReadAt(last, size-1); err != nil {
 			return err
 		}
 		if last[0] != '\n' {
 			line = append([]byte{'\n'}, line...)
 		}
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return err
+	if _, err = f.Write(append(line, '\n')); err == nil {
+		err = f.Sync()
 	}
-	return f.Sync()
+	if err == nil {
+		return nil
+	}
+	// With the directory lock held, restore the preceding ledger on a partial write or sync error.
+	if truncateErr := f.Truncate(size); truncateErr != nil {
+		return errors.Join(err, fmt.Errorf("restore the issuance ledger: %w", truncateErr))
+	}
+	return errors.Join(err, f.Sync())
 }
 
 // MarkLedger records that the credential or grant identified by id, of the given half, has been

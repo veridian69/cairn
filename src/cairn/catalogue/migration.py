@@ -17,7 +17,6 @@ from cairn.catalogue.sqlite import (
     canonical_timestamp,
 )
 from cairn.runtime.config import CairnConfig
-from cairn.runtime.lease import DataDirectoryLease
 
 _MIGRATION_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -104,6 +103,13 @@ def _migrate_catalogue(
     *,
     expected_schema_version: int | None = None,
 ) -> MigrationResult:
+    # SQLite's runner: with ``store:`` set the catalogue is PostgreSQL's,
+    # which pg_migration migrates, and nothing under paths.data is touched.
+    if config.store is not None:
+        raise MigrationError("not_supported_on_postgres")
+    # Imported here: ownership imports this package.
+    from cairn.runtime.ownership import open_owner
+
     migrations = load_migration_set(migration_root)
     if (
         expected_schema_version is not None
@@ -111,8 +117,8 @@ def _migrate_catalogue(
     ):
         raise MigrationError("packaged_schema_version_mismatch")
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
+    owner = open_owner(config)
+    owner.acquire()
     try:
         with _open_migration_connection(config.paths.data) as connection:
             previous_version = _validate_catalogue_state(
@@ -133,7 +139,7 @@ def _migrate_catalogue(
                 fresh=previous_version == 0,
             )
     finally:
-        lease.release()
+        owner.release()
 
     if previous_version == 0:
         return Created(version=target_version)
@@ -304,19 +310,80 @@ def execute_migration_statements(
         connection.set_authorizer(None)
 
 
-def load_migration_set(root: Path) -> tuple[Migration, ...]:
+# What a migration set's loader needs that is not SQLite's, shared with the
+# PostgreSQL loader (pg_migration.py). Each takes the exception type to
+# raise, so each loader keeps its own closed codes in its own error type.
+type ErrorType = Callable[[str], Exception]
+
+
+def read_manifest_document(root: Path, error: ErrorType = MigrationError) -> object:
+    """``root/manifest.json`` as JSON: read whole, strict UTF-8, and any
+    object holding a key twice refused."""
     try:
         manifest_bytes = (root / "manifest.json").read_bytes()
-    except OSError as error:
-        raise MigrationError("migration_manifest_unavailable") from error
+    except OSError as cause:
+        raise error("migration_manifest_unavailable") from cause
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise error("invalid_manifest")
+            result[key] = value
+        return result
+
     try:
         manifest = manifest_bytes.decode("utf-8", errors="strict")
-        document = cast(
-            object,
-            json.loads(manifest, object_pairs_hook=_unique_object),
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise MigrationError("invalid_manifest") from error
+        return cast(object, json.loads(manifest, object_pairs_hook=unique_object))
+    except (UnicodeDecodeError, json.JSONDecodeError) as cause:
+        raise error("invalid_manifest") from cause
+
+
+def valid_migration_entry(version: int, name: str, resource: str, digest: str) -> bool:
+    """A manifest entry's name, resource and digest are well formed and
+    agree with its version."""
+    return (
+        _MIGRATION_NAME.fullmatch(name) is not None
+        and resource == f"{version:04d}_{name}.sql"
+        and _SHA256_HEX.fullmatch(digest) is not None
+    )
+
+
+def read_migration_resource(
+    root: Path, resource: str, error: ErrorType = MigrationError
+) -> bytes:
+    try:
+        return (root / resource).read_bytes()
+    except OSError as cause:
+        raise error("migration_resource_unavailable") from cause
+
+
+def decode_migration_sql(sql: bytes, error: ErrorType = MigrationError) -> str:
+    try:
+        return sql.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as cause:
+        raise error("invalid_migration_sql") from cause
+
+
+def check_migration_digest(
+    sql: bytes, expected: bytes, error: ErrorType = MigrationError
+) -> None:
+    """SHA-256 over the resource's raw bytes, as read."""
+    if hashlib.sha256(sql).digest() != expected:
+        raise error("migration_digest_mismatch")
+
+
+def check_packaged_resources(
+    root: Path, listed: set[str], error: ErrorType = MigrationError
+) -> None:
+    """Every ``.sql`` file in ``root`` is listed, and nothing else is."""
+    packaged_sql = {entry.name for entry in root.iterdir() if entry.suffix == ".sql"}
+    if packaged_sql != listed:
+        raise error("invalid_manifest")
+
+
+def load_migration_set(root: Path) -> tuple[Migration, ...]:
+    document = read_manifest_document(root)
     if not isinstance(document, list) or not document:
         raise MigrationError("invalid_manifest")
 
@@ -343,23 +410,15 @@ def load_migration_set(root: Path) -> tuple[Migration, ...]:
         if version != expected_version:
             raise MigrationError("invalid_manifest")
         if (
-            _MIGRATION_NAME.fullmatch(name) is None
-            or resource != f"{version:04d}_{name}.sql"
-            or _SHA256_HEX.fullmatch(digest) is None
+            not valid_migration_entry(version, name, resource, digest)
             or name in names
             or resource in resources
         ):
             raise MigrationError("invalid_manifest")
         names.add(name)
         resources.add(resource)
-        try:
-            sql = (root / resource).read_bytes()
-        except OSError as error:
-            raise MigrationError("migration_resource_unavailable") from error
-        try:
-            statements = _split_statements(sql.decode("utf-8", errors="strict"))
-        except UnicodeDecodeError as error:
-            raise MigrationError("invalid_migration_sql") from error
+        sql = read_migration_resource(root, resource)
+        statements = _split_statements(decode_migration_sql(sql))
         migrations.append(
             Migration(
                 version=version,
@@ -369,22 +428,9 @@ def load_migration_set(root: Path) -> tuple[Migration, ...]:
                 statements=statements,
             )
         )
-        if hashlib.sha256(sql).digest() != migrations[-1].sha256:
-            raise MigrationError("migration_digest_mismatch")
-    packaged_sql = {entry.name for entry in root.iterdir() if entry.suffix == ".sql"}
-    listed_sql = {migration.resource for migration in migrations}
-    if packaged_sql != listed_sql:
-        raise MigrationError("invalid_manifest")
+        check_migration_digest(sql, migrations[-1].sha256)
+    check_packaged_resources(root, {migration.resource for migration in migrations})
     return tuple(migrations)
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise MigrationError("invalid_manifest")
-        result[key] = value
-    return result
 
 
 def _split_statements(sql: str) -> tuple[str, ...]:

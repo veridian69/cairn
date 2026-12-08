@@ -23,7 +23,6 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
@@ -52,7 +51,7 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -80,7 +79,7 @@ class AuditEventPage:
 
 
 def read_audit_events(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     command: ReadAuditEvents,
@@ -95,7 +94,7 @@ def read_audit_events(
     )
     if shape_error is not None:
         return _reject_shape(
-            data_path,
+            store,
             transactions,
             actor,
             shape_error,
@@ -108,7 +107,7 @@ def read_audit_events(
     now = clock()
     requested_scope = Scope(command.realm_id, command.scope_prefix)
 
-    with read_connection(data_path) as connection:
+    with store.read() as connection:
         fetch = _fetch_from(connection)
         if not _realm_exists(fetch, command.realm_id):
             return _reject_unknown_realm(
@@ -239,7 +238,7 @@ def _matches_prefix(event: AuditEvent, prefix: tuple[ScopeSegment, ...]) -> bool
 
 
 def _reject_shape(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     reason_code: str,
@@ -247,7 +246,7 @@ def _reject_shape(
     *,
     fingerprint_source: str | None,
 ) -> Rejected:
-    with read_connection(data_path) as connection:
+    with store.read() as connection:
         instance_id = _instance_id(_fetch_from(connection))
     draft = _instance_denial_draft(
         instance_id,

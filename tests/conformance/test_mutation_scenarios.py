@@ -2,8 +2,6 @@
 (MUT-01–10).
 """
 
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -19,8 +17,8 @@ from conftest import (
     scenario,
     serve,
 )
-
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
 
 EXTERNAL_EVIDENCE = {
     "external_uri": "https://ci.example.org/run/42",
@@ -30,18 +28,14 @@ DEEP = [REPO, COMPONENT]
 
 
 def fact_row(instance: Instance, fact_id: str) -> dict[str, object]:
-    with (
-        closing(sqlite3.connect(instance.data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        connection.row_factory = sqlite3.Row
-        row = connection.execute(
-            "SELECT trust, classification, scope_segments, derived_from "
-            "FROM facts WHERE fact_id = ?",
-            (fact_id,),
-        ).fetchone()
-    assert row is not None
-    return dict(row)
+    columns = ("trust", "classification", "scope_segments", "derived_from")
+    (row,) = catalogue_rows.rows(
+        instance.data_path,
+        "SELECT trust, classification, scope_segments, derived_from "
+        "FROM facts WHERE fact_id = ?",
+        (fact_id,),
+    )
+    return dict(zip(columns, row, strict=True))
 
 
 async def ingest_fact(
@@ -90,11 +84,12 @@ def promote_body(
 async def test_mut_01_ingest_and_invalidation_preserve_history(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An authorised ingest and a subsequent invalidation preserve
     provenance and history: the fact row survives its invalidation, and
     both actions are on the audit chain."""
-    instance = Instance(tmp_path, "MUT-01")
+    instance = Instance(tmp_path, "MUT-01", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest", "invalidate"])
 
     async with serve(instance, transport) as running:
@@ -118,11 +113,13 @@ async def test_mut_01_ingest_and_invalidation_preserve_history(
 @scenario("MUT-02")
 @pytest.mark.anyio
 async def test_mut_02_replay_creates_no_duplicate(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """Replaying an idempotency identity creates no duplicate assertion,
     fact or mutation — the receipt is returned, marked replayed."""
-    instance = Instance(tmp_path, "MUT-02")
+    instance = Instance(tmp_path, "MUT-02", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
     key = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
 
@@ -150,10 +147,11 @@ async def test_mut_02_replay_creates_no_duplicate(
 async def test_mut_03_same_scope_promotion_derives_validated(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A same-scope promotion creates a validated derived fact and leaves
     the source unchanged."""
-    instance = Instance(tmp_path, "MUT-03")
+    instance = Instance(tmp_path, "MUT-03", catalogue=catalogue)
     token = instance.add_actor(
         segments=[REPO], operations=["ingest", "retrieve", "promote"]
     )
@@ -183,10 +181,11 @@ async def test_mut_03_same_scope_promotion_derives_validated(
 async def test_mut_04_ancestor_promotion_derives_validated(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An ancestor-scope promotion creates a validated derived fact at
     the ancestor and leaves the source unchanged."""
-    instance = Instance(tmp_path, "MUT-04")
+    instance = Instance(tmp_path, "MUT-04", catalogue=catalogue)
     token = instance.add_actor(
         segments=[REPO], operations=["ingest", "retrieve", "promote"]
     )
@@ -213,9 +212,10 @@ async def test_mut_04_ancestor_promotion_derives_validated(
 async def test_mut_05_promotion_without_evidence_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A promotion carrying no evidence is rejected before custody."""
-    instance = Instance(tmp_path, "MUT-05")
+    instance = Instance(tmp_path, "MUT-05", catalogue=catalogue)
     token = instance.add_actor(
         segments=[REPO], operations=["ingest", "retrieve", "promote"]
     )
@@ -236,10 +236,11 @@ async def test_mut_05_promotion_without_evidence_is_rejected(
 async def test_mut_06_promotion_without_source_retrieve_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A promotion by an actor without retrieve authority over the source
     is rejected."""
-    instance = Instance(tmp_path, "MUT-06")
+    instance = Instance(tmp_path, "MUT-06", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest", "promote"])
 
     async with serve(instance, transport) as running:
@@ -259,10 +260,11 @@ async def test_mut_06_promotion_without_source_retrieve_is_rejected(
 async def test_mut_07_promotion_without_target_promote_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A promotion whose target scope the actor holds no promote
     authority over is rejected."""
-    instance = Instance(tmp_path, "MUT-07")
+    instance = Instance(tmp_path, "MUT-07", catalogue=catalogue)
     principal_id = instance.add_principal()
     token = instance.add_credential(principal_id)
     # Ingest and retrieve at the deep scope; promote nowhere.
@@ -285,10 +287,11 @@ async def test_mut_07_promotion_without_target_promote_is_rejected(
 async def test_mut_08_descendant_sibling_and_cross_realm_targets_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """Descendant, sibling and cross-realm promotion targets are each
     rejected: promotion may only widen towards an ancestor."""
-    instance = Instance(tmp_path, "MUT-08")
+    instance = Instance(tmp_path, "MUT-08", catalogue=catalogue)
     principal_id = instance.add_principal()
     token = instance.add_credential(principal_id)
     instance.add_grant(
@@ -335,10 +338,11 @@ async def test_mut_08_descendant_sibling_and_cross_realm_targets_rejected(
 async def test_mut_09_classification_raise_outside_writable_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A promotion raising classification beyond the grant's writable
     classifications is rejected."""
-    instance = Instance(tmp_path, "MUT-09")
+    instance = Instance(tmp_path, "MUT-09", catalogue=catalogue)
     token = instance.add_actor(
         segments=[REPO],
         operations=["ingest", "retrieve", "promote"],
@@ -366,10 +370,11 @@ async def test_mut_09_classification_raise_outside_writable_is_rejected(
 async def test_mut_10_every_classification_lowering_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A classification-lowering promotion is rejected even when the
     lower classification is within the grant's writable set."""
-    instance = Instance(tmp_path, "MUT-10")
+    instance = Instance(tmp_path, "MUT-10", catalogue=catalogue)
     token = instance.add_actor(
         segments=[REPO], operations=["ingest", "retrieve", "promote"]
     )

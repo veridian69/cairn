@@ -8,6 +8,9 @@ from uuid import UUID
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
 
 from cairn.authority.credentials import (
     CLEARANCE_ORDER,
@@ -24,9 +27,6 @@ from cairn.authority.credentials import (
     parse_token,
 )
 from cairn.catalogue.audit import Classification
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
 _CREDENTIAL_ID = UUID("abcdef12-3456-4789-89ab-cdef01234567")
 _UNKNOWN_CREDENTIAL_ID = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
@@ -188,20 +188,9 @@ def test_single_character_mutation_never_raises(index: int, replacement: str) ->
         assert TOKEN_PATTERN.fullmatch(mutated) is not None
 
 
-def _catalogue_config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 def _seed_catalogue(data_path: Path) -> None:
-    migrate_catalogue(_catalogue_config(data_path), lambda: _NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    catalogue_rows.create_at(data_path, _INSTANCE_ID, _NOW)
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             ("acme", _TS),
@@ -211,7 +200,6 @@ def _seed_catalogue(data_path: Path) -> None:
             "VALUES (?, ?, ?, ?)",
             (str(_PRINCIPAL_ID), "human", "operator", _TS),
         )
-        connection.commit()
 
 
 def _insert_credential(
@@ -222,8 +210,7 @@ def _insert_credential(
     expires_at: str | None = None,
     principal_id: str | None = None,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credentials "
             "(credential_id, principal_id, verifier, created_at, expires_at) "
@@ -236,7 +223,6 @@ def _insert_credential(
                 expires_at,
             ),
         )
-        connection.commit()
 
 
 def _insert_malformed_principal(data_path: Path) -> None:
@@ -249,26 +235,22 @@ def _insert_malformed_principal(data_path: Path) -> None:
     key to this column, so this row is the whole of what stands between the
     catalogue and an unparseable actor identity.
     """
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (_MALFORMED_PRINCIPAL_ID, "human", "drifted", _TS),
         )
-        connection.commit()
 
 
 def _revoke_credential(data_path: Path, credential_id: UUID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credential_revocations "
             "(credential_id, revoked_at, revoked_by, reason_code) "
             "VALUES (?, ?, ?, ?)",
             (str(credential_id), _TS, str(_PRINCIPAL_ID), "superseded"),
         )
-        connection.commit()
 
 
 def _counting_compare() -> tuple[
@@ -283,12 +265,16 @@ def _counting_compare() -> tuple[
     return calls, compare
 
 
-def test_valid_live_credential_authenticates(tmp_path: Path) -> None:
+def test_valid_live_credential_authenticates(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     minted = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier)
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate(minted.text)
 
@@ -298,10 +284,14 @@ def test_valid_live_credential_authenticates(tmp_path: Path) -> None:
     assert len(calls) == 1
 
 
-def test_malformed_token_denies_via_dummy_path(tmp_path: Path) -> None:
+def test_malformed_token_denies_via_dummy_path(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate("not-a-token")
 
@@ -309,11 +299,15 @@ def test_malformed_token_denies_via_dummy_path(tmp_path: Path) -> None:
     assert len(calls) == 1
 
 
-def test_unknown_credential_denies_via_dummy_path(tmp_path: Path) -> None:
+def test_unknown_credential_denies_via_dummy_path(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     minted = mint_token(_UNKNOWN_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate(minted.text)
 
@@ -321,13 +315,17 @@ def test_unknown_credential_denies_via_dummy_path(tmp_path: Path) -> None:
     assert len(calls) == 1
 
 
-def test_wrong_secret_denies_with_verifier_mismatch(tmp_path: Path) -> None:
+def test_wrong_secret_denies_with_verifier_mismatch(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     minted = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier)
     wrong = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes([255] * 32)))
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate(wrong.text)
 
@@ -336,6 +334,7 @@ def test_wrong_secret_denies_with_verifier_mismatch(tmp_path: Path) -> None:
 
 
 def test_expired_credential_denies_after_successful_comparison(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -343,7 +342,7 @@ def test_expired_credential_denies_after_successful_comparison(
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier, expires_at=_TS)
     calls, compare = _counting_compare()
     authenticator = CredentialAuthenticator(
-        tmp_path, lambda: _NOW + timedelta(seconds=1), compare=compare
+        catalogue_store(tmp_path), lambda: _NOW + timedelta(seconds=1), compare=compare
     )
 
     result = authenticator.authenticate(minted.text)
@@ -352,7 +351,9 @@ def test_expired_credential_denies_after_successful_comparison(
     assert len(calls) == 1
 
 
-def test_an_unreadable_expiry_denies_rather_than_raising(tmp_path: Path) -> None:
+def test_an_unreadable_expiry_denies_rather_than_raising(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """``ck_credentials_expires_at`` constrains the shape of an instant, not
     that the instant exists, so this row is one SQLite stores happily.
     ``parse_timestamp`` answers it with ``CatalogueStorageError``, which is
@@ -365,7 +366,9 @@ def test_an_unreadable_expiry_denies_rather_than_raising(tmp_path: Path) -> None
         tmp_path, _CREDENTIAL_ID, minted.verifier, expires_at=_UNREADABLE_EXPIRY
     )
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate(minted.text)
 
@@ -376,6 +379,7 @@ def test_an_unreadable_expiry_denies_rather_than_raising(tmp_path: Path) -> None
 
 
 def test_an_unparseable_principal_identity_denies_rather_than_raising(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The credential is live, unrevoked and its verifier matches — every
@@ -391,14 +395,16 @@ def test_an_unparseable_principal_identity_denies_rather_than_raising(
         minted.verifier,
         principal_id=_MALFORMED_PRINCIPAL_ID,
     )
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW)
+    authenticator = CredentialAuthenticator(catalogue_store(tmp_path), lambda: _NOW)
 
     result = authenticator.authenticate(minted.text)
 
     assert result == AuthenticationDenied("credential_uuid_malformed")
 
 
-def test_a_readable_principal_identity_still_authenticates(tmp_path: Path) -> None:
+def test_a_readable_principal_identity_still_authenticates(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The baseline the case above is a single-column edit of: same seeding,
     same token, a parseable identity — so the malformed identity is the sole
     reason that one is refused."""
@@ -406,7 +412,7 @@ def test_a_readable_principal_identity_still_authenticates(tmp_path: Path) -> No
     _insert_malformed_principal(tmp_path)
     minted = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier)
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW)
+    authenticator = CredentialAuthenticator(catalogue_store(tmp_path), lambda: _NOW)
 
     result = authenticator.authenticate(minted.text)
 
@@ -416,6 +422,7 @@ def test_a_readable_principal_identity_still_authenticates(tmp_path: Path) -> No
 
 
 def test_revoked_credential_denies_after_successful_comparison(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -423,7 +430,9 @@ def test_revoked_credential_denies_after_successful_comparison(
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier)
     _revoke_credential(tmp_path, _CREDENTIAL_ID)
     calls, compare = _counting_compare()
-    authenticator = CredentialAuthenticator(tmp_path, lambda: _NOW, compare=compare)
+    authenticator = CredentialAuthenticator(
+        catalogue_store(tmp_path), lambda: _NOW, compare=compare
+    )
 
     result = authenticator.authenticate(minted.text)
 
@@ -431,14 +440,16 @@ def test_revoked_credential_denies_after_successful_comparison(
     assert len(calls) == 1
 
 
-def test_denials_differ_only_by_reason_code(tmp_path: Path) -> None:
+def test_denials_differ_only_by_reason_code(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     minted = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     _insert_credential(tmp_path, _CREDENTIAL_ID, minted.verifier, expires_at=_TS)
     wrong = mint_token(_CREDENTIAL_ID, _fixed_entropy(bytes([255] * 32)))
     unknown = mint_token(_UNKNOWN_CREDENTIAL_ID, _fixed_entropy(bytes(range(32))))
     authenticator = CredentialAuthenticator(
-        tmp_path, lambda: _NOW + timedelta(seconds=1)
+        catalogue_store(tmp_path), lambda: _NOW + timedelta(seconds=1)
     )
 
     denials = [

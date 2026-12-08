@@ -22,7 +22,7 @@ func TestAccountantCommandShowsRecordsWithoutConversationText(t *testing.T) {
 	)
 	proposal.Accountant = &model.AccountantRecord{
 		Proposer:           "val",
-		Idea:               "Temporarily reduce Roy's working hours",
+		Idea:               "Temporarily reduce Alex Example's working hours",
 		Probability:        "medium",
 		CapitalRequiredCHF: &capital,
 		NextExperiment:     "Ask HR for a calculation",
@@ -55,7 +55,7 @@ func TestAccountantCommandShowsRecordsWithoutConversationText(t *testing.T) {
 
 	got := output.String()
 	for _, want := range []string{
-		"val", "medium", "Temporarily reduce Roy's working hours",
+		"val", "medium", "Temporarily reduce Alex Example's working hours",
 		"CHF 12000", "Ask HR for a calculation",
 	} {
 		if !strings.Contains(got, want) {

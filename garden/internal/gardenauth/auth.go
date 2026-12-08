@@ -5,6 +5,7 @@ package gardenauth
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +21,15 @@ import (
 	"unicode/utf8"
 )
 
+// diagnosePathFile is the one Cairn diagnose path this release accepts. The
+// installer reads the same file from a release checkout before an upgrade.
+//
+//go:embed diagnose_path.txt
+var diagnosePathFile string
+
+// DiagnosePath is diagnosePathFile without its single trailing newline.
+var DiagnosePath = strings.TrimSuffix(diagnosePathFile, "\n")
+
 // Segment is one ordered Cairn scope segment; identifiers are case-sensitive.
 type Segment struct {
 	Kind       string `json:"kind"`
@@ -34,7 +44,7 @@ type Scope struct {
 
 // Config pins a deployment to one Cairn instance, scope and classification.
 type Config struct {
-	// Endpoint is the complete /memory/v1/diagnose URL. HTTP is allowed only
+	// Endpoint is the complete DiagnosePath URL. HTTP is allowed only
 	// with a numeric loopback host; HTTPS verifies certificates normally.
 	Endpoint       string `json:"endpoint"`
 	InstanceID     string `json:"instance_id"`
@@ -84,7 +94,7 @@ type Client struct {
 // New validates and copies the deployment binding without making a request.
 func New(cfg Config) (*Client, error) {
 	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.RawPath != "" || u.Path != "/memory/v1/diagnose" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.RawPath != "" || u.Path != DiagnosePath {
 		return nil, errors.New("invalid Cairn diagnostic endpoint")
 	}
 	if u.Scheme != "https" {
@@ -203,7 +213,7 @@ func (c *Client) identity(value any) (Identity, error) {
 	if !ok {
 		return Identity{}, ErrInvalidResponse
 	}
-	if obj["instance_id"] != c.cfg.InstanceID || obj["classification"] != c.cfg.Classification || obj["contract_identity"] != "cairn.memory/v1" || obj["permission_basis"] != "current_grants_only" {
+	if obj["instance_id"] != c.cfg.InstanceID || obj["classification"] != c.cfg.Classification || obj["contract_identity"] != "cairn.memory/v2" || obj["permission_basis"] != "current_grants_only" {
 		return Identity{}, ErrInvalidResponse
 	}
 	principal, ok := obj["principal_id"].(string)

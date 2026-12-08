@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/veridian69/cairn/garden/internal/gardenauth"
+	"github.com/veridian69/cairn/garden/internal/invite"
 	"github.com/veridian69/cairn/garden/internal/state"
 	"github.com/veridian69/cairn/garden/internal/transport"
 	"golang.org/x/sys/unix"
@@ -32,17 +35,20 @@ type Server struct {
 	auth    *gardenauth.Client
 	// principals maps principal IDs to participant names. Reload replaces the map and never
 	// mutates it, so a reader that holds the map needs no lock beyond principalMap's.
-	principalsMu sync.RWMutex
-	principals   map[string]string
-	enrolBucket  enrolBucket
-	mu           sync.Mutex
-	stream       *transport.Stream
-	daemonID     string
-	db           *state.DB
-	sql          *sql.DB
-	lock         *os.File
-	closed       bool
-	done         chan struct{}
+	principalsMu       sync.RWMutex
+	principals         map[string]string
+	enrolBucket        enrolBucket
+	loginStartLimits   loginSourceLimits
+	loginCollectLimits loginSourceLimits
+	loginCADigest      string
+	mu                 sync.Mutex
+	stream             *transport.Stream
+	daemonID           string
+	db                 *state.DB
+	sql                *sql.DB
+	lock               *os.File
+	closed             bool
+	done               chan struct{}
 	// now is the lease, loop-guard and invite clock; tests replace it.
 	now func() time.Time
 }
@@ -57,6 +63,15 @@ var afterEnsure func()
 func New(ctx context.Context, cfg Config) (s *Server, err error) {
 	if err = cfg.validate(); err != nil {
 		return nil, err
+	}
+	var loginCADigest string
+	if cfg.LoginsDir != "" {
+		endpoint, _ := url.Parse(cfg.PublicEndpoint)
+		ca, err := invite.LoadGatewayCA(cfg.TLSCertFile, endpoint.Hostname())
+		if err != nil {
+			return nil, fmt.Errorf("Garden login TLS: %w", err)
+		}
+		loginCADigest = invite.CADigest(ca)
 	}
 	loaded, err := configFields(cfg)
 	if err != nil {
@@ -76,7 +91,7 @@ func New(ctx context.Context, cfg Config) (s *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s = &Server{cfg: cfg, loaded: loaded, principals: principals, auth: auth, binding: Binding{cfg.Auth.InstanceID, cfg.Auth.Scope, cfg.Auth.Classification}, done: make(chan struct{}), now: time.Now}
+	s = &Server{cfg: cfg, loaded: loaded, principals: principals, auth: auth, binding: Binding{cfg.Auth.InstanceID, cfg.Auth.Scope, cfg.Auth.Classification}, done: make(chan struct{}), now: time.Now, loginCADigest: loginCADigest}
 	defer func(owned *Server) {
 		if err != nil {
 			_ = owned.Close()
@@ -201,12 +216,16 @@ func (s *Server) authenticate(ctx context.Context, token string) (gardenauth.Ide
 	return id, nil
 }
 
-// Handler serves authenticated stateless MCP requests at /mcp, and invite redemption at /enrol
-// when invites_dir is configured.
+// Handler serves authenticated MCP requests and, when configured, invite redemption and login.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/enrol" && r.URL.RawQuery == "" && s.cfg.InvitesDir != "" {
 			s.enrol(w, r)
+			return
+		}
+		if s.cfg.LoginsDir != "" && r.URL.RawQuery == "" &&
+			(r.URL.Path == "/login" || r.URL.Path == "/login/collect") {
+			s.login(w, r)
 			return
 		}
 		if r.URL.Path != "/mcp" || r.URL.RawQuery != "" {

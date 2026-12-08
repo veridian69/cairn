@@ -8,7 +8,6 @@ not. This runs after the general structural, audit and custody checks.
 
 import hashlib
 import json
-import sqlite3
 from typing import Any
 from uuid import UUID
 
@@ -18,6 +17,8 @@ from cairn.catalogue.sqlite import (
     canonical_timestamp,
     parse_timestamp,
 )
+from cairn.catalogue.sqlite_store import as_connection
+from cairn.catalogue.store import StoreConnection, StoreError
 
 _PROPOSE = "memory-propose"
 _ACCEPT = "memory-proposal-accept"
@@ -88,10 +89,10 @@ def _ancestor(target: Scope, source: Scope) -> bool:
 
 
 def _rows(
-    connection: sqlite3.Connection, table: str, columns: str = "*"
+    connection: StoreConnection, table: str, columns: str = "*"
 ) -> list[dict[str, Any]]:
     cursor = connection.execute(f"SELECT {columns} FROM {table}")
-    names = [column[0] for column in cursor.description]
+    names = [column[0] for column in cursor.description or ()]
     return [dict(zip(names, row, strict=True)) for row in cursor]
 
 
@@ -115,11 +116,11 @@ def _accept_command(
 
 
 def verify_proposals(
-    connection: sqlite3.Connection, instance_id: UUID, events: dict[str, AuditEvent]
+    connection: StoreConnection, instance_id: UUID, events: dict[str, AuditEvent]
 ) -> None:
     """Validate bidirectional inventories and each historical decision's custody."""
     try:
-        _History(connection, instance_id, events).verify()
+        _History(as_connection(connection), instance_id, events).verify()
     except ProposalVerificationError:
         raise
     except (
@@ -129,7 +130,7 @@ def verify_proposals(
         OverflowError,
         AttributeError,
         RecursionError,
-        sqlite3.Error,
+        StoreError,
         CatalogueStorageError,
     ):
         raise ProposalVerificationError("proposal_integrity_invalid") from None
@@ -138,7 +139,7 @@ def verify_proposals(
 class _History:
     def __init__(
         self,
-        connection: sqlite3.Connection,
+        connection: StoreConnection,
         instance_id: UUID,
         events: dict[str, AuditEvent],
     ) -> None:
@@ -503,7 +504,7 @@ class _History:
         _require(all(fact[k] == source[k] for k in ("valid_from", "valid_to")))
         _require(
             self.connection.execute(
-                "SELECT CAST(p.body AS BLOB)=CAST(s.body AS BLOB) FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
+                f"SELECT {self.connection.octets('p.body')}={self.connection.octets('s.body')} FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
                 (fact_id, p["source_fact_id"]),
             ).fetchone()
             == (1,)

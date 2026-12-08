@@ -24,7 +24,6 @@ rendered body.
 
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 import anyio
@@ -39,6 +38,7 @@ from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
 from cairn.authority.retrieval import RetrievalResult
 from cairn.catalogue.audit import ActionKind
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -106,7 +106,7 @@ def register_v1_routes(
     administration: CairnAdministration,
     transactions: CatalogueTransactions,
     screen: SecretScreen,
-    data_path: Path,
+    store: CatalogueStore,
     write_gate: anyio.Lock,
     instance_id: UUID,
     product_version: str,
@@ -124,7 +124,7 @@ def register_v1_routes(
                 request.headers,
                 authenticator=authenticator,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code=action_code,
                 action_kind=action_kind,
                 correlation_id=correlation_id,
@@ -160,7 +160,7 @@ def register_v1_routes(
                 screen=screen,
                 actor=outcome,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code=action_code,
                 action_kind=action_kind,
                 correlation_id=correlation_id,
@@ -318,7 +318,7 @@ def register_v1_routes(
                 screen=screen,
                 actor=outcome,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code="audit-read",
                 action_kind=ActionKind.ADMINISTRATION,
                 correlation_id=correlation_id,
@@ -326,7 +326,7 @@ def register_v1_routes(
             if denied is not None:
                 return denied
             return read_audit_events(
-                data_path,
+                store,
                 transactions,
                 outcome,
                 command,
@@ -363,7 +363,7 @@ def register_v1_routes(
                 screen=screen,
                 actor=outcome,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code="read-evidence",
                 action_kind=ActionKind.DATA,
                 correlation_id=correlation_id,
@@ -417,7 +417,7 @@ def register_v1_routes(
                 screen=screen,
                 actor=outcome,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code="retrieve",
                 action_kind=ActionKind.DATA,
                 correlation_id=correlation_id,

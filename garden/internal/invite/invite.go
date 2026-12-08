@@ -28,9 +28,10 @@ import (
 // Prefix starts every invite code; the digit is the format version.
 const Prefix = "garden1:"
 
-// Harnesses an invite may make an identity the default for. "cli" is the human command line:
-// say, history, watch and chat with --remote.
-var Harnesses = []string{"claude", "codex", "opencode", "cli"}
+// Harnesses an invite may make an identity the default for. "mcp" is any other MCP client, served
+// tools only by `garden connect --harness mcp`. "cli" is the human command line: say, history,
+// watch and chat with --remote.
+var Harnesses = []string{"claude", "codex", "opencode", "mcp", "cli"}
 
 // MaxTTL bounds how long an unredeemed invite stays valid.
 const MaxTTL = 7 * 24 * time.Hour
@@ -129,8 +130,14 @@ func (c Code) validate() error {
 	if !digestPattern.MatchString(c.CASHA256) {
 		return errors.New("invite CA digest must be 64 lowercase hex digits")
 	}
-	u, err := url.Parse(c.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/mcp" {
+	return CheckEndpoint(c.Endpoint)
+}
+
+// CheckEndpoint requires an HTTPS URL with the gateway's /mcp path.
+func CheckEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || strings.Contains(endpoint, "#") || u.EscapedPath() != "/mcp" {
 		return errors.New("invite endpoint must be an https URL ending in /mcp")
 	}
 	return nil
@@ -172,6 +179,8 @@ type Record struct {
 const (
 	PayloadToken          = ""
 	PayloadSealedIdentity = "sealed-identity"
+	// PayloadLoginCLI is a token for client-side passphrase sealing after approval.
+	PayloadLoginCLI = "login-cli-token"
 )
 
 // associated binds the ciphertext to the record fields that redemption relies on.
@@ -209,11 +218,20 @@ func SealIdentity(secret []byte, sealedIdentity []byte, name, principalID string
 	return seal(secret, PayloadSealedIdentity, sealedIdentity, name, "cli", principalID, expires)
 }
 
+// SealLogin stores a credential under a login's shared secret. A cli token is
+// marked for passphrase sealing on the requesting machine.
+func SealLogin(secret []byte, token, name, harness, principalID string, expires time.Time) (Record, error) {
+	if harness == "cli" {
+		return seal(secret, PayloadLoginCLI, []byte(token), name, harness, principalID, expires)
+	}
+	return Seal(secret, token, name, harness, principalID, expires)
+}
+
 func checkPayload(kind string, payload []byte, harness string) error {
 	switch kind {
-	case PayloadToken:
+	case PayloadToken, PayloadLoginCLI:
 		token := string(payload)
-		if harness == "cli" || len(token) == 0 || len(token) > maxTokenBytes || !strings.HasPrefix(token, "cairn1.") || strings.ContainsAny(token, " \t\r\n") {
+		if (harness == "cli") != (kind == PayloadLoginCLI) || len(token) == 0 || len(token) > maxTokenBytes || !strings.HasPrefix(token, "cairn1.") || strings.ContainsAny(token, " \t\r\n") {
 			return errors.New("invite token is not a Cairn credential")
 		}
 	case PayloadSealedIdentity:

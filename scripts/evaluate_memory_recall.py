@@ -227,7 +227,7 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
         async def remember(label: str, body: str) -> None:
             result = await call(
                 worker,
-                "/memory/v1/remember",
+                "/memory/v2/remember",
                 {
                     "scope": SCOPE,
                     "classification": "internal",
@@ -254,7 +254,7 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
             await remember(label, body)
         await call(
             worker,
-            "/memory/v1/disagree",
+            "/memory/v2/disagree",
             {
                 "scope": SCOPE,
                 "classification": "internal",
@@ -276,11 +276,12 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
             tick = perf_counter()
             packet = await call(
                 worker,
-                "/memory/v1/recall",
+                "/memory/v2/recall",
                 {
                     "scope": SCOPE,
                     "query": query,
                     "budget": budget,
+                    "as_given": True,
                     "relevant_only": relevant_only,
                 },
                 mutation=False,
@@ -404,7 +405,7 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
 
         await call(
             admin,
-            "/memory/v1/correct",
+            "/memory/v2/correct",
             {
                 "fact_ids": [facts["port_original"]["fact_id"]],
                 "superseded_by": facts["port_corrected"]["fact_id"],
@@ -416,7 +417,7 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
         )
         history = await call(
             worker,
-            "/memory/v1/history",
+            "/memory/v2/history",
             {
                 "scope": SCOPE,
                 "fact_id": facts["port_corrected"]["fact_id"],
@@ -447,6 +448,10 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
             and historical.get("port_corrected", {}).get("invalidated_at") is None,
         }
 
+        # The scenario keeps its earlier name, "fading", for report readers.
+        # fused/v1 has no age decay: the old fact and every distractor share
+        # the one query word, so the body-word list ties them and the newest
+        # takes the small packet.
         row, _ = await recall("fading", "status", {"old_calibration"}, budget=1000)
         row["expectations"] = {
             "newer_status_preferred": row["returned_labels"] == ["distractor_23"],
@@ -498,11 +503,11 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
         "failed_expectations": failed,
         "limitations": [
             "Both modes are lexical-only: no semantic index, controlled-index stub or provider was evaluated.",
-            "relevant_only excludes recency-only matches; shared-word distractors remain, and no-overlap paraphrases still miss.",
+            "relevant_only excludes facts that share no content token or identifier with the query, which the baseline admits at any age; distractors with shared content tokens remain, and no-overlap paraphrases still miss.",
             "semantic_degraded reports index failure; false does not establish semantic retrieval.",
             "Synthetic fixture expectations are quality goals, not all existing implementation guarantees.",
             "Recorded disagreement is explicit input; this does not test automatic contradiction detection.",
-            "Fading measures competition under a byte budget, not deletion or learning from repeated recall.",
+            "The fading scenario measures a tie broken by recency under a byte budget (fused/v1 has no age decay), not deletion or learning from repeated recall.",
             "Temporary catalogue UUIDs and credentials vary; labelled quality results and controlled timestamps do not.",
         ],
         "timings": {

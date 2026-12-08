@@ -499,8 +499,7 @@ async def test_a_raising_inner_call_is_the_safe_internal_error_envelope(
 async def test_a_failing_preamble_is_the_safe_envelope_not_the_sdks_string(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P-55's totality rule has no preamble exemption (Val's gate review
-    of ``5b6a5ec``, finding 4).
+    """P-55's totality rule has no preamble exemption.
 
     The request-context and correlation-state lookups ran before the
     catch-all, on the invariant that the middleware always stamps them —

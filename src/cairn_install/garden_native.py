@@ -125,7 +125,7 @@ class GardenBackend(Backend):
             key_file=str(self.config_path.parent / "tls" / "server.key"),
             daemon_url_file=str(self.config_path.parent / "run" / "daemon.url"),
             listen=listen(options, options["port"]),
-            cairn_url=f"http://127.0.0.1:{self.parent.port}/memory/v1/diagnose",
+            cairn_url=f"http://127.0.0.1:{self.parent.port}/memory/v2/diagnose",
         )
         # Stream retention is top-level in host.json; legacy installs omit it.
         document: dict[str, Any] = {"gateway": config}

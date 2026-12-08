@@ -17,6 +17,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from support.store import catalogue_store
 
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
@@ -149,7 +150,7 @@ def _seed(config: CairnConfig) -> None:
 
 def _transactions(data_path: Path, *, now: datetime = NOW) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=uuid4,
@@ -160,7 +161,7 @@ def _authority(
     data_path: Path, *, now: datetime = NOW, index: object = None
 ) -> CairnAuthority:
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         _transactions(data_path, now=now),
         lambda: now,
         uuid4,
@@ -278,7 +279,7 @@ def test_a_rebuilt_index_answers_identically_to_an_incrementally_built_one(
 
     rebuilt = MemoryIndex()
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), rebuilt, uuid_factory=uuid4
+        catalogue_store(tmp_path), _transactions(tmp_path), rebuilt, uuid_factory=uuid4
     )
 
     assert report.projected == 3
@@ -318,7 +319,9 @@ def test_the_rebuild_clears_what_the_index_held_first(tmp_path: Path) -> None:
         )
     )
 
-    rebuild_index(tmp_path, _transactions(tmp_path), index, uuid_factory=uuid4)
+    rebuild_index(
+        catalogue_store(tmp_path), _transactions(tmp_path), index, uuid_factory=uuid4
+    )
 
     assert index.search("somewhere else", 10, ("a stale partition",)) == ()
 
@@ -335,7 +338,10 @@ def test_pending_outbox_rows_are_superseded_by_the_enqueue(tmp_path: Path) -> No
     assert _depth(tmp_path) == 1
 
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), MemoryIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        MemoryIndex(),
+        uuid_factory=uuid4,
     )
 
     assert report.projected == 1
@@ -350,7 +356,10 @@ def test_a_refusing_index_is_counted_rather_than_raised(tmp_path: Path) -> None:
     _ingest(tmp_path, "two", now=NOW + timedelta(minutes=1))
 
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), _RefusingIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        _RefusingIndex(),
+        uuid_factory=uuid4,
     )
 
     assert report.projected == 0
@@ -384,7 +393,10 @@ def test_a_failed_rebuild_of_a_drained_fact_cannot_be_served_as_complete(
     assert _depth(tmp_path) == 0
 
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), _RefusingIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        _RefusingIndex(),
+        uuid_factory=uuid4,
     )
 
     assert report.failed == 1
@@ -422,7 +434,10 @@ def test_the_delivery_loop_heals_a_partially_rebuilt_index(tmp_path: Path) -> No
     _ingest(tmp_path, "delivered long ago", now=NOW)
     _drain(tmp_path)
     rebuild_index(
-        tmp_path, _transactions(tmp_path), _RefusingIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        _RefusingIndex(),
+        uuid_factory=uuid4,
     )
     assert _depth(tmp_path) == 1
 
@@ -455,7 +470,10 @@ def test_an_unreadable_fact_keeps_its_rebuild_row(tmp_path: Path) -> None:
         connection.commit()
 
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), MemoryIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        MemoryIndex(),
+        uuid_factory=uuid4,
     )
 
     assert report.unreadable == 1
@@ -481,7 +499,10 @@ def test_the_enqueue_stamps_each_row_with_its_fact_recorded_at(
     _drain(tmp_path)
 
     rebuild_index(
-        tmp_path, _transactions(tmp_path), _RefusingIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        _RefusingIndex(),
+        uuid_factory=uuid4,
     )
 
     assert [row[3] for row in _outbox_rows(tmp_path)] == [
@@ -509,7 +530,10 @@ def test_an_unreadable_row_is_counted_separately(tmp_path: Path) -> None:
         connection.commit()
 
     report = rebuild_index(
-        tmp_path, _transactions(tmp_path), MemoryIndex(), uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        MemoryIndex(),
+        uuid_factory=uuid4,
     )
 
     assert report.projected == 1
@@ -526,7 +550,7 @@ def test_the_rebuild_pages_through_a_batch_boundary(tmp_path: Path) -> None:
         _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
 
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         MemoryIndex(),
         uuid_factory=uuid4,
@@ -613,7 +637,7 @@ def test_a_chunked_rebuild_projects_through_project_many_and_discharges(
     index = BulkRecordingIndex()
 
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         index,
         uuid_factory=uuid4,
@@ -635,7 +659,7 @@ def test_a_broken_bulk_rebuild_demotes_to_the_per_fact_loop(tmp_path: Path) -> N
     index = BulkBrokenIndex()
 
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         index,
         uuid_factory=uuid4,
@@ -659,7 +683,7 @@ def test_a_broken_bulk_rebuild_emits_the_bulk_demoted_event(tmp_path: Path) -> N
     logger = configure_logging(stream)
 
     rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         BulkBrokenIndex(),
         uuid_factory=uuid4,
@@ -700,7 +724,7 @@ def test_a_malformed_rebuild_answer_names_its_failure_shape(tmp_path: Path) -> N
     logger = configure_logging(stream)
 
     rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         ShortIndex(),
         uuid_factory=uuid4,
@@ -741,7 +765,7 @@ def test_an_invalid_rebuild_result_element_demotes_to_the_per_fact_loop(
     index = LyingIndex()
 
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         index,
         uuid_factory=uuid4,
@@ -761,7 +785,9 @@ def test_the_default_rebuild_path_never_calls_project_many(tmp_path: Path) -> No
         _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
     index = BulkRecordingIndex()
 
-    report = rebuild_index(tmp_path, _transactions(tmp_path), index, uuid_factory=uuid4)
+    report = rebuild_index(
+        catalogue_store(tmp_path), _transactions(tmp_path), index, uuid_factory=uuid4
+    )
 
     assert report.projected == 3
     assert index.bulk == []
@@ -796,7 +822,7 @@ def test_rebuild_chunks_never_mix_partitions(tmp_path: Path) -> None:
     index = BulkRecordingIndex()
 
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         index,
         uuid_factory=uuid4,

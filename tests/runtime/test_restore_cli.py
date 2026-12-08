@@ -28,9 +28,11 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support.store import catalogue_store
 
 import cairn.operations.restore as restore_module
 import cairn.runtime.cli as cli
+import cairn.runtime.ownership as ownership
 from cairn.authority.credentials import mint_token
 from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import (
@@ -61,7 +63,7 @@ CREDENTIAL_ID = UUID("33333333-3333-4333-8333-333333333333")
 GRANT_ID = UUID("66666666-6666-4666-8666-666666666666")
 NOW = datetime(2026, 8, 12, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-FUTURE_TS = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 REPO = {"kind": "repository", "identifier": "acme-repo"}
 LOCK_NAME = ".cairn-instance.lock"
@@ -214,7 +216,7 @@ async def populated_bundle(base: Path) -> Path:
                 assert response.status_code == 200, response.text
     deliver_evidence_outbox(
         CatalogueTransactions(
-            config.paths.data,
+            catalogue_store(config.paths.data),
             writer_gate=threading.Lock(),
             clock=lambda: datetime.now(UTC),
             uuid_factory=uuid4,
@@ -380,7 +382,8 @@ def test_a_directory_populated_after_the_lease_is_refused(
             super().acquire()
             (target.paths.data / "live-state.txt").write_text("racer", encoding="utf-8")
 
-    monkeypatch.setattr(restore_module, "DataDirectoryLease", RacingLease)
+    # Restore takes its lease through the store factory.
+    monkeypatch.setattr(ownership, "DataDirectoryLease", RacingLease)
 
     result = cli.main(
         ["restore", "--config", str(config_path), "--bundle", str(bundle_path)]
@@ -998,7 +1001,8 @@ def test_a_release_failure_after_success_is_typed_and_carries_recovery(
             super().release()
             raise LeaseError("data_unavailable")
 
-    monkeypatch.setattr(restore_module, "DataDirectoryLease", UnreleasableLease)
+    # Restore takes its lease through the store factory.
+    monkeypatch.setattr(ownership, "DataDirectoryLease", UnreleasableLease)
     with pytest.raises(RestoreError) as refusal:
         restore_bundle(target, bundle_path)
 
@@ -1022,7 +1026,8 @@ def test_a_release_failure_does_not_mask_the_refusal_in_flight(
             super().release()
             raise LeaseError("data_unavailable")
 
-    monkeypatch.setattr(restore_module, "DataDirectoryLease", UnreleasableLease)
+    # Restore takes its lease through the store factory.
+    monkeypatch.setattr(ownership, "DataDirectoryLease", UnreleasableLease)
     with pytest.raises(RestoreError) as refusal:
         restore_bundle(target, bundle_path)
 

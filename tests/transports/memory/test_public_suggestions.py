@@ -319,7 +319,7 @@ async def test_suggestion_transport_parity_and_strict_read_annotation(
             "suggest", body
         )
         response = await http.post(
-            "/memory/v1/mcp",
+            "/memory/v2/mcp",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
@@ -344,7 +344,7 @@ async def test_wire_body_refusal_is_audited_without_content(
     _, token = instance.add_actor()
     async with serve(instance) as http:
         response = await http.post(
-            "/memory/v1/suggest",
+            "/memory/v2/suggest",
             content=raw,
             headers={
                 "Authorization": f"Bearer {token}",

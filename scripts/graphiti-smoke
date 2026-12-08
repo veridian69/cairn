@@ -381,7 +381,7 @@ try:
     )
 
     # Case 2: fail after the MENTIONS write, before RELATES_TO (statement
-    # 4). Val's review of the first proof found the gap this closes: it
+    # 4). This closes a gap in the first proof: it
     # never exercised the boundary where residue includes an edge type
     # that graphiti never resolves against the existing graph.
     # EpisodicEdge.uuid defaults to a fresh uuid4() per Python object
@@ -707,7 +707,7 @@ try:
     # singular resolver — with a hand-built ``[resident]`` list. That
     # proved the fast path folds once the resident has been handed to it,
     # and nothing about whether production finds the resident in the first
-    # place. Val's review of `6db9f0c` made the point: if the lookup ever
+    # place. If the lookup ever
     # stopped returning the resident edge, the fast path would never see
     # it, a fresh uuid would be minted, and that test would still pass.
     #

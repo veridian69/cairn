@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
+from cairn.authority.memory_page_types import QUESTION_REMEDY
 from cairn.transports.memory.contracts import (
     MANIFEST_NAME,
     OPENAPI_NAME,
@@ -23,7 +24,7 @@ def test_i27_proposal_key_schemas_match_variant_not_version(operation: str) -> N
     document = openapi_document()
     header = next(
         p
-        for p in document["paths"][f"/memory/v1/{operation}"]["post"]["parameters"]
+        for p in document["paths"][f"/memory/v2/{operation}"]["post"]["parameters"]
         if p["name"] == "Idempotency-Key"
     )
     tool = next(t for t in manifest_document()["tools"] if t["name"] == operation)
@@ -55,7 +56,7 @@ def test_i27_schema_specialisation_does_not_mutate_shared_v1_keys() -> None:
     from cairn.transports.rest.v1.openapi import _path_item
 
     # Every non-proposal operation must still use precisely its shared builder,
-    # plus #108's MCP-only scope hint.
+    # plus the MCP-only scope hint.
     document = openapi_document()
     tools = {t["name"]: t for t in manifest_document()["tools"]}
     for entry in OPERATIONS:
@@ -80,6 +81,14 @@ def test_separate_contracts_are_packaged_and_pinned(name: str, mcp: bool) -> Non
     ] == hashlib.sha256(document).hexdigest()
 
 
+def test_published_supersedes_description_does_not_promise_complete_history() -> None:
+    expected = "History can itself be incomplete."
+    for name in (OPENAPI_NAME, MANIFEST_NAME):
+        assert expected.encode() in packaged_bytes(name)
+    for document in (openapi_document(), manifest_document()):
+        assert expected in json.dumps(document)
+
+
 def _refs(node: Any, root: Any) -> None:
     if isinstance(node, dict):
         if "$ref" in node:
@@ -99,7 +108,7 @@ def test_all_contract_references_resolve_and_tool_schemas_are_closed() -> None:
     document = openapi_document()
     _refs(document, document)
     assert set(document["paths"]) == {
-        f"/memory/v1/{name}"
+        f"/memory/v2/{name}"
         for name in (
             "diagnose",
             "remember",
@@ -133,10 +142,15 @@ def test_all_contract_references_resolve_and_tool_schemas_are_closed() -> None:
             _refs(value, value)
             assert value["additionalProperties"] is False
     recall = next(t for t in manifest_document()["tools"] if t["name"] == "recall")
-    assert recall["outputSchema"]["properties"]["hits"]["items"]["$ref"].endswith(
-        "/MemoryFactBody"
-    )
-    assert "cairn.memory/v1" in json.dumps(document)
+    # Two closed hit forms: the whole fact (recall's own, which may carry
+    # superseded_by), or its excerpt.
+    forms = recall["outputSchema"]["properties"]["hits"]["items"]["anyOf"]
+    assert [form["$ref"].rsplit("/", 1)[-1] for form in forms] == [
+        "RecallFactBody",
+        "RecallExcerptHitBody",
+    ]
+    assert "omitted" in recall["outputSchema"]["required"]
+    assert "cairn.memory/v2" in json.dumps(document)
 
 
 @pytest.mark.parametrize("missing", [OPENAPI_NAME, MANIFEST_NAME])
@@ -169,17 +183,64 @@ def _failure_schema(document: dict[str, Any], path: str) -> dict[str, Any]:
 
 def test_new_operations_describe_their_operation_local_failure() -> None:
     document = openapi_document()
-    for path in ("/memory/v1/recall-page", "/memory/v1/evidence-window"):
-        # Wire rejections and authority invalid_request refusals keep the
-        # legacy envelope; the page failure detail is the other alternative.
+    # Wire rejections and authority invalid_request refusals keep the legacy
+    # envelope; each operation lists only the local packets it can return.
+    expected = {
+        "/memory/v2/recall": ["QuestionFailureEnvelope"],
+        "/memory/v2/recall-page": ["PageFailureEnvelope", "QuestionFailureEnvelope"],
+        "/memory/v2/evidence-window": ["PageFailureEnvelope"],
+    }
+    for path, local in expected.items():
         assert _failure_schema(document, path) == {
             "oneOf": [
-                {"$ref": "#/components/schemas/FailureEnvelope"},
-                {"$ref": "#/components/schemas/PageFailureEnvelope"},
+                {"$ref": f"#/components/schemas/{name}"}
+                for name in ("FailureEnvelope", *local)
             ]
-        }
-    assert _failure_schema(document, "/memory/v1/recall") == {
+        }, path
+    assert _failure_schema(document, "/memory/v2/history") == {
         "$ref": "#/components/schemas/FailureEnvelope"
     }
-    assert "PageFailureEnvelope" in document["components"]["schemas"]
-    assert document["info"]["version"] == "cairn.memory/v1"
+    schemas = document["components"]["schemas"]
+    # The page packet carries only the two page details; the question packet
+    # only the question detail, with its fixed remedy.
+    assert schemas["PageFailureBody"]["properties"]["detail"]["anyOf"] == [
+        {"$ref": "#/components/schemas/PageBudgetDetailBody"},
+        {"$ref": "#/components/schemas/ContinuationDetailBody"},
+    ]
+    assert schemas["QuestionFailureBody"]["properties"]["detail"] == {
+        "$ref": "#/components/schemas/QuestionShapedDetailBody"
+    }
+    question = schemas["QuestionShapedDetailBody"]["properties"]
+    assert question["reason"]["const"] == "question_shaped_query"
+    assert question["remedy"]["const"] == QUESTION_REMEDY
+    # The question packet is only ever invalid_request with retry never.
+    body = schemas["QuestionFailureBody"]["properties"]
+    assert body["code"]["const"] == "invalid_request"
+    assert body["retry"]["const"] == "never"
+    assert document["info"]["version"] == "cairn.memory/v2"
+
+
+def test_question_envelope_refuses_any_other_code_or_retry() -> None:
+    document = openapi_document()
+    packet = {
+        "failure": {
+            "code": "invalid_request",
+            "message": "The recall query is worded as a question.",
+            "retry": "never",
+            "correlation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "detail": {"reason": "question_shaped_query", "remedy": QUESTION_REMEDY},
+        }
+    }
+    for path in ("/memory/v2/recall", "/memory/v2/recall-page"):
+        validator = Draft202012Validator(
+            {**_failure_schema(document, path), "components": document["components"]}
+        )
+        assert validator.is_valid(packet), path
+        for change in (
+            {"code": "authentication_failed"},
+            {"code": "dependency_unavailable", "retry": "after-delay"},
+            {"retry": "after-delay"},
+            {"retry": "same-request"},
+        ):
+            wrong = {"failure": {**packet["failure"], **change}}
+            assert not validator.is_valid(wrong), (path, change)

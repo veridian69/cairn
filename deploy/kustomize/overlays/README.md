@@ -1,16 +1,16 @@
 # The overlays
 
 Six applyable configurations, each rendered and committed under
-`../rendered/` with a digest beside it (P-61). Apply a render, not a
+`../rendered/` with a digest beside it. Apply a render, not a
 kustomization: what a reviewer read in the diff is then exactly what the
 cluster received.
 
 | Overlay | Rendered as | What it is |
 | --- | --- | --- |
-| `kubernetes/` | `kubernetes.yaml` | Vanilla Kubernetes. The base plus the explicitly named `cairn-local` storage class (I-10). No retrieval index. |
-| `openshift/` | `openshift.yaml` | OpenShift. Deliberately empty — the base was written to need nothing here. Rendered and statically validated; nothing further is claimed until a cluster proves it (I-14). |
+| `kubernetes/` | `kubernetes.yaml` | Vanilla Kubernetes. The base plus the explicitly named `cairn-local` storage class; the base's `ReadWriteOncePod` claim keeps the SQLite volume to one Pod. No retrieval index. |
+| `openshift/` | `openshift.yaml` | OpenShift. Deliberately empty — the base was written to need nothing here. Rendered and statically validated; nothing further is claimed until a cluster proves it. |
 | `kind/` | `kind.yaml` | The disposable acceptance tier, and the worked example of an instance with retrieval switched on. **Never a production target.** |
-| `egress-gateway/` | `egress-gateway.yaml` | The cluster's one outbound route (I-93). Applied once per cluster, not once per instance. |
+| `egress-gateway/` | `egress-gateway.yaml` | The cluster's one outbound route for model-provider calls. Applied once per cluster, not once per instance. |
 | `kubernetes-retrieval/` | `kubernetes-retrieval.yaml` | The only supported complete retrieval-enabled vanilla-Kubernetes instance path: Cairn, FalkorDB, proxy, gateway allowance and both `cairn-local` `ReadWriteOncePod` claims. |
 | `egress-gateway-reference/` | `egress-gateway-reference.yaml` | The reference-only strengthening of the shared gateway: the ordinary NetworkPolicy address exclusions plus the Cilium TCP/443 entity deny. It is not portable material. |
 
@@ -25,9 +25,9 @@ identity. Before applying, per instance:
    that label.
 2. **`instance_id`** in the ConfigMap — a real UUID, unique per
    instance. The placeholder is not a valid UUID, so forgetting fails
-   configuration loading rather than passing silently (I-41).
-3. **The `cairn-credentials` Secret** — never rendered, never committed
-   (I-08, I-19). With the index enabled it carries `falkordb-password`
+   configuration loading rather than passing silently.
+3. **The `cairn-credentials` Secret** — never rendered, never committed.
+   With the index enabled it carries `falkordb-password`
    and `openai-api-key`, plus `falkordb.conf` — the index's own
    `requirepass` line, written from the same token as
    `falkordb-password` — and optionally `falkordb-username`.
@@ -38,7 +38,7 @@ identity. Before applying, per instance:
 ## Turning retrieval on
 
 `kubernetes/` and `openshift/` render no FalkorDB resource and no proxy
-variable at all — I-91's "included by choice", made mechanical rather
+variable at all — FalkorDB is included only by choice, made mechanical rather
 than promised. For a complete production retrieval instance, use
 `deploy/kustomize/overlays/kubernetes-retrieval`; it is the only supported
 complete retrieval instance path. Do not assemble an equivalent deployment by

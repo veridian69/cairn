@@ -484,7 +484,7 @@ async def test_an_identified_tool_failure_is_not_recorded_as_a_success(
     ``outcome_code="success"``. The entire MCP failure series was
     invisible, in the log and in the metric alike, while the audit chain
     recorded the denials correctly: an observability defect, not a
-    disclosure one, found by a bot review of PR #9 on 11 August 2026 and
+    disclosure one, found by an automated review on 11 August 2026 and
     reproduced before it was touched.
     """
     config = make_config(tmp_path)

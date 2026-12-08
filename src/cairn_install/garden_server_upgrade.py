@@ -2,7 +2,7 @@
 
 Root installs only release files from the installer's stage, inside root-owned
 directories. Garden data never passes through root: the Garden account streams
-its cold copy to the installer and restores it into its own home (Sol r1 P1-1).
+its cold copy to the installer and restores it into its own home.
 """
 
 from __future__ import annotations

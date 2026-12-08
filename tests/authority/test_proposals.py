@@ -18,13 +18,17 @@ from uuid import UUID, uuid4
 
 import pytest
 import test_mutations as h
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
+from support.catalogue_scan import failing_at
+from support.store import catalogue_store
 
 from cairn.authority.credentials import GrantOperation
 from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue.audit import Classification
 from cairn.catalogue.sqlite import _open_write_connection
-from cairn.catalogue.transactions import Committed, Rejected, Replayed
+from cairn.catalogue.transactions import Committed, FailureCode, Rejected, Replayed
 from cairn.screening import SecretScreen
 
 
@@ -41,21 +45,24 @@ def service(
     clock: Callable[[], datetime] = lambda: h._NOW,
 ) -> Any:
     tx = h._GrantRaceTransactions(
-        path,
+        catalogue_store(path),
         writer_gate=threading.Lock(),
         clock=clock,
         uuid_factory=uuid4,
         interfere=lambda path: before_lock(),
+        data_path=path,
     )
     authority = CairnAuthority(
-        path,
+        catalogue_store(path),
         tx,
         clock=clock,
         uuid_factory=uuid4,
         exact_evidence_enabled=True,
         screen=SecretScreen(),
     )
-    return api().CairnProposals(path, tx, clock, SecretScreen(), authority)
+    return api().CairnProposals(
+        catalogue_store(path), tx, clock, SecretScreen(), authority
+    )
 
 
 def seed(path: Path) -> None:
@@ -112,7 +119,7 @@ def accept(p: Any, **changes: Any) -> Any:
     ],
 )
 def test_i27_direct_key_refusal_is_safe_and_audited(
-    tmp_path: Path, method: str, key: Any
+    catalogue: Catalogue, tmp_path: Path, method: str, key: Any
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -126,11 +133,9 @@ def test_i27_direct_key_refusal_is_safe_and_audited(
         else api().RejectProposal(p.scope, p.proposal_id, "No")
     )
     tables = [
-        row[0]
-        for row in h._rows(
-            tmp_path, "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-        if not str(row[0]).startswith("audit_") and row[0] != "sqlite_sequence"
+        name
+        for name in catalogue_rows.tables(tmp_path)
+        if not name.startswith("audit_") and name != "sqlite_sequence"
     ]
     before = {name: h._rows(tmp_path, f'SELECT * FROM "{name}"') for name in tables}
     audit_count = len(h._audit_rows(tmp_path))
@@ -164,7 +169,7 @@ def test_i27_direct_key_refusal_is_safe_and_audited(
 @pytest.mark.parametrize("version", "025f")
 @pytest.mark.parametrize("variant", "89ab")
 def test_i27_direct_rfc_keys_commit_and_replay_without_version_pin(
-    tmp_path: Path, method: str, version: str, variant: str
+    catalogue: Catalogue, tmp_path: Path, method: str, version: str, variant: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -185,6 +190,12 @@ def test_i27_direct_rfc_keys_commit_and_replay_without_version_pin(
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [
         (2 if method == "accept" else 1,)
     ]
+
+
+def _revoking(grant: UUID) -> Callable[[Path], None]:
+    """A competing revocation of ``grant``, made through the store; raced
+    with ``h._racing``, which records each firing."""
+    return lambda path: h._revoke_grant_row(path, grant, write=h._store_write)
 
 
 def read(s: Any, p: Any, actor: Actor | None = None) -> Any:
@@ -213,7 +224,9 @@ def reviewer(
     return actor
 
 
-def test_worker_proposes_without_publication_or_target_rights(tmp_path: Path) -> None:
+def test_worker_proposes_without_publication_or_target_rights(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     seed(tmp_path)
     h._revoke_grant_row(tmp_path, h._PROMOTE_GRANT_ID)
     p, s = proposal(), service(tmp_path)
@@ -234,6 +247,7 @@ def test_worker_proposes_without_publication_or_target_rights(tmp_path: Path) ->
 
 
 def test_acceptance_replay_has_real_receipt_and_preserves_source(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -253,13 +267,13 @@ def test_acceptance_replay_has_real_receipt_and_preserves_source(
     assert view.decision.mutation_id == first.mutation_receipt.mutation_id
     assert view.decision.promoted_fact_id == first.value.promotions[0][1]
     assert view.decision.evidence_id == first.value.evidence_id
-    assert h._rows(tmp_path, "PRAGMA foreign_key_check") == []
+    assert h._dangling_references(catalogue, tmp_path) == []
     assert h._rows(tmp_path, "SELECT count(*) FROM projection_outbox") == [(1,)]
 
 
 @pytest.mark.parametrize("other", ["accept", "reject"])
 def test_distinct_reviewers_race_one_atomic_decision(
-    tmp_path: Path, other: str
+    catalogue: Catalogue, tmp_path: Path, other: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -305,18 +319,21 @@ def test_distinct_reviewers_race_one_atomic_decision(
 @pytest.mark.parametrize("grant", [h._RETRIEVE_GRANT_ID, h._INGEST_GRANT_ID])
 @pytest.mark.parametrize("replay", [False, True])
 def test_proposal_current_grants_inside_writer_before_replay(
-    tmp_path: Path, grant: UUID, replay: bool
+    catalogue: Catalogue, tmp_path: Path, grant: UUID, replay: bool
 ) -> None:
     seed(tmp_path)
     p, key = proposal(), uuid4()
     if replay:
         assert isinstance(invoke(service(tmp_path), "propose", p, key=key), Committed)
+    fires: list[int] = []
+    race = h._racing(catalogue, _revoking(grant), fires)
     result = invoke(
-        service(tmp_path, lambda: h._revoke_grant_row(tmp_path, grant)),
+        service(tmp_path, lambda: race(tmp_path)),
         "propose",
         p,
         key=key,
     )
+    assert fires == h._writes(catalogue)
     assert isinstance(result, Rejected)
     assert h._rows(tmp_path, "SELECT count(*) FROM memory_proposals") == [
         (int(replay),)
@@ -326,7 +343,7 @@ def test_proposal_current_grants_inside_writer_before_replay(
 @pytest.mark.parametrize("method", ["accept", "reject"])
 @pytest.mark.parametrize("replay", [False, True])
 def test_decision_current_target_grant_inside_writer(
-    tmp_path: Path, method: str, replay: bool
+    catalogue: Catalogue, tmp_path: Path, method: str, replay: bool
 ) -> None:
     seed(tmp_path)
     p, key = proposal(), uuid4()
@@ -340,12 +357,10 @@ def test_decision_current_target_grant_inside_writer(
         assert isinstance(
             invoke(service(tmp_path), method, command, key=key), Committed
         )
-    result = invoke(
-        service(tmp_path, lambda: h._revoke_grant_row(tmp_path, h._PROMOTE_GRANT_ID)),
-        method,
-        command,
-        key=key,
-    )
+    fires: list[int] = []
+    race = h._racing(catalogue, _revoking(h._PROMOTE_GRANT_ID), fires)
+    result = invoke(service(tmp_path, lambda: race(tmp_path)), method, command, key=key)
+    assert fires == h._writes(catalogue)
     assert isinstance(result, Rejected)
     assert h._rows(tmp_path, "SELECT count(*) FROM memory_proposal_decisions") == [
         (int(replay),)
@@ -353,6 +368,7 @@ def test_decision_current_target_grant_inside_writer(
 
 
 def test_invalidation_refuses_fresh_but_preserves_bound_acceptance_replay(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -371,7 +387,9 @@ def test_invalidation_refuses_fresh_but_preserves_bound_acceptance_replay(
     )
 
 
-def test_same_key_cross_proposals_and_legacy_domains(tmp_path: Path) -> None:
+def test_same_key_cross_proposals_and_legacy_domains(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     seed(tmp_path)
     p, q, s, key = proposal(), proposal(), service(tmp_path), uuid4()
     for command in (p, q):
@@ -393,7 +411,9 @@ def test_same_key_cross_proposals_and_legacy_domains(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "target", [h._SIBLING_SCOPE, h._CHILD_SCOPE, h._CROSS_REALM_SCOPE]
 )
-def test_proposal_target_must_be_legal_ancestor(tmp_path: Path, target: Any) -> None:
+def test_proposal_target_must_be_legal_ancestor(
+    catalogue: Catalogue, tmp_path: Path, target: Any
+) -> None:
     seed(tmp_path)
     assert isinstance(
         invoke(service(tmp_path), "propose", replace(proposal(), target_scope=target)),
@@ -409,7 +429,7 @@ def test_proposal_target_must_be_legal_ancestor(tmp_path: Path, target: Any) -> 
 )
 @pytest.mark.parametrize("method", ["propose", "reject"])
 def test_screening_and_byte_limits_before_custody(
-    tmp_path: Path, reason: str, method: str
+    catalogue: Catalogue, tmp_path: Path, reason: str, method: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -423,6 +443,7 @@ def test_screening_and_byte_limits_before_custody(
 
 
 def test_rejection_is_attributed_replayable_and_does_not_invalidate(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -448,6 +469,7 @@ def test_rejection_is_attributed_replayable_and_does_not_invalidate(
 
 
 def test_explicit_listing_filters_classification_before_cursor_and_has_no_descendants(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -485,7 +507,7 @@ def test_explicit_listing_filters_classification_before_cursor_and_has_no_descen
 
 @pytest.mark.parametrize("change", ["evidence", "classification", "scope"])
 def test_acceptance_boundaries_and_changed_command_replay(
-    tmp_path: Path, change: str
+    catalogue: Catalogue, tmp_path: Path, change: str
 ) -> None:
     seed(tmp_path)
     p, s, key = proposal(), service(tmp_path), uuid4()
@@ -502,7 +524,8 @@ def test_acceptance_boundaries_and_changed_command_replay(
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [(2,)]
 
 
-def test_proposal_records_are_append_only(tmp_path: Path) -> None:
+@pytest.mark.sqlite_only
+def test_proposal_records_are_append_only(catalogue: Catalogue, tmp_path: Path) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
     assert isinstance(invoke(s, "propose", p), Committed)
@@ -519,6 +542,7 @@ def test_proposal_records_are_append_only(tmp_path: Path) -> None:
 
 
 def test_hidden_evidence_and_unknown_evidence_have_identical_denials_and_audit(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -536,6 +560,7 @@ def test_hidden_evidence_and_unknown_evidence_have_identical_denials_and_audit(
 
 
 def test_source_only_reader_gets_no_hidden_publication_reference(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -565,16 +590,66 @@ def test_source_only_reader_gets_no_hidden_publication_reference(
     )
 
 
-def test_failed_decision_insert_rolls_back_normal_publication(tmp_path: Path) -> None:
+# The acceptance's decision insert, the product's (CairnProposals.accept's
+# record): its ninth bound parameter is target_classification.
+_DECISION = (
+    "INSERT INTO memory_proposal_decisions VALUES (?, 'accepted', ?, "
+    "'memory-proposal-accept', ?, ?, ?, ?, NULL, ?, ?, ?)"
+)
+
+
+def test_failed_decision_insert_rolls_back_normal_publication(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The decision insert fails inside the promotion's callback: its
+    savepoint and the whole publication roll back, and the refusal is a
+    committed denial, ``Rejected(IDEMPOTENCY_CONFLICT)``. On SQLite the
+    insert is refused by a trigger, written through the fixture's schema
+    tamper, and the product sees ``SqliteConstraintViolation``; on
+    PostgreSQL a trigger would change the definition digest, so the fault
+    is injected at the store's send (``failing_at``, decision 6): the
+    registered insert with ``target_classification`` invalid, refused by
+    its CHECK, and the product sees ``StoreConstraintViolation``. Both take
+    the same branch; the trace of the store's sends is PostgreSQL's."""
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
     assert isinstance(invoke(s, "propose", p), Committed)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute(
-            "CREATE TRIGGER test_refuse_decision BEFORE INSERT ON memory_proposal_decisions BEGIN SELECT RAISE(ABORT, 'synthetic_failure'); END"
-        )
-        connection.commit()
-    assert isinstance(invoke(s, "accept", accept(p)), Rejected)
+    if catalogue.backend == "sqlite":
+        with h._tampered(catalogue, tmp_path, "schema") as connection:
+            connection.execute(
+                "CREATE TRIGGER test_refuse_decision BEFORE INSERT ON "
+                "memory_proposal_decisions "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic_failure'); END"
+            )
+        result = invoke(s, "accept", accept(p))
+    else:
+        with failing_at(
+            tmp_path,
+            _DECISION,
+            9,
+            b"invalid",
+            "ck_memory_proposal_decisions_target_classification",
+        ) as fault:
+            result = invoke(s, "accept", accept(p))
+        before = [(text.split(" (")[0], status) for text, status in fault.before()]
+        assert ("INSERT INTO facts", ("COMMAND_OK",)) in before
+        assert ("INSERT INTO projection_outbox", ("COMMAND_OK",)) in before
+        after = [text for text, _ in fault.after()]
+        assert after[0] == "ROLLBACK TO SAVEPOINT cairn_attempt"
+        rollback = after.index("ROLLBACK")
+        assert "COMMIT" not in after[:rollback]
+        # The idempotency record follows the callback: it was never sent.
+        assert not [
+            text
+            for text, _ in fault.trace
+            if text.startswith("INSERT INTO idempotency_records")
+        ]
+    assert isinstance(result, Rejected)
+    assert result.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
+    # The denial the refusal returns was committed, as its receipt says.
+    assert h._persisted(tmp_path, result.audit_receipt) == h._receipted(
+        result.audit_receipt, "memory-proposal-accept", "deny", "proposal_conflict"
+    )
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [(1,)]
     assert h._rows(tmp_path, "SELECT count(*) FROM projection_outbox") == [(0,)]
     assert h._rows(tmp_path, "SELECT count(*) FROM idempotency_records") == [(1,)]
@@ -583,7 +658,7 @@ def test_failed_decision_insert_rolls_back_normal_publication(tmp_path: Path) ->
 
 @pytest.mark.parametrize("identity", ["bad", None])
 def test_malformed_proposal_identity_is_audited_before_sqlite(
-    tmp_path: Path, identity: Any
+    catalogue: Catalogue, tmp_path: Path, identity: Any
 ) -> None:
     seed(tmp_path)
     result = invoke(
@@ -594,7 +669,9 @@ def test_malformed_proposal_identity_is_audited_before_sqlite(
 
 
 @pytest.mark.parametrize("method", ["propose", "accept", "reject"])
-def test_expiry_inside_writer_denies_replay(tmp_path: Path, method: str) -> None:
+def test_expiry_inside_writer_denies_replay(
+    catalogue: Catalogue, tmp_path: Path, method: str
+) -> None:
     seed(tmp_path)
     p, s, key = proposal(), service(tmp_path), uuid4()
     if method == "propose":
@@ -620,7 +697,7 @@ def test_expiry_inside_writer_denies_replay(tmp_path: Path, method: str) -> None
 
 @pytest.mark.parametrize("field", ["evidence", "classification"])
 def test_accepted_replay_refuses_otherwise_valid_changed_command(
-    tmp_path: Path, field: str
+    catalogue: Catalogue, tmp_path: Path, field: str
 ) -> None:
     seed(tmp_path)
     p, s, key = proposal(), service(tmp_path), uuid4()
@@ -637,7 +714,9 @@ def test_accepted_replay_refuses_otherwise_valid_changed_command(
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [(2,)]
 
 
-def test_sibling_proposals_do_not_change_explicit_source_page(tmp_path: Path) -> None:
+def test_sibling_proposals_do_not_change_explicit_source_page(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
     assert isinstance(invoke(s, "propose", p), Committed)
@@ -671,7 +750,7 @@ def test_sibling_proposals_do_not_change_explicit_source_page(tmp_path: Path) ->
 
 @pytest.mark.parametrize("method", ["propose", "reject"])
 def test_source_classification_requires_writable_grant(
-    tmp_path: Path, method: str
+    catalogue: Catalogue, tmp_path: Path, method: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -694,21 +773,25 @@ def test_source_classification_requires_writable_grant(
 
 
 def test_invalidation_inside_publication_writer_keeps_proposal_pending(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
     p = proposal()
     assert isinstance(invoke(service(tmp_path), "propose", p), Committed)
-    result = invoke(
-        service(tmp_path, lambda: h._invalidate_fact_row(tmp_path)), "accept", accept(p)
-    )
+    fires: list[int] = []
+    race = h._racing(catalogue, h._invalidate_source, fires)
+    result = invoke(service(tmp_path, lambda: race(tmp_path)), "accept", accept(p))
+    assert fires == h._writes(catalogue)
     assert isinstance(result, Rejected)
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [(1,)]
     assert read(service(tmp_path), p).state == "pending"
 
 
 @pytest.mark.parametrize("limit", [0, -1, 101, True])
-def test_list_budget_is_bounded(tmp_path: Path, limit: int) -> None:
+def test_list_budget_is_bounded(
+    catalogue: Catalogue, tmp_path: Path, limit: int
+) -> None:
     seed(tmp_path)
     result = invoke(
         service(tmp_path), "list", api().ListProposals(h._SOURCE_SCOPE, limit=limit)
@@ -717,6 +800,7 @@ def test_list_budget_is_bounded(tmp_path: Path, limit: int) -> None:
 
 
 def test_proposal_creation_replay_binds_reason_identity_and_receipt(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     seed(tmp_path)
@@ -741,7 +825,7 @@ def test_proposal_creation_replay_binds_reason_identity_and_receipt(
 @pytest.mark.parametrize("table", ["memory_proposals", "memory_proposal_decisions"])
 @pytest.mark.parametrize("method", ["read", "list", "accept", "reject"])
 def test_malformed_stored_timestamp_is_an_opaque_audited_refusal(
-    tmp_path: Path, table: str, method: str
+    catalogue: Catalogue, tmp_path: Path, table: str, method: str
 ) -> None:
     seed(tmp_path)
     p, s, key = proposal(), service(tmp_path), uuid4()
@@ -755,13 +839,14 @@ def test_malformed_stored_timestamp_is_an_opaque_audited_refusal(
         )
         assert isinstance(invoke(s, decision_method, decision, key=key), Committed)
     malformed = "2026-13-45T99:99:99.000000Z"
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute(f"DROP TRIGGER {table}_no_update")
+    # The shape every CHECK asks of recorded_at holds; only the table's
+    # no-update trigger refuses the write.
+    with h._tampered(catalogue, tmp_path, "data") as connection:
         connection.execute(
             f"UPDATE {table} SET recorded_at=? WHERE proposal_id=?",
             (malformed, str(p.proposal_id)),
         )
-        connection.commit()
+    assert h._dangling_references(catalogue, tmp_path) == []
     commands = {
         "read": api().ReadProposal(p.scope, p.proposal_id),
         "list": api().ListProposals(p.scope),
@@ -792,7 +877,7 @@ def test_malformed_stored_timestamp_is_an_opaque_audited_refusal(
 
 @pytest.mark.parametrize("method", ["read", "list"])
 def test_source_only_grant_reads_inherited_ancestor_publication_and_evidence(
-    tmp_path: Path, method: str
+    catalogue: Catalogue, tmp_path: Path, method: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -815,7 +900,7 @@ def test_source_only_grant_reads_inherited_ancestor_publication_and_evidence(
 
 @pytest.mark.parametrize("method", ["read", "list"])
 def test_inherited_references_still_require_source_clearance(
-    tmp_path: Path, method: str
+    catalogue: Catalogue, tmp_path: Path, method: str
 ) -> None:
     seed(tmp_path)
     p, s, evidence = proposal(), service(tmp_path), uuid4()
@@ -862,44 +947,45 @@ def test_inherited_references_still_require_source_clearance(
     ],
 )
 def test_stored_decode_families_have_one_opaque_list_refusal(
-    tmp_path: Path, corruption: str
+    catalogue: Catalogue, tmp_path: Path, corruption: str
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
     assert isinstance(invoke(s, "propose", p), Committed)
     if corruption.startswith("decision"):
         assert isinstance(invoke(s, "accept", accept(p)), Committed)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        # proposal_uuid and target_shape satisfy the real schema checks. The
-        # other cases model corrupt storage that escaped schema enforcement.
-        if corruption not in ("proposal_uuid", "target_shape"):
-            connection.execute("PRAGMA foreign_keys=OFF")
-            connection.execute("PRAGMA ignore_check_constraints=ON")
-        connection.execute("DROP TRIGGER memory_proposals_no_update")
-        connection.execute("DROP TRIGGER memory_proposal_decisions_no_update")
-        if corruption == "proposal_uuid":
-            connection.execute("UPDATE memory_proposals SET proposal_id=?", ("x" * 36,))
-        elif corruption == "target_shape":
-            connection.execute(
-                "UPDATE memory_proposals SET target_segments=?",
-                ('[{"kind":7,"id":null}]',),
+    if corruption in _DECODE_WRITES:
+        # Past the no-update triggers and the foreign keys; every CHECK in
+        # force, and the foreign keys judged afterwards where they hold.
+        with h._tampered(catalogue, tmp_path, "data") as connection:
+            connection.execute(*_DECODE_WRITES[corruption])
+        if corruption != "decision_uuid":
+            assert h._dangling_references(catalogue, tmp_path) == []
+    elif corruption == "source_enum":
+        # ck_facts_trust, named on both backends, refuses the trust.
+        for (fact_id,) in h._rows(tmp_path, "SELECT fact_id FROM facts"):
+            h._rewritten(
+                catalogue,
+                tmp_path,
+                "facts",
+                "fact_id",
+                fact_id,
+                {"trust": "unknown"},
+                defeated=("ck_facts_trust",),
             )
-        elif corruption == "target_json":
-            connection.execute(
-                "UPDATE memory_proposals SET target_segments=?", ("[broken",)
-            )
-        elif corruption == "source_enum":
-            connection.execute("DROP TRIGGER trg_facts_no_update")
-            connection.execute("UPDATE facts SET trust='unknown'")
-        elif corruption == "decision_uuid":
-            connection.execute(
-                "UPDATE memory_proposal_decisions SET evidence_id=?", ("x" * 36,)
-            )
-        else:
-            connection.execute("UPDATE memory_proposal_decisions SET state='unknown'")
-        connection.commit()
-        if corruption in ("proposal_uuid", "target_shape"):
-            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    elif catalogue.backend == "postgres":
+        table, key_column, change, defeated = _DECODE_DAMAGE[corruption]
+        h._rewritten(
+            catalogue,
+            tmp_path,
+            table,
+            key_column,
+            p.proposal_id,
+            change,
+            defeated=defeated,
+        )
+    else:
+        _sqlite_decode_damage(tmp_path, corruption)
     before = len(h._audit_rows(tmp_path))
     result = invoke(s, "list", api().ListProposals(p.scope))
     assert isinstance(result, Rejected)
@@ -916,12 +1002,75 @@ def test_stored_decode_families_have_one_opaque_list_refusal(
     ]
 
 
+# The corruptions every CHECK of both schemas admits: proposal_uuid and
+# target_shape satisfy the real schema checks, and decision_uuid's value
+# is refused only by the foreign key to evidence_records.
+_DECODE_WRITES: dict[str, tuple[str, tuple[object, ...]]] = {
+    "proposal_uuid": ("UPDATE memory_proposals SET proposal_id=?", ("x" * 36,)),
+    "target_shape": (
+        "UPDATE memory_proposals SET target_segments=?",
+        ('[{"kind":7,"id":null}]',),
+    ),
+    "decision_uuid": (
+        "UPDATE memory_proposal_decisions SET evidence_id=?",
+        ("x" * 36,),
+    ),
+}
+# On PostgreSQL, the corruptions an unnamed CHECK refuses on SQLite:
+# (table, key column, change, the constraints that refuse it), each row
+# keyed by the proposal. decision_enum's state is refused by two, the
+# state's own and the state's form.
+_DECODE_DAMAGE: dict[str, tuple[str, str, dict[str, object], tuple[str, ...]]] = {
+    "target_json": (
+        "memory_proposals",
+        "proposal_id",
+        {"target_segments": "[broken"},
+        ("ck_memory_proposals_target_segments",),
+    ),
+    "decision_enum": (
+        "memory_proposal_decisions",
+        "proposal_id",
+        {"state": "unknown"},
+        (
+            "ck_memory_proposal_decisions_state",
+            "ck_memory_proposal_decisions_state_form",
+        ),
+    ),
+}
+
+
+def _sqlite_decode_damage(path: Path, corruption: str) -> None:
+    """The two SQLite corruptions an unnamed CHECK refuses, which no tamper
+    mode can name (``test_mutations._sqlite_unchecked_write``, which proves
+    the CHECK refuses before it bypasses it): target_json by
+    memory_proposals.target_segments' column CHECK (json_valid), and
+    decision_enum by memory_proposal_decisions.state's column CHECK and the
+    table's state-form CHECK. Each passes its own table's no-update trigger
+    alone, with the foreign keys on: neither value breaks one."""
+    if corruption == "target_json":
+        h._sqlite_unchecked_write(
+            path,
+            "memory_proposals",
+            "UPDATE memory_proposals SET target_segments=?",
+            ("[broken",),
+        )
+    else:
+        h._sqlite_unchecked_write(
+            path,
+            "memory_proposal_decisions",
+            "UPDATE memory_proposal_decisions SET state='unknown'",
+        )
+
+
 @pytest.mark.parametrize(
     "error_type",
     [ValueError, TypeError, KeyError, IndexError, AttributeError, AssertionError],
 )
 def test_stored_decode_guard_does_not_swallow_unrelated_snapshot_bugs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -945,7 +1094,7 @@ def test_stored_decode_guard_does_not_swallow_unrelated_snapshot_bugs(
     + [("accept", "empty_promotions")],
 )
 def test_malformed_stored_replay_payload_is_opaque_and_audited(
-    tmp_path: Path, method: str, shape: str
+    catalogue: Catalogue, tmp_path: Path, method: str, shape: str
 ) -> None:
     seed(tmp_path)
     p, s, key = proposal(), service(tmp_path), uuid4()
@@ -958,7 +1107,9 @@ def test_malformed_stored_replay_payload_is_opaque_and_audited(
     }[method]
     first = invoke(s, method, command, key=key)
     assert isinstance(first, Committed)
-    with _open_write_connection(tmp_path, create=False) as connection:
+    # A receipt is canonical bytes no CHECK reads; only the table's
+    # no-update trigger refuses the write.
+    with h._tampered(catalogue, tmp_path, "data") as connection:
         row = connection.execute(
             "SELECT result_bytes FROM idempotency_records WHERE mutation_id=?",
             (str(first.mutation_receipt.mutation_id),),
@@ -975,7 +1126,6 @@ def test_malformed_stored_replay_payload_is_opaque_and_audited(
         else:
             payload["proposal_id"] = []
         encoded = json.dumps(payload).encode()
-        connection.execute("DROP TRIGGER trg_idempotency_records_no_update")
         connection.execute(
             "UPDATE idempotency_records SET result_bytes=?, result_digest=? WHERE mutation_id=?",
             (
@@ -984,7 +1134,7 @@ def test_malformed_stored_replay_payload_is_opaque_and_audited(
                 str(first.mutation_receipt.mutation_id),
             ),
         )
-        connection.commit()
+    assert h._dangling_references(catalogue, tmp_path) == []
     before = len(h._audit_rows(tmp_path))
     result = invoke(s, method, command, key=key)
     assert isinstance(result, Rejected)
@@ -995,7 +1145,7 @@ def test_malformed_stored_replay_payload_is_opaque_and_audited(
 @pytest.mark.parametrize("method", ["read", "list"])
 @pytest.mark.parametrize("reference_scope", [h._SIBLING_SCOPE, h._CHILD_SCOPE])
 def test_reference_disclosure_never_widens_explicit_source_closure(
-    tmp_path: Path, method: str, reference_scope: Any
+    catalogue: Catalogue, tmp_path: Path, method: str, reference_scope: Any
 ) -> None:
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
@@ -1007,13 +1157,13 @@ def test_reference_disclosure_never_widens_explicit_source_closure(
     # Corrupted-but-SQL-valid references must not widen this source's view,
     # even for a reader with broad realm authority. Live history now refuses
     # a decision that disagrees with its actual receipt/publication (F2).
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("DROP TRIGGER memory_proposal_decisions_no_update")
+    # Both references exist, so only the no-update trigger refuses it.
+    with h._tampered(catalogue, tmp_path, "data") as connection:
         connection.execute(
             "UPDATE memory_proposal_decisions SET evidence_id=?, promoted_fact_id=? WHERE proposal_id=?",
             (str(evidence), str(fact), str(p.proposal_id)),
         )
-        connection.commit()
+    assert h._dangling_references(catalogue, tmp_path) == []
     actor = reviewer(tmp_path, segments=())
     command = (
         api().ReadProposal(p.scope, p.proposal_id)

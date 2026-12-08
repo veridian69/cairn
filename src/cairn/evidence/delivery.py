@@ -1,39 +1,40 @@
-"""Evidence delivery (P-15): drains ``evidence_outbox`` into Attic with
-durable, at-least-once retry.
+"""Evidence delivery (P-15): drains ``evidence_outbox`` into the Attic with
+durable, at-least-once retry. The delivery loop (``runtime.delivery``) calls
+it; it appends no audit events and emits only safe logs and metrics.
 
-A library function only — slice 4 ships no daemon, timer or transport hook;
-runtime wiring is a slice 5/6 concern. Each attempt calls ``attic.store``
-outside any catalogue transaction, then records the outcome through a
-separate, short confirming transaction: on success the outbox row is
-re-checked and deleted; on failure ``attempts``, ``last_attempt_at`` and
-``last_failure_code`` are updated. A crash between store and confirmation is
-safe because ``store`` is idempotent by identity (I-69) — a successfully
-stored payload with an unconfirmed row is harmless and simply retried.
+**Both backends.** Outbox delivery is single-consumer: across processes by
+the ownership the caller holds, in-process by the dedicated non-reentrant
+delivery gate below, held for the whole run. The gate is not the catalogue
+writer gate: a run that held that across Attic I/O would block mutations,
+and ``execute_compound`` takes the writer gate itself, so a run already
+holding it would deadlock. A batch is read oldest first with no identity
+filter, so a row whose ``work_id`` or ``evidence_id`` is schema-legal but
+does not parse as a UUID is reachable; it is never handed to the Attic,
+counts as neither delivered nor failed, and is logged by its raw work id
+where that is safe (``_parse_batch``, ``_parse_identities``). The run ends
+with one fresh count for the report and the queue gauge.
 
-Outbox delivery is single-consumer. Concurrency is excluded structurally:
-cross-process by a caller-held data-directory lease (a precondition this
-function cannot enforce itself — the signature has nowhere to take one, so
-it is documented here rather than checked), in-process by the dedicated
-non-reentrant delivery gate below, held for the whole run. The gate is
-deliberately not the catalogue writer gate: holding it across Attic I/O
-would block mutations, and ``execute_compound`` acquires the writer gate
-itself, so a run already holding it would deadlock on the non-reentrant
-lock. As defence in depth, the confirming delete and the retry-state update
-are conditional on the ``(work_id, attempts)`` pair observed when the row
-was read; zero affected rows means another deliverer won that row, and the
-run skips it without treating that as failure.
+**SQLite.** The Attic is a file of its own. Each row is stored with
+``attic.store`` outside any catalogue transaction, then confirmed in a short
+transaction of its own: on success the outbox row is deleted, on failure
+its retry state is updated, each conditional on the ``(work_id, attempts)``
+read with the batch. A crash between the two leaves a stored payload beside
+its outbox row, which the next pass re-stores as an idempotent no-op.
 
-Delivery is operational work: it appends no audit events and emits only
-safe logs and metrics.
-
-The batch fetch has no identity filter — it scans oldest-first regardless
-of content — so a row whose ``work_id``/``evidence_id`` is schema-legal but
-unparseable as a UUID (the shape CHECK permits a dash where UUID() requires
-a hex digit) is genuinely reachable here, unlike a lookup keyed by an
-already-validated identity. Such a row is discarded rather than raised: it
-is never passed to Attic, is neither delivered nor failed, and is logged
-with its raw work_id so an operator can find it, without ever stopping the
-rest of the run. See ``_parse_batch``.
+**PostgreSQL** (design note 1). The payload table is in the catalogue, so
+each row is delivered in one transaction: it re-reads the row, counts the
+outbox entries for its evidence identity, validates the bytes against the
+record, stores them with ``attic.store_in`` and deletes the entry with a
+DELETE that itself requires the stored copy, all under the full predicate
+``(work_id, evidence_id, attempts)``. A refused record or a duplicate is
+recorded as ``attic_corruption`` in that transaction instead, before the
+adapter is called. Every other failure is classified by one fixed
+precedence (``_classify``): fencing raises; contention, an unknown commit,
+a cleanup failure, an admission failure and any error once the work has
+returned stop the batch with no retry record; a stale row is skipped; a
+known abort is recorded once, in a transaction of its own
+(``_record_retry``); anything else propagates for the loop to log. A
+stopped batch still returns its report.
 """
 
 import threading
@@ -48,8 +49,20 @@ from cairn.catalogue.sqlite import (
     canonical_timestamp,
     parse_timestamp,
 )
-from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
-from cairn.evidence.adapter import AtticAdapter, PayloadCorrupt, PayloadStored
+from cairn.catalogue.store import StoreContention, StoreError, StoreFenced
+from cairn.catalogue.transactions import (
+    CatalogueTransactionError,
+    CatalogueTransactions,
+    CompoundTransaction,
+)
+from cairn.evidence.adapter import (
+    AtticAdapter,
+    PayloadCorrupt,
+    PayloadStored,
+    TransactionalAttic,
+)
+from cairn.evidence.attic import AtticStorageError
+from cairn.evidence.pg_attic import record_digest
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.runtime.logging import LogEvent, SafeLogger, is_safe_outbox_identity
 
@@ -79,39 +92,19 @@ def deliver_evidence_outbox(
     logger: SafeLogger | None = None,
 ) -> DeliveryReport:
     with _DELIVERY_GATE:
-        raw_batch = transactions.execute_compound(lambda tx: _fetch_batch(tx, limit))
-        batch, unreadable_work_ids = _parse_batch(raw_batch)
-        for raw_work_id in unreadable_work_ids:
-            _emit_unreadable_row(logger, raw_work_id)
-
-        delivered = 0
-        failed = 0
-        for work_id, evidence_id, payload, attempts in batch:
-            try:
-                result = attic.store(evidence_id, payload)
-            except Exception:
-                if _confirm_failure(
-                    transactions, work_id, attempts, clock, _ATTIC_UNAVAILABLE
-                ):
-                    failed += 1
-                continue
-            if isinstance(result, PayloadStored):
-                if _confirm_delivered(transactions, work_id, attempts):
-                    delivered += 1
-                continue
-            # Fail-closed: only an explicit PayloadStored counts as success.
-            # PayloadCorrupt keeps its own failure code; anything else —
-            # including a value the AtticAdapter Protocol doesn't actually
-            # enforce at runtime — is treated as unavailable rather than
-            # trusted, since store is the one place the only copy of the
-            # payload bytes changes hands (I-69: every adapter is untrusted).
-            failure_code = (
-                _ATTIC_CORRUPTION
-                if isinstance(result, PayloadCorrupt)
-                else _ATTIC_UNAVAILABLE
+        if transactions.dialect == "postgres":
+            # Refused before anything is sent: an Attic that cannot store
+            # inside the transaction cannot be delivered to atomically, and
+            # its ``store()`` is never a fallback.
+            if not isinstance(attic, TransactionalAttic):
+                raise AtticStorageError("attic_not_transactional")
+            delivered, failed = _deliver_postgres(
+                transactions, attic, clock=clock, limit=limit, logger=logger
             )
-            if _confirm_failure(transactions, work_id, attempts, clock, failure_code):
-                failed += 1
+        else:
+            delivered, failed = _deliver_sqlite(
+                transactions, attic, clock=clock, limit=limit, logger=logger
+            )
 
         # One query serves both the report and the gauge: remaining is a
         # fresh COUNT(*) so the two can never disagree, and a row retained
@@ -153,6 +146,305 @@ def deliver_evidence_outbox(
             remaining=report.remaining,
         )
     return report
+
+
+def _deliver_sqlite(
+    transactions: CatalogueTransactions,
+    attic: AtticAdapter,
+    *,
+    clock: Callable[[], datetime],
+    limit: int,
+    logger: SafeLogger | None,
+) -> tuple[int, int]:
+    raw_batch = transactions.execute_compound(lambda tx: _fetch_batch(tx, limit))
+    batch, unreadable_work_ids = _parse_batch(raw_batch)
+    for raw_work_id in unreadable_work_ids:
+        _emit_unreadable_row(logger, raw_work_id)
+
+    delivered = 0
+    failed = 0
+    for work_id, evidence_id, payload, attempts in batch:
+        try:
+            result = attic.store(evidence_id, payload)
+        except Exception:
+            if _confirm_failure(
+                transactions, work_id, attempts, clock, _ATTIC_UNAVAILABLE
+            ):
+                failed += 1
+            continue
+        if isinstance(result, PayloadStored):
+            if _confirm_delivered(transactions, work_id, attempts):
+                delivered += 1
+            continue
+        # Fail-closed: only an explicit PayloadStored counts as success.
+        # PayloadCorrupt keeps its own failure code; anything else —
+        # including a value the AtticAdapter Protocol doesn't actually
+        # enforce at runtime — is treated as unavailable rather than
+        # trusted, since store is the one place the only copy of the
+        # payload bytes changes hands (I-69: every adapter is untrusted).
+        failure_code = (
+            _ATTIC_CORRUPTION
+            if isinstance(result, PayloadCorrupt)
+            else _ATTIC_UNAVAILABLE
+        )
+        if _confirm_failure(transactions, work_id, attempts, clock, failure_code):
+            failed += 1
+    return delivered, failed
+
+
+# --- PostgreSQL: one transaction per row (design note 1) -----------------------
+
+
+class _Stale(Exception):
+    """The row is not the one the batch read, or a conditional statement
+    under the full predicate matched nothing: another deliverer acted."""
+
+
+class _Unproven(Exception):
+    """Custody of the copy could not be proved, so nothing is confirmed."""
+
+
+class _AdapterCorrupt(Exception):
+    """The adapter answered ``PayloadCorrupt``: whatever it wrote is rolled
+    back before the outcome is recorded (decision 6)."""
+
+
+@dataclass(slots=True)
+class _Attempt:
+    """What one ``execute_compound`` callback did: whether it was entered,
+    and the exception it raised, which the rollback can replace."""
+
+    entered: bool = False
+    raised: BaseException | None = None
+
+
+class _Next(Exception):
+    """The row's disposition is decided; the batch goes on."""
+
+
+class _Stop(Exception):
+    """The batch stops with what it has; no retry is recorded."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(type(cause).__name__)
+        self.kind = type(cause).__name__
+
+
+def _fetch_identities(
+    tx: CompoundTransaction, limit: int
+) -> tuple[tuple[str, str, int], ...]:
+    """The batch, identities only: each row's bytes are re-read inside its
+    own transaction (decision 3), so none is held across the batch."""
+    rows = tx.query(
+        "SELECT work_id, evidence_id, attempts FROM evidence_outbox "
+        "ORDER BY created_at ASC LIMIT ?",
+        (limit,),
+    )
+    return cast(tuple[tuple[str, str, int], ...], rows)
+
+
+def _parse_identities(
+    raw_batch: tuple[tuple[str, str, int], ...],
+) -> tuple[tuple[tuple[UUID, UUID, int], ...], tuple[str | None, ...]]:
+    """``_parse_batch`` for a batch of identities, without the payload."""
+    parsed: list[tuple[UUID, UUID, int]] = []
+    unreadable: list[str | None] = []
+    for work_id, evidence_id, attempts in raw_batch:
+        try:
+            parsed.append((UUID(work_id), UUID(evidence_id), attempts))
+        except ValueError:
+            unreadable.append(work_id if is_safe_outbox_identity(work_id) else None)
+    return tuple(parsed), tuple(unreadable)
+
+
+def _classify(error: Exception, attempt: _Attempt) -> BaseException | None:
+    """The rules both boundaries share, first match wins: an interruption
+    the work met (not an ``Exception``) propagates; fencing raises;
+    contention, an unknown commit, a cleanup failure (the rollback's error
+    replaced the work's), an admission failure and any error once the work
+    returned stop the batch. Returns what is left to decide, the work's own
+    exception, or raises."""
+    recorded = attempt.raised
+    # An interruption the work met is never replaced: if the rollback raised
+    # instead, the interruption still propagates, ahead of every rule.
+    if recorded is not None and not isinstance(recorded, Exception):
+        raise recorded
+    for cause in (error, recorded):
+        if isinstance(cause, StoreFenced):
+            raise cause
+    if isinstance(error, StoreContention) or isinstance(recorded, StoreContention):
+        raise _Stop(error)
+    if (
+        isinstance(error, CatalogueTransactionError)
+        and error.code == "commit_outcome_unknown"
+    ):
+        raise _Stop(error)
+    if recorded is not None and error is not recorded:
+        raise _Stop(error)
+    if not attempt.entered:
+        if isinstance(error, StoreError):
+            raise _Stop(error)
+        return None
+    if recorded is None:
+        raise _Stop(error)
+    return recorded
+
+
+def _deliver_postgres(
+    transactions: CatalogueTransactions,
+    attic: TransactionalAttic,
+    *,
+    clock: Callable[[], datetime],
+    limit: int,
+    logger: SafeLogger | None,
+) -> tuple[int, int]:
+    raw_batch = transactions.execute_compound(lambda tx: _fetch_identities(tx, limit))
+    batch, unreadable_work_ids = _parse_identities(raw_batch)
+    for raw_work_id in unreadable_work_ids:
+        _emit_unreadable_row(logger, raw_work_id)
+    delivered = 0
+    failed = 0
+    try:
+        for work_id, evidence_id, attempts in batch:
+            try:
+                outcome = _deliver_row(
+                    transactions, attic, clock, work_id, evidence_id, attempts
+                )
+            except _Next:
+                continue
+            if outcome == "delivered":
+                delivered += 1
+            else:
+                failed += 1
+    except _Stop as stop:
+        if logger is not None:
+            logger.emit(
+                LogEvent.EVIDENCE_DELIVERY_FAILED,
+                exception_type=stop.kind,
+                transport=None,
+            )
+    return delivered, failed
+
+
+def _deliver_row(
+    transactions: CatalogueTransactions,
+    attic: TransactionalAttic,
+    clock: Callable[[], datetime],
+    work_id: UUID,
+    evidence_id: UUID,
+    attempts: int,
+) -> str:
+    """``delivered`` or ``failed`` for a committed outcome; raises ``_Next``
+    for a row that counts as neither, ``_Stop`` to stop the batch."""
+    attempt = _Attempt()
+    key = (str(work_id), str(evidence_id), attempts)
+
+    def work(tx: CompoundTransaction) -> str:
+        attempt.entered = True
+        try:
+            rows = tx.query(
+                "SELECT evidence_id, attempts, payload FROM evidence_outbox "
+                "WHERE work_id = ?",
+                (key[0],),
+            )
+            if len(rows) != 1 or (rows[0][0], rows[0][1]) != key[1:]:
+                raise _Stale
+            payload = cast(bytes, rows[0][2])
+            # The re-read bytes are the only bytes used from here.
+            ((count,),) = tx.query(
+                "SELECT count(*) FROM evidence_outbox WHERE evidence_id = ?",
+                (key[1],),
+            )
+            digest = record_digest(tx, evidence_id, payload) if count == 1 else None
+            if digest is None:
+                # A refused record or a duplicate: nothing is stored or
+                # deleted, and the corruption is recorded here, before the
+                # adapter is called (decision 4).
+                updated = tx.query(
+                    "UPDATE evidence_outbox SET attempts = attempts + 1, "
+                    "last_attempt_at = ?, last_failure_code = ? "
+                    "WHERE work_id = ? AND evidence_id = ? AND attempts = ? "
+                    "RETURNING work_id",
+                    (canonical_timestamp(clock()), _ATTIC_CORRUPTION, *key),
+                )
+                if len(updated) != 1:
+                    raise _Stale
+                return "failed"
+            result = attic.store_in(tx, evidence_id, payload, digest)
+            if type(result) is PayloadCorrupt:
+                raise _AdapterCorrupt
+            if type(result) is not PayloadStored:
+                raise _Unproven
+            # The confirmation proves the copy (decision 7): it removes the
+            # entry only beside a stored row with the entry's own bytes and
+            # the record's digest. The entry's bytes cannot change inside the
+            # transaction (trg_evidence_outbox_identity_frozen, the gate row).
+            deleted = tx.query(
+                "DELETE FROM evidence_outbox WHERE work_id = ? AND evidence_id = ? "
+                "AND attempts = ? AND EXISTS (SELECT 1 FROM attic_payloads p "
+                "WHERE p.evidence_id = evidence_outbox.evidence_id "
+                "AND p.payload = evidence_outbox.payload AND p.digest = ?) "
+                "RETURNING work_id",
+                (*key, digest),
+            )
+            if len(deleted) != 1:
+                raise _Unproven
+            return "delivered"
+        except BaseException as error:
+            attempt.raised = error
+            raise
+
+    try:
+        return transactions.execute_compound(work)
+    except Exception as error:
+        recorded = _classify(error, attempt)
+        if isinstance(recorded, _Stale):
+            raise _Next from None
+        if isinstance(recorded, _AdapterCorrupt):
+            code = _ATTIC_CORRUPTION
+        elif isinstance(recorded, _Unproven | StoreError | AtticStorageError):
+            code = _ATTIC_UNAVAILABLE
+        else:
+            raise
+    if _record_retry(transactions, clock, key, code):
+        return "failed"
+    raise _Next
+
+
+def _record_retry(
+    transactions: CatalogueTransactions,
+    clock: Callable[[], datetime],
+    key: tuple[str, str, int],
+    code: str,
+) -> bool:
+    """One retry record under the full predicate, in a transaction of its
+    own, at most once per row: True when it updated the row, False when the
+    row had moved on. A failure of its own work stops the batch; it never
+    calls itself."""
+    attempt = _Attempt()
+
+    def work(tx: CompoundTransaction) -> bool:
+        attempt.entered = True
+        try:
+            rows = tx.query(
+                "UPDATE evidence_outbox SET attempts = attempts + 1, "
+                "last_attempt_at = ?, last_failure_code = ? "
+                "WHERE work_id = ? AND evidence_id = ? AND attempts = ? "
+                "RETURNING work_id",
+                (canonical_timestamp(clock()), code, *key),
+            )
+            return len(rows) == 1
+        except BaseException as error:
+            attempt.raised = error
+            raise
+
+    try:
+        return transactions.execute_compound(work)
+    except Exception as error:
+        recorded = _classify(error, attempt)
+        if isinstance(recorded, StoreError):
+            raise _Stop(error) from None
+        raise
 
 
 def _fetch_batch(

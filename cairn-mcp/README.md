@@ -14,7 +14,7 @@ Use the exact proxy-facing MCP URL supplied by the operator of your Cairn
 deployment. Public examples deliberately use a non-resolving reserved name:
 
 ```text
---upstream-url https://cairn.example.invalid/memory/v1/mcp
+--upstream-url https://cairn.example.invalid/memory/v2/mcp
 ```
 
 Do not rely on the binary's compiled default. The URL must be absolute HTTP(S)
@@ -65,7 +65,7 @@ the relay with the intended upstream. For Codex:
 ```toml
 [mcp_servers.cairn]
 command = "/absolute/path/to/cairn-mcp"
-args = ["stdio", "--upstream-url", "https://cairn.example.invalid/memory/v1/mcp"]
+args = ["stdio", "--upstream-url", "https://cairn.example.invalid/memory/v2/mcp"]
 ```
 
 STDIO reads the Cloudflare files directly and exits when its standard input
@@ -84,7 +84,7 @@ For OpenCode, in `~/.config/opencode/opencode.json` or a project
         "/absolute/path/to/cairn-mcp",
         "stdio",
         "--upstream-url",
-        "https://cairn.example.invalid/memory/v1/mcp"
+        "https://cairn.example.invalid/memory/v2/mcp"
       ],
       "enabled": true
     }
@@ -109,7 +109,7 @@ Before starting it, create an override with the exact trusted upstream:
 ```ini
 [Service]
 ExecStart=
-ExecStart=%h/.local/share/bin/cairn-mcp serve --upstream-url https://cairn.example.invalid/memory/v1/mcp
+ExecStart=%h/.local/share/bin/cairn-mcp serve --upstream-url https://cairn.example.invalid/memory/v2/mcp
 ```
 
 ```sh
@@ -133,7 +133,7 @@ credential.
 ## Checks and operation
 
 ```sh
-"$HOME/.local/share/bin/cairn-mcp" check --upstream-url https://cairn.example.invalid/memory/v1/mcp
+"$HOME/.local/share/bin/cairn-mcp" check --upstream-url https://cairn.example.invalid/memory/v2/mcp
 curl --silent --show-error --fail http://127.0.0.1:8765/healthz
 systemctl --user restart cairn-mcp.service
 journalctl --user -u cairn-mcp.service --since "15 minutes ago" --no-pager

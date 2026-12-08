@@ -2007,7 +2007,7 @@ def test_garden_attachment_binds_tls_loopback_auth_and_owned_storage(
     }
     cfg = json.loads(ctx.objects["configmap/garden-config"]["data"]["host.json"])
     assert (
-        cfg["gateway"]["auth"]["endpoint"] == "http://127.0.0.1:8000/memory/v1/diagnose"
+        cfg["gateway"]["auth"]["endpoint"] == "http://127.0.0.1:8000/memory/v2/diagnose"
     )
     assert cfg["gateway"]["listen"] == "0.0.0.0:9443"
     assert cfg["gateway"]["daemon_url_file"] == "/var/lib/garden/run/daemon.url"

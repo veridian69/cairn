@@ -191,7 +191,7 @@ async def demonstrate(root: Path) -> dict:
         )
         disagreement = await call(
             spike,
-            "/memory/v1/disagree",
+            "/memory/v2/disagree",
             {
                 "scope": scope_body,
                 "left_fact_id": left,
@@ -221,7 +221,7 @@ async def demonstrate(root: Path) -> dict:
 
         evidence = await call(
             admin,
-            "/memory/v1/remember",
+            "/memory/v2/remember",
             {
                 "scope": scope_body,
                 "classification": "internal",
@@ -231,7 +231,7 @@ async def demonstrate(root: Path) -> dict:
         )
         await call(
             admin,
-            "/memory/v1/resolve",
+            "/memory/v2/resolve",
             {
                 "scope": scope_body,
                 "disagreement_id": disagreement["relationship_id"],
@@ -243,7 +243,7 @@ async def demonstrate(root: Path) -> dict:
         clock.now += timedelta(seconds=1)
         await call(
             admin,
-            "/memory/v1/correct",
+            "/memory/v2/correct",
             {
                 "fact_ids": [left],
                 "superseded_by": right,
@@ -252,7 +252,7 @@ async def demonstrate(root: Path) -> dict:
         )
         history = await call(
             deepseek,
-            "/memory/v1/history",
+            "/memory/v2/history",
             {
                 "scope": scope_body,
                 "fact_id": right,
@@ -267,11 +267,12 @@ async def demonstrate(root: Path) -> dict:
         )
         current = await call(
             deepseek,
-            "/memory/v1/recall",
+            "/memory/v2/recall",
             {
                 "scope": scope_body,
                 "query": "Quartz collector",
                 "budget": 16384,
+                "as_given": True,
             },
             mutation=False,
         )
@@ -282,7 +283,7 @@ async def demonstrate(root: Path) -> dict:
 
         old = await call(
             val,
-            "/memory/v1/remember",
+            "/memory/v2/remember",
             {
                 "scope": scope_body,
                 "classification": "internal",
@@ -297,7 +298,7 @@ async def demonstrate(root: Path) -> dict:
         clock.now += timedelta(days=100)
         fresh = await call(
             spike,
-            "/memory/v1/remember",
+            "/memory/v2/remember",
             {
                 "scope": scope_body,
                 "classification": "internal",
@@ -311,11 +312,12 @@ async def demonstrate(root: Path) -> dict:
         )
         routine = await call(
             deepseek,
-            "/memory/v1/recall",
+            "/memory/v2/recall",
             {
                 "scope": scope_body,
                 "query": "status",
                 "budget": 1400,
+                "as_given": True,
             },
             mutation=False,
         )
@@ -323,30 +325,32 @@ async def demonstrate(root: Path) -> dict:
         assert old["fact_ids"][0] not in {hit["fact_id"] for hit in routine["hits"]}
         cued = await call(
             deepseek,
-            "/memory/v1/recall",
+            "/memory/v2/recall",
             {
                 "scope": scope_body,
                 "query": "amber calibration",
                 "budget": 1400,
+                "as_given": True,
             },
             mutation=False,
         )
         assert cued["hits"][0]["fact_id"] == old["fact_ids"][0]
         report["checks"].append(
-            "old memory fades from a small packet and resurfaces on a strong cue"
+            "newer memory wins a tie for a small packet; old one resurfaces on a strong cue"
         )
 
         denied = await outsider.post(
-            "/memory/v1/recall",
+            "/memory/v2/recall",
             json={
                 "scope": scope_body,
                 "query": "Quartz",
                 "budget": 16384,
+                "as_given": True,
             },
         )
         assert denied.status_code == 403
         widened = await val.post(
-            "/memory/v1/remember",
+            "/memory/v2/remember",
             headers={"Idempotency-Key": str(uuid4())},
             json={
                 "scope": {"realm": "demo", "segments": []},
@@ -356,7 +360,7 @@ async def demonstrate(root: Path) -> dict:
         )
         assert widened.status_code == 403
         promoted = await val.post(
-            "/memory/v1/resolve",
+            "/memory/v2/resolve",
             headers={"Idempotency-Key": str(uuid4())},
             json={
                 "scope": scope_body,

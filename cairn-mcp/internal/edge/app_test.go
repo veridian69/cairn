@@ -56,7 +56,7 @@ func newFixture(t *testing.T, upstreamHandler http.HandlerFunc) *fixture {
 	credentialPath := writeFile(t, dir, "claude-ai", "cairn1.browser.token\n")
 	cfg := Config{
 		TeamDomain: "example.cloudflareaccess.com", Audience: "aud-1", AllowedEmail: "jon@jclk.ch",
-		UpstreamURL: upstream.URL + "/memory/v1/mcp", AllowHTTPUpstream: true,
+		UpstreamURL: upstream.URL + "/memory/v2/mcp", AllowHTTPUpstream: true,
 		Routes: map[string]string{"/mcp": credentialPath}, ReadTimeout: 2 * time.Second, ConnectTimeout: time.Second,
 	}
 	tokens, err := NewRouteTokens(cfg.Routes, os.Geteuid())
@@ -120,7 +120,7 @@ func TestEdgeForwardsWithBearerAndStripsClientCredentials(t *testing.T) {
 		t.Fatal("non-allowlisted response header must be dropped")
 	}
 	got := <-f.upstream
-	if got.path != "/memory/v1/mcp" || got.method != http.MethodPost {
+	if got.path != "/memory/v2/mcp" || got.method != http.MethodPost {
 		t.Fatalf("upstream %s %s", got.method, got.path)
 	}
 	if values := got.headers.Values("Authorization"); len(values) != 1 || values[0] != "Bearer cairn1.browser.token" {

@@ -311,7 +311,7 @@ def remembered(
 ) -> tuple[str, str, datetime]:
     document = mutation(
         port,
-        "/memory/v1/remember",
+        "/memory/v2/remember",
         token,
         {
             "scope": SCOPE,
@@ -333,7 +333,7 @@ def remembered(
         raise AcceptanceFailure("remember returned malformed identities") from error
     history = success(
         port,
-        "/memory/v1/history",
+        "/memory/v2/history",
         token,
         {"scope": SCOPE, "fact_id": fact_id},
     )
@@ -390,9 +390,9 @@ def exact_evidence(
 def recall(port: int, token: str, marker: str) -> dict[str, Any]:
     document = success(
         port,
-        "/memory/v1/recall",
+        "/memory/v2/recall",
         token,
-        {"scope": SCOPE, "query": marker, "budget": 65536},
+        {"scope": SCOPE, "query": marker, "budget": 65536, "as_given": True},
     )
     if document.get("semantic_degraded") is not False:
         fail(
@@ -551,7 +551,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
 
         disagreement = mutation(
             port,
-            "/memory/v1/disagree",
+            "/memory/v2/disagree",
             token,
             {
                 "scope": SCOPE,
@@ -582,7 +582,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
 
         mutation(
             port,
-            "/memory/v1/correct",
+            "/memory/v2/correct",
             token,
             {
                 "scope": SCOPE,
@@ -593,7 +593,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
         )
         history = success(
             port,
-            "/memory/v1/history",
+            "/memory/v2/history",
             token,
             {"scope": SCOPE, "fact_id": old_id},
         )
@@ -638,7 +638,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
             fail("fresh post-restart recall did not retain the correction")
         persisted_history = success(
             port,
-            "/memory/v1/history",
+            "/memory/v2/history",
             resumed_token,
             {"scope": SCOPE, "fact_id": old_id},
         )

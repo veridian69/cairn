@@ -129,6 +129,8 @@ class MemoryBrowseBackend:
                 relevant_only=True,
                 budget=budget,
                 limit=PAGE_LIMIT,
+                # Typed by a person in the browser, with no model to reword it.
+                as_given=True,
             )
         else:
             result = await client.recall_page(
@@ -138,6 +140,7 @@ class MemoryBrowseBackend:
                 relevant_only=False,
                 budget=budget,
                 limit=PAGE_LIMIT,
+                as_given=True,
             )
         return result.data
 
@@ -245,7 +248,7 @@ class MemoryBrowseBackend:
             if (
                 recorded
                 and error.operation == "proposal-read"
-                and "/memory/v1/proposal-accept" not in self._dispatched
+                and "/memory/v2/proposal-accept" not in self._dispatched
             ):
                 # The proposal committed and only the acceptance preflight read
                 # failed: no promotion request was sent, so the outcome is known.
@@ -255,7 +258,7 @@ class MemoryBrowseBackend:
                     error.failure.code,
                     proposal_recorded=True,
                 )
-            sent = f"/memory/v1/{error.operation}" in self._dispatched
+            sent = f"/memory/v2/{error.operation}" in self._dispatched
             code = failure_exit(error, "unconfirmed", proposal_dispatched=sent)
             status: Literal["refused", "failed", "uncertain"] = (
                 "uncertain" if code == 3 else "failed" if code == 4 else "refused"
@@ -294,7 +297,7 @@ class MemoryBrowseBackend:
         if isinstance(attempt, SESSION_ATTEMPTS):
             return await self._session_write(attempt)
         client = self._client
-        path = f"/memory/v1/{attempt.operation}"
+        path = f"/memory/v2/{attempt.operation}"
         self._dispatched.clear()
         try:
             if isinstance(attempt, CorrectionAttempt):
@@ -452,7 +455,7 @@ class MemoryBrowseBackend:
         elif (
             code == 4
             and isinstance(attempt, (AcknowledgementAttempt, AbandonAttempt))
-            and f"/memory/v1/{error.operation}" in self._dispatched
+            and f"/memory/v2/{error.operation}" in self._dispatched
         ):
             # The CLI exits 4 here with no recovery value. The mutation was
             # sent and its effect is unknown, so the browser keeps it as

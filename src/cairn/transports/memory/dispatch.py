@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import RFC_4122, UUID
 
@@ -17,7 +16,7 @@ from cairn.authority.mutations import CairnAuthority
 from cairn.authority.proposals import CairnProposals
 from cairn.authority.sessions import CairnSessions
 from cairn.catalogue.audit import ActionKind, Classification
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -33,10 +32,8 @@ from cairn.transports.memory.models import (
     DisagreeRequest,
     EvidenceWindowRequest,
     HistoryRequest,
-    RecallPageRequest,
     RecallRequest,
     RelationshipResult,
-    RememberRequest,
     ResolveRequest,
 )
 from cairn.transports.memory.operations import (
@@ -55,6 +52,7 @@ from cairn.transports.memory.suggestion_translation import (
     suggestion_result,
 )
 from cairn.transports.memory.translation import (
+    SupersedeReasonWithoutTargets,
     correct_command,
     disagree_command,
     evidence_window_command,
@@ -63,16 +61,17 @@ from cairn.transports.memory.translation import (
     history_result,
     recall_command,
     recall_page_command,
+    recall_page_request,
     recall_page_result,
     recall_result,
-    remember_command,
+    remember_request,
+    remember_result,
     resolve_command,
 )
 from cairn.transports.v1.auth import screen_addressing
 from cairn.transports.v1.parsing import WireRejection
 from cairn.transports.v1.translation import (
     _scope,
-    ingest_result,
     invalidate_result,
     promote_result,
     success_envelope,
@@ -107,12 +106,12 @@ class MemoryDispatch:
         mcp_contract_digest: str,
         transactions: CatalogueTransactions,
         screen: SecretScreen,
-        data_path: Path,
+        store: CatalogueStore,
         write_gate: anyio.Lock,
     ) -> None:
         self.transactions = transactions
         self.screen = screen
-        self.data_path = data_path
+        self.store = store
         self.write_gate = write_gate
 
         def diagnostic_command(body: dict[str, object]) -> Diagnose:
@@ -145,15 +144,18 @@ class MemoryDispatch:
                 diagnostic_body,
             ),
             "remember": Handler(
-                lambda b: remember_command(validated(RememberRequest, b)),
+                remember_request,
                 lambda a, c, k, cid: authority.ingest(
                     a,
-                    c,
+                    c[0],
                     idempotency_key=_key(k),
                     correlation_id=cid,
                     reauthorise_at_commit=True,
+                    supersedes=c[1],
+                    descriptors=c[2],
+                    advise=True,
                 ),
-                ingest_result,
+                remember_result,
             ),
             "recall": Handler(
                 lambda b: recall_command(validated(RecallRequest, b)),
@@ -161,7 +163,7 @@ class MemoryDispatch:
                 recall_result,
             ),
             "recall-page": Handler(
-                lambda b: recall_page_command(validated(RecallPageRequest, b)),
+                lambda b: recall_page_command(recall_page_request(b)),
                 lambda a, c, k, cid: (
                     pages.recall_continue(a, c, correlation_id=cid)
                     if isinstance(c, RecallContinue)
@@ -208,6 +210,7 @@ class MemoryDispatch:
                     correlation_id=cid,
                     reauthorise_at_commit=True,
                     expected_scope=c[1],
+                    allow_own_supersession=True,
                 ),
                 invalidate_result,
             ),
@@ -247,7 +250,7 @@ class MemoryDispatch:
                     400, RULE_IDEMPOTENCY_KEY_MALFORMED, "idempotency_key"
                 )
             expected, command = translated
-            with read_connection(self.data_path) as connection:
+            with self.store.read() as connection:
                 actual = instance_id(fetch_from(connection))
             if actual != str(expected):
                 return self.transactions.reject(
@@ -294,7 +297,7 @@ class MemoryDispatch:
         cid: UUID,
     ) -> SuggestionResult | Rejected:
         expected, command = translated
-        with read_connection(self.data_path) as connection:
+        with self.store.read() as connection:
             actual = instance_id(fetch_from(connection))
         if actual != str(expected):
             return self.transactions.reject(
@@ -325,7 +328,7 @@ class MemoryDispatch:
     ) -> Handler:
         def invoke(actor: Actor, translated: Any, key: UUID | None, cid: UUID) -> Any:
             expected, command = translated
-            with read_connection(self.data_path) as connection:
+            with self.store.read() as connection:
                 actual = instance_id(fetch_from(connection))
             if actual != str(expected):
                 return self.transactions.reject(
@@ -370,9 +373,16 @@ class MemoryDispatch:
         await self._audit_wire_rejection(actor, correlation_id, fingerprint, name)
 
     async def _audit_wire_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes, name: str
+        self,
+        actor: Actor,
+        correlation_id: UUID,
+        fingerprint: bytes | None,
+        name: str,
+        *,
+        action_code: str | None = None,
+        reason_code: str = "invalid_request",
     ) -> None:
-        """Durably record an identified diagnostic refusal before rendering it.
+        """Durably record an identified wire refusal before rendering it.
 
         Wire admission has not established a safe realm or scope. Use the local
         instance chain, verified actor and a fixed reason; never copy the body,
@@ -381,14 +391,14 @@ class MemoryDispatch:
         """
 
         def append() -> None:
-            with read_connection(self.data_path) as connection:
+            with self.store.read() as connection:
                 identity = instance_id(fetch_from(connection))
             self.transactions.append_audit(
                 instance_denial_draft(
                     identity,
                     actor,
-                    f"memory-{name}",
-                    "invalid_request",
+                    f"memory-{name}" if action_code is None else action_code,
+                    reason_code,
                     correlation_id,
                     action_kind=ActionKind.DATA,
                     safe_request_fingerprint=fingerprint,
@@ -406,7 +416,22 @@ class MemoryDispatch:
         correlation_id: UUID,
     ) -> WireModel | Rejected | PageRejected:
         handler = self.handlers[name]
-        command = handler.translate(body)
+        try:
+            # QuestionShapedQuery propagates, after authentication and every
+            # wire check and before addressing screening, any fact read or
+            # embedding: the transport appends the same safe denial event as
+            # for a wire refusal, then renders question_refusal().
+            command = handler.translate(body)
+        except SupersedeReasonWithoutTargets:
+            await self._audit_wire_rejection(
+                actor,
+                correlation_id,
+                None,
+                name,
+                action_code="invalidate",
+                reason_code="invalid_supersedes",
+            )
+            raise
         mutation = BY_TOOL[name].mutation
 
         def execute() -> Any:
@@ -415,7 +440,7 @@ class MemoryDispatch:
                 screen=self.screen,
                 actor=actor,
                 transactions=self.transactions,
-                data_path=self.data_path,
+                store=self.store,
                 action_code=f"memory-{name}",
                 action_kind=ActionKind.DATA,
                 correlation_id=correlation_id,

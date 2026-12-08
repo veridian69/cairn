@@ -10,9 +10,10 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from support.store import catalogue_store
 from test_migration import NOW, _config, _copied_v0004
 
-from cairn.catalogue import sqlite
+from cairn.catalogue import sqlite, sqlite_store
 from cairn.catalogue.migration import (
     _PACKAGED_MIGRATIONS,
     Advanced,
@@ -131,8 +132,8 @@ def test_public_v12_upgrade_preserves_rows_and_actual_rebuild_queries(
     # Both upgrade and post-upgrade reading use unmodified public validation.
     with monkeypatch.context() as baseline:
         baseline.setattr(sqlite, "CURRENT_SCHEMA_VERSION", 12)
-        baseline.setattr(rebuild, "read_connection", traced_reader)
-        before_states = list(rebuild._stored_facts(data, batch_size=2))
+        baseline.setattr(sqlite_store, "read_connection", traced_reader)
+        before_states = list(rebuild._stored_facts(catalogue_store(data), batch_size=2))
         with read_connection(data) as connection:
             before = _rows(connection)
     assert all(state is not None for state in before_states)
@@ -153,7 +154,10 @@ def test_public_v12_upgrade_preserves_rows_and_actual_rebuild_queries(
         baseline_pages = [connection.execute(sql).fetchall() for sql in page_sql]
 
     assert migrate_catalogue(config, lambda: NOW) == Advanced(12, 13)
-    assert list(rebuild._stored_facts(data, batch_size=2)) == before_states
+    assert (
+        list(rebuild._stored_facts(catalogue_store(data), batch_size=2))
+        == before_states
+    )
     with read_connection(data) as connection:
         after = _rows(connection)
         assert after.pop("schema_migrations")[:-1] == before.pop("schema_migrations")
@@ -180,7 +184,10 @@ def test_public_v12_upgrade_preserves_rows_and_actual_rebuild_queries(
     assert migrate_catalogue(config, lambda: NOW) == Current(13)
 
     transactions = CatalogueTransactions(
-        data, writer_gate=threading.Lock(), clock=lambda: NOW, uuid_factory=uuid4
+        catalogue_store(data),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
     )
     rebuild._discharge(transactions, UUID(tied_ids[0]))
     with read_connection(data) as connection:

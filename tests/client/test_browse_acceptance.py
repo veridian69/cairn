@@ -176,8 +176,8 @@ async def test_promoter_promotes_candidate_and_agent_is_not_offered(
             assert outcome is not None and outcome.status == "promoted", outcome
             assert outcome.receipt_outcome == "committed"
             derived = str(outcome.derived_fact_id)
-            assert "/memory/v1/propose" in paths
-            assert "/memory/v1/proposal-accept" in paths
+            assert "/memory/v2/propose" in paths
+            assert "/memory/v2/proposal-accept" in paths
             await c.handle("x")
             assert mode(c) == "list"
             top = dict(c.view[0])
@@ -218,7 +218,7 @@ async def test_uncertain_acceptance_is_not_reported_and_replays(
         source = await api.remember("Losable promotion", evidence_payload="Evidence")
         source_id = source["result"]["fact_ids"][0]
         upstream = http._transport
-        lose = {"/memory/v1/proposal-accept"}
+        lose = {"/memory/v2/proposal-accept"}
 
         class Lossy(httpx.AsyncBaseTransport):
             async def handle_async_request(
@@ -264,7 +264,7 @@ async def test_lost_preflight_read_after_proposal_is_not_unknown(
         api = memory_support.Api(http, token)
         await api.remember("Preflight promotion", evidence_payload="Evidence")
         upstream = http._transport
-        lose = {"/memory/v1/proposal-read"}
+        lose = {"/memory/v2/proposal-read"}
 
         class Lossy(httpx.AsyncBaseTransport):
             async def handle_async_request(
@@ -333,7 +333,7 @@ async def test_suggestions_and_connection_are_read_only(
             assert "retrieve: yes" in text and "promote: no" in text
             assert "p promotion needs ingest and promote: unavailable" in text
             assert token not in text
-            assert set(paths) == {"/memory/v1/diagnose", "/memory/v1/suggest"}
+            assert set(paths) == {"/memory/v2/diagnose", "/memory/v2/suggest"}
         assert fact_count(instance) == count
 
 
@@ -392,14 +392,14 @@ async def test_real_correction_supersedes_and_an_exact_retry_replays(
         instance.clock.now = instance.clock.now.replace(minute=5)
         new = (await api.remember("The build uses port 8124."))["result"]
         old_id, new_id = old["fact_ids"][0], new["fact_ids"][0]
-        async with lossy(http, "/memory/v1/correct") as lost:
+        async with lossy(http, "/memory/v2/correct") as lost:
             async with browser(lost, token, instance) as (c, paths):
                 await c.start()
                 assert [r["fact_id"] for r in c.view] == [new_id, old_id]
                 await c.handle("m")
                 await c.handle("j")
                 await type_reason(c, "X", "Port changed in the build")
-                assert "/memory/v1/correct" not in paths
+                assert "/memory/v2/correct" not in paths
                 instance.clock.now = instance.clock.now.replace(minute=10)
                 await c.handle("y")
                 assert c.write_outcome is not None
@@ -443,7 +443,7 @@ async def test_real_disagreement_is_recorded_between_the_two_facts(
             await c.handle("m")
             await c.handle("k")
             await type_reason(c, "d", "The two days conflict")
-            assert "/memory/v1/disagree" not in paths
+            assert "/memory/v2/disagree" not in paths
             await c.handle("y")
             outcome = c.write_outcome
             assert outcome is not None and outcome.status == "recorded", outcome
@@ -490,7 +490,7 @@ async def test_real_proposal_rejection_is_recorded_and_leaves_the_source(
             assert [p.proposal_id for p in c.pending] == [proposal_id]
             await c.handle("enter")
             await type_reason(c, "x", "Not durable enough")
-            assert "/memory/v1/proposal-reject" not in paths
+            assert "/memory/v2/proposal-reject" not in paths
             await c.handle("y")
             outcome = c.write_outcome
             assert outcome is not None and outcome.status == "recorded", outcome
@@ -525,10 +525,10 @@ async def test_real_arrive_then_an_explicit_acknowledge_visit(
             assert mode(c) == "confirm", c.message
             # Only status was read on opening the view; nothing was opened.
             assert (
-                set(paths) & {"/memory/v1/session-open", "/memory/v1/visit-issue"}
+                set(paths) & {"/memory/v2/session-open", "/memory/v2/visit-issue"}
                 == set()
             )
-            assert "/memory/v1/session-read" in paths
+            assert "/memory/v2/session-read" in paths
             await c.handle("y")
             outcome = c.write_outcome
             assert outcome is not None and outcome.status == "recorded", outcome
@@ -536,7 +536,7 @@ async def test_real_arrive_then_an_explicit_acknowledge_visit(
             text = "\n".join(line.text for line in c._screen_lines())
             assert "Briefing. The visit is NOT acknowledged." in text
             assert "The build uses port 8123." in text
-            assert "/memory/v1/visit-acknowledge" not in paths
+            assert "/memory/v2/visit-acknowledge" not in paths
             await c.handle("esc")
             status = c.session_status
             # status (no turn_id) does not report the visit: only the
@@ -546,11 +546,11 @@ async def test_real_arrive_then_an_explicit_acknowledge_visit(
             assert status.acknowledged_watermark == 0
             assert str(c.issued_visit) == outcome.visit_id
             await c.handle("v")
-            assert mode(c) == "confirm" and "/memory/v1/visit-acknowledge" not in paths
+            assert mode(c) == "confirm" and "/memory/v2/visit-acknowledge" not in paths
             await c.handle("y")
             acknowledged = c.write_outcome
             assert acknowledged is not None and acknowledged.status == "recorded"
-            assert paths.count("/memory/v1/visit-acknowledge") == 1
+            assert paths.count("/memory/v2/visit-acknowledge") == 1
             snapshot = acknowledged.snapshot
             assert snapshot is not None and snapshot.acknowledged_at is not None
             assert snapshot.acknowledged_watermark == 1
@@ -575,7 +575,7 @@ async def test_real_remember_is_saved_and_visible_through_the_client(
             await keys(c, "S", "w", *"The deploy uses port 9000.", "enter", "enter")
             await keys(c, *"Measured", "enter")
             assert mode(c) == "confirm", c.message
-            assert "/memory/v1/turn-begin" not in paths
+            assert "/memory/v2/turn-begin" not in paths
             await c.handle("y")
             outcome = c.write_outcome
             assert outcome is not None and outcome.status == "saved", outcome
@@ -604,7 +604,7 @@ async def test_real_abandon_of_an_unknown_checkpoint(
     instance = memory_support.Instance(tmp_path)
     _, token = instance.add_actor(segments=[])
     async with memory_support.serve(instance) as http:
-        async with lossy(http, "/memory/v1/turn-begin") as lost:
+        async with lossy(http, "/memory/v2/turn-begin") as lost:
             async with browser(lost, token, instance, uuid4()) as (c, paths):
                 await c.start()
                 await keys(c, "S", "w", *"Lost output", "enter", "enter", "enter")
@@ -616,12 +616,12 @@ async def test_real_abandon_of_an_unknown_checkpoint(
                 )
                 attempt = c.write
                 assert attempt is not None and c.unresolved_writes
-                assert "/memory/v1/turn-prepare" not in paths
+                assert "/memory/v2/turn-prepare" not in paths
                 await keys(c, "esc", "b")
                 assert mode(c) == "input"
                 await keys(c, *"Output was lost", "enter")
                 assert mode(c) == "confirm"
-                assert "/memory/v1/turn-abandon" not in paths
+                assert "/memory/v2/turn-abandon" not in paths
                 await c.handle("y")
                 abandoned = c.write_outcome
                 assert abandoned is not None and abandoned.status == "recorded"
@@ -666,7 +666,7 @@ def test_pty_smoke_lists_opens_and_quits(
         with server(instance, listener):
             with httpx.Client(base_url=endpoint, trust_env=False) as http:
                 saved = http.post(
-                    "/memory/v1/remember",
+                    "/memory/v2/remember",
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Idempotency-Key": "33333333-3333-4333-8333-333333333333",

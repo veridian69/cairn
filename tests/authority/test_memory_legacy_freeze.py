@@ -1,12 +1,19 @@
-"""v0.7.13 adds operations; it must not change one byte of the legacy surface."""
+"""The legacy surface stays frozen, but for the changes named below."""
 
 import json
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
+import pytest
+from support.catalogue_fixture import Catalogue
 from test_memory import _recall, _seed
-from test_retrieval import _ingest_facts
+from test_retrieval import _CORRELATION_ID, _agent_actor, _authority, _ingest_facts
 
 from cairn.authority.memory_codec import memory_value
+from cairn.authority.mutations import InvalidateFacts
+from cairn.catalogue.transactions import Committed
+from cairn.client.validation import _object
 from cairn.transports.memory.contracts import openapi_document
 
 _FIXTURE = (
@@ -34,6 +41,20 @@ _LEGACY_HIT_KEYS = {
 }
 
 
+def _constraints(schema: dict[str, Any]) -> dict[str, Any]:
+    """A schema without its prose, the part a validator enforces."""
+    result = {
+        key: value
+        for key, value in schema.items()
+        if key not in {"title", "description"}
+    }
+    if "properties" in result:
+        result["properties"] = {
+            name: _constraints(value) for name, value in result["properties"].items()
+        }
+    return result
+
+
 def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     frozen = json.loads(_FIXTURE.read_text())
     current = openapi_document()
@@ -55,13 +76,244 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     expected_paths = {"/memory/v1/recall", "/memory/v1/history"}
     assert set(frozen["schemas"]) == expected_schemas
     assert set(frozen["paths"]) == expected_paths
+    # The memory surface later moved from /memory/v1 to /memory/v2: only the
+    # path keys change, and each operation is still compared in full below.
+    frozen["paths"] = {
+        path.replace("/memory/v1/", "/memory/v2/", 1): item
+        for path, item in frozen["paths"].items()
+    }
+    # The one later, deliberate change to the legacy surface: plain recall
+    # filters by relevance unless the caller passes relevant_only false.
+    flag = frozen["schemas"]["RecallRequest"]["properties"]["relevant_only"]
+    assert flag["default"] is False
+    flag["default"] = True
+    flag["description"] = (
+        "Default true: a memory is eligible if it shares an identifier or a "
+        "word with the query, or qualifies as a semantic member (on "
+        "PostgreSQL, one of the body-vector list's 256 places). A common "
+        'word such as "the" counts only when a grading semantic source '
+        "answered; otherwise a shared content token is needed. The filter "
+        "is broad: the ranking and the byte budget decide what comes back. "
+        "Set false only when the task needs memories that do not match the "
+        "query; they are then eligible too."
+    )
+    # The second: a memory fact may name the facts it superseded. Optional
+    # and absent when there are none, so a legacy packet is unchanged.
+    supersedes = current["components"]["schemas"]["MemoryFactBody"]["properties"][
+        "supersedes"
+    ]
+    assert "supersedes" not in frozen["schemas"]["MemoryFactBody"]["properties"]
+    assert (
+        "supersedes"
+        not in current["components"]["schemas"]["MemoryFactBody"]["required"]
+    )
+    frozen["schemas"]["MemoryFactBody"]["properties"]["supersedes"] = supersedes
+    # The third (Operator, 4 December 2026): history may list the descriptors of
+    # disclosed facts. Optional and absent when there are none, so a legacy
+    # history packet is unchanged; DescriptorsBody is new and not frozen.
+    history = current["components"]["schemas"]["HistoryBody"]
+    assert "descriptors" not in frozen["schemas"]["HistoryBody"]["properties"]
+    assert "descriptors" not in history.get("required", [])
+    frozen["schemas"]["HistoryBody"]["properties"]["descriptors"] = history[
+        "properties"
+    ]["descriptors"]
+    # The seventh, applied first because the later checks compare against
+    # the frozen fact: the keys the server has always sent and the client
+    # has always required are published as required. The nullable fact
+    # metadata stays nullable and loses its default; semantic_degraded loses
+    # its default. Nothing on the wire changes.
+    # Each addition is pinned with the key it follows in the published
+    # required list (the model's field order), not read back from it.
+    nullable: dict[str, Any] = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    always: dict[str, list[tuple[str, str, dict[str, Any]]]] = {
+        "MemoryFactBody": [
+            ("assertion_id", "trust", nullable),
+            ("derived_from", "assertion_id", nullable),
+            ("promoted_by", "derived_from", nullable),
+            ("evidence_id", "promoted_by", nullable),
+            ("valid_from", "evidence_id", nullable),
+            ("valid_to", "valid_from", nullable),
+            ("invalidated_at", "recorded_at", nullable),
+        ],
+        "RecallBody": [("semantic_degraded", "policy", {"type": "boolean"})],
+    }
+    for name, additions in always.items():
+        before = frozen["schemas"][name]
+        now = current["components"]["schemas"][name]
+        required = list(before["required"])
+        for key, after, shape in additions:
+            assert key not in required, (name, key)
+            assert "default" in before["properties"][key], (name, key)
+            assert _constraints(now["properties"][key]) == shape, (name, key)
+            before["properties"][key] = now["properties"][key]
+            required.insert(required.index(after) + 1, key)
+        before["required"] = required
+    # The fourth: recall takes two optional fields, a hit may come in an
+    # excerpt form, but only when the request asked, and the recall packet
+    # always carries omitted. That last part breaks a client validating the
+    # closed packet; Operator accepted it with clients upgraded first
+    # (docs/clients.md, "Upgrade order for memory predecessors"). The new
+    # definitions are pinned here as literals, not read back from the schema.
+    schemas = current["components"]["schemas"]
+    request = frozen["schemas"]["RecallRequest"]
+    pinned_request = {
+        "max_hit_bytes": {"type": "integer", "minimum": 256, "maximum": 65536},
+        "intent": {"type": "string", "enum": ["current", "history", "lookup"]},
+    }
+    for field, literal in pinned_request.items():
+        assert field not in request["properties"]
+        assert field not in schemas["RecallRequest"].get("required", [])
+        published = schemas["RecallRequest"]["properties"][field]
+        assert _constraints(published) == literal, field
+        assert "null" not in json.dumps(_constraints(published)), field
+        request["properties"][field] = published
+    # The sixth: recall takes an optional boolean as_given, default false; a
+    # question-shaped query without it is refused (docs/clients.md, "Breaking
+    # change"). Pinned as a literal, as above.
+    assert "as_given" not in request["properties"]
+    assert "as_given" not in schemas["RecallRequest"].get("required", [])
+    as_given = schemas["RecallRequest"]["properties"]["as_given"]
+    assert _constraints(as_given) == {"type": "boolean", "default": False}
+    request["properties"]["as_given"] = as_given
+    packet = frozen["schemas"]["RecallBody"]
+    assert "omitted" not in packet["properties"]
+    assert packet["properties"]["hits"]["items"] == {
+        "$ref": "#/components/schemas/MemoryFactBody"
+    }
+    # The fifth puts RecallFactBody, below, in place of MemoryFactBody.
+    packet["properties"]["hits"]["items"] = {
+        "anyOf": [
+            {"$ref": "#/components/schemas/RecallFactBody"},
+            {"$ref": "#/components/schemas/RecallExcerptHitBody"},
+        ]
+    }
+    omitted = schemas["RecallBody"]["properties"]["omitted"]
+    assert _constraints(omitted) == {"$ref": "#/components/schemas/OmittedBody"}
+    packet["properties"]["omitted"] = omitted
+    packet["required"] = [*packet["required"], "omitted"]
+    # The fifth adds folded, distinct fact IDs, and subject_capped, both
+    # always sent.
+    assert _constraints(schemas["OmittedBody"]) == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "not_returned",
+            "budget_skipped",
+            "skipped_higher_ranked",
+            "folded",
+            "subject_capped",
+        ],
+        "properties": {
+            "not_returned": {"type": "integer", "minimum": 0},
+            "budget_skipped": {"type": "integer", "minimum": 0},
+            "skipped_higher_ranked": {"type": "boolean"},
+            "folded": {
+                "type": "array",
+                "items": {"type": "string", "format": "uuid"},
+                "maxItems": 16,
+                "uniqueItems": True,
+            },
+            "subject_capped": {"type": "integer", "minimum": 0},
+        },
+    }
+    assert _constraints(schemas["ExcerptBody"]) == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["text", "start", "end"],
+        "properties": {
+            "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+            "start": {"type": "integer", "minimum": 0, "maximum": 65535},
+            "end": {"type": "integer", "minimum": 1, "maximum": 65536},
+        },
+    }
+    # The excerpt form is a memory fact with excerpt and body_bytes, both
+    # required, in place of body.
+    hit = schemas["RecallExcerptHitBody"]
+    fact = frozen["schemas"]["MemoryFactBody"]
+    assert hit["additionalProperties"] is False
+    assert sorted(hit["required"]) == sorted(
+        [
+            *(name for name in fact["required"] if name != "body"),
+            "excerpt",
+            "body_bytes",
+        ]
+    )
+    assert _constraints(hit["properties"]["excerpt"]) == {
+        "$ref": "#/components/schemas/ExcerptBody"
+    }
+    assert _constraints(hit["properties"]["body_bytes"]) == {
+        "type": "integer",
+        "exclusiveMinimum": 256,
+        "maximum": 65536,
+    }
+    assert {
+        name: value
+        for name, value in hit["properties"].items()
+        if name not in {"excerpt", "body_bytes", "superseded_by", "relevance_score"}
+    } == {
+        name: value
+        for name, value in fact["properties"].items()
+        if name not in {"body", "relevance_score"}
+    }
+    # The fifth: fused ranking with intent in effect. A recall hit, in
+    # either form, may carry superseded_by, optional and never null, only on
+    # a predecessor shown in history intent; history, recall-page and suggest
+    # keep MemoryFactBody, so their schemas stay as frozen. A client that
+    # validates the closed hit schema refuses such a hit, and one that
+    # validates suggest's closed policy set refuses the fused/v1 strings, so
+    # clients upgrade first (docs/clients.md, as above).
+    # Both recall hit forms bound relevance_score to [0, 1] and publish
+    # superseded_by as a UUID; MemoryFactBody keeps its unbounded score.
+    superseded_by = {"type": "string", "format": "uuid"}
+    score = {"type": "number", "minimum": 0, "maximum": 1}
+    assert _constraints(fact["properties"]["relevance_score"]) == {"type": "number"}
+    recall_fact = schemas["RecallFactBody"]
+    assert recall_fact["required"] == fact["required"]
+    assert recall_fact["additionalProperties"] is False
+    assert {
+        name: value
+        for name, value in recall_fact["properties"].items()
+        if name not in {"superseded_by", "relevance_score"}
+    } == {
+        name: value
+        for name, value in fact["properties"].items()
+        if name != "relevance_score"
+    }
+    for form in (recall_fact, hit):
+        assert "superseded_by" not in form["required"]
+        assert _constraints(form["properties"]["superseded_by"]) == superseded_by
+        assert _constraints(form["properties"]["relevance_score"]) == score
+    # The recall summary's first sentence said "deterministic fading"; the fused
+    # ranking has no time term, so the opening is replaced, pinned here.
+    summary = current["paths"]["/memory/v2/recall"]["post"]["summary"]
+    legacy = frozen["paths"]["/memory/v2/recall"]["post"]
+    assert legacy["summary"] == (
+        "Recall authorised, attributed memories with deterministic fading."
+    )
+    assert summary.startswith(
+        "Recall authorised, attributed memories, ranked deterministically; "
+        "policy names the ranking (fused/v1) "
+    )
+    legacy["summary"] = summary
+    # The sixth again: recall's 400 may also be the question packet, and only
+    # that one: the page packet's details cannot come from plain recall.
+    failure = legacy["responses"]["400"]["content"]["application/json"]
+    assert failure["schema"] == {"$ref": "#/components/schemas/FailureEnvelope"}
+    failure["schema"] = {
+        "oneOf": [
+            {"$ref": "#/components/schemas/FailureEnvelope"},
+            {"$ref": "#/components/schemas/QuestionFailureEnvelope"},
+        ]
+    }
     for name, schema in frozen["schemas"].items():
         assert current["components"]["schemas"][name] == schema, name
     for path, item in frozen["paths"].items():
         assert current["paths"][path] == item, path
 
 
-def test_legacy_recall_packet_keys_are_unchanged(tmp_path: Path) -> None:
+def test_legacy_recall_packet_keys_are_unchanged(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
     _ingest_facts(tmp_path, bodies=("frozen memory",))
     document = memory_value(_recall(tmp_path, "frozen"))
@@ -74,6 +326,37 @@ def test_legacy_recall_packet_keys_are_unchanged(tmp_path: Path) -> None:
         "disagreements",
         "resolutions",
         "semantic_degraded",
+        # The one named addition, always present.
+        "omitted",
     }
     assert len(document["hits"]) > 0
     assert set(document["hits"][0]) == _LEGACY_HIT_KEYS
+
+
+def test_frozen_hit_schema_rejects_predecessors_from_ordinary_correct(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed(tmp_path)
+    old, replacement = _ingest_facts(
+        tmp_path, bodies=("old memory", "quartz replacement")
+    )
+    corrected = _authority(tmp_path).invalidate(
+        _agent_actor(),
+        InvalidateFacts((old,), "Corrected the memory.", replacement),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(corrected, Committed)
+    (hit,) = [
+        h for h in _recall(tmp_path, "quartz").hits if h.fact.fact_id == replacement
+    ]
+    packet = memory_value(hit)
+    assert isinstance(packet, dict)
+    assert packet["supersedes"] == [str(old)]
+
+    # The old client passed these exact fields to the strict object check.
+    frozen_fields = frozenset(_LEGACY_HIT_KEYS)
+    with pytest.raises(ValueError, match="^object_fields$"):
+        _object(packet, frozen_fields)
+    packet.pop("supersedes")
+    assert _object(packet, frozen_fields)["fact_id"] == str(replacement)

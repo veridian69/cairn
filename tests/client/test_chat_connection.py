@@ -224,7 +224,7 @@ def test_diagnose_uses_bounded_memory_handshake(tmp_path: Path) -> None:
                 "principal_id": str(actor.expected_principal),
                 "principal_kind": "workload",
                 "product_version": "0.1.0",
-                "contract_identity": "cairn.memory/v1",
+                "contract_identity": "cairn.memory/v2",
                 "contract_digest": "a" * 64,
                 "mcp_contract_digest": "b" * 64,
                 "scope": {
@@ -256,5 +256,5 @@ def test_diagnose_uses_bounded_memory_handshake(tmp_path: Path) -> None:
     )
 
     assert result.status is ConnectionStatus.READY
-    assert requests[0].url.path == "/memory/v1/diagnose"
+    assert requests[0].url.path == "/memory/v2/diagnose"
     assert requests[0].headers["Authorization"] == "Bearer cairn1.secret"

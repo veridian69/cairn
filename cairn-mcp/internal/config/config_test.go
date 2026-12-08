@@ -27,7 +27,7 @@ func TestParseConfigDefaults(t *testing.T) {
 	if got, want := cfg.Port, 8765; got != want {
 		t.Fatalf("port %d, want %d", got, want)
 	}
-	if got, want := cfg.UpstreamURL, "https://cairn.example.invalid/memory/v1/mcp"; got != want {
+	if got, want := cfg.UpstreamURL, "https://cairn.example.invalid/memory/v2/mcp"; got != want {
 		t.Fatalf("upstream %q, want %q", got, want)
 	}
 	if got, want := cfg.ConnectTimeout, 5*time.Second; got != want {
@@ -205,7 +205,7 @@ func TestParseConfigDefaultsCairnCredentialPath(t *testing.T) {
 	if cfg.CairnCredentialPath != want {
 		t.Fatalf("CairnCredentialPath = %q, want %q", cfg.CairnCredentialPath, want)
 	}
-	if cfg.UpstreamURL != "https://cairn.example.invalid/memory/v1/mcp" {
+	if cfg.UpstreamURL != "https://cairn.example.invalid/memory/v2/mcp" {
 		t.Fatalf("UpstreamURL = %q", cfg.UpstreamURL)
 	}
 }

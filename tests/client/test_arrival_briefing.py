@@ -190,6 +190,23 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+def fused_recall_body(*facts: dict[str, Any]) -> dict[str, Any]:
+    """A fused/v1 packet: the only family whose hits may carry superseded_by."""
+    result = recall_body(*facts)
+    result["policy"] = (
+        "fused/v1: body words (content-token count); RRF k 60; ties newest "
+        "then id; relevant_only: word, identifier or semantic-member match"
+    )
+    result["omitted"] = {
+        "not_returned": 0,
+        "budget_skipped": 0,
+        "skipped_higher_ranked": False,
+        "folded": [],
+        "subject_capped": 0,
+    }
+    return result
+
+
 def recall_body(*facts: dict[str, Any]) -> dict[str, Any]:
     result = {
         "hits": list(facts),
@@ -912,3 +929,109 @@ async def test_real_correction_between_reads_and_self_replacement_compatibility(
         assert corrected["outcome"] == "committed"
         history = await memory.history(UUID(new))
         assert history.data["corrections"]
+
+
+@pytest.mark.anyio
+async def test_a_replaced_hit_never_appears_as_a_current_fact() -> None:
+    """History intent places a replaced fact after its successor, marked with
+    ``superseded_by``; the briefing summarises only the current hits."""
+    from cairn.client.briefing import build_arrival_briefing
+
+    first, replaced, second = (str(UUID(int=i, version=4)) for i in (1, 2, 3))
+    hits = [
+        fact(first, supersedes=[replaced]),
+        fact(
+            replaced,
+            body="The measured port was 7000.",
+            invalidated_at=BEFORE,
+            superseded_by=first,
+        ),
+        fact(second, body="The spare port is 7002."),
+    ]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("recall"):
+            return httpx.Response(200, json=fused_recall_body(*hits))
+        history = history_body()
+        history.update(
+            facts=[fact(json.loads(request.content)["fact_id"])],
+            corrections=[],
+            disagreements=[],
+            resolutions=[],
+        )
+        history["budget_consumed"] = count_bytes(history)
+        return httpx.Response(200, json=history)
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await build_arrival_briefing(client(http), "previous port")
+    assert [item.fact_id for item in result.summary] == [UUID(first), UUID(second)]
+    assert [item.reference.index for item in result.summary] == [0, 2]
+    assert [item.excerpt for item in result.summary] == [
+        "The measured port is 7001.",
+        "The spare port is 7002.",
+    ]
+    assert result.omitted_summary_count == 0
+    assert result.history_fact_ids == (UUID(first), UUID(second))
+    # The packet itself is left as the server sent it.
+    assert result.recall is not None
+    packet_hits = result.recall.data["hits"]
+    assert isinstance(packet_hits, tuple) and isinstance(packet_hits[1], Mapping)
+    assert packet_hits[1]["superseded_by"] == first
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("named_by", ["successor", "other", "none"])
+async def test_a_flagged_hit_is_change_evidence_only_when_its_successor_names_it(
+    named_by: str,
+) -> None:
+    """At 16 ids a successor's supersedes may be truncated, so the client
+    accepts a flag it does not name; the briefing then does not treat the
+    flagged hit's invalidation as a change, even when another hit names it."""
+    from cairn.client.briefing import build_arrival_briefing
+
+    first, replaced, third = (str(UUID(int=i, version=4)) for i in (1, 2, 3))
+    others = [str(UUID(int=100 + i, version=4)) for i in range(16)]
+    listed = [replaced] if named_by == "successor" else others
+    hits = [
+        fact(first, recorded_at=BEFORE, supersedes=sorted(listed)),
+        fact(
+            replaced,
+            body="The measured port was 7000.",
+            recorded_at=BEFORE,
+            invalidated_at=AFTER,
+            superseded_by=first,
+        ),
+        fact(
+            third,
+            body="The port note.",
+            recorded_at=BEFORE,
+            **({"supersedes": [replaced]} if named_by == "other" else {}),
+        ),
+    ]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("recall"):
+            return httpx.Response(200, json=fused_recall_body(*hits))
+        history = history_body()
+        history.update(
+            facts=[fact(json.loads(request.content)["fact_id"], recorded_at=BEFORE)],
+            corrections=[],
+            disagreements=[],
+            resolutions=[],
+        )
+        history["budget_consumed"] = count_bytes(history)
+        return httpx.Response(200, json=history)
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await build_arrival_briefing(
+            client(http), "previous port", since=datetime(2026, 9, 9, tzinfo=UTC)
+        )
+    assert result.recall is not None
+    recall_changes = {
+        (ref.collection, ref.index) for ref in result.changes if ref.packet == "recall"
+    }
+    assert recall_changes == ({("hits", 1)} if named_by == "successor" else set())

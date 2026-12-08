@@ -17,6 +17,8 @@ from conftest import (
     scenario,
     serve,
 )
+from support import catalogue_scan
+from support.catalogue_fixture import Catalogue
 
 # The canonical AWS documentation example key — a synthetic positive that
 # trips cairn.secret/v1/upstream/AWSKeyDetector (see
@@ -30,10 +32,11 @@ AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
 async def test_scope_06_realm_root_writes_require_an_explicit_root_grant(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A repository-scoped grant cannot write or promote at the realm
     root; an explicit root grant can."""
-    instance = Instance(tmp_path, "SCOPE-06")
+    instance = Instance(tmp_path, "SCOPE-06", catalogue=catalogue)
     scoped = instance.add_actor(
         segments=[REPO], operations=["ingest", "retrieve", "promote"]
     )
@@ -87,10 +90,11 @@ async def test_scope_06_realm_root_writes_require_an_explicit_root_grant(
 async def test_scope_07_malformed_identifiers_are_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """Malformed realm, segment kind and segment identifier are each
     rejected before custody with the field named."""
-    instance = Instance(tmp_path, "SCOPE-07")
+    instance = Instance(tmp_path, "SCOPE-07", catalogue=catalogue)
     token = instance.add_actor(segments=[], operations=["ingest"])
 
     async with serve(instance, transport) as running:
@@ -121,9 +125,10 @@ async def test_scope_07_malformed_identifiers_are_rejected(
 async def test_scope_08_sixteen_segments_pass_and_seventeen_fail(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A 16-segment path is accepted and a 17-segment path is rejected."""
-    instance = Instance(tmp_path, "SCOPE-08")
+    instance = Instance(tmp_path, "SCOPE-08", catalogue=catalogue)
     token = instance.add_actor(segments=[], operations=["ingest"])
     segments_16 = [
         {"kind": "component", "identifier": f"segment-{index:02d}"}
@@ -149,9 +154,10 @@ async def test_scope_08_sixteen_segments_pass_and_seventeen_fail(
 async def test_trust_04_ingest_without_classification_is_rejected(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """An ingest without a classification is rejected before custody."""
-    instance = Instance(tmp_path, "TRUST-04")
+    instance = Instance(tmp_path, "TRUST-04", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
     body = ingest_body()
     del body["classification"]
@@ -170,10 +176,12 @@ async def test_trust_04_ingest_without_classification_is_rejected(
 @scenario("TRUST-05")
 @pytest.mark.anyio
 async def test_trust_05_custom_classification_is_rejected(
-    tmp_path: Path, transport: str
+    tmp_path: Path,
+    transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """A classification outside the closed vocabulary is rejected."""
-    instance = Instance(tmp_path, "TRUST-05")
+    instance = Instance(tmp_path, "TRUST-05", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
 
     async with serve(instance, transport) as running:
@@ -194,18 +202,20 @@ async def test_trust_05_custom_classification_is_rejected(
 async def test_trust_06_suspected_secret_is_rejected_not_classified(
     tmp_path: Path,
     transport: str,
+    catalogue: Catalogue,
 ) -> None:
     """Suspected secret material is rejected rather than classified: the
     custody screen refuses the fact, nothing reaches custody, and the
     denial names the rule without the content."""
-    instance = Instance(tmp_path, "TRUST-06")
+    instance = Instance(tmp_path, "TRUST-06", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
 
-    async with serve(instance, transport) as running:
-        outcome = await running.client.ingest(
-            ingest_body(facts=[{"body": f"the key is {AWS_EXAMPLE_KEY}"}]),
-            credential=token,
-        )
+    with catalogue_scan.recording(instance.data_path) as sent:
+        async with serve(instance, transport) as running:
+            outcome = await running.client.ingest(
+                ingest_body(facts=[{"body": f"the key is {AWS_EXAMPLE_KEY}"}]),
+                credential=token,
+            )
 
     assert outcome.failure_code == "secret_rejected"
     assert outcome.detail == {
@@ -218,4 +228,8 @@ async def test_trust_06_suspected_secret_is_rejected_not_classified(
     deny = instance.events("realm")[-1]
     assert deny["outcome"] == "deny"
     assert deny["reason_code"] == "secret_upstream_awskeydetector"
-    assert AWS_EXAMPLE_KEY.encode() not in instance.catalogue_bytes()
+    # Nothing reached custody: the key is in no committed row, on SQLite
+    # in no byte of the catalogue's files, and in nothing the server's
+    # store sent to the database, a statement's text or a bound value.
+    instance.assert_absent(AWS_EXAMPLE_KEY.encode())
+    assert sent.find(AWS_EXAMPLE_KEY.encode()) == []

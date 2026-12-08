@@ -248,7 +248,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "options:")
 	fmt.Fprintln(w, "  --bind-host string (default 127.0.0.1)")
 	fmt.Fprintln(w, "  --port int (default 8765)")
-	fmt.Fprintln(w, "  --upstream-url string (default https://cairn.example.invalid/memory/v1/mcp)")
+	fmt.Fprintln(w, "  --upstream-url string (default https://cairn.example.invalid/memory/v2/mcp)")
 	fmt.Fprintln(w, "  --allow-http-upstream")
 	fmt.Fprintln(w, "  --local-token-path string (default ~/.config/cairn/relay-token; serve and check only)")
 	fmt.Fprintln(w, "  --cf-client-id-path string (default ~/.config/cairn/cf-access-client-id)")

@@ -327,7 +327,8 @@ _COVERAGE_ONLY = (
     + "RETURN count(CASE WHEN valid THEN null ELSE 1 END) = 0 AS coverage_valid\n"
 )
 
-# #204: per-episode verdicts under the same gathered domain and predicate.
+# Startup repair: per-episode verdicts under the same gathered domain and
+# predicate.
 _COVERAGE_ROWS = (
     _GATHER
     + "WITH e, coalesce("
@@ -336,14 +337,16 @@ _COVERAGE_ROWS = (
     + "RETURN e.uuid AS uuid, valid\n"
 )
 
-# #318: the gathered domain restricted to named episodes, for the facts one
+# Partition verdicts: the gathered domain restricted to named episodes, for
+# the facts one
 # projection wrote. Same predicate, so a fact it passes passes the gate.
 _COVERAGE_NAMED = _COVERAGE_ROWS.replace(
     "MATCH (e:Episodic)\n", "MATCH (e:Episodic) WHERE e.uuid IN $uuids\n", 1
 )
 assert _COVERAGE_NAMED != _COVERAGE_ROWS
 
-# #318: scoring for a partition whose coverage is already established (see
+# Partition verdicts: scoring for a partition whose coverage is already
+# established (see
 # ``PartitionVerdicts``). It proves nothing; for a covered partition whose
 # counts agree it returns what ``_SEARCH`` returns: the same eligible count
 # and the same grades in the same order.
@@ -500,7 +503,7 @@ class FactUnitIndex:
     async def verify(
         self, driver: GraphDriver, group: str, identities: Sequence[str]
     ) -> bool:
-        """#318: the unit gate's verdict for these episodes alone."""
+        """Partition verdicts: the unit gate's verdict for these episodes alone."""
         await _ready(driver)
         rows, _, _ = await driver.execute_query(
             _COVERAGE_NAMED,
@@ -513,7 +516,7 @@ class FactUnitIndex:
     async def trusted_search(
         self, driver: GraphDriver, group: str, vector: list[float]
     ) -> tuple[int, tuple[tuple[str, str, float], ...]]:
-        """#318: grades without the coverage walk. Only for a partition
+        """Partition verdicts: grades without the coverage walk. Only for a partition
         whose verdict the caller holds."""
         await _ready(driver)
         rows, _, _ = await driver.execute_query(

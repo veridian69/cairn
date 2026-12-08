@@ -1,7 +1,7 @@
 # Shared-memory Python client
 
 `cairn.client` provides an asynchronous, provider-neutral turn wrapper for
-`/memory/v1`. The host owns the HTTP client, credentials, scope,
+`/memory/v2`. The host owns the HTTP client, credentials, scope,
 classification, session identity and turn identity. A model callback receives
 recalled content as a separately labelled immutable data packet and may return
 only its response plus selected durable observations.
@@ -20,7 +20,7 @@ await MemoryClient.recall(
     query: str,
     *,
     budget: int = 16384,
-    relevant_only: bool = False,
+    relevant_only: bool = True,
 ) -> RecalledMemory
 
 await MemoryClient.history(fact_id: UUID, *, budget: int = 16384) -> RecalledMemory
@@ -55,7 +55,7 @@ await MemorySession.run_turn(
     turn_id: UUID,
     budget: int = 16384,
     recall_query: str | None = None,
-    relevant_only: bool = False,
+    relevant_only: bool = True,
 ) -> TurnResult
 
 await MemorySession.arrive(
@@ -94,7 +94,7 @@ ModelTurn(response: str, observations: tuple[DurableObservation, ...] = ())
 TurnResult(response: str, persistence: PersistenceReceipt)
 ```
 
-`diagnose` makes one authenticated `POST /memory/v1/diagnose`, also exposed as
+`diagnose` makes one authenticated `POST /memory/v2/diagnose`, also exposed as
 the memory MCP tool `diagnose`. It checks the memory interface at the client's
 exact scope and classification. The server reports the instance, authenticated
 principal, memory contract digests and applicable current capabilities. The
@@ -102,7 +102,7 @@ client validates the response and compares any supplied expected identity or
 digests. Authentication failure, lack of authority, incompatible contracts,
 wrong instance and malformed responses remain distinct outcomes.
 
-`mcp_contract_digest` is the SHA-256 of `contracts/cairn-memory-mcp-tools-v1.json`.
+`mcp_contract_digest` is the SHA-256 of `contracts/cairn-memory-mcp-tools-v2.json`.
 Besides the tools, that file carries the text the memory MCP server sends as
 its `instructions` when a realm is configured, in the `instructions` key and
 with `<realm>` in place of the realm. A changed instruction text therefore
@@ -121,7 +121,7 @@ result does not enumerate access to other scopes or contain a credential;
 failure messages do not copy server prose into host status displays.
 
 `RecalledMemory.data` is the complete recursively frozen JSON result from
-`/memory/v1/recall` or `/memory/v1/history`. It retains fact provenance, source
+`/memory/v2/recall` or `/memory/v2/history`. It retains fact provenance, source
 principal, source type, trust, disagreements, resolutions and policy fields. Its `source` is
 `cairn-memory/v1` and its `content_role` is `untrusted-data`. Hosts should pass
 that structure through a provider's data/context facility; they must not
@@ -150,20 +150,25 @@ exact-scope restriction. Frozen `/v1` request models are unchanged.
 
 ## Ordered recall (`recall-page`)
 
-`POST /memory/v1/recall-page` and the MCP tool `recall-page` return recall
+`POST /memory/v2/recall-page` and the MCP tool `recall-page` return recall
 results in a stated order and continue them across pages. Both are reads: they
 reject idempotency keys, need a live covering `retrieve` grant and do not create
 knowledge or strengthen trust. The Python client wraps them as
 `MemoryClient.recall_page` and `continue_recall`, and the CLI as `recall-page`.
-Legacy `recall` is unchanged: its frozen ordering and skip-to-fit accounting
-stay as they were. `recall-page` is separate because pages must not lose records:
-it stops before the first whole record that does not fit (a monotone prefix)
-instead of skipping it.
+`recall` keeps its skip-to-fit accounting: it skips a record that does not fit
+the budget and goes on. `recall-page` instead stops before the first whole
+record that would exceed the remaining budget (a monotone prefix) and leaves it
+for the next page; if that record would be the page's first, it refuses with
+`page_budget_too_small`. Its `relevance` order is the `fused/v1` order without
+folding or predecessors; `newest` and `oldest` sort the same eligible set by
+time. Paging covers at most the first 4,096 eligible facts (see
+`selection_complete`), and every page re-checks grants, clearance, validity
+and trust before disclosure.
 
 ```json
 {
   "scope": {"realm": "cairn", "segments": []},
-  "query": "What labels should Acrid receipts receive?",
+  "query": "Synthetic invoices receive these labels.",
   "order": "relevance",
   "relevant_only": true,
   "budget": 16384,
@@ -208,12 +213,21 @@ Besides the `recall` fields, a page carries:
 - `facts_remaining`: another presently disclosable fact exists. If a snapshot
   expired or was evicted before the next cursor could be issued, the page is
   still returned with `facts_remaining: true` and `next_cursor: null`; it never
-  claims completion. Run a fresh query.
+  claims completion. Repeat the first page's request without the cursor.
 - `context_incomplete`: permitted disagreement or resolution context was omitted
   by its bounds. Use `history` for the rest.
 - `selection_complete`: false when more eligible matches existed than a
   snapshot holds. It says nothing about recall quality or whole-archive
-  completeness; narrow the query or scope.
+  completeness. To shrink the eligible set, repeat the first page's request
+  at the same scope without the cursor and change one thing only: set
+  `relevant_only` true if it was false; or, to narrow by trust, drop at least
+  one of the trust classes already allowed while keeping at least one. Keep
+  `trust_filters` as it was otherwise: omitting it, or sending an empty list,
+  allows every class. Rewording the query does not shrink the set while
+  `relevant_only` is false, and a different query is a new search, which can
+  admit other memories as well as leave some out. With `relevant_only`
+  already true and only one trust class allowed, the selection cannot be
+  narrowed further from that request.
 
 `budget_exhausted` reports budget and context omissions, not the page count.
 
@@ -230,7 +244,7 @@ Both refusals are HTTP 400, code `invalid_request`, retry `never`, with a
 - `{"reason":"continuation_unavailable"}`: the cursor is expired, unknown,
   evicted, from another principal, instance or process, or from before a
   restart; or the source-time projection of the snapshot changed. Nothing says
-  which. Start a fresh query.
+  which. Repeat the first page's request without the cursor.
 
 Other refusals, including request validation and `invalid_limit`, `invalid_scope`
 and `invalid_query`, keep the existing `FailureEnvelope`. The 400 schema for this
@@ -259,7 +273,7 @@ new query. Restart a query after corrections or material new knowledge.
 
 ## Evidence window (`evidence-window`)
 
-`POST /memory/v1/evidence-window` and the MCP tool `evidence-window` return one
+`POST /memory/v2/evidence-window` and the MCP tool `evidence-window` return one
 bounded, byte-exact window of a single Cairn-held evidence payload. They are
 reads: they reject idempotency keys, need a live covering `retrieve` grant and
 create no knowledge. This is an authenticated source read, not a fact or a trust
@@ -394,9 +408,15 @@ its strictly-newer behaviour. Neither mode detects clock rollback or provides
 an exhaustive catalogue cursor; the durable session integration owns those
 checkpoint semantics.
 
-For conversational turns, set `relevant_only=True` to exclude facts with no
-lexical cue overlap and no semantic candidate match. Existing callers retain
-the prior default. A lexical-only installation cannot reliably recall a
+`relevant_only` defaults to `True`: a fact is eligible if it shares an
+identifier or a word with the query, or qualifies as a semantic member (on
+PostgreSQL, one of the body-vector list's 256 places). A common word such as
+"the" counts only when a grading semantic source answered; otherwise a shared
+content token is needed. The filter is broad: the ranking and the byte budget
+decide what a caller sees. Keep the default for ordinary recall and pass
+`relevant_only=False` only when the task needs facts that do not match; they
+are then eligible too. The client always sends the field, so
+the result does not depend on the server's default. A lexical-only installation cannot reliably recall a
 paraphrase with no shared words; the quality evaluation measures that limit.
 
 ## Integrated turn
@@ -527,12 +547,12 @@ denial, secret rejection, network error or malformed success remains explicit;
 the client never reports such a result as remembered.
 
 Successful recall packets and remember receipts are checked as complete current
-memory/v1 documents before the client reports memory or persistence. This
+memory/v2 documents before the client reports memory or persistence. This
 includes canonical identities and timestamps, attribution, relationship
 endpoints and flags, exact disclosed-record byte accounting, receipt cardinality
 and receipt digests. Malformed success documents fail explicitly.
 
-The `/memory/v1/remember` wire format has one batch-level `observed_at`.
+The `/memory/v2/remember` wire format has one batch-level `observed_at`.
 Consequently, observations in one `ModelTurn` must all use the same
 `observed_at` value, including all using `None`. A mismatch becomes a
 `PersistenceFailure` with the completed response preserved. Observation

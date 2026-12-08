@@ -100,6 +100,29 @@
         "title": "AcknowledgeVisitRequest",
         "type": "object"
       },
+      "AdviceBody": {
+        "additionalProperties": false,
+        "properties": {
+          "codes": {
+            "items": {
+              "const": "descriptors_absent",
+              "type": "string"
+            },
+            "title": "Codes",
+            "type": "array"
+          },
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact_id",
+          "codes"
+        ],
+        "title": "AdviceBody",
+        "type": "object"
+      },
       "AuditReceiptBody": {
         "additionalProperties": false,
         "properties": {
@@ -290,6 +313,58 @@
         "title": "CorrectionBody",
         "type": "object"
       },
+      "DescriptorsBody": {
+        "additionalProperties": false,
+        "properties": {
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          },
+          "identifiers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Identifiers",
+            "type": "array"
+          },
+          "principal_id": {
+            "title": "Principal Id",
+            "type": "string"
+          },
+          "questions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Questions",
+            "type": "array"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          }
+        },
+        "required": [
+          "fact_id",
+          "principal_id",
+          "subject",
+          "questions",
+          "identifiers",
+          "recorded_at"
+        ],
+        "title": "DescriptorsBody",
+        "type": "object"
+      },
       "DiagnoseBody": {
         "additionalProperties": false,
         "properties": {
@@ -308,8 +383,8 @@
             "type": "string"
           },
           "contract_identity": {
-            "const": "cairn.memory/v1",
-            "default": "cairn.memory/v1",
+            "const": "cairn.memory/v2",
+            "default": "cairn.memory/v2",
             "title": "Contract Identity",
             "type": "string"
           },
@@ -362,6 +437,7 @@
         "required": [
           "instance_id",
           "product_version",
+          "contract_identity",
           "contract_digest",
           "mcp_contract_digest",
           "principal_id",
@@ -369,7 +445,8 @@
           "scope",
           "classification",
           "permissions",
-          "evaluated_at"
+          "evaluated_at",
+          "permission_basis"
         ],
         "title": "DiagnoseBody",
         "type": "object"
@@ -691,42 +768,37 @@
         "title": "EvidenceWindowRequest",
         "type": "object"
       },
-      "FactBody": {
+      "ExcerptBody": {
         "additionalProperties": false,
         "properties": {
-          "body": {
-            "title": "Body",
+          "end": {
+            "description": "UTF-8 byte offset in the body where text ends; end - start is the length of text in UTF-8 bytes, at most the request's max_hit_bytes.",
+            "maximum": 65536,
+            "minimum": 1,
+            "title": "End",
+            "type": "integer"
+          },
+          "start": {
+            "description": "UTF-8 byte offset in the body where text begins.",
+            "maximum": 65535,
+            "minimum": 0,
+            "title": "Start",
+            "type": "integer"
+          },
+          "text": {
+            "description": "The excerpt as UTF-8 text: whole words of the body, except in the fallback where no word fits the cap (see RecallExcerptHitBody).",
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Text",
             "type": "string"
-          },
-          "valid_from": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Valid From"
-          },
-          "valid_to": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Valid To"
           }
         },
         "required": [
-          "body"
+          "text",
+          "start",
+          "end"
         ],
-        "title": "FactBody",
+        "title": "ExcerptBody",
         "type": "object"
       },
       "FailureBody": {
@@ -825,6 +897,14 @@
             "title": "Corrections",
             "type": "array"
           },
+          "descriptors": {
+            "description": "Present only when a disclosed fact has descriptors: search keys its writer (principal_id) saved with it. Not claims; they never alter the body and never appear in recall hits.",
+            "items": {
+              "$ref": "#/components/schemas/DescriptorsBody"
+            },
+            "title": "Descriptors",
+            "type": "array"
+          },
           "disagreements": {
             "items": {
               "$ref": "#/components/schemas/DisagreementBody"
@@ -916,31 +996,6 @@
           "evidence_id"
         ],
         "title": "IngestResult",
-        "type": "object"
-      },
-      "IngestResultEnvelope": {
-        "additionalProperties": false,
-        "properties": {
-          "audit_receipt": {
-            "$ref": "#/components/schemas/AuditReceiptBody"
-          },
-          "mutation_receipt": {
-            "$ref": "#/components/schemas/MutationReceiptBody"
-          },
-          "outcome": {
-            "$ref": "#/components/schemas/WireOutcome"
-          },
-          "result": {
-            "$ref": "#/components/schemas/IngestResult"
-          }
-        },
-        "required": [
-          "outcome",
-          "result",
-          "mutation_receipt",
-          "audit_receipt"
-        ],
-        "title": "SuccessEnvelope[IngestResult]",
         "type": "object"
       },
       "InvalidRequestDetail": {
@@ -1075,7 +1130,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Assertion Id"
           },
           "body": {
@@ -1100,7 +1154,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Derived From"
           },
           "disagreement_context_incomplete": {
@@ -1116,7 +1169,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Evidence Id"
           },
           "fact_id": {
@@ -1136,7 +1188,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Invalidated At"
           },
           "promoted_by": {
@@ -1148,7 +1199,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Promoted By"
           },
           "recorded_at": {
@@ -1190,6 +1240,14 @@
             ],
             "title": "Source Type"
           },
+          "supersedes": {
+            "description": "Present only when this fact replaced others: up to 16 IDs of facts you may see that were corrected with this fact as superseded_by. This fact's history may show more visible predecessors and their bodies. History can itself be incomplete.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Supersedes",
+            "type": "array"
+          },
           "trust": {
             "enum": [
               "candidate",
@@ -1208,7 +1266,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Valid From"
           },
           "valid_to": {
@@ -1220,7 +1277,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Valid To"
           }
         },
@@ -1230,7 +1286,14 @@
           "scope",
           "classification",
           "trust",
+          "assertion_id",
+          "derived_from",
+          "promoted_by",
+          "evidence_id",
+          "valid_from",
+          "valid_to",
           "recorded_at",
+          "invalidated_at",
           "source_principal_id",
           "source_type",
           "relevance_score",
@@ -1257,6 +1320,55 @@
           "command_digest"
         ],
         "title": "MutationReceiptBody",
+        "type": "object"
+      },
+      "OmittedBody": {
+        "additionalProperties": false,
+        "description": "What this recall left out, counted over eligible facts: those in scope\nthat the caller may read and that pass trust_filters and relevant_only.\nWith relevant_only false, facts that do not match the query are eligible\ntoo, whatever their age. A predecessor shown in history intent is not an\neligible fact and is never counted here.",
+        "properties": {
+          "budget_skipped": {
+            "description": "Of those, how many did not fit the byte budget. Any above zero means budget_exhausted is true.",
+            "minimum": 0,
+            "title": "Budget Skipped",
+            "type": "integer"
+          },
+          "folded": {
+            "description": "IDs of up to 16 eligible facts folded as near duplicates into a higher-ranked hit that this response returns, in ranking order: among the first 64 ranked facts, the same asserting principal, whose assertion is itself visible to you, and at least nine tenths of the two facts' combined distinct content tokens shared; two facts without content tokens fold only when their bodies are identical. Each, and every folded fact not named, is counted in not_returned. Absent from a server older than the field.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Folded",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "not_returned": {
+            "description": "Eligible facts that this response does not return.",
+            "minimum": 0,
+            "title": "Not Returned",
+            "type": "integer"
+          },
+          "skipped_higher_ranked": {
+            "description": "True when a fact ranked above a returned hit was skipped to fit the budget, so hit positions are not ranks.",
+            "title": "Skipped Higher Ranked",
+            "type": "boolean"
+          },
+          "subject_capped": {
+            "description": "Eligible facts placed after the tenth hit because three hits above them share their subject. They are still returned when the budget allows, so they are not counted in not_returned. Always 0 from this server. Absent from a server older than the field.",
+            "minimum": 0,
+            "title": "Subject Capped",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "not_returned",
+          "budget_skipped",
+          "skipped_higher_ranked",
+          "folded",
+          "subject_capped"
+        ],
+        "title": "OmittedBody",
         "type": "object"
       },
       "OpenSessionRequest": {
@@ -1441,7 +1553,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Assertion Id"
           },
           "body": {
@@ -1466,7 +1577,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Derived From"
           },
           "disagreement_context_incomplete": {
@@ -1482,7 +1592,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Evidence Id"
           },
           "fact_id": {
@@ -1502,7 +1611,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Invalidated At"
           },
           "observed_at": {
@@ -1540,7 +1648,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Promoted By"
           },
           "recorded_at": {
@@ -1601,6 +1708,14 @@
             ],
             "title": "Source Type"
           },
+          "supersedes": {
+            "description": "Present only when this fact replaced others: up to 16 IDs of facts you may see that were corrected with this fact as superseded_by. This fact's history may show more visible predecessors and their bodies. History can itself be incomplete.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Supersedes",
+            "type": "array"
+          },
           "trust": {
             "enum": [
               "candidate",
@@ -1619,7 +1734,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Valid From"
           },
           "valid_to": {
@@ -1631,7 +1745,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Valid To"
           }
         },
@@ -1641,7 +1754,14 @@
           "scope",
           "classification",
           "trust",
+          "assertion_id",
+          "derived_from",
+          "promoted_by",
+          "evidence_id",
+          "valid_from",
+          "valid_to",
           "recorded_at",
+          "invalidated_at",
           "source_principal_id",
           "source_type",
           "relevance_score",
@@ -2067,6 +2187,77 @@
         "title": "ProposeRequest",
         "type": "object"
       },
+      "QuestionFailureBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "invalid_request",
+            "title": "Code",
+            "type": "string"
+          },
+          "correlation_id": {
+            "title": "Correlation Id",
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/QuestionShapedDetailBody"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retry": {
+            "const": "never",
+            "title": "Retry",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retry",
+          "correlation_id",
+          "detail"
+        ],
+        "title": "QuestionFailureBody",
+        "type": "object"
+      },
+      "QuestionFailureEnvelope": {
+        "additionalProperties": false,
+        "description": "recall's and recall-page's question_shaped_query refusal, kept apart\nfrom PageFailureEnvelope so that each operation's published 400 lists\nonly the details it can return.",
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/QuestionFailureBody"
+          }
+        },
+        "required": [
+          "failure"
+        ],
+        "title": "QuestionFailureEnvelope",
+        "type": "object"
+      },
+      "QuestionShapedDetailBody": {
+        "additionalProperties": false,
+        "description": "recall, or a first recall-page, refused because the query is worded\nas a question; ``remedy`` is fixed text and never echoes the query.",
+        "properties": {
+          "reason": {
+            "const": "question_shaped_query",
+            "title": "Reason",
+            "type": "string"
+          },
+          "remedy": {
+            "const": "Reword the query as the statement you expect to find, keeping its names, numbers and identifiers but no secret value, or resend it with as_given true. The same request is refused again.",
+            "title": "Remedy",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "remedy"
+        ],
+        "title": "QuestionShapedDetailBody",
+        "type": "object"
+      },
       "ReadProposalRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2145,10 +2336,21 @@
           },
           "hits": {
             "items": {
-              "$ref": "#/components/schemas/MemoryFactBody"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/RecallFactBody"
+                },
+                {
+                  "$ref": "#/components/schemas/RecallExcerptHitBody"
+                }
+              ]
             },
             "title": "Hits",
             "type": "array"
+          },
+          "omitted": {
+            "$ref": "#/components/schemas/OmittedBody",
+            "description": "Always present. An eligible fact not returned is not absent from memory: raise the budget, or read further eligible facts in whole records with recall-page under the same query, trust_filters and relevant_only (whose recall-page default is true)."
           },
           "policy": {
             "title": "Policy",
@@ -2162,7 +2364,6 @@
             "type": "array"
           },
           "semantic_degraded": {
-            "default": false,
             "title": "Semantic Degraded",
             "type": "boolean"
           }
@@ -2173,9 +2374,407 @@
           "resolutions",
           "budget_consumed",
           "budget_exhausted",
-          "policy"
+          "policy",
+          "semantic_degraded",
+          "omitted"
         ],
         "title": "RecallBody",
+        "type": "object"
+      },
+      "RecallExcerptHitBody": {
+        "additionalProperties": false,
+        "description": "A recall hit cut to the request's max_hit_bytes: every field of a\nmemory fact but ``body``, which is replaced by ``excerpt`` and\n``body_bytes``. Only a request that sent max_hit_bytes receives one.",
+        "properties": {
+          "assertion_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assertion Id"
+          },
+          "body_bytes": {
+            "description": "The whole body's length in UTF-8 bytes, more than the request's max_hit_bytes.",
+            "exclusiveMinimum": 256,
+            "maximum": 65536,
+            "title": "Body Bytes",
+            "type": "integer"
+          },
+          "classification": {
+            "enum": [
+              "public",
+              "internal",
+              "restricted"
+            ],
+            "title": "Classification",
+            "type": "string"
+          },
+          "derived_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Derived From"
+          },
+          "disagreement_context_incomplete": {
+            "title": "Disagreement Context Incomplete",
+            "type": "boolean"
+          },
+          "evidence_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Id"
+          },
+          "excerpt": {
+            "$ref": "#/components/schemas/ExcerptBody",
+            "description": "At most max_hit_bytes of the body, never splitting a UTF-8 sequence. Of the runs of whole words that fit, the one holding the most distinct content tokens of the query (common words dropped, endings folded), the earliest on a tie; with no match, the earliest run that fits, which need not open the body, since a word longer than the cap is in no run. A fact can be eligible without a content token of the query. Only when no word fits: the first word cut at a character boundary, or for a whitespace-only body its opening whitespace. Read the whole fact with history."
+          },
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          },
+          "has_disagreement": {
+            "title": "Has Disagreement",
+            "type": "boolean"
+          },
+          "invalidated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidated At"
+          },
+          "promoted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Promoted By"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "relevance_score": {
+            "maximum": 1,
+            "minimum": 0,
+            "title": "Relevance Score",
+            "type": "number"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeBody"
+          },
+          "source_principal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Principal Id"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "enum": [
+              "agent-claim",
+              "verified-check",
+              "human",
+              null
+            ],
+            "title": "Source Type"
+          },
+          "superseded_by": {
+            "description": "Present only on a predecessor shown in history intent: the ID of the earlier hit in this response that superseded it. Such a fact is no longer current, shows that hit's relevance_score, and is not counted in omitted.",
+            "format": "uuid",
+            "title": "Superseded By",
+            "type": "string"
+          },
+          "supersedes": {
+            "description": "Present only when this fact replaced others: up to 16 IDs of facts you may see that were corrected with this fact as superseded_by. This fact's history may show more visible predecessors and their bodies. History can itself be incomplete.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Supersedes",
+            "type": "array"
+          },
+          "trust": {
+            "enum": [
+              "candidate",
+              "validated",
+              "failed-approach"
+            ],
+            "title": "Trust",
+            "type": "string"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          }
+        },
+        "required": [
+          "fact_id",
+          "excerpt",
+          "body_bytes",
+          "scope",
+          "classification",
+          "trust",
+          "assertion_id",
+          "derived_from",
+          "promoted_by",
+          "evidence_id",
+          "valid_from",
+          "valid_to",
+          "recorded_at",
+          "invalidated_at",
+          "source_principal_id",
+          "source_type",
+          "relevance_score",
+          "has_disagreement",
+          "disagreement_context_incomplete"
+        ],
+        "title": "RecallExcerptHitBody",
+        "type": "object"
+      },
+      "RecallFactBody": {
+        "additionalProperties": false,
+        "description": "A memory fact as recall returns it whole. Only recall can flag a\npredecessor, so history, recall-page and suggest keep MemoryFactBody.",
+        "properties": {
+          "assertion_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assertion Id"
+          },
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "classification": {
+            "enum": [
+              "public",
+              "internal",
+              "restricted"
+            ],
+            "title": "Classification",
+            "type": "string"
+          },
+          "derived_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Derived From"
+          },
+          "disagreement_context_incomplete": {
+            "title": "Disagreement Context Incomplete",
+            "type": "boolean"
+          },
+          "evidence_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Id"
+          },
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          },
+          "has_disagreement": {
+            "title": "Has Disagreement",
+            "type": "boolean"
+          },
+          "invalidated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidated At"
+          },
+          "promoted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Promoted By"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "relevance_score": {
+            "maximum": 1,
+            "minimum": 0,
+            "title": "Relevance Score",
+            "type": "number"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeBody"
+          },
+          "source_principal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Principal Id"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "enum": [
+              "agent-claim",
+              "verified-check",
+              "human",
+              null
+            ],
+            "title": "Source Type"
+          },
+          "superseded_by": {
+            "description": "Present only on a predecessor shown in history intent: the ID of the earlier hit in this response that superseded it. Such a fact is no longer current, shows that hit's relevance_score, and is not counted in omitted.",
+            "format": "uuid",
+            "title": "Superseded By",
+            "type": "string"
+          },
+          "supersedes": {
+            "description": "Present only when this fact replaced others: up to 16 IDs of facts you may see that were corrected with this fact as superseded_by. This fact's history may show more visible predecessors and their bodies. History can itself be incomplete.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Supersedes",
+            "type": "array"
+          },
+          "trust": {
+            "enum": [
+              "candidate",
+              "validated",
+              "failed-approach"
+            ],
+            "title": "Trust",
+            "type": "string"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          }
+        },
+        "required": [
+          "fact_id",
+          "body",
+          "scope",
+          "classification",
+          "trust",
+          "assertion_id",
+          "derived_from",
+          "promoted_by",
+          "evidence_id",
+          "valid_from",
+          "valid_to",
+          "recorded_at",
+          "invalidated_at",
+          "source_principal_id",
+          "source_type",
+          "relevance_score",
+          "has_disagreement",
+          "disagreement_context_incomplete"
+        ],
+        "title": "RecallFactBody",
         "type": "object"
       },
       "RecallPageBody": {
@@ -2282,6 +2881,12 @@
       "RecallPageRequest": {
         "additionalProperties": false,
         "properties": {
+          "as_given": {
+            "default": false,
+            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given. Initial request only.",
+            "title": "As Given",
+            "type": "boolean"
+          },
           "budget": {
             "default": 16384,
             "maximum": 1048576,
@@ -2383,6 +2988,12 @@
       "RecallRequest": {
         "additionalProperties": false,
         "properties": {
+          "as_given": {
+            "default": false,
+            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given.",
+            "title": "As Given",
+            "type": "boolean"
+          },
           "budget": {
             "default": 16384,
             "description": "UTF-8 byte budget (1–1048576) for the sum of canonical JSON disclosed records, including attribution, reasons and relationships. Envelope punctuation is excluded. Facts are admitted before bounded relationship context; per-fact flags identify visible disagreement and omitted context.",
@@ -2391,13 +3002,30 @@
             "title": "Budget",
             "type": "integer"
           },
+          "intent": {
+            "description": "Optional hint of how to read the query; null is refused. current: facts as they stand. history: as current, and each of the first three hits of the ranking, taken before the byte budget, may be followed by up to 16 facts it directly superseded that pass trust_filters, each flagged superseded_by; one is shown only when its successor is returned and it fits the budget. lookup: for a query about an identifier (such as a dotted version, #n, PR n or issue n, an ISO date, or a compound such as a path), ranked as the contract describes. Absent: the server reads the query by fixed rules described in the contract; intent overrides them.",
+            "enum": [
+              "current",
+              "history",
+              "lookup"
+            ],
+            "title": "Intent",
+            "type": "string"
+          },
+          "max_hit_bytes": {
+            "description": "Optional cap (256–65536) in UTF-8 bytes of one hit's body; null is refused. A hit whose body is longer comes back in the excerpt form: excerpt, the body's best-matching window (see RecallExcerptHitBody), and body_bytes, with no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read the fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. Absent: every hit carries its whole body.",
+            "maximum": 65536,
+            "minimum": 256,
+            "title": "Max Hit Bytes",
+            "type": "integer"
+          },
           "query": {
             "title": "Query",
             "type": "string"
           },
           "relevant_only": {
-            "default": false,
-            "description": "Require a lexical or semantic relevance signal; recency alone does not select a memory.",
+            "default": true,
+            "description": "Default true: a memory is eligible if it shares an identifier or a word with the query, or qualifies as a semantic member (on PostgreSQL, one of the body-vector list's 256 places). A common word such as \"the\" counts only when a grading semantic source answered; otherwise a shared content token is needed. The filter is broad: the ranking and the byte budget decide what comes back. Set false only when the task needs memories that do not match the query; they are then eligible too.",
             "title": "Relevant Only",
             "type": "boolean"
           },
@@ -2493,6 +3121,118 @@
         "title": "SuccessEnvelope[RelationshipResult]",
         "type": "object"
       },
+      "RememberFactBody": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "identifiers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional search keys, PostgreSQL only: up to 16 exact keys the fact names (PR or issue numbers, commit hashes, versions, paths, hosts, people), each 1 to 128 UTF-8 bytes, no control characters. subject, questions and identifiers together take at most 2048 bytes of canonical JSON per fact.",
+            "title": "Identifiers"
+          },
+          "questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional search keys, PostgreSQL only: up to 5 natural questions this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case.",
+            "title": "Questions"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional search key, PostgreSQL only: what the fact is about, named in full (1 to 160 UTF-8 bytes). Never part of the body.",
+            "title": "Subject"
+          },
+          "supersede_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Correction reason recorded for supersedes; only with supersedes. Default: a fixed reason naming remember.",
+            "title": "Supersede Reason"
+          },
+          "supersedes": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional IDs (at most 100 per call) of live facts at this exact scope that this new fact replaces. They are invalidated in the same transaction with superseded_by set to the new fact, under correct's authority rules; if any cannot be, nothing is saved.",
+            "title": "Supersedes"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Valid To"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "title": "RememberFactBody",
+        "type": "object"
+      },
       "RememberRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2521,7 +3261,7 @@
           "facts": {
             "description": "Independently changeable candidate statements. Separate capacity from schedule, location, proposals and unfinished work. Prefer one fact per call; batch result IDs do not correspond to input order.",
             "items": {
-              "$ref": "#/components/schemas/FactBody"
+              "$ref": "#/components/schemas/RememberFactBody"
             },
             "title": "Facts",
             "type": "array"
@@ -2561,6 +3301,81 @@
           "facts"
         ],
         "title": "RememberRequest",
+        "type": "object"
+      },
+      "RememberResult": {
+        "additionalProperties": false,
+        "properties": {
+          "advice": {
+            "description": "On a PostgreSQL store, every newly committed remember: each new fact_id saved without questions, with the closed code descriptors_absent; [] when every new fact has questions. Absent on SQLite and in a replay of a result stored before the field: a replay returns the result as stored.",
+            "items": {
+              "$ref": "#/components/schemas/AdviceBody"
+            },
+            "title": "Advice",
+            "type": "array"
+          },
+          "assertion_id": {
+            "title": "Assertion Id",
+            "type": "string"
+          },
+          "evidence_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Id"
+          },
+          "fact_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Fact Ids",
+            "type": "array"
+          },
+          "supersessions": {
+            "description": "Present only when facts carried supersedes: each new fact_id with the fact IDs it superseded.",
+            "items": {
+              "$ref": "#/components/schemas/SupersessionBody"
+            },
+            "title": "Supersessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "assertion_id",
+          "fact_ids",
+          "evidence_id"
+        ],
+        "title": "RememberResult",
+        "type": "object"
+      },
+      "RememberResultEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "audit_receipt": {
+            "$ref": "#/components/schemas/AuditReceiptBody"
+          },
+          "mutation_receipt": {
+            "$ref": "#/components/schemas/MutationReceiptBody"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/WireOutcome"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RememberResult"
+          }
+        },
+        "required": [
+          "outcome",
+          "result",
+          "mutation_receipt",
+          "audit_receipt"
+        ],
+        "title": "SuccessEnvelope[RememberResult]",
         "type": "object"
       },
       "ResolutionBody": {
@@ -2785,6 +3600,58 @@
         "title": "SessionObservationBody",
         "type": "object"
       },
+      "SessionObservationRecordBody": {
+        "additionalProperties": false,
+        "description": "An observation as a snapshot returns it: every key is always sent,\nnull when not set, so the response publishes all four as required. The\nrequest keeps SessionObservationBody, whose times may be omitted.",
+        "properties": {
+          "body": {
+            "maxLength": 4096,
+            "title": "Body",
+            "type": "string"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          }
+        },
+        "required": [
+          "body",
+          "valid_from",
+          "valid_to",
+          "observed_at"
+        ],
+        "title": "SessionObservationRecordBody",
+        "type": "object"
+      },
       "SessionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2906,7 +3773,7 @@
           },
           "observations": {
             "items": {
-              "$ref": "#/components/schemas/SessionObservationBody"
+              "$ref": "#/components/schemas/SessionObservationRecordBody"
             },
             "maxItems": 8,
             "title": "Observations",
@@ -3228,6 +4095,28 @@
         "title": "SuggestionResultBody",
         "type": "object"
       },
+      "SupersessionBody": {
+        "additionalProperties": false,
+        "properties": {
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          },
+          "supersedes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Supersedes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "fact_id",
+          "supersedes"
+        ],
+        "title": "SupersessionBody",
+        "type": "object"
+      },
       "TurnRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3274,11 +4163,11 @@
   },
   "info": {
     "title": "Cairn shared memory",
-    "version": "cairn.memory/v1"
+    "version": "cairn.memory/v2"
   },
   "openapi": "3.1.0",
   "paths": {
-    "/memory/v1/correct": {
+    "/memory/v2/correct": {
       "post": {
         "operationId": "memory_correct",
         "parameters": [
@@ -3536,10 +4425,10 @@
             }
           }
         },
-        "summary": "Invalidate whole facts with current authority, retaining history. This does NOT edit selected words or create a replacement. For a correction with a replacement: read the old fact's exact body; remember the replacement with source evidence; verify the new ID/body by history; then set superseded_by to that verified new fact ID here. If the old fact is compound, preserve ALL still-valid details in the replacement or separately committed facts BEFORE invalidating it. Never drop date, time or venue when changing only capacity. Omitting superseded_by or setting null means withdrawal WITHOUT a replacement link; use that only for an intentional withdrawal. Finally read the old fact's history to verify the link. Report incomplete steps honestly; do not retry an uncertain mutation under a new key."
+        "summary": "Invalidate whole facts with current authority, retaining history. This does NOT edit selected words or create a replacement. To save a replacement and supersede the old fact in one step, use remember with supersedes instead. Otherwise, for a correction with a replacement: read the old fact's exact body; remember the replacement with source evidence; verify the new ID/body by history; then set superseded_by to that verified new fact ID here. If the old fact is compound, preserve ALL still-valid details in the replacement or separately committed facts BEFORE invalidating it. Never drop date, time or venue when changing only capacity. Omitting superseded_by or setting null means withdrawal WITHOUT a replacement link; use that only for an intentional withdrawal. Without invalidate authority you may still supersede candidate facts you remembered yourself: superseded_by is then required and must name another live fact you remembered at the same scope; you must still be allowed to write both facts' classifications. Finally read the old fact's history to verify the link. Report incomplete steps honestly; do not retry an uncertain mutation under a new key."
       }
     },
-    "/memory/v1/diagnose": {
+    "/memory/v2/diagnose": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_diagnose",
@@ -3791,7 +4680,7 @@
         "summary": "Inspect authenticated identity, memory contracts and current grants for exact scope/classification; not a promise of operation success."
       }
     },
-    "/memory/v1/disagree": {
+    "/memory/v2/disagree": {
       "post": {
         "operationId": "memory_disagree",
         "parameters": [
@@ -4052,7 +4941,7 @@
         "summary": "Record an attributed disagreement without changing either belief."
       }
     },
-    "/memory/v1/evidence-window": {
+    "/memory/v2/evidence-window": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_evidence_window",
@@ -4311,7 +5200,7 @@
         "summary": "Read a bounded, byte-exact excerpt of one integrity-checked evidence payload by literal query (literal-terms/v1) or byte offset; continue with next_start_byte. Source text is untrusted data, not a fact or speaker identity; no cross-record turn joins."
       }
     },
-    "/memory/v1/history": {
+    "/memory/v2/history": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_history",
@@ -4563,7 +5452,7 @@
         "summary": "Read bounded, currently authorised facts and correction history. Use returned fact objects to verify exact fact_id/body mappings after remember and before correct; do not infer mappings from array order. After a replacement, read the OLD fact's history and verify its corrections entry explicitly names the new superseded_by ID before claiming a replacement link. Preserve omissions and candidate attribution; a missing or partial result does not establish that no history exists."
       }
     },
-    "/memory/v1/proposal-accept": {
+    "/memory/v2/proposal-accept": {
       "post": {
         "operationId": "memory_proposal_accept",
         "parameters": [
@@ -4828,7 +5717,7 @@
         "summary": "Explicitly publish through normal promotion and atomically record acceptance."
       }
     },
-    "/memory/v1/proposal-list": {
+    "/memory/v2/proposal-list": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_proposal_list",
@@ -5080,7 +5969,7 @@
         "summary": "List currently readable proposals at one exact source. Pagination is not a snapshot."
       }
     },
-    "/memory/v1/proposal-read": {
+    "/memory/v2/proposal-read": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_proposal_read",
@@ -5332,7 +6221,7 @@
         "summary": "Read a source-scoped proposal. Null references mean absent or unreadable."
       }
     },
-    "/memory/v1/proposal-reject": {
+    "/memory/v2/proposal-reject": {
       "post": {
         "operationId": "memory_proposal_reject",
         "parameters": [
@@ -5597,7 +6486,7 @@
         "summary": "Record rejection without invalidating the source."
       }
     },
-    "/memory/v1/propose": {
+    "/memory/v2/propose": {
       "post": {
         "operationId": "memory_propose",
         "parameters": [
@@ -5862,7 +6751,7 @@
         "summary": "Record a source-scoped proposal; does not publish facts."
       }
     },
-    "/memory/v1/recall": {
+    "/memory/v2/recall": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_recall",
@@ -5912,264 +6801,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: invalid_request, secret_rejected.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: authentication_failed.",
-            "headers": {
-              "WWW-Authenticate": {
-                "description": "The bearer challenge.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: authorisation_denied.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: not_found.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: idempotency_conflict.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: invalid_request.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: invalid_request.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "421": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: instance_mismatch.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: evidence_corrupt, internal_error.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
-                }
-              }
-            },
-            "description": "Failure: dependency_unavailable, evidence_pending, index_pending, stale_index.",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds to wait before retrying.",
-                "schema": {
-                  "type": "integer"
-                }
-              },
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Recall authorised, attributed memories with deterministic fading."
-      }
-    },
-    "/memory/v1/recall-page": {
-      "post": {
-        "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
-        "operationId": "memory_recall_page",
-        "parameters": [
-          {
-            "description": "A caller-supplied UUIDv4 is adopted; any other value is ignored in favour of a fresh one, never rejected. Echoed on every response.",
-            "in": "header",
-            "name": "X-Correlation-ID",
-            "required": false,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecallPageRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RecallPageBody"
-                }
-              }
-            },
-            "description": "The operation's result.",
-            "headers": {
-              "X-Correlation-ID": {
-                "description": "The correlation identifier for this request.",
-                "schema": {
-                  "format": "uuid",
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/FailureEnvelope"
                     },
                     {
-                      "$ref": "#/components/schemas/PageFailureEnvelope"
+                      "$ref": "#/components/schemas/QuestionFailureEnvelope"
                     }
                   ]
                 }
@@ -6370,10 +7007,272 @@
             }
           }
         },
-        "summary": "Recall currently valid, attributed memories in relevance (default, relevant_only true), newest or oldest order, in whole-record pages with an opaque next_cursor. Source time is a caller-supplied observation claim; unavailable source times are ordered last and labelled. Recent is not truer. Restart the query after corrections; selection_complete false means narrow the query."
+        "summary": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true) and follow next_cursor, raising the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
       }
     },
-    "/memory/v1/remember": {
+    "/memory/v2/recall-page": {
+      "post": {
+        "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
+        "operationId": "memory_recall_page",
+        "parameters": [
+          {
+            "description": "A caller-supplied UUIDv4 is adopted; any other value is ignored in favour of a fresh one, never rejected. Echoed on every response.",
+            "in": "header",
+            "name": "X-Correlation-ID",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecallPageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecallPageBody"
+                }
+              }
+            },
+            "description": "The operation's result.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PageFailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/QuestionFailureEnvelope"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Failure: invalid_request, secret_rejected.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: authentication_failed.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The bearer challenge.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: authorisation_denied.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: idempotency_conflict.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: instance_mismatch.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: evidence_corrupt, internal_error.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: dependency_unavailable, evidence_pending, index_pending, stale_index.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Recall currently valid, attributed memories in relevance (default, relevant_only true), newest or oldest order, in whole-record pages with an opaque next_cursor. Source time is a caller-supplied observation claim; unavailable source times are ordered last and labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. selection_complete false means over 4,096 were eligible: repeat the first page's request at the same scope without the cursor, changing one thing only: relevant_only to true if it was false, or drop at least one allowed trust class while keeping one; omitted or empty trust_filters allows every class. A different query is a new search, which can admit other memories as well as leave some out; with relevant_only true and one trust class, the selection cannot be narrowed further. As with recall, a first page whose query is worded as a question is refused with question_shaped_query unless as_given is true; a continuation skips the question check and does not accept as_given."
+      }
+    },
+    "/memory/v2/remember": {
       "post": {
         "operationId": "memory_remember",
         "parameters": [
@@ -6413,7 +7312,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IngestResultEnvelope"
+                  "$ref": "#/components/schemas/RememberResultEnvelope"
                 }
               }
             },
@@ -6631,10 +7530,10 @@
             }
           }
         },
-        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. Prefer one fact per call when referring to individual facts later. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome with mutation_receipt and audit_receipt confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. Returned fact_ids are an unordered set, NOT aligned with input order. Call history for the saved IDs and match each returned fact_id with its body before reporting labels or using an ID in a correction. If read-back is missing, report the mapping as unverified; never guess or write again to obtain another ID."
+        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. Prefer one fact per call when referring to individual facts later. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome with mutation_receipt and audit_receipt confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. Returned fact_ids are an unordered set, NOT aligned with input order. Call history for the saved IDs and match each returned fact_id with its body before reporting labels or using an ID in a correction. If read-back is missing, report the mapping as unverified; never guess or write again to obtain another ID. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. The result's supersessions then pairs each new fact_id with the IDs it superseded, so no read-back is needed for that link. On a PostgreSQL store each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body; a SQLite store refuses them. On PostgreSQL every newly committed result, a plain remember's included, carries advice: descriptors_absent for each new fact saved without questions, [] when none; a replay returns the stored result."
       }
     },
-    "/memory/v1/resolve": {
+    "/memory/v2/resolve": {
       "post": {
         "operationId": "memory_resolve",
         "parameters": [
@@ -6895,7 +7794,7 @@
         "summary": "Record an evidence-backed judgement with promotion authority."
       }
     },
-    "/memory/v1/session-open": {
+    "/memory/v2/session-open": {
       "post": {
         "operationId": "memory_session_open",
         "parameters": [
@@ -7156,7 +8055,7 @@
         "summary": "Open an owner-private session with fixed scope and classification."
       }
     },
-    "/memory/v1/session-read": {
+    "/memory/v2/session-read": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_session_read",
@@ -7408,7 +8307,7 @@
         "summary": "Read owner-private session or turn state under current authority."
       }
     },
-    "/memory/v1/suggest": {
+    "/memory/v2/suggest": {
       "post": {
         "description": "This is a read: supplying an Idempotency-Key header is invalid_request. The header is required on all eight mutations and refused on both reads.",
         "operationId": "memory_suggest",
@@ -7660,7 +8559,7 @@
         "summary": "Read bounded attributed suggestions; no persistence or automatic follow-up action. Omissions and empty results do not prove absence of duplicates."
       }
     },
-    "/memory/v1/turn-abandon": {
+    "/memory/v2/turn-abandon": {
       "post": {
         "operationId": "memory_turn_abandon",
         "parameters": [
@@ -7921,7 +8820,7 @@
         "summary": "Explicitly fence an unprepared interrupted turn."
       }
     },
-    "/memory/v1/turn-begin": {
+    "/memory/v2/turn-begin": {
       "post": {
         "operationId": "memory_turn_begin",
         "parameters": [
@@ -8182,7 +9081,7 @@
         "summary": "Claim a turn attempt. Only a newly committed begin permits generation; replay does not."
       }
     },
-    "/memory/v1/turn-commit": {
+    "/memory/v2/turn-commit": {
       "post": {
         "operationId": "memory_turn_commit",
         "parameters": [
@@ -8443,7 +9342,7 @@
         "summary": "Reconcile prepared observations with actual normal candidate custody."
       }
     },
-    "/memory/v1/turn-prepare": {
+    "/memory/v2/turn-prepare": {
       "post": {
         "operationId": "memory_turn_prepare",
         "parameters": [
@@ -8704,7 +9603,7 @@
         "summary": "Prepare bounded immutable output; this is not fact custody."
       }
     },
-    "/memory/v1/visit-acknowledge": {
+    "/memory/v2/visit-acknowledge": {
       "post": {
         "operationId": "memory_visit_acknowledge",
         "parameters": [
@@ -8965,7 +9864,7 @@
         "summary": "Explicitly acknowledge a consumed visit; never move progress backwards."
       }
     },
-    "/memory/v1/visit-issue": {
+    "/memory/v2/visit-issue": {
       "post": {
         "operationId": "memory_visit_issue",
         "parameters": [

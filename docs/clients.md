@@ -1,6 +1,6 @@
 # Cairn client guide
 
-**Last updated:** 13 September 2026.
+**Last updated:** 6 December 2026.
 
 This guide is for software calling one Cairn v0.1 instance through REST or
 MCP. Operators deploying, backing up or migrating an instance should use the
@@ -15,8 +15,8 @@ The generated contracts are the wire authority:
 
 | Surface | Artefact | SHA-256 |
 | --- | --- | --- |
-| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `16a6d8b6f81182bc29ea3df0c3f68408a124a06ebc7bc33d03913f1e8cb8f045` |
-| MCP | [`contracts/cairn-mcp-tools-v1.json`](../contracts/cairn-mcp-tools-v1.json) | `691a3603c9368b8386b3546ea04a02a924aa8d4fe5bfab594cfa71a395f825fb` |
+| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `80977dbf5dab269e3cbf6341fea168260ffe120841ca35d0d9e3c4621bf74a7a` |
+| MCP | [`contracts/cairn-mcp-tools-v1.json`](../contracts/cairn-mcp-tools-v1.json) | `6f09bdbe9799dc1693fc567ed7a77e1529eaaecd0f6216958d3fa7809cbb94ca` |
 
 Verify a checkout before generating a client or accepting its schemas:
 
@@ -34,6 +34,189 @@ The REST base path is `/v1`; the direct Streamable HTTP MCP endpoint is
 `POST /v1/mcp`. TLS is mandatory outside numeric loopback. Cairn does not
 terminate TLS itself, perform OAuth discovery or expose an anonymous `/v1`
 operation.
+
+## Moving to the memory v2 surface
+
+From this release the memory surface is served under `/memory/v2` only (MCP
+at `/memory/v2/mcp`, contract identity `cairn.memory/v2`); `/memory/v1`
+answers 404 with no alias or redirect, and the core `/v1` contract does not
+move. Earlier releases serve memory only under `/memory/v1`, so clients
+cannot be upgraded ahead of the server: a half-moved site fails closed with
+404, and no memory request is served under the wrong contract.
+
+The core `/v1` digests change too, so every client that pins digests
+switches its pins at the move, including one that only reads audit events on
+`/v1`. A strict reader of audit events needs the new pins and must accept
+pages that mix `cairn.audit/v1` and `cairn.audit/v2` events; the mixed audit
+page check [below](#upgrade-order-for-memory-predecessors) shows one.
+Hooks and scripts that send question-shaped recall queries must reword them
+as statements or send `as_given`.
+
+Before the move, list every caller that names the memory surface: REST and
+MCP clients, each relay (`upstream_url` or the configured upstream), each
+browser or desktop connector URL, host hooks and scripts, and each Garden's
+diagnose endpoint. An edge or proxy rule written for the `/memory/` prefix
+already matches `/memory/v2`. A connector that stores its URL must be
+reconfigured, and may ask to authorise again. A Garden installed and managed
+by `cairn-install` has no in-place move to the v2 surface (see "Move Garden
+to the memory v2 surface" in the
+[managed Garden guide](operations/managed-garden.md)), and a Garden of this
+release refuses a configuration that names `/memory/v1/diagnose`: do not
+start with a Garden that has no way across. Once the new server is up, an
+authenticated `POST /memory/v2/diagnose` returns `contract_identity`
+`cairn.memory/v2`, and `POST /memory/v1/recall` returns 404.
+
+On SQLite, the only store an earlier release serves, the only way back is a
+verified backup bundle taken with the old server stopped: an earlier release
+refuses the catalogue at start once this release has written a
+`cairn.audit/v2` event. Restore the bundle with the previous release by
+[Restore into a replacement](operations/backup-restore.md#restore-into-a-replacement),
+keeping this release's data directory until the replacement passes, and
+restore the previous caller configuration (URLs and pins) with it; anything
+written after the bundle is lost. The
+[backup guide](operations/backup-restore.md#backup) says how to take a
+bundle. Its Kubernetes and OpenShift commands run in the serving Pod
+`cairn-0`, so they cannot take one with the server stopped; this guide gives
+no offline procedure for those installations yet. A rehearsed step-by-step
+cutover procedure, including that case, will follow.
+
+## Upgrade order for memory predecessors
+
+Every change in this section first reaches a release with the move to
+`/memory/v2`. The client-first order below holds only between builds serving
+the same memory surface version. From an earlier release, move as above, then
+run the after-upgrade checks below for the store (on SQLite, check that a
+`remember` carrying descriptors is refused).
+
+Upgrade REST and MCP memory clients first to accept hits with and without
+`supersedes`. Upgrade strict REST and MCP `read-audit-events` clients at the
+same time to accept pages mixing `cairn.audit/v1` and `cairn.audit/v2`. A
+client pinned to the previous closed audit schema rejects the entire page
+at its first v2 event. While the old server is still serving, check
+`recall`, `recall-page`, `history`, `suggest` and `read-audit-events`
+through the upgraded clients. Prepare the store as described below, then
+upgrade the server and repeat the checks on a replacement made by ordinary
+`correct` and on one made by a superseding `remember`, including a mixed
+audit page. The page from the superseding `remember` holds the second v2
+shape: an `invalidate` event whose `parent_mutation_id` is the ingest's
+`mutation_id` and whose `referenced_fact_ids` is empty. If clients pin
+contract digests,
+verify the served digests and switch the configured pins when the server
+changes.
+
+Any old client that validates the closed hit schema will reject these reads
+when a hit lists visible predecessors, even if ordinary `correct` created the
+link before the upgrade. Existing writes, including plain `remember` and
+`correct`, still accept their old requests. `correct` returns its old receipt
+shape; `remember` does so on SQLite only (see the next paragraph). Operator
+accepted this breaking transition on 3 December 2026 in place of version
+negotiation.
+
+Descriptors (`subject`, `questions`, `identifiers` on `remember`) change two
+more reads. Upgrade the same clients to accept a `history` response with and
+without `descriptors`, and a `remember` result with and without `advice`.
+On a PostgreSQL store every newly committed `remember` result, a plain one
+included, carries `advice`, naming each new fact saved without `questions`
+with `descriptors_absent`, or `[]` when every new fact has questions; a
+replay returns the result as stored, without `advice` if it was stored
+before the field. A successful result can be up to about 40 KB at the
+largest legal batch, so raise any 16 KiB read limit for it. So a
+plain `remember` from an old client that validates the closed receipt
+schema fails its check although the facts were saved; do not let such a
+client retry with a new key. A `history` that discloses a fact with
+descriptors is likewise rejected by an old client that validates the closed
+history schema. On SQLite neither field appears, and a `remember` carrying
+descriptors is refused. After upgrading the server, check `remember` with
+and without descriptors and `history` of a fact that has them through the
+upgraded clients. Operator accepted both breaking changes on 4 December 2026.
+
+The same order covers the recall response shape. Every `recall`
+response from the upgraded server carries `omitted`: `not_returned`,
+`budget_skipped` and `skipped_higher_ranked`, counted over facts the caller
+may read. An old client that validates the closed recall packet rejects every
+`recall` once the server is upgraded, so upgrade clients first; an upgraded
+client accepts packets with and without `omitted`. Recall also accepts two
+optional request fields, `max_hit_bytes` (256 to 65,536) and `intent`
+(`current`, `history` or `lookup`; its effect is described below); send
+either only with a value, since an explicit null is refused. Only a request that
+sends `max_hit_bytes` can receive a hit with `excerpt` and `body_bytes` in
+place of `body`; without it every hit keeps its old shape. `recall-page`,
+`history` and `suggest` are unchanged. After the server upgrade, also check
+one `recall` with `max_hit_bytes` against a memory longer than the cap. Operator
+accepted this break for the same release line on 3 December 2026.
+
+The fused ranking changes recall again. `policy` strings of `recall` and
+`recall-page` move to the `fused/v1` family, which names the lists active for
+the request (for `recall-page`, the policy its first page computed); `suggest`'s `policy`, when it is not null, is a `fused/v1`
+string, that of its last internal recall. `relevance_score` is the displayed score in
+[0, 1], and it does not rise down the hits of a `recall` response. A client that validates the closed
+set of policy strings in `suggest` refuses the new strings, so upgrade clients
+first; an upgraded client accepts the `fused/v1` strings and every earlier
+one. `omitted` gains `folded`, the identities of up to 16 near duplicates left
+out, and `subject_capped`, a count that is always 0 from this server; an
+upgraded client requires both on a `fused/v1` packet and refuses them, and
+`superseded_by`, under an earlier policy. A `recall` whose
+`intent` is `history`, or whose query reads as history without one, may
+return predecessors of its first three ranked hits, each with `superseded_by` and
+an `invalidated_at`; an old client that validates the closed hit schema
+refuses such a packet, and a client that shows hits as current facts should
+mark them. `lookup` is for queries about an identifier. `recall-page` folds nothing and shows no predecessors. The
+request and response shapes of `history`, `recall-page` and `suggest` are
+unchanged; `suggest`'s retrieval candidates are ranked as `recall` ranks
+them, so which of those it returns can differ from earlier servers. After the
+server upgrade, check one `recall` with `intent` `history` on a corrected
+fact and one `suggest` through the upgraded clients.
+
+Breaking change: `recall`, and the first page of `recall-page`, refuse a query
+worded as a question. A query is question-shaped when, trimmed, it ends with
+`?` or its first word is one of who, whom, whose, what, when, where, why, how,
+which, is, are, was, were, do, does, did, can, could, should, would, will,
+has, have or had, alone or with a clitic such as what's. The refusal is HTTP
+400 (an MCP tool error) with code `invalid_request`, retry `never` and
+`detail` `{"reason": "question_shaped_query", "remedy": ...}`, published as
+`QuestionFailureEnvelope`; the remedy is fixed text and never repeats the
+query. The check runs after authentication and before the query is used: no
+fact is read and nothing is embedded, and the refusal appends the same denial
+event as a wire refusal of `recall` or `recall-page`.
+A v2 client that sends questions is refused until it rewords the query as
+the statement it expects to find or sets the new optional boolean `as_given`
+to `true`, which takes the query exactly as before. A `recall-page`
+continuation skips the question check and refuses `as_given`, whatever its
+value, as an unknown field. A client that validates the closed `recall`
+failure packet must accept this envelope on `recall`. Programs that build queries without a
+language model, such as hooks and evaluation scripts, should send
+`as_given` `true`; the Python `MemoryClient.recall` and `recall_page` take an
+`as_given` argument, default `False`. `suggest`, `history` and
+`evidence-window` are unchanged.
+
+For **SQLite**, take and verify a [backup bundle](operations/backup-restore.md)
+before upgrading the server. Once a read or a superseding `remember` writes a
+`cairn.audit/v2` event, a pre-v2 binary rejects that catalogue. To return to
+that binary, restore the verified pre-upgrade SQLite bundle into a fresh
+target and serve it with the previous version.
+
+For **PostgreSQL**, there is no productive store yet. The new reverse index
+changes the definition of the pre-release baseline, which is replaced in
+place under the existing [preview baseline rule](../src/cairn/catalogue/pg_migration.py#L127-L131).
+The new binary refuses a database provisioned on the previous baseline with
+`catalogue_definition_mismatch`. Create a fresh, dedicated target in this order.
+
+1. Provision the database, roles, privileges and pgvector, and configure the
+   application role. [Database prerequisites](operations/postgres-store.md#the-database)
+2. Run `cairn store migrate --config <path> --owner-password-file <path>`
+   with the new build to initialise the Cairn schemas and apply their grants.
+   [Complete DBA and migration procedure](operations/postgres-dba.md#provision-a-team-postgresql-database-for-cairn)
+3. Bootstrap the realm with `cairn bootstrap --config <path> --realm <realm>
+   --label <label>`, then start serving.
+
+The current CLI refuses PostgreSQL backup and restore. A PostgreSQL archive
+with a matching baseline can populate a compatible target using a build
+that supports PostgreSQL restore. It cannot upgrade an old preview database.
+
+On rollback, the previous binary requires its previous baseline and a
+pre-v2 audit chain. The new binary requires the new baseline. Retain the
+previous target or restore its matching pre-upgrade data with the previous build.
+Return the server to the previous version before rolling back clients.
 
 ## Credentials
 

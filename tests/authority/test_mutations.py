@@ -4,14 +4,19 @@ import json
 import sqlite3
 import threading
 from _thread import LockType
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
+from support import catalogue_rows, catalogue_scan, tamper
+from support.catalogue_fixture import Catalogue
+from support.catalogue_rows import utf8
+from support.catalogue_scan import Needle
+from support.store import catalogue_store
 
 from cairn.authority import mutations
 from cairn.authority.credentials import GrantOperation, PrincipalKind
@@ -29,6 +34,7 @@ from cairn.authority.mutations import (
     PromoteFacts,
     _segment_documents,
 )
+from cairn.catalogue import sqlite_store
 from cairn.catalogue.audit import (
     AuditDraft,
     ChainKind,
@@ -37,13 +43,14 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import (
     CATALOGUE_FILENAME,
     _open_write_connection,
     read_connection,
 )
+from cairn.catalogue.store import CatalogueStore, StoreWriteConnection, Utf8Text
 from cairn.catalogue.transactions import (
+    AuditReceipt,
     CatalogueTransactionError,
     CatalogueTransactions,
     CommitAmbiguity,
@@ -57,7 +64,6 @@ from cairn.catalogue.transactions import (
     _GuardedTransaction,
     _MutationTransaction,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.screening import POLICY_VERSION, SecretFinding, SecretScreen
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -105,16 +111,6 @@ _ALL_CLASSIFICATIONS = frozenset(
 # --- harness -----------------------------------------------------------------
 
 
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 def _uuid_seq(start: int) -> Callable[[], UUID]:
     counter = itertools.count(start)
 
@@ -135,13 +131,84 @@ def _uuid_descending(start: int) -> Callable[[], UUID]:
     return factory
 
 
+# --- the competing writer of a writer-window race ---------------------------
+#
+# The rows helpers below write committed fixture rows and read rows back; a
+# write made while the code under test is between two of its own steps goes
+# through the catalogue's store instead (Operator, 28 November 2026): the helper
+# is handed ``write=_store_write`` and the hook is wrapped by ``_racing``,
+# which records each firing. The texts those helpers send are ones the
+# product registers itself (``create_grant``, ``revoke_grant`` and
+# ``_insert_invalidation``), so a race registers none of its own
+# (``Catalogue.extend`` refuses a text already registered).
+
+_Write = Callable[[Path], AbstractContextManager[Any]]
+
+
+@contextmanager
+def _store_write(data_path: Path) -> Iterator[Any]:
+    """One write transaction of the catalogue's own store, admitted as the
+    application's are, each statement bound by the store's registry,
+    committed when the block closes."""
+    with catalogue_store(data_path).write() as connection:
+        yield connection
+        connection.commit()
+
+
+def _racing(
+    catalogue: Catalogue, edit: Callable[[Path], None], fires: list[int]
+) -> Callable[[Path], None]:
+    """``edit``, made with ``_store_write``, as a race hook; each firing
+    appends what it cost in admissions of the fixture's stores (one per
+    write transaction on PostgreSQL, where every admission is counted;
+    none on SQLite)."""
+
+    def race(path: Path) -> None:
+        before = catalogue.admissions
+        edit(path)
+        fires.append(catalogue.admissions - before)
+
+    return race
+
+
+def _writes(catalogue: Catalogue, count: int = 1) -> list[int]:
+    """What one firing of a hook making ``count`` store writes records."""
+    return [count if catalogue.backend == "postgres" else 0]
+
+
+# The edits the races make, each a store write per row.
+
+
+def _revoke_ingest_grant(data_path: Path) -> None:
+    _revoke_grant_row(data_path, _INGEST_GRANT_ID, write=_store_write)
+
+
+def _swap_ingest_grant(data_path: Path) -> None:
+    """A second live ingest grant covering the same scope, inserted before
+    the first is revoked, so the re-evaluation finds a *different*
+    authorising grant rather than none: the branch that must still fail
+    closed, because the audit draft already names the grant the outer gate
+    found."""
+    _insert_grant(data_path, grant_id=_REPLACEMENT_GRANT_ID, write=_store_write)
+    _revoke_grant_row(data_path, _INGEST_GRANT_ID, write=_store_write)
+
+
+def _plant_hostile_grant(data_path: Path) -> None:
+    _insert_grant_raw(
+        data_path,
+        grant_id=_HOSTILE_GRANT_ID,
+        operations='["not-a-real-op"]',
+        write=_store_write,
+    )
+
+
 def _transactions(
     data_path: Path,
     *,
     now: datetime = _NOW,
 ) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(0x10000000),
@@ -158,7 +225,7 @@ def _authority(
     screen: SecretScreen | None = None,
 ) -> CairnAuthority:
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         transactions or _transactions(data_path, now=now),
         clock=lambda: now,
         uuid_factory=uuid_factory or _uuid_seq(0x20000000),
@@ -168,8 +235,7 @@ def _authority(
 
 
 def _add_realm(data_path: Path, realm_id: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (realm_id, _TS)
         )
@@ -179,11 +245,10 @@ def _add_realm(data_path: Path, realm_id: str) -> None:
             "VALUES ('realm', ?, 0, ?)",
             (realm_id, bytes(32)),
         )
-        connection.commit()
 
 
 def _seed_catalogue(data_path: Path, *, realms: tuple[str, ...] = (_REALM,)) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
+    catalogue_rows.create_at(data_path, _INSTANCE_ID, _NOW)
     for realm_id in realms:
         _add_realm(data_path, realm_id)
 
@@ -195,14 +260,12 @@ def _insert_principal(
     kind: PrincipalKind = PrincipalKind.WORKLOAD,
     label: str,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (str(principal_id), kind.value, label, _TS),
         )
-        connection.commit()
 
 
 def _insert_credential(
@@ -210,15 +273,32 @@ def _insert_credential(
     credential_id: UUID,
     principal_id: UUID,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credentials "
             "(credential_id, principal_id, verifier, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, NULL)",
             (str(credential_id), str(principal_id), bytes(32), _TS),
         )
-        connection.commit()
+
+
+# The rows helpers' texts, each the product's own registered statement, so
+# that a race can send it through the store as it stands.
+_GRANT = (
+    "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
+    "operations, read_clearance, write_classifications, "
+    "delegable_operations, issued_by, expires_at, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_REVOKE = (
+    "INSERT INTO grant_revocations "
+    "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)"
+)
+_WITHDRAW = (
+    "INSERT INTO fact_invalidations "
+    "(fact_id, invalidated_at, principal_id, superseded_by, reason) "
+    "VALUES (?, ?, ?, ?, ?)"
+)
 
 
 def _json_column(value: object) -> str:
@@ -236,14 +316,11 @@ def _insert_grant(
     read_clearance: Classification = Classification.RESTRICTED,
     write_classifications: frozenset[Classification] = _ALL_CLASSIFICATIONS,
     expires_at: str | None = _FUTURE_TS,
+    write: _Write = catalogue_rows.write,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write(data_path) as connection:
         connection.execute(
-            "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-            "operations, read_clearance, write_classifications, "
-            "delegable_operations, issued_by, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+            _GRANT,
             (
                 str(grant_id),
                 str(principal_id),
@@ -252,22 +329,19 @@ def _insert_grant(
                 _json_column(sorted(op.value for op in operations)),
                 read_clearance.value,
                 _json_column(sorted(c.value for c in write_classifications)),
+                None,
+                None,
                 expires_at,
                 _TS,
             ),
         )
-        connection.commit()
 
 
-def _revoke_grant_row(data_path: Path, grant_id: UUID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "INSERT INTO grant_revocations "
-            "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, NULL, ?)",
-            (str(grant_id), _TS, "superseded"),
-        )
-        connection.commit()
+def _revoke_grant_row(
+    data_path: Path, grant_id: UUID, *, write: _Write = catalogue_rows.write
+) -> None:
+    with write(data_path) as connection:
+        connection.execute(_REVOKE, (str(grant_id), _TS, None, "superseded"))
 
 
 def _seed_ingester(
@@ -315,16 +389,200 @@ def _outsider_actor() -> Actor:
     return Actor(principal_id=_OUTSIDER_ID, credential_id=_OUTSIDER_CREDENTIAL_ID)
 
 
-def _connect(data_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(data_path / CATALOGUE_FILENAME)
+def _tampered(
+    catalogue: Catalogue,
+    data_path: Path,
+    mode: tamper.Mode,
+    *,
+    table: str | None = None,
+    constraint: str | None = None,
+) -> AbstractContextManager[tamper.TamperConnection]:
+    """``catalogue.tamper`` on the catalogue at ``data_path``. On SQLite a
+    catalogue that ``support.catalogue_rows.create_at`` made at a path of
+    the test's choosing is not one the fixture names, and the fixture's own
+    SQLite tamper is reached by its file."""
+    name = catalogue.name_of(data_path)
+    if name is not None:
+        return catalogue.tamper(name, mode, table=table, constraint=constraint)
+    assert catalogue.backend == "sqlite", data_path
+    if (mode == "unchecked") != (table is not None and constraint is not None):
+        raise ValueError("table and constraint are unchecked's, and both")
+    return tamper.tamper_sqlite(
+        data_path / CATALOGUE_FILENAME, mode, constraint=constraint
+    )
+
+
+def _no_update_trigger(table: str) -> str:
+    return (
+        f"{table}_no_update"
+        if table.startswith("memory_")
+        else f"trg_{table}_no_update"
+    )
+
+
+def _rewritten(
+    catalogue: Catalogue,
+    data_path: Path,
+    table: str,
+    key_column: str,
+    key: object,
+    changes: dict[str, object],
+    *,
+    defeated: tuple[str, ...] = (),
+) -> None:
+    """The immutable row of ``table`` whose ``key_column`` is ``key`` stored
+    again with ``changes``, in the narrowest tamper mode that stores it. ``defeated`` names each constraint that refuses the changed
+    row besides the table's no-update trigger and its foreign keys:
+
+    * none: one ``data`` block, the UPDATE past the trigger, with the
+      foreign keys judged when the block closes;
+    * one CHECK: a ``data`` block deletes the row past its no-delete
+      trigger and an ``unchecked`` block inserts the changed copy past that
+      CHECK alone, every other CHECK, trigger and foreign key in force (the
+      shape of ``tests/catalogue/test_verification.py``'s ``_MARKER_SEVEN``).
+      Its constraints are made immediate first: PostgreSQL cannot put the
+      CHECK back on a table with deferred foreign-key events pending;
+    * more than one, or a CHECK with a foreign key: a ``schema`` block,
+      which drops each named constraint and updates past the trigger,
+      disabled for the statement; the definition stays changed. PostgreSQL
+      only: on SQLite such a write is the test's own.
+
+    On PostgreSQL a bytes value is for a ``bytea`` column: the seven UTF-8
+    columns take ``str.encode()`` here."""
+    where = f"{key_column} = ?"
+    assignments = ", ".join(f"{column} = ?" for column in changes)
+    values = (*changes.values(), str(key))
+    if not defeated:
+        with _tampered(catalogue, data_path, "data") as connection:
+            connection.execute(
+                f"UPDATE {table} SET {assignments} WHERE {where}", values
+            )
+        return
+    if len(defeated) == 1 and defeated[0].startswith("ck_"):
+        with _tampered(catalogue, data_path, "data") as connection:
+            names = [
+                str(name)
+                for (name,) in connection.execute(
+                    "SELECT name FROM pragma_table_info(?) ORDER BY cid"
+                    if catalogue.backend == "sqlite"
+                    else "SELECT column_name::text FROM information_schema.columns "
+                    "WHERE table_schema = 'cairn' AND table_name = ? "
+                    "ORDER BY ordinal_position",
+                    (table,),
+                ).fetchall()
+            ]
+            (row,) = connection.execute(
+                f"SELECT {', '.join(names)} FROM {table} WHERE {where}", (str(key),)
+            ).fetchall()
+            connection.execute(f"DELETE FROM {table} WHERE {where}", (str(key),))
+        copy = [
+            changes.get(name, value) for name, value in zip(names, row, strict=True)
+        ]
+        with _tampered(
+            catalogue, data_path, "unchecked", table=table, constraint=defeated[0]
+        ) as connection:
+            if catalogue.backend == "postgres":
+                connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            connection.execute(
+                f"INSERT INTO {table} ({', '.join(names)}) "
+                f"VALUES ({', '.join('?' for _ in names)})",
+                copy,
+            )
+        return
+    assert catalogue.backend == "postgres"
+    trigger = _no_update_trigger(table)
+    with _tampered(catalogue, data_path, "schema") as connection:
+        for constraint in defeated:
+            connection.execute(f"ALTER TABLE {table} DROP CONSTRAINT {constraint}")
+        connection.execute(f"ALTER TABLE {table} DISABLE TRIGGER {trigger}")
+        connection.execute(f"UPDATE {table} SET {assignments} WHERE {where}", values)
+        connection.execute(f"ALTER TABLE {table} ENABLE TRIGGER {trigger}")
+
+
+def _sqlite_unchecked_write(
+    data_path: Path,
+    table: str,
+    sql: str,
+    parameters: tuple[object, ...] = (),
+    *,
+    foreign_keys: bool = True,
+) -> None:
+    """SQLite only: ``sql``, an UPDATE of ``table``, past that table's
+    no-update trigger alone and past the unnamed column or table CHECK that
+    refuses it, which no tamper mode can name (``unchecked`` needs a
+    constraint's name); the PostgreSQL case of the same test makes it
+    through ``_rewritten``. The write is tried first with every CHECK in
+    force, on the same connection, and must be refused by a CHECK: one that
+    a CHECK admits belongs in ``data`` mode, and this fails rather than
+    bypass more than it needs. The foreign keys stay on unless
+    ``foreign_keys`` is False, for a write that also breaks one. The
+    definition stays changed: the trigger is not put back."""
+    with _open_write_connection(data_path, create=False) as connection:
+        if not foreign_keys:
+            connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute(f"DROP TRIGGER {_no_update_trigger(table)}")
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("SAVEPOINT trial")
+        refused: sqlite3.IntegrityError | None = None
+        try:
+            connection.execute(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            refused = error
+        connection.execute("ROLLBACK TO trial")
+        connection.execute("RELEASE trial")
+        connection.execute("ROLLBACK")
+        assert refused is not None and str(refused).startswith(
+            "CHECK constraint failed"
+        ), f"no CHECK refuses this write of {table}: it takes data mode"
+        connection.execute("PRAGMA ignore_check_constraints=ON")
+        connection.execute(sql, parameters)
+
+
+def _dangling_references(
+    catalogue: Catalogue, data_path: Path
+) -> list[tuple[object, ...]]:
+    """Every child row whose foreign key finds no parent: SQLite's
+    ``PRAGMA foreign_key_check``; on PostgreSQL the same question asked of
+    each foreign key of both Cairn schemas, from ``pg_constraint``."""
+    if catalogue.backend == "sqlite":
+        return _rows(data_path, "PRAGMA foreign_key_check")
+    found: list[tuple[object, ...]] = []
+    for name, child, parent, columns, targets in _rows(
+        data_path,
+        "SELECT con.conname::pg_catalog.text, "
+        "con.conrelid::pg_catalog.regclass::pg_catalog.text, "
+        "con.confrelid::pg_catalog.regclass::pg_catalog.text, "
+        "(SELECT pg_catalog.array_agg(a.attname::pg_catalog.text ORDER BY k.ord) "
+        " FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS k(num, ord) "
+        " JOIN pg_catalog.pg_attribute a "
+        "  ON a.attrelid = con.conrelid AND a.attnum = k.num), "
+        "(SELECT pg_catalog.array_agg(a.attname::pg_catalog.text ORDER BY k.ord) "
+        " FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS k(num, ord) "
+        " JOIN pg_catalog.pg_attribute a "
+        "  ON a.attrelid = con.confrelid AND a.attnum = k.num) "
+        "FROM pg_catalog.pg_constraint con "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = con.connamespace "
+        "WHERE con.contype = 'f' AND n.nspname IN ('cairn', 'cairn_index') "
+        "ORDER BY 1",
+    ):
+        assert isinstance(columns, list) and isinstance(targets, list)
+        present = " AND ".join(f'c."{column}" IS NOT NULL' for column in columns)
+        same = " AND ".join(
+            f'p."{target}" = c."{column}"'
+            for column, target in zip(columns, targets, strict=True)
+        )
+        for (key,) in _rows(
+            data_path,
+            f"SELECT ROW({', '.join(f'c.{chr(34)}{c}{chr(34)}' for c in columns)})"
+            f"::pg_catalog.text FROM {child} AS c WHERE {present} "
+            f"AND NOT EXISTS (SELECT 1 FROM {parent} AS p WHERE {same})",
+        ):
+            found.append((name, child, key))
+    return found
 
 
 def _rows(data_path: Path, sql: str) -> list[tuple[object, ...]]:
-    connection = _connect(data_path)
-    try:
-        return connection.execute(sql).fetchall()
-    finally:
-        connection.close()
+    return catalogue_rows.rows(data_path, sql)
 
 
 def _audit_rows(data_path: Path) -> list[tuple[object, ...]]:
@@ -333,6 +591,36 @@ def _audit_rows(data_path: Path) -> list[tuple[object, ...]]:
         "SELECT chain_kind, action_kind, action_code, outcome, reason_code "
         "FROM audit_events ORDER BY chain_kind, sequence",
     )
+
+
+def _persisted(data_path: Path, receipt: AuditReceipt) -> list[tuple[object, ...]]:
+    """The committed audit event a receipt names, read back by its event
+    id, with what the receipt claims of it: its chain, sequence and hash,
+    and what it records."""
+    return catalogue_rows.rows(
+        data_path,
+        "SELECT event_id, chain_kind, chain_identity, sequence, event_hash, "
+        "action_code, outcome, reason_code FROM audit_events WHERE event_id = ?",
+        (str(receipt.event_id),),
+    )
+
+
+def _receipted(
+    receipt: AuditReceipt, action: str, outcome: str, reason: str
+) -> list[tuple[object, ...]]:
+    """What ``_persisted`` reads for an event that ``receipt`` names truly."""
+    return [
+        (
+            str(receipt.event_id),
+            receipt.chain_kind.value,
+            receipt.chain_identity,
+            receipt.sequence,
+            receipt.event_hash,
+            action,
+            outcome,
+            reason,
+        )
+    ]
 
 
 def _command(
@@ -380,7 +668,9 @@ def _ingest(
 # === Step 1: authorisation ===================================================
 
 
-def test_ingest_denied_without_any_ingest_grant(tmp_path: Path) -> None:
+def test_ingest_denied_without_any_ingest_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
 
@@ -394,6 +684,7 @@ def test_ingest_denied_without_any_ingest_grant(tmp_path: Path) -> None:
 
 
 def test_an_unauthorised_ingest_receipt_discloses_no_realm_chain_state(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The reason the outer-gate denial is on the instance chain.
@@ -422,6 +713,7 @@ def test_an_unauthorised_ingest_receipt_discloses_no_realm_chain_state(
 
 
 def test_an_unauthorised_ingest_refusal_carries_a_realm_fingerprint(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Correlatable without disclosure, as for promotion: realm auditors never
@@ -442,7 +734,9 @@ def test_an_unauthorised_ingest_refusal_carries_a_realm_fingerprint(
     )
 
 
-def test_ingest_denied_when_the_ingest_grant_has_expired(tmp_path: Path) -> None:
+def test_ingest_denied_when_the_ingest_grant_has_expired(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path, expires_at=_EXPIRED_TS)
 
@@ -455,7 +749,9 @@ def test_ingest_denied_when_the_ingest_grant_has_expired(tmp_path: Path) -> None
     ]
 
 
-def test_ingest_denied_when_the_ingest_grant_is_revoked(tmp_path: Path) -> None:
+def test_ingest_denied_when_the_ingest_grant_is_revoked(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
     _revoke_grant_row(tmp_path, _INGEST_GRANT_ID)
@@ -470,6 +766,7 @@ def test_ingest_denied_when_the_ingest_grant_is_revoked(tmp_path: Path) -> None:
 
 
 def test_ingest_denied_when_the_grant_scope_does_not_cover_the_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -484,7 +781,9 @@ def test_ingest_denied_when_the_grant_scope_does_not_cover_the_request(
     ]
 
 
-def test_ingest_denied_for_a_classification_outside_the_grant(tmp_path: Path) -> None:
+def test_ingest_denied_for_a_classification_outside_the_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(
         tmp_path,
@@ -504,7 +803,9 @@ def test_ingest_denied_for_a_classification_outside_the_grant(tmp_path: Path) ->
     ]
 
 
-def test_validated_trust_denied_without_a_promote_grant(tmp_path: Path) -> None:
+def test_validated_trust_denied_without_a_promote_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -521,6 +822,7 @@ def test_validated_trust_denied_without_a_promote_grant(tmp_path: Path) -> None:
 
 
 def test_validated_trust_denied_when_the_promote_grant_is_at_a_sibling_scope(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -540,6 +842,7 @@ def test_validated_trust_denied_when_the_promote_grant_is_at_a_sibling_scope(
 
 
 def test_validated_trust_without_a_payload_is_an_invalid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -557,7 +860,9 @@ def test_validated_trust_without_a_payload_is_an_invalid_request(
     ]
 
 
-def test_failed_approach_trust_needs_only_the_ingest_grant(tmp_path: Path) -> None:
+def test_failed_approach_trust_needs_only_the_ingest_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -571,7 +876,9 @@ def test_failed_approach_trust_needs_only_the_ingest_grant(tmp_path: Path) -> No
     ]
 
 
-def test_unknown_realm_is_not_found_on_the_instance_chain(tmp_path: Path) -> None:
+def test_unknown_realm_is_not_found_on_the_instance_chain(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -585,6 +892,7 @@ def test_unknown_realm_is_not_found_on_the_instance_chain(tmp_path: Path) -> Non
 
 
 def test_replay_after_the_authorising_grant_is_revoked_is_freshly_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-44: a replay must be authorised afresh, never served from the
@@ -611,7 +919,7 @@ def test_replay_after_the_authorising_grant_is_revoked_is_freshly_denied(
     ]
 
 
-def test_denials_write_no_custody_rows(tmp_path: Path) -> None:
+def test_denials_write_no_custody_rows(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
 
@@ -630,17 +938,48 @@ _OTHER_BODY = "distinctive-fact-body-marker: the tests are green"
 _DEEP_SCOPE = Scope(_REALM, (_JOB, ScopeSegment(kind="step", identifier="step-3")))
 
 
-def _restart_query(data_path: Path, sql: str) -> list[tuple[object, ...]]:
+# The reads of ``_restart_query``: they go through the store, so on
+# PostgreSQL the test registers them first (``catalogue.extend``).
+_RESTART_SHAPES = (
+    "SELECT assertion_id FROM assertions",
+    "SELECT fact_id FROM facts ORDER BY fact_id",
+    "SELECT evidence_id FROM evidence_records",
+    "SELECT payload FROM evidence_outbox",
+    "SELECT count(*) FROM projection_outbox",
+    "SELECT count(*) FROM audit_events WHERE outcome = 'allow'",
+    "SELECT trust FROM facts WHERE fact_id = ?",
+    "SELECT external_uri FROM evidence_records WHERE evidence_id = ?",
+)
+
+
+def _restarted(catalogue: Catalogue, data_path: Path) -> None:
+    """The catalogue reopened as a restarted process would find it: on
+    PostgreSQL the fixture's store is closed, so that the reads after it go
+    through a new store and new connections, none the one that wrote; a
+    SQLite store opens the file for every read already."""
+    if catalogue.backend == "postgres":
+        name = catalogue.name_of(data_path)
+        assert name is not None
+        before = catalogue_store(data_path)
+        catalogue.reopen(name)
+        assert catalogue_store(data_path) is not before
+
+
+def _restart_query(
+    data_path: Path, sql: str, parameters: tuple[object, ...] = ()
+) -> list[tuple[object, ...]]:
     """Reads through a brand-new ``CatalogueTransactions`` over the same
     directory — a genuine reopen of the catalogue file, not a second read on
-    the connection that wrote it (I-25)."""
+    the connection that wrote it (I-25). On PostgreSQL it is a new read
+    transaction of the catalogue's store."""
+    assert sql in _RESTART_SHAPES, sql
     transactions = CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: _NOW,
         uuid_factory=_uuid_seq(0x30000000),
     )
-    return list(transactions.execute_compound(lambda t: t.query(sql)))
+    return list(transactions.execute_compound(lambda t: t.query(sql, parameters)))
 
 
 def _allow_event(data_path: Path) -> dict[str, object]:
@@ -661,7 +1000,9 @@ def _payload_ingest() -> IngestAssertion:
     )
 
 
-def test_payload_bearing_ingest_writes_the_assertion_row(tmp_path: Path) -> None:
+def test_payload_bearing_ingest_writes_the_assertion_row(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -687,6 +1028,7 @@ def test_payload_bearing_ingest_writes_the_assertion_row(tmp_path: Path) -> None
 
 
 def test_payload_bearing_ingest_writes_one_fact_row_per_draft(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -732,6 +1074,7 @@ def test_payload_bearing_ingest_writes_one_fact_row_per_draft(
 
 
 def test_ingest_writes_scope_segments_in_canonical_sorted_key_form(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Migration 0003's ``= json(...)`` CHECK pins minification only, never
@@ -772,6 +1115,7 @@ def test_ingest_writes_scope_segments_in_canonical_sorted_key_form(
 
 
 def test_payload_bearing_ingest_writes_the_exact_custody_evidence_record(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -801,6 +1145,7 @@ def test_payload_bearing_ingest_writes_the_exact_custody_evidence_record(
 
 
 def test_payload_bearing_ingest_writes_the_store_payload_outbox_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -828,6 +1173,7 @@ def test_payload_bearing_ingest_writes_the_store_payload_outbox_row(
 
 
 def test_ingest_writes_one_fact_ingested_projection_row_per_fact(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -847,7 +1193,9 @@ def test_ingest_writes_one_fact_ingested_projection_row_per_fact(
     ]
 
 
-def test_allow_audit_event_names_every_identity_it_touched(tmp_path: Path) -> None:
+def test_allow_audit_event_names_every_identity_it_touched(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -875,9 +1223,10 @@ def test_allow_audit_event_names_every_identity_it_touched(tmp_path: Path) -> No
     }
 
 
-def test_custody_survives_a_restart(tmp_path: Path) -> None:
+def test_custody_survives_a_restart(catalogue: Catalogue, tmp_path: Path) -> None:
     """I-25: every row written by the commit is visible to a fresh
     ``CatalogueTransactions`` opening the same directory again."""
+    catalogue.extend(_RESTART_SHAPES, "tests/authority/test_mutations.py")
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -885,6 +1234,7 @@ def test_custody_survives_a_restart(tmp_path: Path) -> None:
 
     assert isinstance(outcome, Committed)
     assert outcome.value.evidence_id is not None
+    _restarted(catalogue, tmp_path)
     assert _restart_query(tmp_path, "SELECT assertion_id FROM assertions") == [
         (str(outcome.value.assertion_id),)
     ]
@@ -904,6 +1254,7 @@ def test_custody_survives_a_restart(tmp_path: Path) -> None:
 
 
 def test_payload_free_ingest_creates_no_evidence_record_or_outbox_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -923,6 +1274,7 @@ def test_payload_free_ingest_creates_no_evidence_record_or_outbox_row(
 
 
 def test_payload_bearing_ingest_is_refused_when_exact_evidence_is_disabled(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-69/I-16: a disabled Attic is absence, so there is nowhere for the
@@ -944,6 +1296,7 @@ def test_payload_bearing_ingest_is_refused_when_exact_evidence_is_disabled(
 
 
 def test_payload_free_ingest_is_unaffected_when_exact_evidence_is_disabled(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -962,39 +1315,34 @@ def test_payload_free_ingest_is_unaffected_when_exact_evidence_is_disabled(
 
 
 class _GrantRaceTransactions(CatalogueTransactions):
-    """Changes the actor's grants in the window between the outer gate and the
-    mutation transaction — what a concurrent writer would do, and the only
-    thing the in-transaction re-evaluation exists to catch (P-07).
-
-    With ``replacement`` set, a second live ingest grant covering the same
-    scope is inserted before the first is revoked, so the re-evaluation finds
-    a *different* authorising grant rather than none — the branch that must
-    still fail closed, because the audit draft already names the grant the
-    outer gate found.
-
-    ``interfere`` replaces that built-in grant edit with an arbitrary one, so
-    the same window can be used for any concurrent write — promotion races its
-    own grants and races a concurrent invalidation of a source fact.
+    """Runs ``interfere`` in the window between the outer gate and the
+    mutation transaction, before that transaction is admitted or the writer
+    gate taken: what a concurrent writer would do, and the only thing the
+    in-transaction re-evaluation exists to catch (P-07). A competing write
+    there goes through the catalogue's store (``_racing``); a hook may also
+    change nothing in the catalogue (move a clock, wait on a barrier).
     """
 
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         *,
         writer_gate: LockType,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
-        replacement: UUID | None = None,
-        interfere: Callable[[Path], None] | None = None,
+        interfere: Callable[[Path], None],
+        data_path: Path | None = None,
     ) -> None:
         super().__init__(
-            data_path,
+            store,
             writer_gate=writer_gate,
             clock=clock,
             uuid_factory=uuid_factory,
         )
-        self._replacement = replacement
         self._interfere = interfere
+        # The catalogue the edit is made in: the store's own data path,
+        # which only a SQLite store has, unless the test names it.
+        self._race_path = self._data_path if data_path is None else data_path
 
     def mutate_idempotent[T](
         self,
@@ -1010,13 +1358,10 @@ class _GrantRaceTransactions(CatalogueTransactions):
         decode: Callable[[bytes], tuple[T, MutationReceipt]],
         restate_identities: Callable[[AuditDraft, T], AuditDraft] | None = None,
         reauthorise: Callable[[_GuardedTransaction], None] | None = None,
+        authorise_replay: Callable[[_GuardedTransaction, T], None] | None = None,
     ) -> MutationOutcome[T]:
-        if self._interfere is not None:
-            self._interfere(self._data_path)
-        else:
-            if self._replacement is not None:
-                _insert_grant(self._data_path, grant_id=self._replacement)
-            _revoke_grant_row(self._data_path, _INGEST_GRANT_ID)
+        assert self._race_path is not None
+        self._interfere(self._race_path)
         return super().mutate_idempotent(
             draft,
             principal_id=principal_id,
@@ -1029,6 +1374,7 @@ class _GrantRaceTransactions(CatalogueTransactions):
             decode=decode,
             restate_identities=restate_identities,
             reauthorise=reauthorise,
+            authorise_replay=authorise_replay,
         )
 
 
@@ -1058,51 +1404,89 @@ def _over_long_segments() -> tuple[ScopeSegment, ...]:
     )
 
 
-def _catalogue_bytes(data_path: Path) -> bytes:
-    return b"".join(
-        path.read_bytes()
-        for path in sorted(data_path.iterdir())
-        if path.is_file() and path.name.startswith(CATALOGUE_FILENAME)
-    )
+def _fact_inserts(sent: catalogue_scan.Sent) -> list[tuple[str, str]]:
+    """The fact inserts the store sent, in order, each as its identity and
+    its body (the first and fourth bound values of the product's insert),
+    read as text: on PostgreSQL the wire values are UTF-8 octets. On SQLite
+    the connection's trace also records each statement, with no values
+    beside it; those are the same sends and are left out."""
 
+    def text(value: object) -> str:
+        return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
-def _catalogue_tables(connection: sqlite3.Connection) -> list[str]:
-    """Every application table, read from ``sqlite_master`` rather than
-    listed by hand, so a table a later task adds is scanned automatically
-    instead of being silently skipped."""
     return [
-        cast(str, row[0])
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        )
+        (text(values[0]), text(values[3]))
+        for statement, values in sent.statements
+        if statement.startswith("INSERT INTO facts ") and values
     ]
 
 
+def _catalogue_bytes(data_path: Path) -> bytes:
+    """The SQLite catalogue file and its journals; it fails where there is
+    no such file, so it can never read nothing (``support.catalogue_scan``)."""
+    return catalogue_scan.sqlite_file_bytes(data_path)
+
+
 def _column_occurrences(data_path: Path, needle: bytes) -> set[tuple[str, str]]:
-    """Every ``(table, column)`` in the whole catalogue holding a value that
-    contains ``needle`` — an exhaustive scan of the schema, not of the
-    columns the test happens to know about."""
-    connection = _connect(data_path)
-    try:
-        found: set[tuple[str, str]] = set()
-        for table in _catalogue_tables(connection):
-            columns = [
-                cast(str, row[1])
-                for row in connection.execute(f'PRAGMA table_info("{table}")')
-            ]
-            for column in columns:
-                for (value,) in connection.execute(f'SELECT "{column}" FROM "{table}"'):
-                    raw = value.encode() if isinstance(value, str) else value
-                    if isinstance(raw, bytes) and needle in raw:
-                        found.add((table, column))
-                        break
-        return found
-    finally:
-        connection.close()
+    """Every ``(schema.table, column)`` in the whole catalogue holding a
+    value that contains ``needle`` — an exhaustive scan of the schema, not
+    of the columns the test happens to know about: the logical scan of
+    ``support.catalogue_scan``, which discovers every table and column from
+    the database's own catalogue on either backend, both of PostgreSQL's
+    schemas included, and fails on an empty discovery. The schema is kept,
+    so that a copy in a same-named table of ``cairn_index`` is a second
+    location; SQLite's one schema is ``main``."""
+    found = catalogue_scan.scan(data_path)
+    return {
+        (where, column)
+        for where, column, value in found.values
+        if catalogue_scan.matches(value, needle)
+    }
 
 
-def test_a_hundred_fact_batch_is_accepted(tmp_path: Path) -> None:
+def _located(catalogue: Catalogue, table: str, column: str) -> set[tuple[str, str]]:
+    """``_column_occurrences``' name of one column of Cairn's own schema."""
+    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    return {(f"{schema}.{table}", column)}
+
+
+def _copies(data_path: Path, needle: Needle) -> int:
+    """How many times ``needle`` occurs in the stored values of the whole
+    catalogue: each value's occurrences of its bytes are counted, so that
+    one value holding it twice is two copies; a value the scan's matching
+    finds it in only in another spelling (escaped JSON, say) counts once."""
+    raw = needle.encode() if isinstance(needle, str) else bytes(needle)
+    total = 0
+    for _, _, value in catalogue_scan.scan(data_path).values:
+        if not catalogue_scan.matches(value, needle):
+            continue
+        octets = (
+            value.encode("utf-8", "surrogatepass")
+            if isinstance(value, str)
+            else bytes(value)
+            if isinstance(value, (bytes, bytearray, memoryview))
+            else b""
+        )
+        total += max(octets.count(raw), 1)
+    return total
+
+
+def _assert_never_stored(
+    catalogue: Catalogue, data_path: Path, sent: catalogue_scan.Sent, *needles: Needle
+) -> None:
+    """Each needle is in no committed row of any table and in nothing the
+    store sent while the command ran (``support.catalogue_scan``); on
+    SQLite it is also in no byte of the catalogue file or its journals."""
+    assert catalogue_scan.scan(data_path).find(*needles) == []
+    assert sent.find(*needles) == []
+    if catalogue.backend == "sqlite":
+        file_bytes = _catalogue_bytes(data_path)
+        for needle in needles:
+            raw = needle.encode() if isinstance(needle, str) else needle
+            assert raw not in file_bytes
+
+
+def test_a_hundred_fact_batch_is_accepted(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1117,7 +1501,9 @@ def test_a_hundred_fact_batch_is_accepted(tmp_path: Path) -> None:
     assert _rows(tmp_path, "SELECT count(*) FROM projection_outbox") == [(100,)]
 
 
-def test_a_hundred_and_one_fact_batch_is_rejected(tmp_path: Path) -> None:
+def test_a_hundred_and_one_fact_batch_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1134,7 +1520,7 @@ def test_a_hundred_and_one_fact_batch_is_rejected(tmp_path: Path) -> None:
     assert _rows(tmp_path, "SELECT count(*) FROM facts") == [(0,)]
 
 
-def test_an_empty_batch_is_rejected(tmp_path: Path) -> None:
+def test_an_empty_batch_is_rejected(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1146,6 +1532,7 @@ def test_an_empty_batch_is_rejected(tmp_path: Path) -> None:
 
 
 def test_one_oversize_body_rejects_the_whole_batch_with_no_partial_custody(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-66: a batch is one atomic custody decision. The valid drafts around
@@ -1178,6 +1565,7 @@ def test_one_oversize_body_rejects_the_whole_batch_with_no_partial_custody(
 
 
 def test_a_custody_value_violation_reuses_its_typed_code_as_the_audit_reason(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1193,6 +1581,7 @@ def test_a_custody_value_violation_reuses_its_typed_code_as_the_audit_reason(
 
 
 def test_an_over_long_scope_is_a_typed_denial_not_an_escaping_error(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1209,7 +1598,9 @@ def test_an_over_long_scope_is_a_typed_denial_not_an_escaping_error(
     ]
 
 
-def test_a_scope_shape_refusal_carries_the_realm_fingerprint(tmp_path: Path) -> None:
+def test_a_scope_shape_refusal_carries_the_realm_fingerprint(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Ingest's scope-shape refusal was the only instance-chain data event in
     the slice carrying no fingerprint. Promotion and invalidation fingerprint
     their batches at every call site, and the unknown-realm refusal on this
@@ -1235,6 +1626,7 @@ def test_a_scope_shape_refusal_carries_the_realm_fingerprint(tmp_path: Path) -> 
 
 
 def test_an_unknown_realm_refusal_carries_the_same_fingerprint(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Both of ingest's instance-chain refusals name the same realm, so they
@@ -1253,7 +1645,9 @@ def test_an_unknown_realm_refusal_carries_the_same_fingerprint(
     )
 
 
-def test_a_non_string_realm_refusal_carries_no_fingerprint(tmp_path: Path) -> None:
+def test_a_non_string_realm_refusal_carries_no_fingerprint(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """There is no realm to fingerprint when the realm is not a string, and
     the event says so rather than inventing one. Hashing it unconditionally
     would raise ``AttributeError`` while recording the very denial that
@@ -1284,6 +1678,7 @@ def _tampered_segment(
 
 
 def test_a_segment_identifier_with_hostile_content_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1301,7 +1696,9 @@ def test_a_segment_identifier_with_hostile_content_is_a_typed_denial(
     ]
 
 
-def test_an_over_long_segment_identifier_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_over_long_segment_identifier_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1317,7 +1714,9 @@ def test_an_over_long_segment_identifier_is_a_typed_denial(tmp_path: Path) -> No
     ]
 
 
-def test_a_segment_kind_with_hostile_content_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_segment_kind_with_hostile_content_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1334,6 +1733,7 @@ def test_a_segment_kind_with_hostile_content_is_a_typed_denial(tmp_path: Path) -
 
 
 def test_a_segment_holding_a_non_string_kind_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A non-``str`` field would raise ``TypeError`` from inside ``re`` — not
@@ -1356,6 +1756,7 @@ def test_a_segment_holding_a_non_string_kind_is_a_typed_denial(
 
 
 def test_a_segment_holding_a_non_string_identifier_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1374,6 +1775,7 @@ def test_a_segment_holding_a_non_string_identifier_is_a_typed_denial(
 
 
 def test_a_segment_holding_a_none_identifier_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1391,7 +1793,9 @@ def test_a_segment_holding_a_none_identifier_is_a_typed_denial(
     ]
 
 
-def test_a_non_string_realm_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_non_string_realm_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
     scope = Scope(_REALM, (_JOB,))
@@ -1406,7 +1810,9 @@ def test_a_non_string_realm_is_a_typed_denial(tmp_path: Path) -> None:
     ]
 
 
-def test_a_scope_holding_a_non_segment_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_scope_holding_a_non_segment_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The guard covers segment *content*, not merely how many there are: a
     non-``ScopeSegment`` in the tuple would otherwise reach the audit scope
     index and raise while recording the denial."""
@@ -1426,6 +1832,7 @@ def test_a_scope_holding_a_non_segment_is_a_typed_denial(tmp_path: Path) -> None
 
 
 def test_the_in_transaction_evaluation_catches_a_grant_revoked_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The outer gate passed; only the authoritative in-transaction
@@ -1433,17 +1840,21 @@ def test_the_in_transaction_evaluation_catches_a_grant_revoked_mid_request(
     data event, not an administration one."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
+    fires: list[int] = []
     transactions = _GrantRaceTransactions(
-        tmp_path,
+        catalogue_store(tmp_path),
+        data_path=tmp_path,
         writer_gate=threading.Lock(),
         clock=lambda: _NOW,
         uuid_factory=_uuid_seq(0x10000000),
+        interfere=_racing(catalogue, _revoke_ingest_grant, fires),
     )
 
     outcome = _ingest(
         _authority(tmp_path, transactions=transactions), _payload_ingest()
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [
@@ -1453,6 +1864,7 @@ def test_the_in_transaction_evaluation_catches_a_grant_revoked_mid_request(
 
 
 def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A concurrent writer swaps the authorising grant for a different one
@@ -1464,18 +1876,21 @@ def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_grant(
     the audit reason."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
+    fires: list[int] = []
     transactions = _GrantRaceTransactions(
-        tmp_path,
+        catalogue_store(tmp_path),
+        data_path=tmp_path,
         writer_gate=threading.Lock(),
         clock=lambda: _NOW,
         uuid_factory=_uuid_seq(0x10000000),
-        replacement=_REPLACEMENT_GRANT_ID,
+        interfere=_racing(catalogue, _swap_ingest_grant, fires),
     )
 
     outcome = _ingest(
         _authority(tmp_path, transactions=transactions), _payload_ingest()
     )
 
+    assert fires == _writes(catalogue, 2)
     # The replacement really does authorise on its own — without this the test
     # would pass for the wrong reason, having exercised the no-grant branch.
     assert _rows(
@@ -1492,6 +1907,7 @@ def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_grant(
 
 
 def test_ingests_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A concurrent writer plants a second, hostile grant row for the same
@@ -1503,20 +1919,21 @@ def test_ingests_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
     exception type into another that still escapes."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
+    fires: list[int] = []
     transactions = _GrantRaceTransactions(
-        tmp_path,
+        catalogue_store(tmp_path),
+        data_path=tmp_path,
         writer_gate=threading.Lock(),
         clock=lambda: _NOW,
         uuid_factory=_uuid_seq(0x10000000),
-        interfere=lambda path: _insert_grant_raw(
-            path, grant_id=_HOSTILE_GRANT_ID, operations='["not-a-real-op"]'
-        ),
+        interfere=_racing(catalogue, _plant_hostile_grant, fires),
     )
 
     outcome = _ingest(
         _authority(tmp_path, transactions=transactions), _payload_ingest()
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [
@@ -1530,6 +1947,7 @@ def test_ingests_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
 
 
 def test_both_authorisation_evaluations_use_one_captured_instant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The clock advances an hour on every call after the first. A grant
@@ -1540,7 +1958,7 @@ def test_both_authorisation_evaluations_use_one_captured_instant(
     _seed_ingester(tmp_path, expires_at="2026-08-05T10:41:12.123456Z")
     instants = iter([_NOW] + [_NOW + timedelta(hours=1)] * 32)
     authority = CairnAuthority(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         clock=lambda: next(instants),
         uuid_factory=_uuid_seq(0x20000000),
@@ -1561,7 +1979,9 @@ def test_both_authorisation_evaluations_use_one_captured_instant(
     assert _rows(tmp_path, "SELECT recorded_at FROM evidence_records") == [(_TS,)]
 
 
-def test_the_request_reads_its_clock_exactly_once(tmp_path: Path) -> None:
+def test_the_request_reads_its_clock_exactly_once(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The rule itself, not one of its consequences: every temporal semantic
     of the mutation comes from a single capture, so the authority's clock is
     read once per request and never again."""
@@ -1575,7 +1995,7 @@ def test_the_request_reads_its_clock_exactly_once(tmp_path: Path) -> None:
         return _NOW
 
     authority = CairnAuthority(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         clock=counting_clock,
         uuid_factory=_uuid_seq(0x20000000),
@@ -1590,27 +2010,38 @@ def test_the_request_reads_its_clock_exactly_once(tmp_path: Path) -> None:
 
 
 def test_identity_assignment_follows_assertion_then_drafts_then_evidence(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
-    outcome = _ingest(_authority(tmp_path), _payload_ingest())
+    with catalogue_scan.recording(tmp_path) as sent:
+        outcome = _ingest(_authority(tmp_path), _payload_ingest())
 
     assert isinstance(outcome, Committed)
     assert outcome.value.assertion_id == UUID("20000000-0000-4000-8000-000000000000")
-    assert _rows(tmp_path, "SELECT fact_id FROM facts ORDER BY rowid") == [
-        ("20000001-0000-4000-8000-000000000000",),
-        ("20000002-0000-4000-8000-000000000000",),
+    assert _rows(tmp_path, "SELECT fact_id, body FROM facts ORDER BY fact_id") == [
+        ("20000001-0000-4000-8000-000000000000", _BODY),
+        ("20000002-0000-4000-8000-000000000000", _OTHER_BODY),
     ]
-    assert _rows(tmp_path, "SELECT body FROM facts ORDER BY rowid") == [
-        (_BODY,),
-        (_OTHER_BODY,),
+    # The order of insertion, on both backends: the fact inserts as the
+    # store sent them, each with its identity and its body.
+    assert _fact_inserts(sent) == [
+        ("20000001-0000-4000-8000-000000000000", _BODY),
+        ("20000002-0000-4000-8000-000000000000", _OTHER_BODY),
     ]
+    if catalogue.backend == "sqlite":
+        # And as SQLite's rowid recorded it.
+        assert _rows(tmp_path, "SELECT fact_id FROM facts ORDER BY rowid") == [
+            ("20000001-0000-4000-8000-000000000000",),
+            ("20000002-0000-4000-8000-000000000000",),
+        ]
     assert outcome.value.evidence_id == UUID("20000003-0000-4000-8000-000000000000")
 
 
 def test_receipt_fact_ids_are_sorted_by_string_not_by_assignment_order(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1630,7 +2061,9 @@ def test_receipt_fact_ids_are_sorted_by_string_not_by_assignment_order(
     assert outcome.value.fact_ids == tuple(sorted(assigned, key=str))
 
 
-def test_an_identical_replay_returns_the_original_receipt(tmp_path: Path) -> None:
+def test_an_identical_replay_returns_the_original_receipt(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
     authority = _authority(tmp_path)
@@ -1654,6 +2087,7 @@ def test_an_identical_replay_returns_the_original_receipt(tmp_path: Path) -> Non
 
 
 def test_the_same_key_with_a_different_command_is_an_idempotency_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1676,6 +2110,7 @@ def test_the_same_key_with_a_different_command_is_an_idempotency_conflict(
 
 
 def test_a_conflicting_key_on_a_payload_bearing_ingest_is_a_clean_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The payload-free case above cannot reach this. An allow draft that
@@ -1709,7 +2144,9 @@ def test_a_conflicting_key_on_a_payload_bearing_ingest_is_a_clean_conflict(
     assert conflict["evidence_digest"] is None
 
 
-def test_a_different_key_with_the_same_command_ingests_again(tmp_path: Path) -> None:
+def test_a_different_key_with_the_same_command_ingests_again(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
     authority = _authority(tmp_path)
@@ -1724,15 +2161,17 @@ def test_a_different_key_with_the_same_command_ingests_again(tmp_path: Path) -> 
     assert first.value.assertion_id != second.value.assertion_id
 
 
-def test_the_column_scan_covers_every_custody_table(tmp_path: Path) -> None:
+def test_the_column_scan_covers_every_custody_table(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Guards the two scans below from passing vacuously: a scan that
     enumerated nothing would satisfy any "appears nowhere else" assertion."""
     _seed_catalogue(tmp_path)
-    connection = _connect(tmp_path)
-    try:
-        tables = set(_catalogue_tables(connection))
-    finally:
-        connection.close()
+    # The scan's own discovery, the one ``_column_occurrences`` reads.
+    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    tables = {
+        table for (found, table) in catalogue_scan.discover(tmp_path) if found == schema
+    }
 
     assert {
         "assertions",
@@ -1747,7 +2186,9 @@ def test_the_column_scan_covers_every_custody_table(tmp_path: Path) -> None:
     } <= tables
 
 
-def test_a_fact_body_is_stored_in_no_column_but_facts_body(tmp_path: Path) -> None:
+def test_a_fact_body_is_stored_in_no_column_but_facts_body(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The slice 3 plaintext-custody analogue. Literal absence cannot be
     asserted — ``facts.body`` is exactly where a body is supposed to live —
     so the binding assertion is exhaustive by column: every table, every
@@ -1758,11 +2199,16 @@ def test_a_fact_body_is_stored_in_no_column_but_facts_body(tmp_path: Path) -> No
     outcome = _ingest(_authority(tmp_path), _payload_ingest())
 
     assert isinstance(outcome, Committed)
-    assert _column_occurrences(tmp_path, _BODY.encode()) == {("facts", "body")}
-    assert _column_occurrences(tmp_path, _OTHER_BODY.encode()) == {("facts", "body")}
+    assert _column_occurrences(tmp_path, _BODY.encode()) == _located(
+        catalogue, "facts", "body"
+    )
+    assert _column_occurrences(tmp_path, _OTHER_BODY.encode()) == _located(
+        catalogue, "facts", "body"
+    )
 
 
 def test_an_evidence_payload_is_stored_in_no_column_but_the_evidence_outbox(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1771,10 +2217,13 @@ def test_an_evidence_payload_is_stored_in_no_column_but_the_evidence_outbox(
     outcome = _ingest(_authority(tmp_path), _payload_ingest())
 
     assert isinstance(outcome, Committed)
-    assert _column_occurrences(tmp_path, _PAYLOAD) == {("evidence_outbox", "payload")}
+    assert _column_occurrences(tmp_path, _PAYLOAD) == _located(
+        catalogue, "evidence_outbox", "payload"
+    )
 
 
 def test_neither_a_body_nor_a_payload_reaches_a_receipt_or_an_audit_event(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The two surfaces the constraint cares about most, asserted directly and
@@ -1800,6 +2249,7 @@ def test_neither_a_body_nor_a_payload_reaches_a_receipt_or_an_audit_event(
 
 
 def test_the_catalogue_file_holds_one_copy_of_each_body_and_payload(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Coarse secondary check on the raw file bytes, below the schema the
@@ -1807,25 +2257,32 @@ def test_the_catalogue_file_holds_one_copy_of_each_body_and_payload(
     connection here is context-managed: SQLite checkpoints and removes the
     ``-wal`` sidecar when the last one closes cleanly, so no committed page
     survives in two files. It is a corroborating check, not the binding
-    oracle — the column scan above is."""
+    oracle — the column scan above is.
+
+    On both backends the logical scan finds one stored value holding each;
+    the file bytes, which only SQLite has, are counted there."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
     outcome = _ingest(_authority(tmp_path), _payload_ingest())
 
     assert isinstance(outcome, Committed)
-    assert sorted(
-        path.name
-        for path in tmp_path.iterdir()
-        if path.name.startswith(CATALOGUE_FILENAME)
-    ) == [CATALOGUE_FILENAME]
-    catalogue = _catalogue_bytes(tmp_path)
-    assert catalogue.count(_BODY.encode()) == 1
-    assert catalogue.count(_OTHER_BODY.encode()) == 1
-    assert catalogue.count(_PAYLOAD) == 1
+    assert _copies(tmp_path, _BODY) == 1
+    assert _copies(tmp_path, _OTHER_BODY) == 1
+    assert _copies(tmp_path, _PAYLOAD) == 1
+    if catalogue.backend == "sqlite":
+        file_bytes = _catalogue_bytes(tmp_path)
+        # The catalogue file stands alone: no file whose name begins with
+        # its name, a journal or anything else, is beside it.
+        assert catalogue_scan.sqlite_sidecars(tmp_path) == []
+        assert file_bytes.count(_BODY.encode()) == 1
+        assert file_bytes.count(_OTHER_BODY.encode()) == 1
+        assert file_bytes.count(_PAYLOAD) == 1
 
 
-def test_the_command_digest_is_sha256_of_the_p20_document(tmp_path: Path) -> None:
+def test_the_command_digest_is_sha256_of_the_p20_document(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The digest document is pinned as a literal here, not recomputed from
     the code under test: a change to its field set, ordering or value forms
     must break this test rather than silently redefine command identity."""
@@ -1874,7 +2331,9 @@ def test_the_command_digest_is_sha256_of_the_p20_document(tmp_path: Path) -> Non
     )
 
 
-def test_an_empty_payload_is_refused_as_an_invalid_payload(tmp_path: Path) -> None:
+def test_an_empty_payload_is_refused_as_an_invalid_payload(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """``ExactEvidence`` is what bounds the payload, so its typed code is the
     audit reason — the storage layer's BLOB length CHECK never has to fire."""
     _seed_catalogue(tmp_path)
@@ -1890,7 +2349,9 @@ def test_an_empty_payload_is_refused_as_an_invalid_payload(tmp_path: Path) -> No
     assert _rows(tmp_path, "SELECT count(*) FROM evidence_outbox") == [(0,)]
 
 
-def test_an_oversize_payload_is_refused_as_an_invalid_payload(tmp_path: Path) -> None:
+def test_an_oversize_payload_is_refused_as_an_invalid_payload(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -1948,8 +2409,7 @@ def _insert_assertion_row(
     scope: Scope = _SOURCE_SCOPE,
     classification: Classification = Classification.INTERNAL,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO assertions (assertion_id, realm_id, scope_segments, "
             "classification, source_type, principal_id, observed_at, metadata, "
@@ -1965,7 +2425,6 @@ def _insert_assertion_row(
                 _TS,
             ),
         )
-        connection.commit()
 
 
 def _insert_fact_row(
@@ -1986,8 +2445,7 @@ def _insert_fact_row(
     ``scope_segments`` overrides the canonical column so a row the schema
     accepts but the value layer must refuse can be planted deliberately.
     """
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
             "classification, assertion_id, derived_from, promoted_by, evidence_id, "
@@ -2001,7 +2459,7 @@ def _insert_fact_row(
                 else _json_column(
                     [{"id": s.identifier, "kind": s.kind} for s in scope.segments]
                 ),
-                body,
+                utf8(body),
                 trust.value,
                 classification.value,
                 str(assertion_id),
@@ -2010,7 +2468,6 @@ def _insert_fact_row(
                 _TS,
             ),
         )
-        connection.commit()
 
 
 def _insert_evidence_row(
@@ -2022,8 +2479,7 @@ def _insert_evidence_row(
     assertion_id: UUID = _SOURCE_ASSERTION_ID,
     scope_segments: str | None = None,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO evidence_records (evidence_id, realm_id, scope_segments, "
             "classification, payload_digest, assertion_id, payload_length, "
@@ -2043,19 +2499,21 @@ def _insert_evidence_row(
                 _TS,
             ),
         )
-        connection.commit()
 
 
-def _invalidate_fact_row(data_path: Path, fact_id: UUID = _SOURCE_FACT_ID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "INSERT INTO fact_invalidations "
-            "(fact_id, invalidated_at, principal_id, superseded_by, reason) "
-            "VALUES (?, ?, ?, NULL, 'superseded')",
-            (str(fact_id), _TS, str(_AGENT_ID)),
-        )
-        connection.commit()
+def _invalidate_fact_row(
+    data_path: Path,
+    fact_id: UUID = _SOURCE_FACT_ID,
+    *,
+    write: _Write = catalogue_rows.write,
+) -> None:
+    # ``reason`` is one of the UTF-8 columns (bytea on PostgreSQL), spelt
+    # as the rows helper takes it or as the store does.
+    reason = (
+        utf8("superseded") if write is catalogue_rows.write else Utf8Text("superseded")
+    )
+    with write(data_path) as connection:
+        connection.execute(_WITHDRAW, (str(fact_id), _TS, str(_AGENT_ID), None, reason))
 
 
 def _seed_promoter(
@@ -2153,10 +2611,14 @@ def _promote(
 
 
 def _full_fact_rows(data_path: Path) -> list[tuple[object, ...]]:
-    """Every column of every fact row, in insertion order — the only honest
-    way to assert a source row is untouched. A status column would not be
+    """Every column of every fact row, by identity — the only honest way to
+    assert a source row is untouched. A status column would not be
     evidence: promotion is supposed to leave no mark on its source at all."""
-    return _rows(data_path, "SELECT * FROM facts ORDER BY rowid")
+    return _rows(data_path, "SELECT * FROM facts ORDER BY fact_id")
+
+
+def _source_rows(rows: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
+    return [row for row in rows if row[0] == str(_SOURCE_FACT_ID)]
 
 
 def _derived_row(data_path: Path, derived_id: UUID) -> tuple[object, ...]:
@@ -2172,6 +2634,7 @@ def _derived_row(data_path: Path, derived_id: UUID) -> tuple[object, ...]:
 
 
 def test_same_scope_promotion_derives_a_validated_fact_with_promoted_provenance(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2204,6 +2667,7 @@ def test_same_scope_promotion_derives_a_validated_fact_with_promoted_provenance(
 
 
 def test_same_scope_promotion_leaves_the_source_row_byte_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Rows are immutable and promotion derives rather than edits. Compared
@@ -2217,13 +2681,14 @@ def test_same_scope_promotion_leaves_the_source_row_byte_identical(
     assert isinstance(outcome, Committed)
     after = _full_fact_rows(tmp_path)
     assert len(after) == 2
-    assert after[0] == before[0]
+    assert _source_rows(after) == before
 
 
 # --- MUT-04: ancestor-scope promotion ----------------------------------------
 
 
 def test_ancestor_scope_promotion_writes_the_derived_fact_at_the_target_scope(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2244,6 +2709,7 @@ def test_ancestor_scope_promotion_writes_the_derived_fact_at_the_target_scope(
 
 
 def test_ancestor_scope_promotion_leaves_the_source_row_byte_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2254,13 +2720,14 @@ def test_ancestor_scope_promotion_leaves_the_source_row_byte_identical(
     )
 
     assert isinstance(outcome, Committed)
-    assert _full_fact_rows(tmp_path)[0] == before[0]
+    assert _source_rows(_full_fact_rows(tmp_path)) == _source_rows(before) == before
 
 
 # --- MUT-05: evidence identity -----------------------------------------------
 
 
 def test_an_unknown_evidence_identity_is_a_coarse_authorisation_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A structurally absent evidence field is impossible by type, so the
@@ -2281,7 +2748,9 @@ def test_an_unknown_evidence_identity_is_a_coarse_authorisation_denial(
 # --- MUT-06: source visibility -----------------------------------------------
 
 
-def test_a_source_without_a_covering_retrieve_grant_is_denied(tmp_path: Path) -> None:
+def test_a_source_without_a_covering_retrieve_grant_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path, retrieve_segments=(_SIBLING_JOB,))
 
     outcome = _promote(_authority(tmp_path), _promote_command())
@@ -2293,7 +2762,9 @@ def test_a_source_without_a_covering_retrieve_grant_is_denied(tmp_path: Path) ->
     ]
 
 
-def test_a_source_above_the_actors_read_clearance_is_denied(tmp_path: Path) -> None:
+def test_a_source_above_the_actors_read_clearance_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(
         tmp_path,
         classification=Classification.RESTRICTED,
@@ -2312,7 +2783,9 @@ def test_a_source_above_the_actors_read_clearance_is_denied(tmp_path: Path) -> N
 # --- MUT-07: target authorisation --------------------------------------------
 
 
-def test_a_target_without_a_covering_promote_grant_is_denied(tmp_path: Path) -> None:
+def test_a_target_without_a_covering_promote_grant_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path, promote_segments=(_SIBLING_JOB,))
 
     outcome = _promote(_authority(tmp_path), _promote_command())
@@ -2325,6 +2798,7 @@ def test_a_target_without_a_covering_promote_grant_is_denied(tmp_path: Path) -> 
 
 
 def test_a_realm_root_target_requires_a_root_prefix_promote_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The SCOPE-06 analogue: a grant at job-1 does not reach the realm root,
@@ -2341,6 +2815,7 @@ def test_a_realm_root_target_requires_a_root_prefix_promote_grant(
 
 
 def test_a_realm_root_target_succeeds_with_a_root_prefix_promote_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path, promote_segments=())
@@ -2356,6 +2831,7 @@ def test_a_realm_root_target_succeeds_with_a_root_prefix_promote_grant(
 
 
 def test_a_descendant_target_is_an_invalid_request_though_promote_is_held_there(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A promote grant covering the source necessarily covers everything below
@@ -2383,7 +2859,9 @@ def test_a_descendant_target_is_an_invalid_request_though_promote_is_held_there(
     ]
 
 
-def test_a_sibling_target_is_an_invalid_request(tmp_path: Path) -> None:
+def test_a_sibling_target_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -2397,7 +2875,9 @@ def test_a_sibling_target_is_an_invalid_request(tmp_path: Path) -> None:
     ]
 
 
-def test_a_cross_realm_target_is_an_invalid_request(tmp_path: Path) -> None:
+def test_a_cross_realm_target_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Same segments, different realm. Refused structurally, which is why
     promotion never needs the slice 3 ``realm_not_found`` path: the target
     realm is never looked up at all."""
@@ -2418,6 +2898,7 @@ def test_a_cross_realm_target_is_an_invalid_request(tmp_path: Path) -> None:
 
 
 def test_a_classification_raise_outside_write_classifications_is_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(
@@ -2440,6 +2921,7 @@ def test_a_classification_raise_outside_write_classifications_is_denied(
 
 
 def test_a_classification_lowering_promotion_is_an_invalid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2457,6 +2939,7 @@ def test_a_classification_lowering_promotion_is_an_invalid_request(
 
 
 def test_a_classification_lowering_is_refused_before_the_writability_check(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The same field, two different public outcomes. The actor cannot write
@@ -2480,6 +2963,7 @@ def test_a_classification_lowering_is_refused_before_the_writability_check(
 
 
 def test_an_unchanged_classification_still_requires_write_classifications(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A promotion writes a new fact, so ``write_classifications`` gates it
@@ -2502,6 +2986,7 @@ def test_an_unchanged_classification_still_requires_write_classifications(
 
 
 def test_a_classification_raise_inside_write_classifications_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2529,32 +3014,26 @@ def _only_event(data_path: Path) -> dict[str, object]:
 
 def _insert_fact_rows(data_path: Path, fact_ids: tuple[UUID, ...]) -> None:
     """Bulk source rows in one transaction, for the batch-bound tests."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.executemany(
-            "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
-            "classification, assertion_id, derived_from, promoted_by, evidence_id, "
-            "valid_from, valid_to, recorded_at) "
-            "VALUES (?, ?, ?, ?, 'candidate', 'internal', ?, NULL, NULL, NULL, "
-            "NULL, NULL, ?)",
-            [
+    segments = _json_column(
+        [{"id": s.identifier, "kind": s.kind} for s in _SOURCE_SCOPE.segments]
+    )
+    with catalogue_rows.write(data_path) as connection:
+        for index, fact_id in enumerate(fact_ids):
+            connection.execute(
+                "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
+                "classification, assertion_id, derived_from, promoted_by, "
+                "evidence_id, valid_from, valid_to, recorded_at) "
+                "VALUES (?, ?, ?, ?, 'candidate', 'internal', ?, NULL, NULL, NULL, "
+                "NULL, NULL, ?)",
                 (
                     str(fact_id),
                     _REALM,
-                    _json_column(
-                        [
-                            {"id": s.identifier, "kind": s.kind}
-                            for s in _SOURCE_SCOPE.segments
-                        ]
-                    ),
-                    f"bulk source {index}",
+                    segments,
+                    utf8(f"bulk source {index}"),
                     str(_SOURCE_ASSERTION_ID),
                     _TS,
-                )
-                for index, fact_id in enumerate(fact_ids)
-            ],
-        )
-        connection.commit()
+                ),
+            )
 
 
 def _bulk_fact_ids(count: int) -> tuple[UUID, ...]:
@@ -2566,7 +3045,9 @@ def _bulk_fact_ids(count: int) -> tuple[UUID, ...]:
 # --- I-67 lifecycle refusals -------------------------------------------------
 
 
-def test_a_failed_approach_source_is_an_invalid_request(tmp_path: Path) -> None:
+def test_a_failed_approach_source_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """A failure preserved as a failure is the point of the trust vocabulary;
     promoting one would launder it into a validated belief."""
     _seed_promotable(tmp_path, trust=TrustClass.FAILED_APPROACH)
@@ -2580,7 +3061,9 @@ def test_a_failed_approach_source_is_an_invalid_request(tmp_path: Path) -> None:
     ]
 
 
-def test_an_invalidated_source_is_an_invalid_request(tmp_path: Path) -> None:
+def test_an_invalidated_source_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
     _invalidate_fact_row(tmp_path)
 
@@ -2594,6 +3077,7 @@ def test_an_invalidated_source_is_an_invalid_request(tmp_path: Path) -> None:
 
 
 def test_a_promotion_replay_returns_the_original_receipt_after_its_source_is_invalidated(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """``source_invalidated`` is a data precondition, checked on first
@@ -2635,7 +3119,9 @@ def test_a_promotion_replay_returns_the_original_receipt_after_its_source_is_inv
     assert _rows(tmp_path, "SELECT count(*) FROM projection_outbox") == [(1,)]
 
 
-def test_a_candidate_source_can_be_promoted(tmp_path: Path) -> None:
+def test_a_candidate_source_can_be_promoted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path, trust=TrustClass.CANDIDATE)
 
     outcome = _promote(_authority(tmp_path), _promote_command())
@@ -2647,7 +3133,9 @@ def test_a_candidate_source_can_be_promoted(tmp_path: Path) -> None:
     }
 
 
-def test_a_validated_source_can_be_promoted(tmp_path: Path) -> None:
+def test_a_validated_source_can_be_promoted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Re-promoting an already-validated fact on fresh evidence is legitimate:
     the derived fact is a new belief with a new evidence reference, not an
     edit of the old one."""
@@ -2666,6 +3154,7 @@ def test_a_validated_source_can_be_promoted(tmp_path: Path) -> None:
 
 
 def test_an_unknown_source_and_an_unauthorised_source_are_publicly_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The binding disclosure test. Two catalogues, the same command, the same
@@ -2706,6 +3195,7 @@ def test_an_unknown_source_and_an_unauthorised_source_are_publicly_identical(
 
 
 def test_an_instance_chain_promote_refusal_carries_a_request_fingerprint(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Correlatable without disclosure: realm auditors cannot see these events
@@ -2730,7 +3220,9 @@ def test_an_instance_chain_promote_refusal_carries_a_request_fingerprint(
 # --- P-13 batch homogeneity and identity -------------------------------------
 
 
-def test_heterogeneous_source_scopes_are_an_invalid_request(tmp_path: Path) -> None:
+def test_heterogeneous_source_scopes_are_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
     _insert_fact_row(tmp_path, _SECOND_FACT_ID, scope=_PARENT_SCOPE)
 
@@ -2747,6 +3239,7 @@ def test_heterogeneous_source_scopes_are_an_invalid_request(tmp_path: Path) -> N
 
 
 def test_heterogeneous_source_classifications_are_an_invalid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2766,7 +3259,9 @@ def test_heterogeneous_source_classifications_are_an_invalid_request(
     ]
 
 
-def test_heterogeneous_source_trusts_are_an_invalid_request(tmp_path: Path) -> None:
+def test_heterogeneous_source_trusts_are_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
     _insert_fact_row(tmp_path, _SECOND_FACT_ID, trust=TrustClass.VALIDATED)
 
@@ -2782,7 +3277,9 @@ def test_heterogeneous_source_trusts_are_an_invalid_request(tmp_path: Path) -> N
     ]
 
 
-def test_a_homogeneous_two_source_batch_is_accepted(tmp_path: Path) -> None:
+def test_a_homogeneous_two_source_batch_is_accepted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Guards the three above from passing for the wrong reason: a two-source
     batch is fine when scope, classification and trust all agree."""
     _seed_promotable(tmp_path)
@@ -2798,7 +3295,9 @@ def test_a_homogeneous_two_source_batch_is_accepted(tmp_path: Path) -> None:
     assert _rows(tmp_path, "SELECT count(*) FROM facts") == [(4,)]
 
 
-def test_a_duplicate_source_identity_is_an_invalid_request(tmp_path: Path) -> None:
+def test_a_duplicate_source_identity_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Unlike ingest, whose batch carries drafts with no identity to repeat,
     a promotion names its sources — so the same fact twice would derive two
     facts from one and put a duplicate into the audit identity set."""
@@ -2816,7 +3315,9 @@ def test_a_duplicate_source_identity_is_an_invalid_request(tmp_path: Path) -> No
     ]
 
 
-def test_an_empty_promotion_batch_is_rejected(tmp_path: Path) -> None:
+def test_an_empty_promotion_batch_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command(fact_ids=()))
@@ -2828,7 +3329,9 @@ def test_an_empty_promotion_batch_is_rejected(tmp_path: Path) -> None:
     ]
 
 
-def test_a_hundred_and_one_source_promotion_batch_is_rejected(tmp_path: Path) -> None:
+def test_a_hundred_and_one_source_promotion_batch_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -2842,7 +3345,9 @@ def test_a_hundred_and_one_source_promotion_batch_is_rejected(tmp_path: Path) ->
     ]
 
 
-def test_a_hundred_source_promotion_batch_is_accepted(tmp_path: Path) -> None:
+def test_a_hundred_source_promotion_batch_is_accepted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
     fact_ids = _bulk_fact_ids(100)
     _insert_fact_rows(tmp_path, fact_ids)
@@ -2858,6 +3363,7 @@ def test_a_hundred_source_promotion_batch_is_accepted(tmp_path: Path) -> None:
 
 
 def test_named_evidence_at_an_ancestor_of_the_source_scope_is_accepted(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2872,7 +3378,9 @@ def test_named_evidence_at_an_ancestor_of_the_source_scope_is_accepted(
     assert outcome.value.evidence_id == _NAMED_EVIDENCE_ID
 
 
-def test_named_evidence_at_a_sibling_scope_is_denied(tmp_path: Path) -> None:
+def test_named_evidence_at_a_sibling_scope_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_promoter(tmp_path)
     _insert_assertion_row(tmp_path)
@@ -2888,7 +3396,9 @@ def test_named_evidence_at_a_sibling_scope_is_denied(tmp_path: Path) -> None:
     ]
 
 
-def test_named_evidence_at_a_descendant_scope_is_denied(tmp_path: Path) -> None:
+def test_named_evidence_at_a_descendant_scope_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_promoter(tmp_path)
     _insert_assertion_row(tmp_path)
@@ -2904,7 +3414,9 @@ def test_named_evidence_at_a_descendant_scope_is_denied(tmp_path: Path) -> None:
     ]
 
 
-def test_named_evidence_in_another_realm_is_denied(tmp_path: Path) -> None:
+def test_named_evidence_in_another_realm_is_denied(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path, realms=(_REALM, _OTHER_REALM))
     _seed_promoter(tmp_path)
     _insert_assertion_row(tmp_path)
@@ -2921,6 +3433,7 @@ def test_named_evidence_in_another_realm_is_denied(tmp_path: Path) -> None:
 
 
 def test_named_evidence_above_the_actors_read_clearance_is_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The source is within clearance and the evidence is not — so this cannot
@@ -2948,6 +3461,7 @@ def _external_reference(
 
 
 def test_an_inline_external_reference_creates_an_external_custody_record(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -2979,6 +3493,7 @@ def test_an_inline_external_reference_creates_an_external_custody_record(
 
 
 def test_an_inline_external_reference_writes_no_evidence_outbox_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """P-14/I-16: Cairn never sees the referenced bytes, so there is no payload
@@ -2994,6 +3509,7 @@ def test_an_inline_external_reference_writes_no_evidence_outbox_row(
 
 
 def test_an_inline_external_reference_works_with_exact_evidence_disabled(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Promotion stays available when the exact-evidence store is absent —
@@ -3008,7 +3524,9 @@ def test_an_inline_external_reference_works_with_exact_evidence_disabled(
     assert isinstance(outcome, Committed)
 
 
-def test_the_derived_fact_names_the_inline_evidence_record(tmp_path: Path) -> None:
+def test_the_derived_fact_names_the_inline_evidence_record(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -3020,7 +3538,9 @@ def test_the_derived_fact_names_the_inline_evidence_record(tmp_path: Path) -> No
     assert _derived_row(tmp_path, derived_id)[8] == str(outcome.value.evidence_id)
 
 
-def test_an_invalid_external_uri_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_invalid_external_uri_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -3035,7 +3555,9 @@ def test_an_invalid_external_uri_is_a_typed_denial(tmp_path: Path) -> None:
     ]
 
 
-def test_an_invalid_external_payload_digest_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_invalid_external_payload_digest_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -3054,6 +3576,7 @@ def test_an_invalid_external_payload_digest_is_a_typed_denial(tmp_path: Path) ->
 
 
 def test_the_derived_fact_inherits_the_sources_validity_window(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -3077,6 +3600,7 @@ def test_the_derived_fact_inherits_the_sources_validity_window(
 
 
 def test_the_derived_facts_recorded_at_is_the_single_captured_instant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A shared gap the round 2 review found on invalidation's receipt and
@@ -3089,7 +3613,7 @@ def test_the_derived_facts_recorded_at_is_the_single_captured_instant(
     _seed_promotable(tmp_path)
     instants = iter([_NOW] + [_NOW + timedelta(hours=1)] * 32)
     authority = CairnAuthority(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         clock=lambda: next(instants),
         uuid_factory=_uuid_seq(0x20000000),
@@ -3104,7 +3628,9 @@ def test_the_derived_facts_recorded_at_is_the_single_captured_instant(
     assert _derived_row(tmp_path, derived_id)[11] == _TS
 
 
-def test_an_over_long_promotion_reason_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_over_long_promotion_reason_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command(reason="x" * 4097))
@@ -3116,7 +3642,9 @@ def test_an_over_long_promotion_reason_is_a_typed_denial(tmp_path: Path) -> None
     ]
 
 
-def test_an_empty_promotion_reason_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_empty_promotion_reason_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command(reason=""))
@@ -3129,6 +3657,7 @@ def test_an_empty_promotion_reason_is_a_typed_denial(tmp_path: Path) -> None:
 
 
 def test_a_hostile_segment_id_on_a_stored_source_row_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Promotion is the first command to build records from stored rows rather
@@ -3153,6 +3682,7 @@ def test_a_hostile_segment_id_on_a_stored_source_row_is_a_typed_denial(
 
 
 def test_a_non_string_segment_kind_on_a_stored_source_row_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """``[{"kind": 7, "id": 1}]`` parses to ints without anything having been
@@ -3174,6 +3704,7 @@ def test_a_non_string_segment_kind_on_a_stored_source_row_is_a_typed_denial(
 
 
 def test_a_stored_source_scope_of_the_wrong_json_shape_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The CHECK pins a JSON array; it cannot pin that each element is an
@@ -3193,7 +3724,9 @@ def test_a_stored_source_scope_of_the_wrong_json_shape_is_a_typed_denial(
     ]
 
 
-def test_a_malformed_stored_valid_from_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_malformed_stored_valid_from_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The same failure mode as a hostile stored scope, one column across.
 
     ``ck_facts_valid_from`` enforces only ``length = 27`` and a GLOB over
@@ -3218,7 +3751,9 @@ def test_a_malformed_stored_valid_from_is_a_typed_denial(tmp_path: Path) -> None
     ]
 
 
-def test_a_malformed_stored_valid_to_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_malformed_stored_valid_to_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """``valid_to`` is a second call site, guarded separately."""
     _seed_catalogue(tmp_path)
     _seed_promoter(tmp_path)
@@ -3236,6 +3771,7 @@ def test_a_malformed_stored_valid_to_is_a_typed_denial(tmp_path: Path) -> None:
 
 
 def test_a_malformed_caller_supplied_target_scope_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The caller-supplied target scope, as distinct from a stored one. This
@@ -3258,6 +3794,7 @@ def test_a_malformed_caller_supplied_target_scope_is_a_typed_denial(
 
 
 def test_a_malformed_target_scope_refusal_still_carries_a_fingerprint(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Every instance-chain promote refusal is correlatable, not just the ones
@@ -3280,7 +3817,9 @@ def test_a_malformed_target_scope_refusal_still_carries_a_fingerprint(
     )
 
 
-def test_a_hostile_stored_scope_writes_no_custody_rows(tmp_path: Path) -> None:
+def test_a_hostile_stored_scope_writes_no_custody_rows(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_promoter(tmp_path)
     _insert_assertion_row(tmp_path)
@@ -3302,7 +3841,9 @@ def _two_source_command() -> PromoteFacts:
     return _promote_command(fact_ids=(_SECOND_FACT_ID, _SOURCE_FACT_ID))
 
 
-def test_promotion_pairs_preserve_command_order(tmp_path: Path) -> None:
+def test_promotion_pairs_preserve_command_order(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Two orderings in one operation. The receipt pairs each source with what
     it became, in the order the caller named them; the audit event lists every
     touched identity sorted. Derived identities are handed out in *descending*
@@ -3327,6 +3868,7 @@ def test_promotion_pairs_preserve_command_order(tmp_path: Path) -> None:
 
 
 def test_the_audit_event_lists_the_derived_facts_sorted_and_not_the_sources(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """``affected_*`` names what the mutation changed, not what the command
@@ -3353,6 +3895,7 @@ def test_the_audit_event_lists_the_derived_facts_sorted_and_not_the_sources(
 
 
 def test_the_allow_event_records_both_scopes_and_both_transitions(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path, classification=Classification.INTERNAL)
@@ -3383,7 +3926,9 @@ def test_the_allow_event_records_both_scopes_and_both_transitions(
     assert event["requested_scope"] is None
 
 
-def test_the_allow_event_carries_both_evidence_fields(tmp_path: Path) -> None:
+def test_the_allow_event_carries_both_evidence_fields(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """P-16: an allow promote event requires both, and ``AuditDraft`` refuses
     one without the other."""
     _seed_promotable(tmp_path)
@@ -3399,6 +3944,7 @@ def test_the_allow_event_carries_both_evidence_fields(tmp_path: Path) -> None:
 
 
 def test_promotion_writes_one_fact_promoted_projection_row_per_derived_fact(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -3419,6 +3965,7 @@ def test_promotion_writes_one_fact_promoted_projection_row_per_derived_fact(
 
 
 def test_one_unknown_source_rejects_the_whole_batch_with_no_partial_custody(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-66: a batch is one atomic custody decision."""
@@ -3449,6 +3996,7 @@ def test_one_unknown_source_rejects_the_whole_batch_with_no_partial_custody(
 
 
 def test_promotion_identity_assignment_follows_evidence_then_facts_then_work(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -3467,7 +4015,8 @@ def test_promotion_identity_assignment_follows_evidence_then_facts_then_work(
     ]
 
 
-def test_a_promotion_survives_a_restart(tmp_path: Path) -> None:
+def test_a_promotion_survives_a_restart(catalogue: Catalogue, tmp_path: Path) -> None:
+    catalogue.extend(_RESTART_SHAPES, "tests/authority/test_mutations.py")
     _seed_promotable(tmp_path)
 
     outcome = _promote(
@@ -3476,13 +4025,14 @@ def test_a_promotion_survives_a_restart(tmp_path: Path) -> None:
 
     assert isinstance(outcome, Committed)
     (_, derived_id) = outcome.value.promotions[0]
+    _restarted(catalogue, tmp_path)
     assert _restart_query(
-        tmp_path, f"SELECT trust FROM facts WHERE fact_id = '{derived_id}'"
+        tmp_path, "SELECT trust FROM facts WHERE fact_id = ?", (str(derived_id),)
     ) == [("validated",)]
     assert _restart_query(
         tmp_path,
-        f"SELECT external_uri FROM evidence_records "
-        f"WHERE evidence_id = '{outcome.value.evidence_id}'",
+        "SELECT external_uri FROM evidence_records WHERE evidence_id = ?",
+        (str(outcome.value.evidence_id),),
     ) == [(_EXTERNAL_URI,)]
 
 
@@ -3490,7 +4040,11 @@ def test_a_promotion_survives_a_restart(tmp_path: Path) -> None:
 
 
 def _revoke_promote_grant(data_path: Path) -> None:
-    _revoke_grant_row(data_path, _PROMOTE_GRANT_ID)
+    _revoke_grant_row(data_path, _PROMOTE_GRANT_ID, write=_store_write)
+
+
+def _revoke_retrieve_grant(data_path: Path) -> None:
+    _revoke_grant_row(data_path, _RETRIEVE_GRANT_ID, write=_store_write)
 
 
 def _swap_promote_grant(data_path: Path) -> None:
@@ -3498,34 +4052,48 @@ def _swap_promote_grant(data_path: Path) -> None:
         data_path,
         grant_id=_REPLACEMENT_GRANT_ID,
         operations=frozenset({GrantOperation.PROMOTE}),
+        write=_store_write,
     )
-    _revoke_grant_row(data_path, _PROMOTE_GRANT_ID)
+    _revoke_grant_row(data_path, _PROMOTE_GRANT_ID, write=_store_write)
+
+
+def _invalidate_source(data_path: Path) -> None:
+    _invalidate_fact_row(data_path, write=_store_write)
 
 
 def _racing_authority(
-    tmp_path: Path, interfere: Callable[[Path], None]
+    catalogue: Catalogue,
+    tmp_path: Path,
+    edit: Callable[[Path], None],
+    fires: list[int],
 ) -> CairnAuthority:
+    """An authority whose mutation is raced by ``edit`` (``_racing``)."""
     return _authority(
         tmp_path,
         transactions=_GrantRaceTransactions(
-            tmp_path,
+            catalogue_store(tmp_path),
+            data_path=tmp_path,
             writer_gate=threading.Lock(),
             clock=lambda: _NOW,
             uuid_factory=_uuid_seq(0x10000000),
-            interfere=interfere,
+            interfere=_racing(catalogue, edit, fires),
         ),
     )
 
 
 def test_the_in_transaction_evaluation_catches_a_promote_grant_revoked_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
+    fires: list[int] = []
 
     outcome = _promote(
-        _racing_authority(tmp_path, _revoke_promote_grant), _promote_command()
+        _racing_authority(catalogue, tmp_path, _revoke_promote_grant, fires),
+        _promote_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [
@@ -3535,20 +4103,21 @@ def test_the_in_transaction_evaluation_catches_a_promote_grant_revoked_mid_reque
 
 
 def test_the_in_transaction_evaluation_catches_a_retrieve_grant_revoked_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Promotion needs both grants, so both must be re-derived under the write
     lock — re-checking only the one the event names would leave the other
     raceable."""
     _seed_promotable(tmp_path)
+    fires: list[int] = []
 
     outcome = _promote(
-        _racing_authority(
-            tmp_path, lambda path: _revoke_grant_row(path, _RETRIEVE_GRANT_ID)
-        ),
+        _racing_authority(catalogue, tmp_path, _revoke_retrieve_grant, fires),
         _promote_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [
@@ -3557,6 +4126,7 @@ def test_the_in_transaction_evaluation_catches_a_retrieve_grant_revoked_mid_requ
 
 
 def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_promote_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A concurrent writer swaps the promote grant for a different one that
@@ -3566,11 +4136,14 @@ def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_promote_grant(
     outright revocation even in the audit reason — no new code was invented
     for it."""
     _seed_promotable(tmp_path)
+    fires: list[int] = []
 
     outcome = _promote(
-        _racing_authority(tmp_path, _swap_promote_grant), _promote_command()
+        _racing_authority(catalogue, tmp_path, _swap_promote_grant, fires),
+        _promote_command(),
     )
 
+    assert fires == _writes(catalogue, 2)
     # The replacement really does authorise on its own, so this is not the
     # no-grant branch wearing a different hat.
     assert _rows(
@@ -3588,6 +4161,7 @@ def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_promote_grant(
 
 
 def test_the_in_transaction_evaluation_catches_a_source_invalidated_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Invalidation is the only mutable fact about a source: rows are
@@ -3595,11 +4169,14 @@ def test_the_in_transaction_evaluation_catches_a_source_invalidated_mid_request(
     happens on a different connection before the writer gate is taken. A guard
     that can be raced is not a guard."""
     _seed_promotable(tmp_path)
+    fires: list[int] = []
 
     outcome = _promote(
-        _racing_authority(tmp_path, _invalidate_fact_row), _promote_command()
+        _racing_authority(catalogue, tmp_path, _invalidate_source, fires),
+        _promote_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [
@@ -3609,6 +4186,7 @@ def test_the_in_transaction_evaluation_catches_a_source_invalidated_mid_request(
 
 
 def test_promotes_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The promotion sibling of ingest's equivalent test: a concurrent writer
@@ -3617,17 +4195,14 @@ def test_promotes_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
     back through the normal MutationRejection route, with no derived fact,
     evidence record or outbox row surviving."""
     _seed_promotable(tmp_path)
+    fires: list[int] = []
 
     outcome = _promote(
-        _racing_authority(
-            tmp_path,
-            lambda path: _insert_grant_raw(
-                path, grant_id=_HOSTILE_GRANT_ID, operations='["not-a-real-op"]'
-            ),
-        ),
+        _racing_authority(catalogue, tmp_path, _plant_hostile_grant, fires),
         _promote_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [
@@ -3641,6 +4216,7 @@ def test_promotes_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
 
 
 def test_an_identical_promotion_replay_returns_the_original_receipt(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -3665,6 +4241,7 @@ def test_an_identical_promotion_replay_returns_the_original_receipt(
 
 
 def test_a_promotion_replay_after_the_promote_grant_is_revoked_is_freshly_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-44: a replay is authorised afresh, never served from the idempotency
@@ -3697,6 +4274,7 @@ def test_a_promotion_replay_after_the_promote_grant_is_revoked_is_freshly_denied
 
 
 def test_the_same_key_with_a_different_promotion_is_an_idempotency_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The reason is part of the digest, so re-using a key with a different
@@ -3712,7 +4290,9 @@ def test_the_same_key_with_a_different_promotion_is_an_idempotency_conflict(
     assert second.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
 
 
-def test_promotion_result_bytes_are_content_free(tmp_path: Path) -> None:
+def test_promotion_result_bytes_are_content_free(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command())
@@ -3732,7 +4312,9 @@ def test_promotion_result_bytes_are_content_free(tmp_path: Path) -> None:
         assert _REASON.encode() not in surface
 
 
-def test_a_promotion_reason_is_stored_in_no_column_at_all(tmp_path: Path) -> None:
+def test_a_promotion_reason_is_stored_in_no_column_at_all(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """A design observation, pinned so it cannot change silently. Under the
     approved schema a promotion's stated justification has nowhere durable to
     go: ``facts`` has no reason column, ``evidence_records`` has none, and
@@ -3749,6 +4331,7 @@ def test_a_promotion_reason_is_stored_in_no_column_at_all(tmp_path: Path) -> Non
 
 
 def test_a_promoted_body_is_stored_in_no_column_but_facts_body(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -3756,10 +4339,13 @@ def test_a_promoted_body_is_stored_in_no_column_but_facts_body(
     outcome = _promote(_authority(tmp_path), _promote_command())
 
     assert isinstance(outcome, Committed)
-    assert _column_occurrences(tmp_path, _BODY.encode()) == {("facts", "body")}
+    assert _column_occurrences(tmp_path, _BODY.encode()) == _located(
+        catalogue, "facts", "body"
+    )
 
 
 def test_the_promote_command_digest_is_sha256_of_the_p20_document(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The P-20 document is pinned as a literal, not recomputed from the code
@@ -3799,7 +4385,9 @@ def test_the_promote_command_digest_is_sha256_of_the_p20_document(
     )
 
 
-def test_the_promote_digest_renders_an_absent_target_as_null(tmp_path: Path) -> None:
+def test_the_promote_digest_renders_an_absent_target_as_null(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The inherited case is a distinct document, not an omitted field: a
     command that names its target explicitly and one that inherits it must not
     collide on the same idempotency key."""
@@ -3844,6 +4432,7 @@ def _stored_identities(data_path: Path) -> tuple[set[object], set[object]]:
 
 
 def test_a_promotion_replay_event_names_only_identities_that_exist(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The audit chain is the load-bearing artefact, so an event may not cite
@@ -3880,6 +4469,7 @@ def test_a_promotion_replay_event_names_only_identities_that_exist(
 
 
 def test_a_payload_bearing_ingest_replay_event_names_only_identities_that_exist(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The same defect on ingest, which has carried it since Task 7. The
@@ -3912,6 +4502,7 @@ def test_a_payload_bearing_ingest_replay_event_names_only_identities_that_exist(
 
 
 def test_an_idempotency_conflict_event_claims_no_affected_identities(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A conflict refuses a different command outright, so nothing was
@@ -3938,13 +4529,13 @@ def _ambiguous_authority(tmp_path: Path) -> CairnAuthority:
     the branch that drives `_resolve_commit_ambiguity` to append its own
     ``error`` event rather than recognising a successful commit."""
 
-    def lose_the_commit(_connection: sqlite3.Connection) -> None:
+    def lose_the_commit(_connection: StoreWriteConnection) -> None:
         raise CommitAmbiguity
 
     return _authority(
         tmp_path,
         transactions=CatalogueTransactions(
-            tmp_path,
+            catalogue_store(tmp_path),
             writer_gate=threading.Lock(),
             clock=lambda: _NOW,
             uuid_factory=_uuid_seq(0x10000000),
@@ -3953,7 +4544,9 @@ def _ambiguous_authority(tmp_path: Path) -> CairnAuthority:
     )
 
 
-def test_a_commit_ambiguity_event_clears_the_evidence_fields(tmp_path: Path) -> None:
+def test_a_commit_ambiguity_event_clears_the_evidence_fields(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The other half of the P-16 shared-machinery fix, which the conflict
     test does not reach. ``_resolve_commit_ambiguity`` turns the same allow
     draft into an ``error`` event, and P-16 permits evidence fields only on an
@@ -3971,7 +4564,9 @@ def test_a_commit_ambiguity_event_clears_the_evidence_fields(tmp_path: Path) -> 
     assert ambiguous["evidence_digest"] is None
 
 
-def test_a_lost_commit_rolls_back_the_inline_evidence_record(tmp_path: Path) -> None:
+def test_a_lost_commit_rolls_back_the_inline_evidence_record(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Batch atomicity below the outer gate. Every other atomicity test here
     refuses before the transaction opens, so nothing has been written to roll
     back; this one fails after the inline evidence record and the derived
@@ -3993,7 +4588,9 @@ def test_a_lost_commit_rolls_back_the_inline_evidence_record(tmp_path: Path) -> 
     assert _rows(tmp_path, "SELECT count(*) FROM projection_outbox") == [(0,)]
 
 
-def test_the_promotion_result_schema_is_pinned(tmp_path: Path) -> None:
+def test_the_promotion_result_schema_is_pinned(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command())
@@ -4080,6 +4677,7 @@ def _fact_invalidation_row(
 
 
 def test_a_duplicate_invalidation_identity_is_an_invalid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """As for promotion: InvalidateFacts names its facts by identity, so the
@@ -4100,7 +4698,9 @@ def test_a_duplicate_invalidation_identity_is_an_invalid_request(
     ]
 
 
-def test_an_empty_invalidation_batch_is_rejected(tmp_path: Path) -> None:
+def test_an_empty_invalidation_batch_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command(fact_ids=()))
@@ -4113,6 +4713,7 @@ def test_an_empty_invalidation_batch_is_rejected(tmp_path: Path) -> None:
 
 
 def test_a_hundred_and_one_fact_invalidation_batch_is_rejected(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -4128,7 +4729,9 @@ def test_a_hundred_and_one_fact_invalidation_batch_is_rejected(
     ]
 
 
-def test_an_over_long_invalidation_reason_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_over_long_invalidation_reason_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command(reason="x" * 4097))
@@ -4140,7 +4743,9 @@ def test_an_over_long_invalidation_reason_is_a_typed_denial(tmp_path: Path) -> N
     ]
 
 
-def test_an_empty_invalidation_reason_is_a_typed_denial(tmp_path: Path) -> None:
+def test_an_empty_invalidation_reason_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command(reason=""))
@@ -4155,7 +4760,9 @@ def test_an_empty_invalidation_reason_is_a_typed_denial(tmp_path: Path) -> None:
 # --- visibility: fact_unknown / invalidate_grant_not_held ---------------------
 
 
-def test_invalidation_denied_without_any_invalidate_grant(tmp_path: Path) -> None:
+def test_invalidation_denied_without_any_invalidate_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _insert_principal(tmp_path, _AGENT_ID, label="agent")
     _insert_credential(tmp_path, _AGENT_CREDENTIAL_ID, _AGENT_ID)
@@ -4171,7 +4778,9 @@ def test_invalidation_denied_without_any_invalidate_grant(tmp_path: Path) -> Non
     ]
 
 
-def test_an_unknown_fact_identity_is_a_coarse_denial(tmp_path: Path) -> None:
+def test_an_unknown_fact_identity_is_a_coarse_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_invalidator(tmp_path)
 
@@ -4187,6 +4796,7 @@ def test_an_unknown_fact_identity_is_a_coarse_denial(tmp_path: Path) -> None:
 
 
 def test_an_unknown_fact_and_an_unauthorised_fact_are_publicly_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The binding disclosure test, as for promotion: in one catalogue the
@@ -4224,6 +4834,7 @@ def test_an_unknown_fact_and_an_unauthorised_fact_are_publicly_identical(
 
 
 def test_a_batch_with_no_invalidate_grant_naming_facts_in_different_scopes_is_refused_as_grant_not_held(  # noqa: E501
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The ordering pin the team lead asked for. An actor holding no
@@ -4254,6 +4865,7 @@ def test_a_batch_with_no_invalidate_grant_naming_facts_in_different_scopes_is_re
 
 
 def test_partially_authorised_batch_is_refused_as_grant_not_held(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The IMPORTANT 2 coverage hole from round 2's review. The test above
@@ -4280,7 +4892,9 @@ def test_partially_authorised_batch_is_refused_as_grant_not_held(
     ]
 
 
-def test_an_unknown_fact_in_second_position_is_a_coarse_denial(tmp_path: Path) -> None:
+def test_an_unknown_fact_in_second_position_is_a_coarse_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The companion coverage hole: an unknown fact named *after* an
     authorised one must still be fact_unknown, not a raw KeyError from
     _heterogeneous_scope trying to look up an identity the visibility loop
@@ -4303,7 +4917,9 @@ def test_an_unknown_fact_in_second_position_is_a_coarse_denial(tmp_path: Path) -
 # --- P-13 homogeneity: stored scope only, narrower than promotion -------------
 
 
-def test_heterogeneous_stored_scopes_are_an_invalid_request(tmp_path: Path) -> None:
+def test_heterogeneous_stored_scopes_are_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_invalidator(tmp_path, segments=())  # realm-root grant covers both
     _insert_assertion_row(tmp_path)
@@ -4323,6 +4939,7 @@ def test_heterogeneous_stored_scopes_are_an_invalid_request(tmp_path: Path) -> N
 
 
 def test_a_homogeneous_batch_with_different_classification_and_trust_is_accepted(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """P-13 binds invalidation to stored scope only — narrower than
@@ -4357,6 +4974,7 @@ def test_a_homogeneous_batch_with_different_classification_and_trust_is_accepted
 
 
 def test_invalidation_appends_an_immutable_row_and_leaves_the_fact_byte_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4378,7 +4996,9 @@ def test_invalidation_appends_an_immutable_row_and_leaves_the_fact_byte_identica
     )
 
 
-def test_the_allow_event_names_the_invalidate_grant(tmp_path: Path) -> None:
+def test_the_allow_event_names_the_invalidate_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_invalidatable(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command())
@@ -4388,6 +5008,7 @@ def test_the_allow_event_names_the_invalidate_grant(tmp_path: Path) -> None:
 
 
 def test_a_deny_invalidate_denial_also_names_the_invalidate_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Pins the divergence from _deny_promotion, which always leaves
@@ -4417,6 +5038,7 @@ def test_a_deny_invalidate_denial_also_names_the_invalidate_grant(
 
 
 def test_superseded_by_naming_an_existing_fact_in_the_same_realm_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4432,6 +5054,7 @@ def test_superseded_by_naming_an_existing_fact_in_the_same_realm_succeeds(
 
 
 def test_superseded_by_unknown_and_in_another_realm_are_publicly_identical(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The second I-67 disclosure pin. By this point standing over the named
@@ -4445,8 +5068,7 @@ def test_superseded_by_unknown_and_in_another_realm_are_publicly_identical(
     foreign.mkdir()
     _seed_invalidatable(unknown)
     _seed_invalidatable(foreign, realms=(_REALM, _OTHER_REALM))
-    with _open_write_connection(foreign, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(foreign) as connection:
         connection.execute(
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
             "classification, assertion_id, derived_from, promoted_by, evidence_id, "
@@ -4457,12 +5079,11 @@ def test_superseded_by_unknown_and_in_another_realm_are_publicly_identical(
                 str(_SECOND_FACT_ID),
                 _OTHER_REALM,
                 _json_column([{"id": s.identifier, "kind": s.kind} for s in (_JOB,)]),
-                _BODY,
+                utf8(_BODY),
                 str(_SOURCE_ASSERTION_ID),
                 _TS,
             ),
         )
-        connection.commit()
 
     missing = _invalidate(
         _authority(unknown), _invalidate_command(superseded_by=_SECOND_FACT_ID)
@@ -4489,7 +5110,9 @@ def test_superseded_by_unknown_and_in_another_realm_are_publicly_identical(
 # --- fact_already_invalidated: a data precondition, checked once -------------
 
 
-def test_an_already_invalidated_fact_is_an_invalid_request(tmp_path: Path) -> None:
+def test_an_already_invalidated_fact_is_an_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_invalidatable(tmp_path)
     _invalidate_fact_row(tmp_path)
 
@@ -4503,6 +5126,7 @@ def test_an_already_invalidated_fact_is_an_invalid_request(tmp_path: Path) -> No
 
 
 def test_fact_already_invalidated_rejects_the_whole_batch_with_no_partial_custody(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-66: a batch is one atomic custody decision. Checked against every
@@ -4534,7 +5158,9 @@ def test_fact_already_invalidated_rejects_the_whole_batch_with_no_partial_custod
     }
 
 
-def test_an_invalidation_replay_returns_the_original_receipt(tmp_path: Path) -> None:
+def test_an_invalidation_replay_returns_the_original_receipt(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The replay-safety counterpart to the two tests above: replaying the
     identical request returns the original receipt rather than being denied
     as fact_already_invalidated, because that check runs only inside the
@@ -4559,6 +5185,7 @@ def test_an_invalidation_replay_returns_the_original_receipt(tmp_path: Path) -> 
 
 
 def test_replay_after_the_invalidate_grant_is_revoked_is_freshly_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-44: a replay must be authorised afresh."""
@@ -4584,6 +5211,7 @@ def test_replay_after_the_invalidate_grant_is_revoked_is_freshly_denied(
 
 
 def test_the_same_key_with_a_different_invalidation_is_an_idempotency_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4602,7 +5230,7 @@ def test_the_same_key_with_a_different_invalidation_is_an_idempotency_conflict(
 
 
 def _revoke_invalidate_grant(data_path: Path) -> None:
-    _revoke_grant_row(data_path, _INVALIDATE_GRANT_ID)
+    _revoke_grant_row(data_path, _INVALIDATE_GRANT_ID, write=_store_write)
 
 
 def _swap_invalidate_grant(data_path: Path) -> None:
@@ -4611,19 +5239,24 @@ def _swap_invalidate_grant(data_path: Path) -> None:
         grant_id=_REPLACEMENT_GRANT_ID,
         segments=_SOURCE_SCOPE.segments,
         operations=frozenset({GrantOperation.INVALIDATE}),
+        write=_store_write,
     )
-    _revoke_grant_row(data_path, _INVALIDATE_GRANT_ID)
+    _revoke_grant_row(data_path, _INVALIDATE_GRANT_ID, write=_store_write)
 
 
 def test_the_in_transaction_evaluation_catches_an_invalidate_grant_revoked_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
+    fires: list[int] = []
 
     outcome = _invalidate(
-        _racing_authority(tmp_path, _revoke_invalidate_grant), _invalidate_command()
+        _racing_authority(catalogue, tmp_path, _revoke_invalidate_grant, fires),
+        _invalidate_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [
@@ -4633,14 +5266,18 @@ def test_the_in_transaction_evaluation_catches_an_invalidate_grant_revoked_mid_r
 
 
 def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_invalidate_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
+    fires: list[int] = []
 
     outcome = _invalidate(
-        _racing_authority(tmp_path, _swap_invalidate_grant), _invalidate_command()
+        _racing_authority(catalogue, tmp_path, _swap_invalidate_grant, fires),
+        _invalidate_command(),
     )
 
+    assert fires == _writes(catalogue, 2)
     assert _rows(
         tmp_path,
         "SELECT count(*) FROM grants g WHERE NOT EXISTS "
@@ -4655,17 +5292,21 @@ def test_the_in_transaction_evaluation_fails_closed_on_a_swapped_invalidate_gran
 
 
 def test_the_in_transaction_evaluation_catches_a_concurrent_invalidation_mid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The P-07 window Task 8 flagged and left for this task to make
     reachable: fact_invalidations is additive and the outer read happens on a
     different connection before the writer gate is taken."""
     _seed_invalidatable(tmp_path)
+    fires: list[int] = []
 
     outcome = _invalidate(
-        _racing_authority(tmp_path, _invalidate_fact_row), _invalidate_command()
+        _racing_authority(catalogue, tmp_path, _invalidate_source, fires),
+        _invalidate_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [
@@ -4676,6 +5317,7 @@ def test_the_in_transaction_evaluation_catches_a_concurrent_invalidation_mid_req
 
 
 def test_invalidates_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The invalidate sibling of the ingest and promote versions of this
@@ -4683,17 +5325,14 @@ def test_invalidates_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row
     same principal and realm, reached from _revalidate_invalidate's own
     grant re-derivation rather than the outer gate's."""
     _seed_invalidatable(tmp_path)
+    fires: list[int] = []
 
     outcome = _invalidate(
-        _racing_authority(
-            tmp_path,
-            lambda path: _insert_grant_raw(
-                path, grant_id=_HOSTILE_GRANT_ID, operations='["not-a-real-op"]'
-            ),
-        ),
+        _racing_authority(catalogue, tmp_path, _plant_hostile_grant, fires),
         _invalidate_command(),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [
@@ -4706,7 +5345,9 @@ def test_invalidates_in_transaction_evaluation_rolls_back_on_a_hostile_grant_row
 # --- batch bound, projection outbox, receipt shape ----------------------------
 
 
-def test_a_hundred_fact_invalidation_batch_is_accepted(tmp_path: Path) -> None:
+def test_a_hundred_fact_invalidation_batch_is_accepted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_invalidator(tmp_path, segments=())
     _insert_assertion_row(tmp_path)
@@ -4721,6 +5362,7 @@ def test_a_hundred_fact_invalidation_batch_is_accepted(tmp_path: Path) -> None:
 
 
 def test_invalidation_writes_one_fact_invalidated_projection_row_per_fact(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4741,6 +5383,7 @@ def test_invalidation_writes_one_fact_invalidated_projection_row_per_fact(
 
 
 def test_the_receipt_carries_sorted_identities_and_one_shared_invalidated_at(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4760,6 +5403,7 @@ def test_the_receipt_carries_sorted_identities_and_one_shared_invalidated_at(
 
 
 def test_the_shared_invalidated_at_is_the_single_captured_instant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The Minor item promoted in round 2's review: with ``_authority``'s
@@ -4772,7 +5416,7 @@ def test_the_shared_invalidated_at_is_the_single_captured_instant(
     _seed_invalidatable(tmp_path)
     instants = iter([_NOW] + [_NOW + timedelta(hours=1)] * 32)
     authority = CairnAuthority(
-        tmp_path,
+        catalogue_store(tmp_path),
         _transactions(tmp_path),
         clock=lambda: next(instants),
         uuid_factory=_uuid_seq(0x20000000),
@@ -4791,6 +5435,7 @@ def test_the_shared_invalidated_at_is_the_single_captured_instant(
 
 
 def test_the_invalidate_command_digest_is_sha256_of_the_p20_document(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
@@ -4819,6 +5464,7 @@ def test_the_invalidate_command_digest_is_sha256_of_the_p20_document(
 
 
 def test_the_invalidate_digest_renders_a_present_superseded_by(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The companion to the test above: a digest that rendered
@@ -4849,7 +5495,9 @@ def test_the_invalidate_digest_renders_a_present_superseded_by(
     assert outcome.mutation_receipt.command_digest == expected
 
 
-def test_the_invalidation_result_schema_is_pinned(tmp_path: Path) -> None:
+def test_the_invalidation_result_schema_is_pinned(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_invalidatable(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command())
@@ -4864,6 +5512,7 @@ def test_the_invalidation_result_schema_is_pinned(tmp_path: Path) -> None:
 
 
 def test_a_hostile_stored_fact_scope_reached_via_invalidate_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """_load_sources is inherited verbatim from promotion; this pins that its
@@ -4883,6 +5532,7 @@ def test_a_hostile_stored_fact_scope_reached_via_invalidate_is_a_typed_denial(
 
 
 def test_a_malformed_stored_valid_from_reached_via_invalidate_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -4912,6 +5562,7 @@ def _insert_grant_raw(
     issued_by: str | None = None,
     expires_at: str = _FUTURE_TS,
     created_at: str = _TS,
+    write: _Write = catalogue_rows.write,
 ) -> None:
     """Plants a grant row with caller-supplied column values, bypassing
     ``_insert_grant``'s canonical encoding — needed to reach a row the schema
@@ -4921,13 +5572,9 @@ def _insert_grant_raw(
     raw string so a hostile-but-schema-legal identifier can be planted too,
     not only a hostile-but-schema-legal *value* of an otherwise well-formed
     identifier."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write(data_path) as connection:
         connection.execute(
-            "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-            "operations, read_clearance, write_classifications, "
-            "delegable_operations, issued_by, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+            _GRANT,
             (
                 str(grant_id),
                 str(_AGENT_ID),
@@ -4936,15 +5583,16 @@ def _insert_grant_raw(
                 operations,
                 "restricted",
                 write_classifications,
+                None,
                 issued_by,
                 expires_at,
                 created_at,
             ),
         )
-        connection.commit()
 
 
 def test_a_hostile_stored_grant_scope_segment_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """gate._row_to_grant read scope_segments unguarded before this task: a
@@ -4968,6 +5616,7 @@ def test_a_hostile_stored_grant_scope_segment_is_a_typed_denial(
 
 
 def test_a_malformed_stored_grant_expires_at_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The defect routed in from Task 8's review: gate._row_to_grant called
@@ -4995,6 +5644,7 @@ def test_a_malformed_stored_grant_expires_at_is_a_typed_denial(
 
 
 def test_a_malformed_stored_grant_created_at_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -5018,6 +5668,7 @@ def test_a_malformed_stored_grant_created_at_is_a_typed_denial(
 
 
 def test_a_malformed_stored_grant_operations_entry_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A second sibling of the routed-in defect, found during the
@@ -5051,7 +5702,9 @@ def test_a_malformed_stored_grant_operations_entry_is_a_typed_denial(
 _MALFORMED_UUID = "0000000--0000-4000-8000-000000000000"
 
 
-def test_a_malformed_stored_grant_id_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_malformed_stored_grant_id_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """CRITICAL 1 from round 2's review: ck_grants_grant_id's GLOB is
     shape-only, not total. ``?`` matches any character and the negative
     class ``NOT GLOB '*[^0-9a-f-]*'`` permits ``-`` anywhere, so a dash can
@@ -5076,7 +5729,9 @@ def test_a_malformed_stored_grant_id_is_a_typed_denial(tmp_path: Path) -> None:
     ]
 
 
-def test_a_malformed_stored_grant_issued_by_is_a_typed_denial(tmp_path: Path) -> None:
+def test_a_malformed_stored_grant_issued_by_is_a_typed_denial(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The ``issued_by`` sibling. Reachable only because a hostile
     ``issued_by`` must satisfy ``fk_grants_issued_by``, and
     ``principals.principal_id`` has the identical shape-only GLOB gap — so
@@ -5102,6 +5757,7 @@ def test_a_malformed_stored_grant_issued_by_is_a_typed_denial(tmp_path: Path) ->
 
 
 def test_a_malformed_stored_grant_write_classifications_entry_is_a_typed_denial(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The write_classifications sibling of the test above — same gap, same
@@ -5172,6 +5828,7 @@ def _call_unknown_realm_refusal(data_path: Path) -> object:
     ],
 )
 def test_an_instance_refusal_reuses_the_already_open_read_connection(
+    catalogue: Catalogue,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
@@ -5191,12 +5848,26 @@ def test_an_instance_refusal_reuses_the_already_open_read_connection(
     seed(tmp_path)
     opened = 0
 
-    def counting(data_path: Path) -> AbstractContextManager[sqlite3.Connection]:
+    def counting(data_path: Path) -> AbstractContextManager[object]:
         nonlocal opened
         opened += 1
         return read_connection(data_path)
 
-    monkeypatch.setattr(mutations, "read_connection", counting)
+    if catalogue.backend == "sqlite":
+        # Every store read opens its connection here.
+        monkeypatch.setattr(sqlite_store, "read_connection", counting)
+    else:
+        # A PostgreSQL store's every read block takes its pooled connection
+        # in ``read``: the store this catalogue hands out is counted there.
+        store = catalogue_store(tmp_path)
+        reading = cast(Callable[..., object], store.read)
+
+        def counted(*args: object, **options: object) -> object:
+            nonlocal opened
+            opened += 1
+            return reading(*args, **options)
+
+        monkeypatch.setattr(store, "read", counted)
 
     outcome = call(tmp_path)
 
@@ -5204,7 +5875,9 @@ def test_an_instance_refusal_reuses_the_already_open_read_connection(
     assert opened == 1
 
 
-def test_a_commit_ambiguity_event_keeps_the_identity_sets(tmp_path: Path) -> None:
+def test_a_commit_ambiguity_event_keeps_the_identity_sets(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The deliberate asymmetry with ``_replay_or_reject``'s conflict draft,
     which clears all four sets three lines away in the same module.
 
@@ -5289,7 +5962,9 @@ def _custody_rows(data_path: Path) -> dict[str, int]:
     }
 
 
-def test_ingest_rejects_a_secret_in_a_fact_body(tmp_path: Path) -> None:
+def test_ingest_rejects_a_secret_in_a_fact_body(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -5305,7 +5980,9 @@ def test_ingest_rejects_a_secret_in_a_fact_body(tmp_path: Path) -> None:
     ]
 
 
-def test_ingest_rejects_a_secret_in_the_canonical_metadata(tmp_path: Path) -> None:
+def test_ingest_rejects_a_secret_in_the_canonical_metadata(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -5322,6 +5999,7 @@ def test_ingest_rejects_a_secret_in_the_canonical_metadata(tmp_path: Path) -> No
 
 
 def test_ingest_screens_each_metadata_member_not_only_the_whole_string(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The canonical string alone is not sufficient, proven by content it
@@ -5333,7 +6011,10 @@ def test_ingest_screens_each_metadata_member_not_only_the_whole_string(
     _seed_ingester(tmp_path)
     assert SecretScreen().screen("metadata", _ESCAPED_HEX_METADATA) == ()
 
-    outcome = _ingest(_authority(tmp_path), _command(metadata=_ESCAPED_HEX_METADATA))
+    with catalogue_scan.recording(tmp_path) as sent:
+        outcome = _ingest(
+            _authority(tmp_path), _command(metadata=_ESCAPED_HEX_METADATA)
+        )
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
@@ -5343,10 +6024,12 @@ def test_ingest_screens_each_metadata_member_not_only_the_whole_string(
     assert _custody_rows(tmp_path) == {
         table: 0 for table in _CUSTODY_TABLES + ("idempotency_records",)
     }
-    assert _ESCAPED_HEX_VALUE.encode() not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, _ESCAPED_HEX_VALUE)
 
 
-def test_ingest_screens_a_secret_bearing_metadata_key(tmp_path: Path) -> None:
+def test_ingest_screens_a_secret_bearing_metadata_key(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """A key is caller-authored text like any other, and its field path
     names its position rather than its text."""
     _seed_catalogue(tmp_path)
@@ -5364,6 +6047,7 @@ def test_ingest_screens_a_secret_bearing_metadata_key(tmp_path: Path) -> None:
 
 
 def test_ingest_rejects_a_secret_in_the_decoded_evidence_payload(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """EVIDENCE-04 at module level: the payload is the only field that reaches
@@ -5383,6 +6067,7 @@ def test_ingest_rejects_a_secret_in_the_decoded_evidence_payload(
 
 
 def test_a_binary_evidence_payload_is_screened_rather_than_skipped(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The decode is a policy choice, not a detail. These bytes are not valid
@@ -5419,6 +6104,7 @@ _ATTESTED_METADATA = json.dumps(
 
 
 def test_ingest_admits_the_attested_digest_of_a_fact_body_in_metadata(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The guard proves the canonical metadata string trips the hex rule on
@@ -5437,11 +6123,15 @@ def test_ingest_admits_the_attested_digest_of_a_fact_body_in_metadata(
 
     assert isinstance(outcome, Committed)
     # The mask is a screening copy only (I-30): the stored metadata keeps
-    # the digest it arrived with.
-    assert _ATTESTED_DIGEST.encode() in _catalogue_bytes(tmp_path)
+    # the digest it arrived with. The positive control of the scans above:
+    # each finds what is stored.
+    assert catalogue_scan.scan(tmp_path).find(_ATTESTED_DIGEST) != []
+    if catalogue.backend == "sqlite":
+        assert _ATTESTED_DIGEST.encode() in _catalogue_bytes(tmp_path)
 
 
 def test_a_near_miss_of_the_attested_digest_is_still_rejected(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """One flipped hex character is not the digest of any fact body, so the
@@ -5464,7 +6154,9 @@ def test_a_near_miss_of_the_attested_digest_is_still_rejected(
     )
 
 
-def test_a_digest_attested_by_no_fact_body_is_not_masked(tmp_path: Path) -> None:
+def test_a_digest_attested_by_no_fact_body_is_not_masked(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The exemption is semantic: a 64-hex string is masked only when it is
     the SHA-256 of a sibling fact body in the same command."""
     _seed_catalogue(tmp_path)
@@ -5485,7 +6177,7 @@ def test_a_digest_attested_by_no_fact_body_is_not_masked(tmp_path: Path) -> None
     )
 
 
-def test_a_fact_body_is_never_masked(tmp_path: Path) -> None:
+def test_a_fact_body_is_never_masked(catalogue: Catalogue, tmp_path: Path) -> None:
     """A digest quoted inside a fact body is that body's own content, and the
     body is what the digests attest — masking there would let the attested
     value hide a finding in the field it came from."""
@@ -5507,6 +6199,7 @@ def test_a_fact_body_is_never_masked(tmp_path: Path) -> None:
 
 
 def test_the_attested_digest_is_masked_in_a_metadata_member_value(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The escaped-quote shape from the Task 11 leak sweep: invisible to the
@@ -5528,6 +6221,7 @@ def test_the_attested_digest_is_masked_in_a_metadata_member_value(
 
 
 def test_a_digest_embedded_in_a_token_shaped_value_is_not_masked(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Operator's F1 ruling on the I-96 review, 23 August 2026: masking is
@@ -5557,6 +6251,7 @@ def test_a_digest_embedded_in_a_token_shaped_value_is_not_masked(
 
 
 def test_a_format_separator_does_not_make_an_embedded_digest_standalone(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Re-review blocking finding over ``db8b510``: the boundary decision
@@ -5587,6 +6282,7 @@ def test_a_format_separator_does_not_make_an_embedded_digest_standalone(
 
 
 def test_a_fullwidth_token_prefix_does_not_make_a_digest_standalone(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The sibling bypass: a fullwidth ``ｓｋ－`` folds to ``sk-`` under
@@ -5616,6 +6312,7 @@ def test_a_fullwidth_token_prefix_does_not_make_a_digest_standalone(
 
 
 def test_the_seam_verdict_matches_the_screen_across_a_composition_boundary(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Closure-review finding over ``c9ccda2``: stripping U+200B exposes a
@@ -5709,6 +6406,7 @@ def _rule_identities_of(findings: tuple[SecretFinding, ...]) -> set[str]:
 
 
 def test_a_secret_rejected_ingest_writes_no_custody_outbox_or_idempotency_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """TRUST-06 and EVIDENCE-04 together: rejected rather than classified, and
@@ -5735,7 +6433,9 @@ def test_a_secret_rejected_ingest_writes_no_custody_outbox_or_idempotency_row(
     }
 
 
-def test_no_screened_secret_reaches_the_catalogue_bytes(tmp_path: Path) -> None:
+def test_no_screened_secret_reaches_the_catalogue_bytes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Row counts prove nothing was inserted; this proves nothing was written.
     The denial event is appended after the rejection, and an event that
     quoted the offending field would leak through the audit chain the screen
@@ -5743,14 +6443,17 @@ def test_no_screened_secret_reaches_the_catalogue_bytes(tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
-    assert isinstance(
-        _ingest(_authority(tmp_path), _command(facts=(_draft(_PEM_BODY),))), Rejected
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        assert isinstance(
+            _ingest(_authority(tmp_path), _command(facts=(_draft(_PEM_BODY),))),
+            Rejected,
+        )
 
-    assert b"PRIVATE KEY" not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, b"PRIVATE KEY")
 
 
 def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """P-26 splits the disclosure deliberately: the closed ``cairn.audit/v1``
@@ -5770,6 +6473,7 @@ def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
 
 
 def test_the_screen_names_the_first_dirty_field_in_command_order(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Field order is behaviour, not incidental iteration order: the caller is
@@ -5789,6 +6493,7 @@ def test_the_screen_names_the_first_dirty_field_in_command_order(
 
 
 def test_a_secret_in_a_later_fact_body_is_named_by_its_own_index(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -5804,7 +6509,9 @@ def test_a_secret_in_a_later_fact_body_is_named_by_its_own_index(
     assert outcome.failure.detail.field_path == "facts[2].body"
 
 
-def test_ingest_screens_only_after_value_validation(tmp_path: Path) -> None:
+def test_ingest_screens_only_after_value_validation(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """I-74 orders the screen after value validation, and the order is
     observable on a single field: metadata that is both over-length and
     secret-bearing is ``invalid_request``, not ``secret_rejected``. Screening
@@ -5821,7 +6528,9 @@ def test_ingest_screens_only_after_value_validation(tmp_path: Path) -> None:
     assert outcome.failure.detail is None
 
 
-def test_a_clean_ingest_carries_no_failure_detail(tmp_path: Path) -> None:
+def test_a_clean_ingest_carries_no_failure_detail(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The detail is the bounded disclosure I-72 licenses on two failures
     only. Nothing else may grow one by accident."""
     _seed_catalogue(tmp_path)
@@ -5842,7 +6551,9 @@ class _RejectEverythingScreen(SecretScreen):
         return (SecretFinding(rule=_PEM_RULE, field_path=field_path),)
 
 
-def test_a_committed_ingest_replays_under_a_stricter_screen(tmp_path: Path) -> None:
+def test_a_committed_ingest_replays_under_a_stricter_screen(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The in-callback placement means ``mutate_idempotent`` settles a replay
     before the screen can run — the same guarantee the outer gates already
     document for their own checks. A client that committed a write and lost
@@ -5861,6 +6572,7 @@ def test_a_committed_ingest_replays_under_a_stricter_screen(tmp_path: Path) -> N
 
 
 def test_key_reuse_with_a_secret_bearing_command_is_a_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Idempotency-conflict detection precedes the screen: reusing a key with
@@ -5880,6 +6592,7 @@ def test_key_reuse_with_a_secret_bearing_command_is_a_conflict(
 
 
 def test_a_grant_revoked_mid_request_is_denied_before_the_screen_speaks(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The third contract the in-callback placement restores, and the reason
@@ -5892,11 +6605,14 @@ def test_a_grant_revoked_mid_request_is_denied_before_the_screen_speaks(
     disclosure the pre-gate placement made reachable."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
+    fires: list[int] = []
     transactions = _GrantRaceTransactions(
-        tmp_path,
+        catalogue_store(tmp_path),
+        data_path=tmp_path,
         writer_gate=threading.Lock(),
         clock=lambda: _NOW,
         uuid_factory=_uuid_seq(0x10000000),
+        interfere=_racing(catalogue, _revoke_ingest_grant, fires),
     )
 
     outcome = _ingest(
@@ -5904,6 +6620,7 @@ def test_a_grant_revoked_mid_request_is_denied_before_the_screen_speaks(
         _command(facts=(_draft(_PEM_BODY),)),
     )
 
+    assert fires == _writes(catalogue)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert outcome.failure.detail is None
@@ -5912,7 +6629,9 @@ def test_a_grant_revoked_mid_request_is_denied_before_the_screen_speaks(
     ]
 
 
-def test_promote_rejects_a_secret_in_the_reason(tmp_path: Path) -> None:
+def test_promote_rejects_a_secret_in_the_reason(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_promotable(tmp_path)
 
     outcome = _promote(_authority(tmp_path), _promote_command(reason=_PEM_BODY))
@@ -5928,6 +6647,7 @@ def test_promote_rejects_a_secret_in_the_reason(tmp_path: Path) -> None:
 
 
 def test_promote_rejects_a_secret_in_an_external_evidence_uri(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
@@ -5944,20 +6664,25 @@ def test_promote_rejects_a_secret_in_an_external_evidence_uri(
 
 
 def test_a_secret_rejected_promotion_writes_no_derived_fact_or_outbox_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_promotable(tmp_path)
     before = _custody_rows(tmp_path)
 
-    assert isinstance(
-        _promote(_authority(tmp_path), _promote_command(reason=_PEM_BODY)), Rejected
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        assert isinstance(
+            _promote(_authority(tmp_path), _promote_command(reason=_PEM_BODY)),
+            Rejected,
+        )
 
     assert _custody_rows(tmp_path) == before
-    assert b"PRIVATE KEY" not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, b"PRIVATE KEY")
 
 
-def test_invalidate_rejects_a_secret_in_the_reason(tmp_path: Path) -> None:
+def test_invalidate_rejects_a_secret_in_the_reason(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_invalidatable(tmp_path)
 
     outcome = _invalidate(_authority(tmp_path), _invalidate_command(reason=_PEM_BODY))
@@ -5973,15 +6698,17 @@ def test_invalidate_rejects_a_secret_in_the_reason(tmp_path: Path) -> None:
 
 
 def test_a_secret_rejected_invalidation_writes_no_invalidation_row(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_invalidatable(tmp_path)
     before = _custody_rows(tmp_path)
 
-    assert isinstance(
-        _invalidate(_authority(tmp_path), _invalidate_command(reason=_PEM_BODY)),
-        Rejected,
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        assert isinstance(
+            _invalidate(_authority(tmp_path), _invalidate_command(reason=_PEM_BODY)),
+            Rejected,
+        )
 
     assert _custody_rows(tmp_path) == before
-    assert b"PRIVATE KEY" not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, b"PRIVATE KEY")

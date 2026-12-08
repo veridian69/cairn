@@ -22,7 +22,11 @@ from cairn.transports.memory.operations import (
     PROPOSAL_TOOL_NAMES,
     SESSION_TOOL_NAMES,
 )
-from cairn.transports.memory.page_failures import page_failure_response
+from cairn.transports.memory.page_failures import (
+    page_failure_response,
+    question_refusal,
+)
+from cairn.transports.memory.translation import QuestionShapedQuery
 from cairn.transports.rest.v1.errors import failure_response, wire_rejection_response
 from cairn.transports.rest.v1.parsing import (
     forbid_idempotency_key,
@@ -48,7 +52,7 @@ def register_routes(
                     request.headers,
                     authenticator=authenticator,
                     transactions=dispatch.transactions,
-                    data_path=dispatch.data_path,
+                    store=dispatch.store,
                     action_code=f"memory-{entry.tool}",
                     action_kind=ActionKind.DATA,
                     correlation_id=cid,
@@ -74,6 +78,13 @@ def register_routes(
                 else:
                     forbid_idempotency_key(request.headers)
                 result = await dispatch.run(entry.tool, body, actor, key, cid)
+            except QuestionShapedQuery:
+                # The same safe denial event as a wire refusal of this read.
+                assert fingerprint is not None
+                await dispatch.audit_read_rejection(
+                    actor, cid, fingerprint.digest(), entry.tool
+                )
+                return page_failure_response(question_refusal(cid), request=request)
             except WireRejection as rejection:
                 if entry.tool in AUDITED_READ_TOOL_NAMES:
                     assert fingerprint is not None

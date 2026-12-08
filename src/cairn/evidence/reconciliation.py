@@ -5,8 +5,9 @@ Every candidate must clear four independent checks against
 ``evidence_records`` before Attic is even asked for its bytes: the record
 must exist, its realm must match, its scope must satisfy the caller's
 ancestry rule (``scope_direction``, below), and its classification must be
-within the caller's clearance. Only then is
-``attic.fetch`` called, and even its answer is not trusted outright: the
+within the caller's clearance. All candidates are admitted in one
+catalogue read, which closes before ``attic.fetch`` is called for any of
+them. Even the fetch's answer is not trusted outright: the
 fetched payload's digest is recomputed and compared against the digest the
 catalogue recorded at ingest time. Hostile adapter output — wrong bytes, a
 reported ``PayloadCorrupt``, simply nothing (``PayloadAbsent``), or a value
@@ -46,14 +47,13 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER
 from cairn.authority.grants import is_scope_prefix
 from cairn.catalogue.audit import AuditValueError, Classification, ScopeSegment
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.store import CatalogueStore
 from cairn.evidence.adapter import (
     AtticAdapter,
     FetchedPayload,
@@ -86,7 +86,7 @@ class DisclosedEvidence:
 
 
 def reconcile_evidence(
-    data_path: Path,
+    store: CatalogueStore,
     attic: AtticAdapter,
     *,
     realm_id: str,
@@ -96,10 +96,20 @@ def reconcile_evidence(
     scope_direction: ScopeDirection = ScopeDirection.AT_OR_BELOW,
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
+    most: int | None = None,
 ) -> tuple[DisclosedEvidence, ...]:
-    disclosed: list[DisclosedEvidence] = []
+    """``most``, when given, stops the fetches once that many candidates
+    have been disclosed, in candidate order: retrieval's paging wants only
+    the first ``limit`` (PR 5.4b). Every candidate is still admitted, and
+    nothing before a fetch is skipped."""
+    # Every candidate is admitted in one read, which then closes: the
+    # fetches below run with no read open, so that a retrieval holds at
+    # most one store connection at a time (slice 5, design note 4,
+    # decision 5(c)). Records are immutable, so what the read admits is
+    # what the fetch is checked against.
+    admitted: list[tuple[UUID, bytes, Classification, tuple[ScopeSegment, ...]]] = []
     seen: set[UUID] = set()
-    with read_connection(data_path) as connection:
+    with store.read() as connection:
         for evidence_id in candidates:
             if evidence_id in seen:
                 continue
@@ -134,54 +144,59 @@ def reconcile_evidence(
             record_classification = Classification(classification_value)
             if CLEARANCE_ORDER[record_classification] > CLEARANCE_ORDER[read_clearance]:
                 continue
-
-            try:
-                fetched = attic.fetch(evidence_id)
-            except Exception:
-                _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
-                continue
-            if isinstance(fetched, PayloadAbsent):
-                continue
-            if isinstance(fetched, PayloadCorrupt):
-                _record_digest_mismatch(metrics, logger, evidence_id)
-                continue
-            # Fail-closed on the result type itself, as deliver_evidence_outbox
-            # already is for store: AtticAdapter is a Protocol, so nothing
-            # enforces its return union at runtime, and an adapter may hand
-            # back a value that is none of the three — None, a bare bytes, an
-            # object of its own. Reading .payload from it would raise
-            # AttributeError, which is not the TypeError guarded below, so it
-            # would escape and deny the whole batch. Only an explicit
-            # FetchedPayload is treated as an answer; anything else is a
-            # failed fetch and is logged like a raised one.
-            if not isinstance(fetched, FetchedPayload):
-                _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
-                continue
-            # I-69 declares every adapter untrusted, not just its content:
-            # a hostile or buggy adapter can hand back a FetchedPayload
-            # whose payload isn't even bytes, and hashlib would raise a raw
-            # TypeError. One bad candidate must not deny the rest of the
-            # batch (ruling 5), so this is caught exactly like a raised
-            # fetch and logged the same way.
-            try:
-                digest_matches = (
-                    hashlib.sha256(fetched.payload).digest() == record_digest
-                )
-            except TypeError:
-                _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
-                continue
-            if not digest_matches:
-                _record_digest_mismatch(metrics, logger, evidence_id)
-                continue
-
-            disclosed.append(
-                DisclosedEvidence(
-                    evidence_id=evidence_id,
-                    payload=fetched.payload,
-                    classification=record_classification,
-                    segments=record_segments,
-                )
+            admitted.append(
+                (evidence_id, record_digest, record_classification, record_segments)
             )
+
+    disclosed: list[DisclosedEvidence] = []
+    for evidence_id, record_digest, record_classification, record_segments in admitted:
+        if most is not None and len(disclosed) >= most:
+            break
+        try:
+            fetched = attic.fetch(evidence_id)
+        except Exception:
+            _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
+            continue
+        if isinstance(fetched, PayloadAbsent):
+            continue
+        if isinstance(fetched, PayloadCorrupt):
+            _record_digest_mismatch(metrics, logger, evidence_id)
+            continue
+        # Fail-closed on the result type itself, as deliver_evidence_outbox
+        # already is for store: AtticAdapter is a Protocol, so nothing
+        # enforces its return union at runtime, and an adapter may hand
+        # back a value that is none of the three — None, a bare bytes, an
+        # object of its own. Reading .payload from it would raise
+        # AttributeError, which is not the TypeError guarded below, so it
+        # would escape and deny the whole batch. Only an explicit
+        # FetchedPayload is treated as an answer; anything else is a
+        # failed fetch and is logged like a raised one.
+        if not isinstance(fetched, FetchedPayload):
+            _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
+            continue
+        # I-69 declares every adapter untrusted, not just its content:
+        # a hostile or buggy adapter can hand back a FetchedPayload
+        # whose payload isn't even bytes, and hashlib would raise a raw
+        # TypeError. One bad candidate must not deny the rest of the
+        # batch (ruling 5), so this is caught exactly like a raised
+        # fetch and logged the same way.
+        try:
+            digest_matches = hashlib.sha256(fetched.payload).digest() == record_digest
+        except TypeError:
+            _emit(logger, LogEvent.EVIDENCE_FETCH_FAILED, evidence_id)
+            continue
+        if not digest_matches:
+            _record_digest_mismatch(metrics, logger, evidence_id)
+            continue
+
+        disclosed.append(
+            DisclosedEvidence(
+                evidence_id=evidence_id,
+                payload=fetched.payload,
+                classification=record_classification,
+                segments=record_segments,
+            )
+        )
     return tuple(disclosed)
 
 

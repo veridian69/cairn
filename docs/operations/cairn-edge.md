@@ -169,8 +169,8 @@ recorded by the operator.
   Cutover-day operator step, per the same guide.
 - [ ] Rollback rehearsed once on the target host.
   Cutover-day operator step; record the rehearsal.
-- [ ] Independent review of the mapper and the relay change by Val, as the
-  relay itself had.
+- [ ] Independent review of the mapper and the relay change by a second
+  reviewer, as the relay itself had.
 
 The Cloudflare changes these paths depend on (the Access application and the
 tunnel ingress rules) are made by the operator in their own account; see

@@ -34,7 +34,7 @@ flowchart LR
 
 The service is pinned to one Cairn instance UUID, ordered scope (including job
 and run segments where applicable), and classification. Every HTTP request
-checks its bearer against `POST /memory/v1/diagnose`; delayed polls check again
+checks its bearer against `POST /memory/v2/diagnose`; delayed polls check again
 before returning content. There is no credential cache. Cairn downtime fails
 closed. `retrieve` permits history/inbox access; sending additionally requires
 `ingest`. An explicit principal UUID to participant map fixes the sender and
@@ -127,7 +127,63 @@ error, rather than silently skipping messages. Back up the daemon stream and
 SQLite state together using the existing Garden maintenance workflow, with the
 gateway stopped. Replacing/restoring state requires deliberate reconciliation.
 
-## Connect a machine with an invite
+## Connect a machine with login and approval
+
+Set `logins_dir` in the gateway configuration to an absolute directory owned
+by the gateway account with mode 0700, for example
+`/var/lib/garden/.garden/logins`. Use a trusted parent path. Set the HTTPS
+`public_endpoint` ending in `/mcp` and supply the TLS chain, leaf first and
+ending with its CA, in `tls_cert_file`. The client must see the same CA as the
+gateway. Restart the gateway after enabling the login routes.
+
+- Agree an identity name with the operator. Run
+  `garden login https://garden.example/mcp --name zen --harness opencode` on
+  the requester and keep it running. The client checks whether the name is
+  free in its home and holds the temporary private key.
+- The requester reads out the code shown by `garden login` over a trusted
+  channel. The operator types exactly that code. Never read out or copy a code
+  from the output of `garden approve`, and never approve a code the requester
+  did not dictate. The list shows the harness, age, expiry and socket peer address.
+- Approve with `garden approve CODE --name zen --admin-token-file FILE`, or
+  remove the request with `garden approve --deny CODE`. Approval uses the
+  same issuance ledger, `--expires`, `--reload-unit` and `--reissue` rules as
+  an invite. The name passed to `garden approve --name` must match the name
+  passed to `garden login --name`. For a mismatch, use `--reissue` with the name
+  actually issued to revoke the stranded credential and grant. If less than two
+  minutes remain, ask the requester to start again. If reload fails or is
+  skipped, reload the gateway within the remaining time so the client can collect.
+- The requester receives the same home files as with `garden join`. Use a
+  terminal for the `cli` harness. Only the requester sets the passphrase, and
+  the client writes the passphrase-sealed identity locally.
+
+`garden login` trusts the gateway it reaches on first contact. Use it only
+against a gateway address you know to be yours, on a network path you trust.
+An impostor gateway can install its own CA and identity in a new home. If `garden login` finishes in a home this run initialised (a new
+directory or an existing empty one) before the operator confirms approval for
+your code, remove what the run created: `garden.json`, `tls/internal-ca.pem`
+and the identity file, `identities/NAME.token` or `identities/NAME.sealed`
+for a `cli` login. A home that already pinned its gateway CA needs no
+clean-up: a gateway presenting another CA is refused before any request is
+sent, so an approval that arrives there came from the pinned gateway. A requester-typed answer code is planned.
+
+A home with a pinned CA for the same endpoint checks that CA before sending
+the request. The displayed code binds the requester's public key to the CA
+presented during the TLS handshake.
+
+`POST /login` and `POST /login/collect` are unauthenticated. They use separate
+rate limits and a 4 KiB request-body cap. A source is one IPv4 address or IPv6
+`/64` of the socket peer. IPv4-mapped addresses count as IPv4. At most 16
+requests may be pending for the current CA, with at most two per source.
+Behind a reverse proxy, all callers share the proxy's source and its limits.
+Many distinct sources can still fill the queue and both rate-limit tables.
+Make these endpoints reachable only from networks whose callers you are
+prepared to hear from.
+Pending requests and sealed approvals expire ten minutes after the first
+request and are pruned on subsequent calls. Someone with the request ID can
+retrieve the sealed approval until then. The requester's private key is
+required to open it. Cairn is contacted only when the operator approves.
+
+## Connect a machine with an offline invite
 
 `garden invite` and `garden join` replace the manual steps of issuing a Cairn
 identity, adding it to the gateway, copying a token and the CA, and writing
@@ -199,6 +255,44 @@ existing home must already be bound to the same endpoint, CA, instance, scope
 and classification. A code that is unknown, used, expired or rate-limited is
 explained. If the gateway has not reloaded yet, `join` says so, and the code
 stays valid.
+
+`--harness mcp` makes the identity the default for a generic MCP client,
+which runs `garden connect --harness mcp` (see the Garden README). Before
+issuing or reissuing an `mcp` invite, upgrade and restart the gateway and
+upgrade `garden` on the joining machine. An older `join` refuses the code
+without using it. An older gateway spends the invite when the code is redeemed
+and answers that it is unknown, so nothing is installed while the new grant and
+credential stay live unused. A `--reissue` has also already asked Cairn to
+revoke the identity's earlier credentials and grants recorded in the ledger,
+and names each one whose revocation was refused.
+
+To recover once both sides are upgraded, run
+`garden invite NAME --reissue --harness mcp --admin-token-file FILE` on the
+gateway host. It asks Cairn to revoke the stranded grant and credential, which
+the ledger records. Without `--harness mcp` the new invite carries no harness,
+and a fresh home gets no `mcp` default. The command can exit non-zero, naming
+IDs it could not revoke, and still print a usable replacement code. Recovery
+then has two separate completion conditions:
+
+1. To restore the client, redeem the replacement code with `garden join`,
+   after removing any old `identities/NAME.token` or `.sealed` as described
+   for `--reissue` above.
+2. To finish cleanup, confirm in Cairn that each stranded credential and grant
+   ID is revoked. A refused revocation request does not prove that the ID is
+   still live, because Cairn also refuses a request for an ID it has already
+   revoked.
+
+The stranded IDs are under NAME in `garden-issued.jsonl` beside the gateway
+configuration (`/etc/garden/garden-issued.jsonl` by default). If you revoke or
+confirm one by hand, copy the RFC3339 `revoked_at` that Cairn reports for it
+into the entry's `credential_revoked_at` or `grant_revoked_at`; otherwise a
+later `--reissue` asks again and reports a failure.
+
+The upgrade order applies to redeeming an `mcp` invite only. The harness name
+never reaches the gateway, and session start checks only that the gateway
+offers `heartbeat`, so a home configured by hand can run
+`garden connect --harness mcp` against the previous gateway, provided the
+client's `garden` knows `mcp`.
 
 ### Human identities
 

@@ -563,7 +563,9 @@ def _loop_run(
             spike, ver = (
                 Api(http, made[n].token, "mcp") for n in ("spike", "verifier")
             )
-            ids["corrected"], _ = await _ingest(spike, "Fix scoped to #550 as reported")
+            ids["corrected"], _ = await _ingest(
+                spike, "Fix scoped to deepdiff #550 as reported"
+            )
             _, ids["t6_evidence"] = await _ingest(
                 ver, "Verifier re-ran the corrected fix"
             )

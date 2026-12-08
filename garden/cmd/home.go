@@ -21,7 +21,7 @@ func newHomeAddIdentityCommand() *cobra.Command {
 	var tokenFile, harness string
 	command := &cobra.Command{Use: "add-identity <name>", Short: "Install one issued identity token into the Garden home", Args: cobra.ExactArgs(1), PersistentPreRunE: func(*cobra.Command, []string) error { return nil }}
 	command.Flags().StringVar(&tokenFile, "token-file", "", "Private token file issued on the Garden server (mode 0600, owned by you)")
-	command.Flags().StringVar(&harness, "default", "", "Make this identity the default for claude, codex or opencode")
+	command.Flags().StringVar(&harness, "default", "", "Make this identity the default for claude, codex, opencode or mcp")
 	_ = command.MarkFlagRequired("token-file")
 	command.RunE = func(cmd *cobra.Command, args []string) error {
 		dir, err := attention.ResolveHomeDir()

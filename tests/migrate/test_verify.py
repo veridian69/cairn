@@ -13,6 +13,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
+from support.store import catalogue_store
 
 from cairn.authority.credentials import mint_token
 from cairn.catalogue.migration import migrate_catalogue
@@ -224,7 +225,7 @@ def _in_process_instance(
     credential_id = UUID("33333333-3333-4333-8333-333333333333")
     token = mint_token(credential_id, lambda count: bytes(range(count)))
     timestamp = canonical_timestamp(now)
-    expires = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+    expires = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
     with _open_write_connection(data, create=False) as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
@@ -288,7 +289,7 @@ def _in_process_instance(
 def _drain(config: CairnConfig, index: MemoryIndex) -> None:
     deliver_projection_outbox(
         CatalogueTransactions(
-            config.paths.data,
+            catalogue_store(config.paths.data),
             writer_gate=threading.Lock(),
             clock=lambda: datetime(2026, 8, 21, 12, 0, 0, tzinfo=UTC),
             uuid_factory=uuid4,

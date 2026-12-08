@@ -82,7 +82,7 @@ func (f *invFake) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if r.URL.Path == "/memory/v1/diagnose" {
+	if r.URL.Path == "/memory/v2/diagnose" {
 		f.diagnose(w, r, body)
 		return
 	}
@@ -150,7 +150,7 @@ func (f *invFake) diagnose(w http.ResponseWriter, r *http.Request, body map[stri
 	}
 	digest := strings.Repeat("ab", 32)
 	identity := map[string]any{
-		"instance_id": f.instance, "product_version": "0.7.18", "contract_identity": "cairn.memory/v1",
+		"instance_id": f.instance, "product_version": "0.7.18", "contract_identity": "cairn.memory/v2",
 		"contract_digest": digest, "mcp_contract_digest": digest, "principal_id": who, "principal_kind": "workload",
 		"scope": body["scope"], "classification": body["classification"],
 		"permissions":  map[string]any{"retrieve": true, "ingest": !f.ingestOff, "promote": false, "invalidate": false},
@@ -267,7 +267,7 @@ func (fx *invFixture) writeConfig(mutate func(*garden.Config)) {
 		TLSCertFile:    fx.chainPath,
 		TLSKeyFile:     "/etc/garden-test/tls.key",
 		Auth: gardenauth.Config{
-			Endpoint:       fx.fake.srv.URL + "/memory/v1/diagnose",
+			Endpoint:       fx.fake.srv.URL + "/memory/v2/diagnose",
 			InstanceID:     fx.fake.instance,
 			Scope:          gardenauth.Scope{Realm: "cairn", Segments: []gardenauth.Segment{{Kind: "garden", Identifier: "agents"}}},
 			Classification: "internal",
@@ -353,6 +353,12 @@ func invTestCA(t *testing.T, name string) (*x509.Certificate, *ecdsa.PrivateKey)
 
 func invTestLeaf(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, host string) *x509.Certificate {
 	t.Helper()
+	leaf, _ := invTestLeafAndKey(t, ca, caKey, host)
+	return leaf
+}
+
+func invTestLeafAndKey(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, host string) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
 	key := invKey(t)
 	tmpl := &x509.Certificate{
 		SerialNumber: invSerial(t),
@@ -372,7 +378,7 @@ func invTestLeaf(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, ho
 	if err != nil {
 		t.Fatal(err)
 	}
-	return leaf
+	return leaf, key
 }
 
 func invPEM(c *x509.Certificate) []byte {
@@ -1308,7 +1314,7 @@ func TestInviteCommandCLIReissueSealsToo(t *testing.T) {
 }
 
 // Overlapping invite runs are refused, so two re-issues cannot both revoke the same earlier
-// credential and leave both replacements live (Val's review, 8 November 2026).
+// credential and leave both replacements live.
 func TestInviteRefusesWhileAnotherInviteRuns(t *testing.T) {
 	fx := newInvFixture(t)
 	release, err := lockOperation(filepath.Dir(fx.configPath))

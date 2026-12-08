@@ -97,8 +97,8 @@ func TestSessionKeepsOtherRefusalsTerminal(t *testing.T) {
 	}
 }
 
-// A notification is dropped only when its refusal is a genuine JSON-RPC error (Val's review,
-// 8 November 2026): anything else stays terminal, as for a request.
+// A notification is dropped only when its refusal is a genuine JSON-RPC error:
+// anything else stays terminal, as for a request.
 func TestSessionKeepsNonJSONRPCNotificationRefusalsTerminal(t *testing.T) {
 	cancelled := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`
 	tests := []struct {

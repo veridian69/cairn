@@ -37,7 +37,7 @@ recovery procedure.
 
 ## Image and contract boundary
 
-`CAIRN_IMAGE=cairn:v0.11.6` in `../images.lock` is a local build tag, not a
+`CAIRN_IMAGE=cairn:v2.0.0` in `../images.lock` is a local build tag, not a
 published image. Use the reviewed local build produced below or a separately
 reviewed registry digest and record its exact identity.
 
@@ -149,8 +149,8 @@ repository root, verify the contracts, build the image named by
 ```sh
 (cd contracts && sha256sum -c cairn-openapi-v1.json.sha256)
 (cd contracts && sha256sum -c cairn-mcp-tools-v1.json.sha256)
-make image IMAGE=cairn:v0.11.6
-docker image inspect --format '{{.Id}}' cairn:v0.11.6
+make image IMAGE=cairn:v2.0.0
+docker image inspect --format '{{.Id}}' cairn:v2.0.0
 ```
 
 Both checksum commands must report `OK`; the build must finish successfully;
@@ -174,7 +174,7 @@ removes an object only when both still match.
 set -eu
 set -o pipefail
 
-preflight_image='cairn:v0.11.6'
+preflight_image='cairn:v2.0.0'
 preflight_id="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 preflight_label_key='io.cairn.compose-preflight'
 preflight_network="cairn-preflight-$preflight_id"
@@ -404,7 +404,7 @@ verification says explicitly when to move back to the repository root.
 
 ## Command and state shape
 
-The image pins live in `../images.lock` and nowhere else (P-61), so every
+The image pins live in `../images.lock` and nowhere else, so every
 Compose command reads two env files: the pins first, then this instance's
 parameters. `.env` contains no image pin. The base form is:
 
@@ -829,7 +829,7 @@ That client procedure explicitly changes to the repository root. Return with
 `cd deploy/compose` before running any later Compose command in this guide.
 
 If the index is lost, it rebuilds from the catalogue — it is derived
-state, and the backup bundle excludes it on purpose (P-65). The rebuild
+state, and the backup bundle excludes it on purpose. The rebuild
 takes the data-directory lease, so the instance stops first:
 
 ```sh
@@ -843,7 +843,7 @@ docker compose --env-file ../images.lock --env-file .env \
 ```
 
 **Outbound traffic leaves this host directly.** The Kubernetes shape
-routes provider calls through a per-cluster egress gateway (I-93, P-64);
+routes provider calls through a per-cluster egress gateway;
 Compose has no equivalent, and this project sets no proxy variable. An
 operator who terminates egress through a proxy adds it in an override
 file of their own:
@@ -867,7 +867,7 @@ Prepare, as the same host user that owns the Cairn configuration:
 
 1. `edge.json`, mode 0600, with `team_domain`, `audience` (the Access
    application's AUD tag for the browser paths), `allowed_email`,
-   `upstream_url` set to `http://cairn:8000/memory/v1/mcp`,
+   `upstream_url` set to `http://cairn:8000/memory/v2/mcp`,
    `allow_http_upstream: true`, and `routes` mapping each inbound path to a
    credential file under the secrets directory. The `routes` values are
    in-container paths under `/var/run/secrets/cairn-edge/`.
@@ -880,8 +880,8 @@ Build the edge image with the tag `deploy/images.lock` pins (`make image-edge`
 runs from the repository root and requires `VERSION`):
 
 ```sh
-(cd ../.. && make image-edge VERSION=0.11.6 EDGE_IMAGE=cairn-edge:v0.11.6)
-docker image inspect --format '{{.Id}}' cairn-edge:v0.11.6
+(cd ../.. && make image-edge VERSION=2.0.0 EDGE_IMAGE=cairn-edge:v2.0.0)
+docker image inspect --format '{{.Id}}' cairn-edge:v2.0.0
 ```
 
 Validate before starting:
@@ -992,7 +992,8 @@ the catalogue and Attic, not credentials or the derived semantic index.
 
 ## Upgrade
 
-Explicit, in I-39's spirit — the schema never migrates on a restart:
+Explicit, because catalogue migration is never implicit — the schema never
+migrates on a restart:
 
 ```bash
 set -eu
@@ -1036,7 +1037,7 @@ docker compose --env-file ../images.lock --env-file .env \
   -f compose.yaml up -d --wait --wait-timeout 330
 ```
 
-The stop in step 3 is the one that spends I-20's grace period: the
+The stop in step 3 is the one that spends the termination grace period: the
 container gets its 60 seconds to finish in-flight work and close the
 catalogue.
 
@@ -1044,7 +1045,7 @@ Take a backup first. Rolling back is restoring one.
 
 ## Backup and restore
 
-The bundle is written by the CLI, not by an HTTP route (I-35), and a
+The bundle is written by the CLI, not by an HTTP route, and a
 backup can be taken while the instance serves: it deliberately takes no
 lease, and its barrier is inside the command.
 
@@ -1067,7 +1068,7 @@ what a scripted backup should read rather than reconstructing the name.
 
 Restore takes the whole emitted bundle directory and refuses a non-empty data
 directory, a bundle from another instance and a tampered member, each as its
-own typed refusal (P-66). Follow the
+own typed refusal. Follow the
 [replacement restore procedure](../../docs/operations/backup-restore.md#restore-into-a-replacement):
 it preserves the original volume, restores into a fresh empty `cairn-data`
 volume with the same configured `instance_id`, and admits the replacement only
@@ -1079,7 +1080,7 @@ with `down -v`, a copied SQLite file or a reconstructed bundle name.
 
 The project publishes to `127.0.0.1` and the address is not a parameter.
 Reaching an instance from anywhere else means a TLS-terminating reverse
-proxy in front of that port — the Compose analogue of I-12's "external
+proxy in front of that port — the Compose analogue of the Kubernetes rule that "external
 production publication is explicit and TLS-only" — and that proxy is
 also where rate limiting belongs, for the reason the top-level README
 gives: an unauthenticated flood costs disk, because denials are audit
@@ -1087,7 +1088,7 @@ evidence.
 
 ## Production acceptance
 
-P-69's full target-tier procedure runs from the repository root. From this
+The full Compose production acceptance procedure runs from the repository root. From this
 guide's `deploy/compose` working directory, execute it in a subshell:
 
 ```sh
@@ -1117,7 +1118,7 @@ Stated here rather than discovered later. None of it is a defect in the
 packaging; all of it is the difference between a container runtime and an
 orchestrator.
 
-- **No policy isolation.** Compose never carries the I-06/I-13 evidence,
+- **No policy isolation.** Compose never carries the network-policy isolation evidence,
   because Docker network drivers are not enforced NetworkPolicy.
   Co-tenant Compose instances on one host are separated by Docker's
   namespaces, by project-scoped networks and volumes, and by the

@@ -361,6 +361,8 @@ def _assessment_client(
             budget = kwargs.get("budget")
             if type(budget) is not int:
                 raise AssertionError("assessment recall must set a byte budget")
+            if kwargs.get("relevant_only") is not False:
+                raise AssertionError("assessment recall must read unfiltered")
             calls.append(budget)
             return RecalledMemory(freeze_object(packet))
 

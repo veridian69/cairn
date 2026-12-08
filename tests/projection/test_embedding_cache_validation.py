@@ -14,8 +14,9 @@ from uuid import UUID
 
 import pytest
 from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
+from support.store import catalogue_store
 
-from cairn.catalogue import extraction_cache as cache_module
+from cairn.catalogue import sqlite_store
 from cairn.catalogue.extraction_cache import ExtractionCacheStore
 from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import read_connection
@@ -33,7 +34,7 @@ def _store(tmp_path: Path) -> ExtractionCacheStore:
         paths=PathConfig(data=tmp_path, credentials=tmp_path / "credentials"),
     )
     migrate_catalogue(config, lambda: datetime(2026, 9, 10, tzinfo=UTC))
-    return ExtractionCacheStore(tmp_path, writer_gate=threading.Lock())
+    return ExtractionCacheStore(catalogue_store(tmp_path), writer_gate=threading.Lock())
 
 
 class _Provider:
@@ -93,7 +94,9 @@ async def test_poison_is_repaired_and_a_reopened_store_hits(
     assert await seam.build_caching_embedder(store, _inner(provider)).create(
         "fact"
     ) == [3.0, 4.0]
-    reopened = ExtractionCacheStore(tmp_path, writer_gate=threading.Lock())
+    reopened = ExtractionCacheStore(
+        catalogue_store(tmp_path), writer_gate=threading.Lock()
+    )
     assert await seam.build_caching_embedder(reopened, _inner(provider)).create(
         ["fact"]
     ) == [3.0, 4.0]
@@ -210,7 +213,9 @@ async def test_dropped_repair_returns_valid_vector_but_does_not_claim_recovery(
     _store(tmp_path).put_embedding(_key("fact"), "[0,0]")
     stream = StringIO()
     store = ExtractionCacheStore(
-        tmp_path, writer_gate=threading.Lock(), logger=configure_logging(stream)
+        catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
+        logger=configure_logging(stream),
     )
     with (
         closing(sqlite3.connect(tmp_path / "catalogue.sqlite3")) as connection,
@@ -300,9 +305,9 @@ async def test_read_failure_is_unknown_and_cannot_overwrite(
     def unavailable(*args: Any, **kwargs: Any) -> Any:
         raise sqlite3.OperationalError("private failure")
 
-    monkeypatch.setattr(cache_module, "read_connection", unavailable)
+    monkeypatch.setattr(sqlite_store, "read_connection", unavailable)
     provider.before_response = lambda: monkeypatch.setattr(
-        cache_module, "read_connection", read_connection
+        sqlite_store, "read_connection", read_connection
     )
     wrapper = seam.build_caching_embedder(store, _inner(provider))
     assert await wrapper.create("fact") == [3, 4]

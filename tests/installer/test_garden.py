@@ -82,7 +82,7 @@ class Authority:
                 "contract_identity": "cairn/v1",
                 "instance_id": self.ctx.instance_id,
             }
-        if path == "/memory/v1/diagnose":
+        if path == "/memory/v2/diagnose":
             if self.revoked or bearer not in self.tokens:
                 return 401, {"failure": {"code": "authentication_failed"}}
             scope = (
@@ -93,17 +93,17 @@ class Authority:
             return 200, {
                 "instance_id": self.ctx.instance_id,
                 "product_version": "0.1.0rc2",
-                "contract_identity": "cairn.memory/v1",
+                "contract_identity": "cairn.memory/v2",
                 "contract_digest": hashlib.sha256(
                     (
                         self.ctx.source
-                        / "src/cairn/contracts/cairn-memory-openapi-v1.json"
+                        / "src/cairn/contracts/cairn-memory-openapi-v2.json"
                     ).read_bytes()
                 ).hexdigest(),
                 "mcp_contract_digest": hashlib.sha256(
                     (
                         self.ctx.source
-                        / "src/cairn/contracts/cairn-memory-mcp-tools-v1.json"
+                        / "src/cairn/contracts/cairn-memory-mcp-tools-v2.json"
                     ).read_bytes()
                 ).hexdigest(),
                 "principal_id": self.tokens[bearer],
@@ -193,7 +193,7 @@ def authority(ctx: Context) -> Iterator[Authority]:
 
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/memory/v1/diagnose" and "Idempotency-Key" in self.headers:
+            if self.path == "/memory/v2/diagnose" and "Idempotency-Key" in self.headers:
                 self.send_response(400)
                 self.end_headers()
                 return
@@ -357,7 +357,7 @@ def test_enrol_is_idempotent_private_and_exactly_scoped(
         mutation_count = len(fake.results)
         garden.enrol(ctx, fake.admin)
         assert len(fake.results) == mutation_count == 9
-        assert len([p for p, _, _ in fake.calls if p == "/memory/v1/diagnose"]) == 6
+        assert len([p for p, _, _ in fake.calls if p == "/memory/v2/diagnose"]) == 6
         assert (
             len(
                 {
@@ -390,7 +390,7 @@ def test_enrol_is_idempotent_private_and_exactly_scoped(
             cairn_url="http://127.0.0.1:8000",
         )
         assert cfg["public_endpoint"] == "https://garden.example.test:8443/mcp"
-        assert cfg["auth"]["endpoint"] == "http://127.0.0.1:8000/memory/v1/diagnose"
+        assert cfg["auth"]["endpoint"] == "http://127.0.0.1:8000/memory/v2/diagnose"
         assert set(cfg["principals"].values()) == {"val", "spike", "helper"}
         garden.profiles(ctx)
         for token in fake.tokens:
@@ -577,10 +577,12 @@ def test_native_rollback_resume_preserves_enrolled_host_config_across_state_relo
         ctx.__exit__(None, None, None)
 
 
+@pytest.mark.parametrize("memory", ["v1", "v2"])
 def test_docker_host_config_preserves_legacy_bytes_after_state_reload(
     tmp_path: Path,
     configuration: tuple[Path, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
+    memory: str,
 ) -> None:
     from cairn_install.docker import Backend
 
@@ -600,8 +602,10 @@ def test_docker_host_config_preserves_legacy_bytes_after_state_reload(
             cert_file="/var/run/secrets/garden/server.crt",
             key_file="/var/run/secrets/garden/server.key",
             listen="0.0.0.0:9443",
-            cairn_url="http://127.0.0.1:8000/memory/v1/diagnose",
+            cairn_url="http://127.0.0.1:8000",
         )
+        # An install made before the memory v2 move carries the v1 endpoint.
+        config["auth"]["endpoint"] = f"http://127.0.0.1:8000/memory/{memory}/diagnose"
         legacy = (
             json.dumps(
                 {"gateway": config, "stream": {"max_age": "0", "max_bytes": 0}},
@@ -614,7 +618,12 @@ def test_docker_host_config_preserves_legacy_bytes_after_state_reload(
         ctx.save()
         ctx.state = json.loads((ctx.directory / "state.json").read_text())
         backend = Backend(ctx)
-        backend.garden_prepare()
+        if memory == "v1":
+            with pytest.raises(InstallError, match="managed-garden.md") as error:
+                backend.garden_prepare()
+            assert error.value.code == "memory_cutover_required"
+        else:
+            backend.garden_prepare()
         assert path.read_text() == legacy
         assert path.stat().st_mode & 0o777 == 0o644
 
@@ -643,6 +652,31 @@ def test_equivalent_json_resume_still_rejects_changed_or_unowned_files(
             garden.write_json_config(ctx, path, expected)
 
 
+@pytest.mark.parametrize("other", [False, True])
+def test_v1_endpoint_refusal_names_the_cutover_only_when_alone(
+    tmp_path: Path, configuration: tuple[Path, dict[str, Any]], other: bool
+) -> None:
+    def document(memory: str, realm: str = "local") -> dict[str, Any]:
+        endpoint = f"http://127.0.0.1:8000/memory/{memory}/diagnose"
+        return {"gateway": {"auth": {"endpoint": endpoint, "realm": realm}}}
+
+    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+        path = ctx.root / "garden/host.json"
+        garden.write_json_config(ctx, path, document("v1"))
+        before = path.read_bytes()
+        with pytest.raises(InstallError) as error:
+            garden.write_json_config(
+                ctx, path, document("v2", "other" if other else "local")
+            )
+        if other:
+            assert error.value.code == "installation_failed"
+            assert "preserve and inspect" in str(error.value)
+        else:
+            assert error.value.code == "memory_cutover_required"
+            assert garden.CUTOVER in str(error.value)
+        assert path.read_bytes() == before
+
+
 def test_diagnose_helper_does_not_send_mutation_header(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
@@ -654,7 +688,7 @@ def test_diagnose_helper_does_not_send_mutation_header(
         fake.tokens[token] = str(uuid4())
         value = request(
             ctx,
-            "/memory/v1/diagnose",
+            "/memory/v2/diagnose",
             token,
             data=json.dumps(
                 {"scope": configuration[1]["scope"], "classification": "internal"}

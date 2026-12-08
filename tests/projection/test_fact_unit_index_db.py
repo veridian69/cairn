@@ -1180,7 +1180,7 @@ def test_lost_publication_response_is_reused_without_second_embedding(
 
 
 def test_audit_names_the_episode_the_unit_gate_refuses(owned_db: int) -> None:
-    """#204: a bare episode with no chunk marker is torn. The audit reports it
+    """Startup repair: a bare episode with no chunk marker is torn. The audit reports it
     present and defective and preflight refuses; once ensure publishes its
     units, the same audit reports it present and healthy."""
     from cairn.projection.adapter import CoverageAudit
@@ -1206,7 +1206,7 @@ def test_audit_names_the_episode_the_unit_gate_refuses(owned_db: int) -> None:
     asyncio.run(asyncio.wait_for(run(), timeout=30))
 
 
-# --- #318: reads that rely on a partition's verdict --------------------------
+# --- Reads that rely on a partition's verdict ---------------------------------
 
 
 def _unit_vector(*components: float) -> list[float]:
@@ -1546,7 +1546,7 @@ def test_actual_write_beginning_during_a_trusted_read_refuses_it(
 def test_actual_damage_that_keeps_the_counts_waits_for_the_next_gated_read(
     adapter: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#318's stated price: a record altered behind the adapter's back, with
+    """Partition verdicts' stated price: a record altered behind the adapter's back, with
     every count unchanged, is not seen by a read that relies on the verdict.
     The start-up audit and every gated read still refuse it."""
     from cairn.projection.partition import derive_group_id

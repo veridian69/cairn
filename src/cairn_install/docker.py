@@ -900,7 +900,7 @@ class Backend:
             cert_file="/var/run/secrets/garden/server.crt",
             key_file="/var/run/secrets/garden/server.key",
             listen="0.0.0.0:9443",
-            cairn_url="http://127.0.0.1:8000/memory/v1/diagnose",
+            cairn_url="http://127.0.0.1:8000/memory/v2/diagnose",
         )
         garden.write_json_config(
             self.ctx,
