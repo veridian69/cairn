@@ -13,8 +13,8 @@ import inspect
 import itertools
 import json
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from pathlib import Path
@@ -24,20 +24,55 @@ from uuid import UUID
 
 import pytest
 import test_retrieval as support
+from support import catalogue_rows, catalogue_scan
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
 from test_memory import _memory
 
+from cairn.authority import recall_pipeline
 from cairn.authority.memory import CairnMemory
 from cairn.authority.memory_codec import memory_value
-from cairn.authority.memory_types import Recall, RecallResult
-from cairn.catalogue.audit import Classification, Scope, TrustClass
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
+from cairn.authority.memory_page_types import (
+    PagedMemoryFact,
+    PageRejected,
+    RecallPage,
+    RecallPageResult,
 )
+from cairn.authority.memory_pages import CairnMemoryPages
+from cairn.authority.memory_types import (
+    Recall,
+    RecallResult,
+)
+from cairn.authority.recall_snapshots import SnapshotStore
+from cairn.catalogue import postgres_store
+from cairn.catalogue.audit import Classification, Scope, TrustClass
+from cairn.catalogue.sqlite import canonical_timestamp, read_connection
 from cairn.catalogue.transactions import Rejected
 from cairn.projection.partition import canonical_partition, canonical_segments_json
 from cairn.projection.semantic_evidence import SemanticEvidenceSource
+
+
+def _fused(*lists: str, relevant_only: bool, degraded: bool = False) -> str:
+    """A fused/v1 policy string, by its active lists: the words list
+    counts content tokens exactly when no vector list is active."""
+    return recall_pipeline.policy(
+        lists,
+        words_count=recall_pipeline.BODY_VECTORS not in lists,
+        lookup_tier=False,
+        relevant_only=relevant_only,
+        degraded=degraded,
+    )
+
+
+# Graded recall without relevant_only.
+_GRADED_UNFILTERED = _fused(
+    recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS, relevant_only=False
+)
+# The legacy index answers members and no grades, so the vector list is
+# active even when it names nothing, and body words use BM25.
+_LEGACY_INDEX_POLICY = _fused(
+    recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS, relevant_only=True
+)
 
 QUERY = "orbital instrument"
 OLD_BODY = "quartz calibration baseline"
@@ -234,7 +269,7 @@ def graded_memory(path: Path, source: SemanticEvidenceSource) -> CairnMemory:
     )
     existing = _memory(path, now=NOW)
     return CairnMemory(
-        path,
+        catalogue_store(path),
         existing._transactions,
         existing._clock,
         existing._uuid_factory,
@@ -286,14 +321,17 @@ def seed_state(
 
 @pytest.mark.parametrize("candidate_limit", [None, 1], ids=["all", "one"])
 def test_older_higher_grade_beats_newer_distractor_before_candidate_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candidate_limit: int | None
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate_limit: int | None,
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
     source = EvidenceSource(packet(api, old, recent))
     result = graded_memory(tmp_path, source).recall(
         support._agent_actor(),
-        Recall(support._SCOPE, QUERY, budget=65536),
+        Recall(support._SCOPE, QUERY, budget=65536, relevant_only=False),
         correlation_id=support._CORRELATION_ID,
         _candidate_limit=candidate_limit,
     )
@@ -301,10 +339,13 @@ def test_older_higher_grade_beats_newer_distractor_before_candidate_limit(
     assert [hit.fact.fact_id for hit in result.hits] == (
         [old, recent] if candidate_limit is None else [old]
     )
+    # Lists: body words (no body shares a query token) and body vectors
+    # (old 0.8 rank 1, recent 0.61 rank 2). L 2: 10^6 * 61/2 * 1/61 =
+    # 500,000 and round(10^6 * 61/2 * 1/62) = 491,935 units.
     assert [hit.relevance_score for hit in result.hits] == (
-        [0.8, 0.61] if candidate_limit is None else [0.8]
+        [0.5, 0.491935] if candidate_limit is None else [0.5]
     )
-    assert result.policy == "lexical-graded/v2" and not result.semantic_degraded
+    assert result.policy == _GRADED_UNFILTERED and not result.semantic_degraded
     assert source.calls == 1
 
 
@@ -312,17 +353,17 @@ def test_older_higher_grade_beats_newer_distractor_before_candidate_limit(
     "stale", [False, True], ids=["matching-binding", "stale-binding"]
 )
 def test_r1_excluded_catalogue_state_cannot_change_visible_recall(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
-    original_binding = api.local_body_fingerprint
+    original_binding = api.body_fingerprint
     bound_bodies: list[str] = []
 
-    def visible_binding(body: str) -> str:
+    def visible_binding(body: str, representation_sha256: str) -> str:
         bound_bodies.append(body)
-        return str(original_binding(body))
+        return str(original_binding(body, representation_sha256))
 
-    monkeypatch.setattr(api, "local_body_fingerprint", visible_binding)
+    monkeypatch.setattr(api, "body_fingerprint", visible_binding)
     fixed_packet: Any = None
     excluded_id: UUID | None = None
     expected: RecallResult | None = None
@@ -338,14 +379,15 @@ def test_r1_excluded_catalogue_state_cannot_change_visible_recall(
         source = EvidenceSource(fixed_packet)  # Exactly the same advisory record.
         result = graded_memory(tmp_path / state, source).recall(
             support._agent_actor(),
-            Recall(support._SCOPE, QUERY, budget=65536),
+            Recall(support._SCOPE, QUERY, budget=65536, relevant_only=False),
             correlation_id=support._CORRELATION_ID,
             _candidate_limit=1,
         )
         assert isinstance(result, RecallResult)
         assert [hit.fact.fact_id for hit in result.hits] == [old]
-        assert result.hits[0].relevance_score == 0.8
-        assert result.policy == "lexical-graded/v2" and not result.semantic_degraded
+        # Vector rank 1 of two active lists: 10^6 * 61/2 * 1/61 units.
+        assert result.hits[0].relevance_score == 0.5
+        assert result.policy == _GRADED_UNFILTERED and not result.semantic_degraded
         assert result.budget_exhausted  # Two eligible visible facts, one slot.
         disclosed = json.dumps(
             memory_value(result),
@@ -361,11 +403,13 @@ def test_r1_excluded_catalogue_state_cannot_change_visible_recall(
         assert result == expected  # Includes scores, bodies, byte accounting, flags.
         assert disclosed == expected_bytes
         assert source.calls == 1
+        assert bound_bodies
         assert EXCLUDED_BODY not in bound_bodies
+        bound_bodies.clear()
 
 
 def test_correction_during_search_cannot_mix_catalogue_views(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
@@ -389,8 +433,11 @@ def test_correction_during_search_cannot_mix_catalogue_views(
         Recall(support._SCOPE, QUERY),
         correlation_id=support._CORRELATION_ID,
     )
+    # The correction commits during the index call, before the disclosure
+    # read, which alone decides what is disclosed (PostgreSQL slice 6,
+    # design note 3, decision 8).
     assert isinstance(first, RecallResult) and isinstance(second, RecallResult)
-    assert [hit.fact.fact_id for hit in first.hits] == [old, recent]
+    assert [hit.fact.fact_id for hit in first.hits] == [recent]
     assert [hit.fact.fact_id for hit in second.hits] == [recent]
     assert not first.semantic_degraded and not second.semantic_degraded
 
@@ -617,38 +664,36 @@ def test_full_grade_bounds_and_int64_counts_do_not_impose_a_candidate_union_cap(
     ],
 )
 def test_failed_enabled_source_discards_all_advice_and_never_calls_legacy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
     document = packet(api, old, recent)
-    if failure in {"eligible-body", "eligible-partition"}:
-        grade = document.partitions[1].grades[0]
-        if failure == "eligible-body":
-            grade = replace(grade, fingerprint="0" * 64)
-            document = replace(
-                document,
-                partitions=(
-                    document.partitions[0],
-                    replace(
-                        document.partitions[1],
-                        grades=(grade, document.partitions[1].grades[1]),
-                    ),
+    if failure == "eligible-body":
+        stale = replace(document.partitions[1].grades[0], fingerprint="0" * 64)
+        document = replace(
+            document,
+            partitions=(
+                document.partitions[0],
+                replace(
+                    document.partitions[1],
+                    grades=(stale, document.partitions[1].grades[1]),
                 ),
-            )
-        else:
-            grade = replace(grade, partition_key=PARTITIONS[0])
-            document = replace(
-                document,
-                partitions=(
-                    replace(document.partitions[0], eligible_count=1, grades=(grade,)),
-                    replace(
-                        document.partitions[1],
-                        eligible_count=1,
-                        grades=(document.partitions[1].grades[1],),
-                    ),
+            ),
+        )
+    elif failure == "eligible-partition":
+        grade = replace(document.partitions[1].grades[0], partition_key=PARTITIONS[0])
+        document = replace(
+            document,
+            partitions=(
+                replace(document.partitions[0], eligible_count=1, grades=(grade,)),
+                replace(
+                    document.partitions[1],
+                    eligible_count=1,
+                    grades=(document.partitions[1].grades[1],),
                 ),
-            )
+            ),
+        )
     elif failure == "not-member":
         document = replace(document, candidate_ids=(recent,))
     elif failure != "timeout":
@@ -676,18 +721,31 @@ def test_failed_enabled_source_discards_all_advice_and_never_calls_legacy(
     legacy = NoLegacy()
     service = graded_memory(tmp_path, source)
     service._index = legacy
+    # Unfiltered, so that the fallback has records to return: no body shares
+    # a word with the query.
     result = service.recall(
         support._agent_actor(),
-        Recall(support._SCOPE, QUERY),
+        Recall(support._SCOPE, QUERY, relevant_only=False),
         correlation_id=support._CORRELATION_ID,
     )
     baseline = _memory(tmp_path, now=NOW).recall(
         support._agent_actor(),
-        Recall(support._SCOPE, QUERY),
+        Recall(support._SCOPE, QUERY, relevant_only=False),
         correlation_id=support._CORRELATION_ID,
     )
     assert isinstance(result, RecallResult) and isinstance(baseline, RecallResult)
-    assert result.hits == baseline.hits
+    assert source.calls == 1 and legacy.attempts == 0
+    if failure == "eligible-body" and catalogue.backend == "postgres":
+        # PostgreSQL drops the one stale grade and keeps the answer graded
+        # (slice 6, design note 2b, decision 6): the per-grade test is
+        # test_one_stale_grade_beside_a_good_one_by_backend.
+        assert not result.semantic_degraded
+        assert [(h.fact.fact_id, h.relevance_score) for h in result.hits] == [
+            (recent, 0.5),
+            (old, 0.0),
+        ]
+        return
+    assert result.hits and result.hits == baseline.hits
     assert result.budget_consumed == baseline.budget_consumed
     assert result.budget_exhausted == baseline.budget_exhausted
     assert (
@@ -695,12 +753,112 @@ def test_failed_enabled_source_discards_all_advice_and_never_calls_legacy(
         and result.policy == baseline.policy + "; semantic-unavailable"
     )
     assert "private" not in repr(result)
-    assert source.calls == 1 and legacy.attempts == 0
+
+
+@pytest.mark.parametrize("entry", ["recall", "page"])
+@pytest.mark.parametrize("relevant_only", [False, True])
+def test_one_stale_grade_beside_a_good_one_by_backend(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    relevant_only: bool,
+) -> None:
+    """PostgreSQL slice 6, design note 2b, decision 6: the old fact's grade
+    carries a fingerprint that does not match its body, beside the recent
+    fact's good one. On PostgreSQL that grade and the old fact's semantic
+    membership go and the rest stands: the recent fact keeps its grade, the
+    old one scores its word overlap alone (none: no body shares a word with
+    the query), so it is not relevant, and the answer is not degraded. On
+    SQLite the whole answer is discarded, as before: the legacy answer,
+    marked degraded. Recall and the first page share the path."""
+    api = required_module("cairn.projection.semantic_evidence")
+    old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
+    document = packet(api, old, recent)
+    stale, good = document.partitions[1].grades
+    document = replace(
+        document,
+        partitions=(
+            document.partitions[0],
+            replace(
+                document.partitions[1],
+                grades=(replace(stale, fingerprint="0" * 64), good),
+            ),
+        ),
+    )
+    service = graded_memory(tmp_path, EvidenceSource(document))
+    result: RecallResult | RecallPageResult | Rejected | PageRejected
+    if entry == "recall":
+        result = service.recall(
+            support._agent_actor(),
+            Recall(support._SCOPE, QUERY, relevant_only=relevant_only),
+            correlation_id=support._CORRELATION_ID,
+        )
+    else:
+        result = CairnMemoryPages(service, SnapshotStore()).recall_page(
+            support._agent_actor(),
+            RecallPage(support._SCOPE, QUERY, relevant_only=relevant_only),
+            correlation_id=support._CORRELATION_ID,
+        )
+    assert isinstance(result, RecallResult | RecallPageResult)
+    facts = [
+        hit.memory if isinstance(hit, PagedMemoryFact) else hit for hit in result.hits
+    ]
+    scored = [(fact.fact.fact_id, fact.relevance_score) for fact in facts]
+    if catalogue.backend == "postgres":
+        assert not result.semantic_degraded
+        assert result.policy == _fused(
+            recall_pipeline.BODY_WORDS,
+            recall_pipeline.BODY_VECTORS,
+            relevant_only=relevant_only,
+        )
+        assert "semantic-unavailable" not in result.policy
+        assert scored == (
+            # Vector rank 1 of two active lists (body words holds nobody):
+            # 10^6 * 61/2 * 1/61 = 500,000 units.
+            [(recent, 0.5)]
+            if relevant_only
+            else [
+                (recent, 0.5),
+                (old, 0.0),
+            ]
+        )
+        return
+    # The lexical baseline: the same entry with no semantic source. Whole
+    # hits are compared, scores included, so the right order with the
+    # wrong scores fails; and the budget fields.
+    lexical = _memory(tmp_path, now=NOW)
+    baseline: RecallResult | RecallPageResult | Rejected | PageRejected
+    if entry == "recall":
+        baseline = lexical.recall(
+            support._agent_actor(),
+            Recall(support._SCOPE, QUERY, relevant_only=relevant_only),
+            correlation_id=support._CORRELATION_ID,
+        )
+    else:
+        baseline = CairnMemoryPages(lexical, SnapshotStore()).recall_page(
+            support._agent_actor(),
+            RecallPage(support._SCOPE, QUERY, relevant_only=relevant_only),
+            correlation_id=support._CORRELATION_ID,
+        )
+    assert isinstance(baseline, type(result))
+    assert result.hits == baseline.hits
+    assert (result.budget_consumed, result.budget_exhausted) == (
+        baseline.budget_consumed,
+        baseline.budget_exhausted,
+    )
+    assert result.semantic_degraded and not baseline.semantic_degraded
+    assert result.policy == baseline.policy + "; semantic-unavailable"
+    # Lexical-age ranking with no semantic member: the newer fact first,
+    # and with relevant_only nothing, since no body shares a query word.
+    assert [identity for identity, _ in scored] == (
+        [] if relevant_only else [recent, old]
+    )
 
 
 @pytest.mark.parametrize("query", [QUERY, " \n "])
 def test_healthy_empty_advice_is_not_failure_and_age_alone_is_not_relevant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     seed_state(tmp_path, monkeypatch, "unknown")
@@ -732,8 +890,62 @@ def test_healthy_empty_advice_is_not_failure_and_age_alone_is_not_relevant(
     assert not result.semantic_degraded and not result.budget_exhausted
 
 
+def test_a_common_word_keeps_a_fact_only_with_graded_evidence(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each path keeps its earlier reach. With graded
+    # evidence relevant_only keeps a body sharing only the raw word "the"
+    # with the query, as lexical-graded/v4 did, and it scores 0 because
+    # ranking counts content tokens. The legacy members-only index was
+    # lexical-age/v2, which needs a shared content token, so it drops it.
+    api = required_module("cairn.projection.semantic_evidence")
+    seed_state(tmp_path, monkeypatch, "unknown")
+    common = support._ingest_facts(tmp_path, bodies=("the larder key",), now=NOW)[0]
+    query = "where is the kiln"
+    document = api.SemanticEvidence(
+        api.query_sha256(query),
+        api.local_representation_sha256(),
+        api.SEARCH_POLICY,
+        (),
+        tuple(api.PartitionGrades(p, True, 0, ()) for p in PARTITIONS),
+    )
+
+    class EmptySource:
+        def search_with_evidence(
+            self, received: str, limit: int, partition_keys: tuple[str, ...]
+        ) -> Any:
+            assert received == query
+            return document
+
+    graded = graded_memory(tmp_path, EmptySource()).recall(
+        support._agent_actor(),
+        Recall(support._SCOPE, query, relevant_only=True),
+        correlation_id=support._CORRELATION_ID,
+    )
+    assert isinstance(graded, RecallResult)
+    assert (
+        graded.policy
+        == _fused(
+            recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS, relevant_only=True
+        )
+        and not graded.semantic_degraded
+    )
+    assert [hit.fact.fact_id for hit in graded.hits] == [common]
+    assert [hit.relevance_score for hit in graded.hits] == [0.0]
+    legacy = _memory(tmp_path, now=NOW)
+    legacy._index = support._ScriptedIndex(())
+    previous = legacy.recall(
+        support._agent_actor(),
+        Recall(support._SCOPE, query, relevant_only=True),
+        correlation_id=support._CORRELATION_ID,
+    )
+    assert isinstance(previous, RecallResult)
+    assert previous.policy == _LEGACY_INDEX_POLICY and not previous.semantic_degraded
+    assert previous.hits == ()
+
+
 def test_budget_is_applied_to_whole_ranked_records_and_accounts_canonical_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
@@ -765,7 +977,7 @@ def test_budget_is_applied_to_whole_ranked_records_and_accounts_canonical_bytes(
 
 @pytest.mark.parametrize("kind", ["endpoint", "quantised", "uuid"])
 def test_exact_ties_use_recency_then_uuid_without_changing_relevant_only(
-    tmp_path: Path, kind: str
+    catalogue: Catalogue, tmp_path: Path, kind: str
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     support._seed_catalogue(tmp_path)
@@ -801,13 +1013,17 @@ def test_exact_ties_use_recency_then_uuid_without_changing_relevant_only(
     assert [hit.fact.fact_id for hit in result.hits] == (
         sorted([old, recent], key=str) if kind == "uuid" else [recent, old]
     )
+    # Two active lists. endpoint: recent is first in vectors, old first in
+    # body words ("orbital"), 500,000 units each, so recency decides. Else
+    # the grades quantise equal and the vector list orders them newest then
+    # id, ranks 1 and 2: 500,000 and round(10^6 * 61/2 * 1/62) = 491,935.
     assert [hit.relevance_score for hit in result.hits] == (
-        [1.0, 1.0] if kind == "endpoint" else [0.8, 0.8]
+        [0.5, 0.5] if kind == "endpoint" else [0.5, 0.491935]
     )
 
 
-def test_ungraded_union_members_keep_half_bonus_and_absent_capability_is_legacy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_ungraded_members_rank_after_graded_and_a_legacy_index_ranks_members_alike(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
@@ -829,7 +1045,10 @@ def test_ungraded_union_members_keep_half_bonus_and_absent_capability_is_legacy(
         correlation_id=support._CORRELATION_ID,
     )
     assert isinstance(result, RecallResult)
-    assert [hit.relevance_score for hit in result.hits] == [0.8, 0.5]
+    # The graded old fact is vector rank 1; the ungraded member takes the
+    # shared tail rank G + 1 = 2 (no longer a fixed half bonus). Body words
+    # hold neither. L 2: 500,000 and 491,935 units.
+    assert [hit.relevance_score for hit in result.hits] == [0.5, 0.491935]
     legacy = _memory(tmp_path, now=NOW)
     index = support._ScriptedIndex((old, recent))
     legacy._index = index
@@ -839,15 +1058,13 @@ def test_ungraded_union_members_keep_half_bonus_and_absent_capability_is_legacy(
         correlation_id=support._CORRELATION_ID,
     )
     assert isinstance(previous, RecallResult)
-    assert (
-        previous.policy.startswith("lexical-age/v1") and not previous.semantic_degraded
-    )
+    assert previous.policy == _LEGACY_INDEX_POLICY and not previous.semantic_degraded
     assert [hit.fact.fact_id for hit in previous.hits] == [recent, old]
     assert len(index.calls) == 1
 
 
 def test_trust_excluded_stale_grade_is_not_bound_or_degraded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
@@ -874,26 +1091,73 @@ def test_trust_excluded_stale_grade_is_not_bound_or_degraded(
     assert not result.semantic_degraded and result.hits == ()
 
 
+_REVOKE_READER = (
+    "INSERT INTO grant_revocations (grant_id, revoked_at, revoked_by, reason_code) "
+    "SELECT grant_id, ?, ?, 'test_revocation' FROM grants WHERE realm_id = ?"
+)
+# The racing writer's own read, registered for the store
+# (``catalogue.extend``: the registry's policy refuses an INSERT that reads
+# a table, so the race revokes grant by grant with the statement
+# ``revoke_grant`` registers itself).
+_REALM_GRANTS = "SELECT grant_id FROM grants WHERE realm_id = ? ORDER BY grant_id"
+_REVOKE_ONE = (
+    "INSERT INTO grant_revocations (grant_id, revoked_at, revoked_by, reason_code) "
+    "VALUES (?, ?, ?, ?)"
+)
+_SITE = "tests/authority/test_semantic_ranking.py"
+
+
 def revoke_reader(path: Path) -> None:
-    with _open_write_connection(path, create=False) as connection:
+    """Every grant of the realm revoked, as a fixture row before the test
+    acts."""
+    with catalogue_rows.write(path) as connection:
         connection.execute(
-            "INSERT INTO grant_revocations (grant_id, revoked_at, revoked_by, reason_code) SELECT grant_id, ?, ?, 'test_revocation' FROM grants WHERE realm_id = ?",
+            _REVOKE_READER,
             (canonical_timestamp(NOW), str(support._AGENT_ID), support._REALM),
         )
+
+
+def revoke_reader_racing(catalogue: Catalogue, path: Path) -> int:
+    """The same revocation by a competing writer, in one write transaction
+    of the catalogue's own store (``catalogue.extend([_REALM_GRANTS],
+    _SITE)`` before the first store is built). Gives what it cost in
+    admissions of the fixture's stores: one on PostgreSQL, where every
+    admission is counted, none on SQLite."""
+    before = catalogue.admissions
+    with catalogue_store(path).write() as connection:
+        grants = connection.execute(_REALM_GRANTS, (support._REALM,)).fetchall()
+        assert grants
+        for (grant_id,) in grants:
+            connection.execute(
+                _REVOKE_ONE,
+                (
+                    grant_id,
+                    canonical_timestamp(NOW),
+                    str(support._AGENT_ID),
+                    "test_revocation",
+                ),
+            )
         connection.commit()
+    return catalogue.admissions - before
 
 
-def test_grant_revocation_during_search_applies_to_next_snapshot_not_response_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_grant_revocation_during_search_refuses_at_the_disclosure_read(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The revocation commits during the index call; the disclosure read
+    re-evaluates the grant and refuses (PostgreSQL slice 6, design note 3,
+    decision 3). The second recall is refused at admission, before the
+    source is asked."""
     api = required_module("cairn.projection.semantic_evidence")
+    catalogue.extend([_REALM_GRANTS], _SITE)
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
+    fires: list[int] = []
 
     class RevokingSource(EvidenceSource):
         def search_with_evidence(
             self, query: str, limit: int, partition_keys: tuple[str, ...]
         ) -> Any:
-            revoke_reader(tmp_path)
+            fires.append(revoke_reader_racing(catalogue, tmp_path))
             return super().search_with_evidence(query, limit, partition_keys)
 
     source = RevokingSource(packet(api, old, recent))
@@ -908,32 +1172,39 @@ def test_grant_revocation_during_search_applies_to_next_snapshot_not_response_ti
         Recall(support._SCOPE, QUERY),
         correlation_id=support._CORRELATION_ID,
     )
-    assert isinstance(first, RecallResult) and len(first.hits) == 2
-    assert not first.semantic_degraded
-    assert (
-        isinstance(second, Rejected)
-        and second.failure.code.value == "authorisation_denied"
-    )
+    for refused in (first, second):
+        assert (
+            isinstance(refused, Rejected)
+            and refused.failure.code.value == "authorisation_denied"
+        )
     assert source.calls == 1
+    assert fires == [1 if catalogue.backend == "postgres" else 0]
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "success",
-        "source-failure",
-        "binding-failure",
-        "refused",
-        "bad-query",
-        "unicode-error",
-        "audit-failure",
-    ],
+_SNAPSHOT_MODES = (
+    "success",
+    "source-failure",
+    "binding-failure",
+    "refused",
+    "bad-query",
+    "unicode-error",
+    "audit-failure",
 )
-def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    import cairn.authority.memory as memory
+# A refusal and a bad query are denied, and an unencodable query raises,
+# without the read audit; every other recall reaches it once.
+_UNAUDITED = frozenset({"refused", "bad-query", "unicode-error"})
 
+
+def _recall_in_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    watched: Callable[[], AbstractContextManager[Callable[[], object]]],
+) -> list[object]:
+    """The enabled recall of ``mode``, its outcome asserted. ``watched()``
+    is entered once the service is built, around the recall alone, and
+    gives the check called as the read audit begins; what each call of it
+    gave, one per time the audit was reached."""
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
     source = EvidenceSource(packet(api, old, recent))
@@ -944,47 +1215,119 @@ def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
     if mode == "source-failure":
         source.packet = None
     service = graded_memory(tmp_path, source)
-    opened: list[sqlite3.Connection] = []
-    original = read_connection
-    statements: list[str] = []
-
-    @contextmanager
-    def tracked(path: Path) -> Iterator[sqlite3.Connection]:
-        with original(path) as connection:
-            opened.append(connection)
-            connection.set_trace_callback(statements.append)
-            yield connection
-
-    monkeypatch.setattr(memory, "read_connection", tracked)
     audit = service._audit_read
-
-    def closed_before_audit(*args: Any, **kwargs: Any) -> None:
-        with pytest.raises(sqlite3.ProgrammingError):
-            opened[0].execute("SELECT 1")
-        if mode == "audit-failure":
-            raise RuntimeError("synthetic audit unavailable")
-        audit(*args, **kwargs)
-
-    monkeypatch.setattr(service, "_audit_read", closed_before_audit)
+    audited: list[object] = []
     query = (
         "" if mode == "bad-query" else "\ud800" if mode == "unicode-error" else QUERY
     )
-    if mode in {"unicode-error", "audit-failure"}:
-        with pytest.raises((UnicodeError, RuntimeError)):
-            service.recall(
+    with watched() as before_audit:
+
+        def checked_audit(*args: Any, **kwargs: Any) -> None:
+            audited.append(before_audit())
+            if mode == "audit-failure":
+                raise RuntimeError("synthetic audit unavailable")
+            audit(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_audit_read", checked_audit)
+        if mode in {"unicode-error", "audit-failure"}:
+            with pytest.raises((UnicodeError, RuntimeError)):
+                service.recall(
+                    support._agent_actor(),
+                    Recall(support._SCOPE, query),
+                    correlation_id=support._CORRELATION_ID,
+                )
+        else:
+            result = service.recall(
                 support._agent_actor(),
                 Recall(support._SCOPE, query),
                 correlation_id=support._CORRELATION_ID,
             )
-    else:
-        result = service.recall(
-            support._agent_actor(),
-            Recall(support._SCOPE, query),
-            correlation_id=support._CORRELATION_ID,
-        )
-        assert isinstance(
-            result, Rejected if mode in {"bad-query", "refused"} else RecallResult
-        )
+            assert isinstance(
+                result, Rejected if mode in {"bad-query", "refused"} else RecallResult
+            )
+    return audited
+
+
+@pytest.mark.parametrize("mode", _SNAPSHOT_MODES)
+def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """On both backends every read transaction of the recall has ended, at
+    the store, before the read audit, whatever the outcome; on PostgreSQL
+    each read sent its explicit BEGIN. SQLite's own BEGIN and connection
+    closure are the test below's; a PostgreSQL store's pooled connections
+    are returned, not closed."""
+    postgres = catalogue.backend == "postgres"
+    reads: list[int] = []
+    open_reads = [0]
+    sent = catalogue_scan.Sent()
+
+    @contextmanager
+    def watched() -> Iterator[Callable[[], object]]:
+        store = type(catalogue_store(tmp_path))
+        original_read = store.read
+
+        def counted(self: Any, *args: Any, **kwargs: Any) -> Any:
+            @contextmanager
+            def block() -> Iterator[Any]:
+                reads.append(1)
+                open_reads[0] += 1
+                try:
+                    with original_read(self, *args, **kwargs) as connection:
+                        yield connection
+                finally:
+                    open_reads[0] -= 1
+
+            return block()
+
+        monkeypatch.setattr(store, "read", counted)
+        recorder = catalogue_scan.recording(tmp_path) if postgres else nullcontext(sent)
+        with recorder as recorded:
+            sent.statements = recorded.statements
+            yield lambda: open_reads[0]
+
+    audited = _recall_in_mode(tmp_path, monkeypatch, mode, watched)
+    assert reads and open_reads == [0]
+    assert audited == ([] if mode in _UNAUDITED else [0])
+    if postgres:
+        begun = [
+            text
+            for text, _ in sent.statements
+            if text.startswith(postgres_store._BEGIN_READ)
+        ]
+        assert len(begun) == len(reads)
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("mode", _SNAPSHOT_MODES)
+def test_enabled_read_snapshot_closes_its_sqlite_connection_before_audit(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import cairn.catalogue.sqlite_store as sqlite_store
+
+    opened: list[sqlite3.Connection] = []
+    statements: list[str] = []
+
+    @contextmanager
+    def tracked(path: Path) -> Iterator[sqlite3.Connection]:
+        with read_connection(path) as connection:
+            opened.append(connection)
+            connection.set_trace_callback(statements.append)
+            yield connection
+
+    def closed() -> object:
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        return True
+
+    @contextmanager
+    def watched() -> Iterator[Callable[[], object]]:
+        # The store opens the read connection and issues the BEGIN itself.
+        monkeypatch.setattr(sqlite_store, "read_connection", tracked)
+        yield closed
+
+    audited = _recall_in_mode(tmp_path, monkeypatch, mode, watched)
+    assert audited == ([] if mode in _UNAUDITED else [True])
     assert opened
     assert statements[0] == "BEGIN"
     for connection in opened:
@@ -993,7 +1336,7 @@ def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
 
 
 def test_overbound_excluded_advice_degrades_independently_of_catalogue_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     expected: RecallResult | None = None
@@ -1032,7 +1375,7 @@ def test_overbound_excluded_advice_degrades_independently_of_catalogue_state(
 
 @pytest.mark.parametrize("state", ["future", "expired"])
 def test_world_time_exclusion_precedes_stale_grade_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, excluded = seed_state(tmp_path, monkeypatch, state)
@@ -1049,7 +1392,7 @@ def test_world_time_exclusion_precedes_stale_grade_binding(
 
 
 def test_grade_order_and_partition_order_do_not_replace_authority_ranking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
@@ -1076,3 +1419,19 @@ def test_grade_order_and_partition_order_do_not_replace_authority_ranking(
     assert isinstance(responses[0], RecallResult)
     assert not responses[0].semantic_degraded
     assert responses[0] == responses[1]
+
+
+def test_the_policy_strings_used_here_are_pinned_literally() -> None:
+    """The expected policies above come from the production formatter;
+    these literals make a change to its text fail here too."""
+    assert _GRADED_UNFILTERED == (
+        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
+        "statistics), body vectors (grade rank, depth 256); RRF k "
+        "60; ties newest then id; no cutoff or reinforcement"
+    )
+    assert _LEGACY_INDEX_POLICY == (
+        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
+        "statistics), body vectors (grade rank, depth 256); RRF k "
+        "60; ties newest then id; relevant_only: word, identifier or "
+        "semantic-member match"
+    )

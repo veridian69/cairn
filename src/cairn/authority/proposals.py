@@ -4,11 +4,9 @@ No owner/name policy: current retrieve, ingest and promote grants govern the
 respective operations. One SQLite decision slot fences every reviewer/key.
 """
 
-import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from typing import Literal, cast
 from uuid import RFC_4122, UUID
 
@@ -64,8 +62,8 @@ from cairn.catalogue.audit import (
 from cairn.catalogue.sqlite import (
     CatalogueStorageError,
     canonical_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore, StoreConstraintViolation, Utf8Text
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CompoundTransaction,
@@ -133,13 +131,13 @@ def _load_decision(fetch: Fetch, proposal_id: UUID) -> stored.StoredDecision | N
 class CairnProposals:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
         screen: SecretScreen,
         authority: CairnAuthority,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._transactions = transactions
         self._clock = clock
         self._screen = screen
@@ -422,7 +420,7 @@ class CairnProposals:
     ) -> MutationOutcome[ProposalRecorded]:
         now = self._clock()
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
                 if type(key) is not UUID or key.variant != RFC_4122:
                     raise self._refuse(
@@ -466,40 +464,41 @@ class CairnProposals:
             def mutation(tx: _MutationTransaction) -> ProposalRecorded:
                 self._screen_command(tx.query, actor, command, correlation_id)
                 try:
-                    if isinstance(command, ProposeMemory):
-                        tx.execute(
-                            "INSERT INTO memory_proposals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                str(command.proposal_id),
-                                str(command.source_fact_id),
-                                command.scope.realm,
-                                _segments_column(command.scope.segments),
-                                _segments_column(command.target_scope.segments),
-                                source.classification.value,
-                                command.reason,
-                                str(actor.principal_id),
-                                action,
-                                str(key),
-                                command_digest,
-                                str(tx.mutation_id),
-                                canonical_timestamp(now),
-                            ),
-                        )
-                    else:
-                        tx.execute(
-                            "INSERT INTO memory_proposal_decisions VALUES (?, 'rejected', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
-                            (
-                                str(command.proposal_id),
-                                str(actor.principal_id),
-                                action,
-                                str(key),
-                                command_digest,
-                                str(tx.mutation_id),
-                                canonical_timestamp(now),
-                                command.reason,
-                            ),
-                        )
-                except sqlite3.IntegrityError:
+                    with tx.attempt():
+                        if isinstance(command, ProposeMemory):
+                            tx.execute(
+                                "INSERT INTO memory_proposals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    str(command.proposal_id),
+                                    str(command.source_fact_id),
+                                    command.scope.realm,
+                                    _segments_column(command.scope.segments),
+                                    _segments_column(command.target_scope.segments),
+                                    source.classification.value,
+                                    Utf8Text(command.reason),
+                                    str(actor.principal_id),
+                                    action,
+                                    str(key),
+                                    command_digest,
+                                    str(tx.mutation_id),
+                                    canonical_timestamp(now),
+                                ),
+                            )
+                        else:
+                            tx.execute(
+                                "INSERT INTO memory_proposal_decisions VALUES (?, 'rejected', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+                                (
+                                    str(command.proposal_id),
+                                    str(actor.principal_id),
+                                    action,
+                                    str(key),
+                                    command_digest,
+                                    str(tx.mutation_id),
+                                    canonical_timestamp(now),
+                                    Utf8Text(command.reason),
+                                ),
+                            )
+                except StoreConstraintViolation:
                     raise self._refuse(
                         tx.query,
                         actor,
@@ -555,7 +554,7 @@ class CairnProposals:
     ) -> MutationOutcome[FactsPromoted]:
         now = self._clock()
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
                 if (
                     type(idempotency_key) is not UUID
@@ -639,21 +638,22 @@ class CairnProposals:
                         "proposal_conflict",
                     )
                 try:
-                    tx.execute(
-                        "INSERT INTO memory_proposal_decisions VALUES (?, 'accepted', ?, 'memory-proposal-accept', ?, ?, ?, ?, NULL, ?, ?, ?)",
-                        (
-                            str(command.proposal_id),
-                            str(actor.principal_id),
-                            str(idempotency_key),
-                            command_digest,
-                            str(tx.mutation_id),
-                            canonical_timestamp(now),
-                            str(result.evidence_id),
-                            str(result.promotions[0][1]),
-                            command.target_classification.value,
-                        ),
-                    )
-                except sqlite3.IntegrityError:
+                    with tx.attempt():
+                        tx.execute(
+                            "INSERT INTO memory_proposal_decisions VALUES (?, 'accepted', ?, 'memory-proposal-accept', ?, ?, ?, ?, NULL, ?, ?, ?)",
+                            (
+                                str(command.proposal_id),
+                                str(actor.principal_id),
+                                str(idempotency_key),
+                                command_digest,
+                                str(tx.mutation_id),
+                                canonical_timestamp(now),
+                                str(result.evidence_id),
+                                str(result.promotions[0][1]),
+                                command.target_classification.value,
+                            ),
+                        )
+                except StoreConstraintViolation:
                     raise self._refuse(
                         tx.query,
                         actor,

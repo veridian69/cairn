@@ -154,7 +154,7 @@ class World:
                 contract_digest=("9" if self.changed_contract else "a") * 64,
                 mcp_contract_digest="b" * 64,
             )
-        if endpoint == "/memory/v1/diagnose":
+        if endpoint == "/memory/v2/diagnose":
             result.update(contract_digest="c" * 64, mcp_contract_digest="d" * 64)
         return result
 

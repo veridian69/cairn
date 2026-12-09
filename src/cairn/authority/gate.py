@@ -12,7 +12,6 @@ duplicating it.
 
 import json
 import re
-import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,6 +44,7 @@ from cairn.catalogue.sqlite import (
     canonical_timestamp,
     parse_timestamp,
 )
+from cairn.catalogue.store import StoreConnection
 from cairn.catalogue.transactions import (
     FailureCode,
     FailureDetail,
@@ -116,7 +116,7 @@ def validate_expiry(expires_at: datetime | None) -> str | None:
 # --- shared read helpers -------------------------------------------------
 
 
-def fetch_from(connection: sqlite3.Connection) -> Fetch:
+def fetch_from(connection: StoreConnection) -> Fetch:
     def fetch(
         sql: str, parameters: Sequence[object] = ()
     ) -> tuple[tuple[object, ...], ...]:
@@ -517,6 +517,7 @@ def realm_draft(
     target_scope: Scope | None = None,
     classification_transition: ClassificationTransition | None = None,
     trust_transition: TrustTransition | None = None,
+    referenced_fact_ids: tuple[UUID, ...] = (),
 ) -> AuditDraft:
     return AuditDraft(
         chain_kind=ChainKind.REALM,
@@ -545,6 +546,7 @@ def realm_draft(
         command_digest=None,
         replay_of_mutation_id=None,
         safe_request_fingerprint=None,
+        referenced_fact_ids=referenced_fact_ids,
     )
 
 

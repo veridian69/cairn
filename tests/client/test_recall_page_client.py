@@ -292,7 +292,7 @@ async def test_request_bodies_omit_unset_fields_and_continuation_is_exact() -> N
         "segments": [{"kind": "repository", "identifier": "cairn"}],
     }
     base = {"scope": scope, "query": "deploy", "relevant_only": True}
-    assert recorder.paths == ["/memory/v1/recall-page"] * 4
+    assert recorder.paths == ["/memory/v2/recall-page"] * 4
     assert recorder.bodies == [
         {**base, "order": "relevance", "budget": 16384, "limit": 20},
         {**base, "order": "newest", "budget": 16384, "limit": 20},
@@ -671,7 +671,7 @@ class Capture(httpx.AsyncBaseTransport):
         self.pages: list[dict[str, object]] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/memory/v1/recall-page":
+        if request.url.path == "/memory/v2/recall-page":
             self.pages.append(json.loads(request.content))
         return await self.upstream.handle_async_request(request)
 

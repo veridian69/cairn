@@ -196,8 +196,7 @@ def assert_error_object(
     # frame validated as a Request, since it is then perfectly
     # determinable — the pinned SDK's ``JSONRPCError`` model refuses
     # ``id: null`` outright, so discarding a known identifier makes the
-    # refusal unroutable by the client it answers (Val's gate review,
-    # finding 1). Null only where §5 requires it: a frame refused before
+    # refusal unroutable by the client it answers. Null only where §5 requires it: a frame refused before
     # a Request was identified.
     assert body["id"] == request_id
     error = body["error"]
@@ -367,7 +366,7 @@ async def test_every_protocol_fault_is_a_json_rpc_error_object(
     All five faults the decision names are here — an unparseable frame, a
     non-conforming one, an unknown method, an unknown tool name and a
     non-object ``arguments``, an explicit ``null`` being present and not
-    an object rather than absent (Val's gate review, finding 3) — plus a
+    an object rather than absent — plus a
     batch, which is refused as ``body_not_object`` because a JSON array
     is not an object and ``admit_body`` says so before the SDK's
     last-value-wins parse ever runs, plus the three ways a frame can miss
@@ -457,8 +456,7 @@ async def test_a_non_conforming_frame_echoes_none_of_the_callers_content(
 async def test_a_method_specific_fault_leaks_nothing_into_any_log(
     tmp_path: Path,
 ) -> None:
-    """The pinned SDK's second leak, closed by validating per method
-    (Val's gate review of ``5b6a5ec``, finding 2).
+    """The pinned SDK's second leak, closed by validating per method.
 
     By inspection of ``mcp/shared/session.py:380-384`` a frame that
     passes generic JSON-RPC framing but fails the SDK's method-specific

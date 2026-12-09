@@ -53,7 +53,7 @@ func newConnectCommand() *cobra.Command {
 	var profile, harness string
 	command := &cobra.Command{Use: "connect", Short: "Expose a remote Garden through local MCP stdio", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }}
 	command.Flags().StringVar(&profile, "profile", "", "Explicit Garden adapter profile")
-	command.Flags().StringVar(&harness, "harness", "", "Connect as this harness's default identity from the Garden home (claude, opencode, codex)")
+	command.Flags().StringVar(&harness, "harness", "", "Connect as this harness's default identity from the Garden home (claude, opencode, codex, or mcp for any other MCP client)")
 	command.MarkFlagsMutuallyExclusive("profile", "harness")
 	command.MarkFlagsOneRequired("profile", "harness")
 	command.RunE = func(cmd *cobra.Command, args []string) error {
@@ -92,7 +92,7 @@ func newConnectCommand() *cobra.Command {
 // connectHarness serves the harness's default (or GARDEN_IDENTITY) Garden identity.
 // Connection failures stay up as a status-only server with the reason.
 func connectHarness(cmd *cobra.Command, harness string) error {
-	if harness != "claude" && harness != "opencode" && harness != "codex" {
+	if harness != "claude" && harness != "opencode" && harness != "codex" && harness != "mcp" {
 		return fmt.Errorf("harness %s is not supported yet", harness)
 	}
 	ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -103,7 +103,8 @@ func connectHarness(cmd *cobra.Command, harness string) error {
 	session := attention.OpenHarness(ctx, harness, os.Getenv("GARDEN_IDENTITY"))
 	defer session.Close()
 	// Codex has no channel: its messages reach the thread through `codex queue`, not the Stdio server.
-	server := attention.NewStdio(cmd.OutOrStdout(), session.Tools, session.Remote != nil && harness != "codex", session.Instructions)
+	// A generic MCP client (mcp) has no channel either.
+	server := attention.NewStdio(cmd.OutOrStdout(), session.Tools, session.Remote != nil && harness != "codex" && harness != "mcp", session.Instructions)
 	if harness == "opencode" && session.Remote != nil {
 		server.UseOpenCode(session.Remote.SessionReported, session.Remote.DeliveryFailed)
 		session.Remote.OnInstructions(server.SetInstructions)
@@ -111,6 +112,17 @@ func connectHarness(cmd *cobra.Command, harness string) error {
 	in, ok := cmd.InOrStdin().(io.ReadCloser)
 	if !ok {
 		in = io.NopCloser(cmd.InOrStdin())
+	}
+	if session.Remote != nil && harness == "mcp" {
+		// No runner: nothing is polled, so messages queued for the identity stay pending at the
+		// gateway and the client reads them with read_messages. Only the lease heartbeat runs.
+		return server.Run(ctx, in, func(ctx context.Context) error {
+			if err := session.Remote.StartDelivery(ctx, server); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return nil
+		})
 	}
 	if session.Remote != nil {
 		host := session.Host

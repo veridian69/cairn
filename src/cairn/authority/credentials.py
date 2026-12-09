@@ -8,15 +8,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
 from uuid import UUID
 
 from cairn.catalogue.audit import Classification
 from cairn.catalogue.sqlite import (
     CatalogueStorageError,
     parse_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore
 
 _SECRET_ENTROPY_BYTES = 32
 _DUMMY_VERIFIER = hashlib.sha256(b"cairn-authority-dummy-verifier").digest()
@@ -102,11 +101,11 @@ class AuthenticationDenied:
 class CredentialAuthenticator:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         clock: Callable[[], datetime],
         compare: Callable[[bytes, bytes], bool] = hmac.compare_digest,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._clock = clock
         self._compare = compare
 
@@ -116,7 +115,7 @@ class CredentialAuthenticator:
         parsed = parse_token(token_text)
         row: tuple[str, bytes, str | None] | None = None
         if parsed is not None:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 row = connection.execute(
                     "SELECT principal_id, verifier, expires_at "
                     "FROM credentials WHERE credential_id = ?",
@@ -153,7 +152,7 @@ class CredentialAuthenticator:
             if self._clock() >= expiry:
                 return AuthenticationDenied("credential_expired")
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             revoked = connection.execute(
                 "SELECT 1 FROM credential_revocations WHERE credential_id = ?",
                 (str(parsed.credential_id),),

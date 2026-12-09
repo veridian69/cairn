@@ -29,6 +29,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from support.store import catalogue_store
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
@@ -306,7 +307,7 @@ async def test_a_fact_round_trips_through_the_retrieve_tool(tmp_path: Path) -> N
         # about the tool, and the loop has its own lifecycle tests.
         deliver_projection_outbox(
             CatalogueTransactions(
-                config.paths.data,
+                catalogue_store(config.paths.data),
                 writer_gate=threading.Lock(),
                 clock=lambda: NOW,
                 uuid_factory=uuid4,
@@ -490,7 +491,7 @@ async def test_exact_evidence_round_trip_rest_mcp_and_restart(tmp_path: Path) ->
         evidence_id = ingested["result"]["evidence_id"]
         deliver_evidence_outbox(
             CatalogueTransactions(
-                config.paths.data,
+                catalogue_store(config.paths.data),
                 writer_gate=threading.Lock(),
                 clock=lambda: NOW,
                 uuid_factory=uuid4,

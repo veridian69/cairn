@@ -18,7 +18,7 @@ def anyio_backend() -> str:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("path", ["/memory/v1/remember", "/memory/v1/mcp"])
+@pytest.mark.parametrize("path", ["/memory/v2/remember", "/memory/v2/mcp"])
 async def test_authentication_precedes_body_consumption(
     tmp_path: Path, path: str
 ) -> None:
@@ -48,7 +48,7 @@ async def test_exact_mounts_and_independent_tool_inventories(tmp_path: Path) -> 
     async with serve(instance) as http:
         for path, forbidden in [
             ("/v1/mcp", "remember"),
-            ("/memory/v1/mcp", "create-grant"),
+            ("/memory/v2/mcp", "create-grant"),
         ]:
             listed = await http.post(
                 path,
@@ -94,13 +94,24 @@ async def test_exact_mounts_and_independent_tool_inventories(tmp_path: Path) -> 
                 },
             )
             assert "error" in response.json()
-        for path in ["/memory/v1/missing", "/memory/v1/mcp/child", "/memory/v1/mcp/"]:
+        for path in ["/memory/v2/missing", "/memory/v2/mcp/child", "/memory/v2/mcp/"]:
             response = await http.post(path, headers=headers)
             assert response.status_code == 404
             assert response.json()["failure"]["code"] == "not_found"
-        response = await http.get("/memory/v1/recall", headers=headers)
+        response = await http.get("/memory/v2/recall", headers=headers)
         assert response.status_code == 405
         assert response.json()["failure"]["detail"]["rule"] == "method_not_allowed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/memory/v1/recall", "/memory/v1/mcp"])
+async def test_memory_v1_is_not_served(tmp_path: Path, path: str) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    async with serve(instance) as http:
+        response = await http.post(path, headers=headers, json={})
+        assert response.status_code == 404
 
 
 @pytest.mark.anyio
@@ -113,7 +124,7 @@ async def test_strict_json_admission(tmp_path: Path, transport: str) -> None:
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
-    path = "/memory/v1/recall" if transport == "rest" else "/memory/v1/mcp"
+    path = "/memory/v2/recall" if transport == "rest" else "/memory/v2/mcp"
     async with serve(instance) as http:
         for raw, rule in [
             ("[]", "body_not_object"),

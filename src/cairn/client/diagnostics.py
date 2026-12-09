@@ -28,8 +28,10 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _document(response: httpx.Response) -> object:
-    if len(response.content) > 16384:
+def _document(response: httpx.Response, *, limit: int = 16384) -> object:
+    """The JSON document of a bounded response; ``limit`` is the read
+    bound it was received under (a successful remember's is larger)."""
+    if len(response.content) > limit:
         raise ValueError("diagnostic_response_too_large")
     return json.loads(
         response.content.decode("utf-8"), object_pairs_hook=_unique_object

@@ -19,6 +19,7 @@ from pydantic.json_schema import SkipJsonSchema
 from cairn.authority.credentials import PrincipalKind
 from cairn.catalogue.audit import (
     AUDIT_SCHEMA,
+    AUDIT_SCHEMA_V2,
     ActionKind,
     ChainKind,
     Classification,
@@ -80,7 +81,7 @@ def _transition(members: type[StrEnum]) -> dict[str, object]:
     }
 
 
-# The canonical ``cairn.audit/v1`` document of I-42 and I-54, authored by
+# The canonical audit documents of I-42 and I-54, authored by
 # hand because it is not a Pydantic model anywhere: both adapters pass the
 # authoritative bytes through verbatim rather than re-modelling them, which
 # is exactly the drift I-72 wanted avoided. Fidelity is held by a test that
@@ -140,7 +141,7 @@ _AUDIT_EVENT_PROPERTIES: dict[str, object] = {
     "replay_of_mutation_id": _nullable(_UUID),
     "requested_scope": _nullable(_AUDIT_SCOPE),
     "safe_request_fingerprint": _nullable(_DIGEST),
-    "schema": {"type": "string", "const": AUDIT_SCHEMA},
+    "schema": {"type": "string", "enum": [AUDIT_SCHEMA, AUDIT_SCHEMA_V2]},
     "sequence": {"type": "integer", "minimum": 1},
     "source_scope": _nullable(_AUDIT_SCOPE),
     "target_scope": _nullable(_AUDIT_SCOPE),
@@ -151,16 +152,50 @@ AUDIT_EVENT_SCHEMA: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "description": (
-        "The canonical audit event. Every key is always present; a value "
-        "that does not apply is null. These are the exact bytes the "
-        "hash chain covers."
+        "The canonical audit event. Every key for its schema version is present; "
+        "a value that does not apply is null. The hash chain covers its canonical bytes."
     ),
-    "properties": _AUDIT_EVENT_PROPERTIES,
-    # I-54's every-key-present guarantee, stated the way JSON Schema
-    # states it. Without this the object is all-optional and the empty
-    # document validates, which is not what the description above says
-    # and not what any reader of the chain may assume.
+    "properties": {
+        **_AUDIT_EVENT_PROPERTIES,
+        "parent_mutation_id": {
+            **_nullable(_UUID),
+            "description": "On a correction recorded by a superseding ingest, that ingest's mutation_id. Null on a memory read.",
+        },
+        "referenced_fact_ids": {
+            **_uuid_array(),
+            "uniqueItems": True,
+            "description": "Predecessor IDs emitted in supersedes fields and, on a recall, the IDs named in omitted.folded. The IDs of returned fact bodies are in affected_fact_ids. Empty on a correction.",
+        },
+    },
     "required": sorted(_AUDIT_EVENT_PROPERTIES),
+    # A version-two event carries both keys and uses exactly one of them.
+    "if": {"properties": {"schema": {"const": AUDIT_SCHEMA_V2}}},
+    "then": {
+        "required": ["parent_mutation_id", "referenced_fact_ids"],
+        "if": {"properties": {"parent_mutation_id": {"type": "null"}}},
+        "then": {"properties": {"referenced_fact_ids": {"minItems": 1}}},
+        # What the parser requires of a linked correction and a schema can
+        # state. That the two mutation IDs differ stays with the parser.
+        "else": {
+            "properties": {
+                "referenced_fact_ids": {"maxItems": 0},
+                "chain_kind": {"const": ChainKind.REALM.value},
+                "action_kind": {"const": ActionKind.DATA.value},
+                "action_code": {"const": "invalidate"},
+                "outcome": {"const": Outcome.ALLOW.value},
+                "mutation_id": {"type": "string"},
+                "replay_of_mutation_id": {"type": "null"},
+            }
+        },
+    },
+    "else": {
+        "not": {
+            "anyOf": [
+                {"required": ["parent_mutation_id"]},
+                {"required": ["referenced_fact_ids"]},
+            ]
+        }
+    },
 }
 
 
@@ -221,7 +256,7 @@ class RevokeGrantResult(WireModel):
 
 
 class ReadAuditEventsResult(WireModel):
-    # I-72: each event is the parsed canonical ``cairn.audit/v1`` document
+    # I-72: each event is the parsed canonical audit document
     # verbatim, so no REST re-modelling exists to drift from the
     # authoritative bytes. The items reference the audit-event schema
     # ``openapi.py`` publishes, whose fidelity a test pins against real
@@ -298,7 +333,7 @@ class InstanceResult(WireModel):
     # pair would silently break every consumer that pinned it.
     #
     # Optional is not nullable, and the published schema must say only
-    # the former (Val's gate review of ``5b6a5ec``, finding 5): I-89
+    # the former: I-89
     # licenses a field carrying a SHA-256 digest, so the null the Python
     # default needs is kept out of the schema by ``SkipJsonSchema`` and
     # the contradictory ``default: null`` a string-typed property cannot

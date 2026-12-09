@@ -42,7 +42,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
@@ -88,8 +87,8 @@ from cairn.catalogue.audit import (
 from cairn.catalogue.sqlite import (
     canonical_timestamp,
     parse_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -196,14 +195,14 @@ class GrantRevoked:
 class CairnAdministration:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
         entropy: Callable[[int], bytes],
         screen: SecretScreen,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._transactions = transactions
         self._clock = clock
         self._uuid_factory = uuid_factory
@@ -236,7 +235,7 @@ class CairnAdministration:
         new_principal_id = self._uuid_factory()
         requested_scope = Scope(command.realm_id, ())
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             if not _realm_exists(fetch, command.realm_id):
                 return self._reject_unknown_realm(
@@ -381,7 +380,7 @@ class CairnAdministration:
         minted = mint_token(new_credential_id, self._entropy)
         requested_scope = Scope(command.realm_id, ())
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             if not _realm_exists(fetch, command.realm_id):
                 return self._reject_unknown_realm(
@@ -549,7 +548,7 @@ class CairnAdministration:
         now = self._clock()
         requested_scope = Scope(command.realm_id, ())
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             if not _realm_exists(fetch, command.realm_id):
                 return self._reject_unknown_realm(
@@ -735,7 +734,7 @@ class CairnAdministration:
         new_grant_id = self._uuid_factory()
         requested_scope = Scope(command.realm_id, proposal.segments)
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             if not _realm_exists(fetch, command.realm_id):
                 return self._reject_unknown_realm(
@@ -896,7 +895,7 @@ class CairnAdministration:
         now = self._clock()
         requested_scope = Scope(command.realm_id, ())
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             if not _realm_exists(fetch, command.realm_id):
                 return self._reject_unknown_realm(
@@ -1090,7 +1089,7 @@ class CairnAdministration:
         *,
         fingerprint_source: str | None = None,
     ) -> Rejected:
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             instance_id = _instance_id(_fetch_from(connection))
         draft = _instance_denial_draft(
             instance_id,

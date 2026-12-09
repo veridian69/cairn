@@ -1,14 +1,22 @@
 import hashlib
 import json
-import sqlite3
-from dataclasses import dataclass
-from typing import cast
-from uuid import RFC_4122, UUID
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from types import ModuleType
+from typing import Any, cast
+from uuid import RFC_4122, UUID, uuid4
 
+from cairn.catalogue import descriptors as descriptor_rules
+from cairn.catalogue import sqlite_verifier
 from cairn.catalogue.audit import (
     ZERO_HASH,
+    ActionKind,
     AuditEvent,
     AuditValueError,
+    ChainKind,
+    Outcome,
     Scope,
     ScopeRole,
     ScopeSegment,
@@ -18,12 +26,9 @@ from cairn.catalogue.audit import (
 )
 from cairn.catalogue.migration import (
     _CATALOGUE_FORMAT,
-    _PACKAGED_MIGRATIONS,
-    Migration,
     MigrationError,
-    execute_migration_statements,
-    load_migration_set,
 )
+from cairn.catalogue.pg_statements import StatementRefused
 from cairn.catalogue.proposal_verification import (
     ProposalVerificationError,
     verify_proposals,
@@ -33,16 +38,24 @@ from cairn.catalogue.session_verification import (
     verify_sessions,
 )
 from cairn.catalogue.sqlite import (
-    APPLICATION_ID,
-    CURRENT_SCHEMA_VERSION,
     CatalogueStorageError,
-    _open_verification_connection,
-    _open_write_connection,
     canonical_timestamp,
     parse_timestamp,
 )
+from cairn.catalogue.sqlite_store import as_connection
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreCommitUnknown,
+    StoreConnection,
+    StoreContention,
+    StoreError,
+    StoreFenced,
+    StoreWriteConnection,
+)
+from cairn.catalogue.transactions import invalidation_command_digest
+from cairn.projection.models import EmbeddingRecipe, resolve_embedding_recipe
 from cairn.runtime.config import CairnConfig
-from cairn.runtime.lease import DataDirectoryLease, LeaseError
+from cairn.runtime.lease import LeaseError
 
 # Re-derived rather than trusted, for the same reason the enum and octet
 # bounds are: a catalogue restored from a pre-STRICT schema carries values its
@@ -76,12 +89,84 @@ _GRANT_OPERATIONS = (
     "retrieve",
 )
 _CLASSIFICATIONS = ("public", "internal", "restricted")
+# What the scope-index rebuild, an offline command, may leave its write
+# transaction idle between two statements on PostgreSQL: ten minutes, the
+# allowance the both-backend fixture gives it (REBUILD_WRITE_IDLE_MS).
+_REBUILD_WRITE_IDLE_MS = 600_000
+# PostgreSQL's paged custody reads (slice 5, design note 2, decisions 3 and
+# 4): a metadata page of keys and octet lengths, and payload ranges of the
+# page's contiguous eligible rows, whose payloads together stay within the
+# selected budget. A payload larger than the record bound is never fetched,
+# so every range holds at least one row.
+_PAGE_ROWS = 256
+_RANGE_BYTES = 16 * 1024 * 1024
+_PAYLOAD_MAX = 1_048_576
+_DIGEST_LENGTH = 32
+# A statement timeout (57014) and a lock timeout (55P03), as a read raises
+# them (StoreError with that sqlstate): the catalogue was not read, so they
+# are catalogue_unavailable, never a finding (decision 7).
+_UNREAD_STATES = frozenset({"57014", "55P03"})
 
 
 class VerificationError(Exception):
-    def __init__(self, code: str) -> None:
+    """``detail``, when set, is the closed start-up refusal code of the
+    store behind a ``catalogue_unavailable`` (``LeaseError.detail``)."""
+
+    def __init__(self, code: str, *, detail: str | None = None) -> None:
         self.code = code
+        self.detail = detail
         super().__init__(f"catalogue verification error: {code}")
+
+
+@dataclass(frozen=True, slots=True)
+class AtticSearchCheck:
+    """``cairn verify``'s check of the Attic's search rows on PostgreSQL
+    (design, "Verification"; plan slice 5, PR 5.5c), run only after custody
+    has verified and never at start. Each payload row is one of:
+    ``searchable`` (its vector equals the builder's), ``unsearchable`` (no
+    vector, and the builder raises the limit error), ``missing`` (no search
+    row) or ``mismatched`` (any other disagreement); the last two are
+    search drift. ``complete`` is False when a builder or read failure
+    stopped the check, and the counts are then those of the rows judged
+    before it."""
+
+    complete: bool
+    searchable: int
+    unsearchable: int
+    missing: int
+    mismatched: int
+
+    @property
+    def outcome(self) -> str:
+        if not self.complete:
+            return "search_check_incomplete"
+        if self.missing or self.mismatched:
+            return "search_drift"
+        return "search_consistent"
+
+
+@dataclass(frozen=True, slots=True)
+class IndexCoverageCheck:
+    """``cairn verify``'s counts of the semantic index on PostgreSQL with
+    ``semantic:`` (plan slice 6, decision 9), run only after custody has
+    verified and never at start: catalogue facts ``indexed``, ``missing``
+    from the index and ``defective`` there, as start-up repair's audit finds
+    them. Read only; repair and ``repair-index`` requeue. ``complete`` is
+    False when a read failure stopped the audit, and the counts are then
+    zero."""
+
+    complete: bool
+    indexed: int
+    missing: int
+    defective: int
+
+    @property
+    def outcome(self) -> str:
+        if not self.complete:
+            return "index_check_incomplete"
+        if self.missing or self.defective:
+            return "index_behind"
+        return "index_consistent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +185,10 @@ class VerificationReport:
     evidence_count: int
     evidence_outbox_depth: int
     projection_outbox_depth: int
+    # Only a run of ``verify_catalogue`` on PostgreSQL sets it.
+    attic_search: AtticSearchCheck | None = None
+    # Only a run of ``verify_catalogue`` with ``semantic:`` sets it.
+    index_coverage: IndexCoverageCheck | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,45 +229,171 @@ class _ParsedAudit:
 
 
 def verify_catalogue(config: CairnConfig) -> VerificationReport:
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
+    """``verify_store`` on the catalogue ``config`` names, as its owner:
+    the store comes from ``open_owner``, on either backend. A refusal of
+    ownership is ``catalogue_unavailable``; a ``ConfigError`` of the
+    PostgreSQL login (its environment, its password file) goes on as it
+    is. It is ``cairn verify``'s, and the only caller that asks for the
+    Attic's search check, which does nothing on SQLite."""
+    # Imported here: ownership imports this package.
+    from cairn.runtime.ownership import open_owner
+
+    owner = None
     try:
-        lease.acquire()
-        return _verify_catalogue_locked(config)
+        owner = open_owner(config)
+        owned = owner.acquire()
+        return verify_store(
+            owned.store,
+            config.instance_id,
+            search=True,
+            semantic_recipe=resolve_embedding_recipe(config)
+            if config.semantic_enabled
+            else None,
+        )
     except LeaseError as error:
-        raise VerificationError("catalogue_unavailable") from error
+        if error.code == "instance_mismatch":
+            # The owner's own comparison, made before it published (I-41).
+            raise VerificationError("instance_mismatch") from error
+        raise VerificationError("catalogue_unavailable", detail=error.detail) from error
     finally:
-        try:
-            lease.release()
-        except LeaseError as error:
-            raise VerificationError("catalogue_unavailable") from error
+        if owner is not None:
+            try:
+                owner.release()
+            except LeaseError as error:
+                raise VerificationError("catalogue_unavailable") from error
 
 
-def _verify_catalogue_locked(config: CairnConfig) -> VerificationReport:
+def _engine_for(target: CatalogueStore) -> ModuleType:
+    """The engine module for the target's dialect. PostgreSQL's is imported
+    only when a PostgreSQL target is verified."""
+    if target.dialect == "sqlite":
+        return sqlite_verifier
+    if target.dialect == "postgres":
+        from cairn.catalogue import postgres_verifier
+
+        return postgres_verifier
+    raise TypeError("the verifier knows no such store")
+
+
+def verify_store(
+    target: CatalogueStore,
+    instance_id: UUID,
+    *,
+    search: bool = False,
+    semantic_recipe: EmbeddingRecipe | None = None,
+    check_audit_heads: Callable[[list[Any]], None] | None = None,
+) -> VerificationReport:
+    """The verification both backends share, on ``target``, whose owner
+    the caller is: ``verify_catalogue`` takes it from ``open_owner``, and
+    a PostgreSQL store is built for a published lease.
+
+    With ``search``, on an engine that keeps the Attic in the catalogue,
+    the Attic's search rows are checked after every custody check has
+    passed and the snapshot has closed (``_verify_attic_search``); its
+    outcome is the report's ``attic_search`` and is never a finding. A
+    start does not ask for it. With ``semantic_recipe`` the semantic index's
+    counts follow in the same way (``index_coverage``), for that recipe's
+    embedding space.
+
+    Ownership is confirmed again when the run has ended, with every
+    transaction of it closed, and that governs every outcome: a report, or
+    a finding raised at any point, of a run that was no longer the owner
+    is discarded and the run is ``catalogue_unavailable``. A migration or
+    a new owner may have changed the catalogue under it, and what it read
+    is then no evidence of damage. The one finding that is not about the
+    catalogue, ``packaged_migrations_invalid``, a fault of this
+    installation's own files, is reported whoever the owner is."""
+    engine = _engine_for(target)
+    report: VerificationReport | None = None
+    finding: VerificationError | None = None
     try:
-        with _open_verification_connection(config.paths.data) as connection:
-            return _verify_connection(connection, config.instance_id)
+        report = _verify_store(
+            target,
+            instance_id,
+            engine,
+            search=search,
+            semantic_recipe=semantic_recipe,
+            check_audit_heads=check_audit_heads,
+        )
+    except VerificationError as error:
+        if error.code == "packaged_migrations_invalid":
+            raise
+        finding = error
+    owned = True
+    try:
+        engine.confirm_owned(target)
+    except engine.UNAVAILABLE:
+        owned = False
+    if not owned:
+        raise VerificationError("catalogue_unavailable")
+    if finding is not None:
+        raise finding
+    assert report is not None
+    return report
+
+
+def _verify_store(
+    target: CatalogueStore,
+    instance_id: UUID,
+    engine: ModuleType,
+    *,
+    search: bool = False,
+    semantic_recipe: EmbeddingRecipe | None = None,
+    check_audit_heads: Callable[[list[Any]], None] | None = None,
+) -> VerificationReport:
+    try:
+        with engine.open_verification_connection(target) as connection:
+            report = _verify_connection(
+                connection,
+                instance_id,
+                engine=engine,
+                check_audit_heads=check_audit_heads,
+            )
+            _confirm_unchanged(connection, engine)
+        if search and engine.ATTIC_IN_CATALOGUE:
+            report = replace(report, attic_search=_verify_attic_search(target))
+        if semantic_recipe is not None and engine.ATTIC_IN_CATALOGUE:
+            report = replace(
+                report, index_coverage=_verify_index_coverage(target, semantic_recipe)
+            )
+        return report
     except VerificationError:
         raise
-    except CatalogueStorageError as error:
+    except engine.EngineCheckFailed as error:
+        # The engine refused the catalogue before it opened it.
+        raise VerificationError(error.code) from error
+    except (CatalogueStorageError, *engine.UNAVAILABLE) as error:
         raise VerificationError("catalogue_unavailable") from error
-    except (sqlite3.Error, TypeError, ValueError) as error:
+    except (StoreError, TypeError, ValueError) as error:
         raise VerificationError("catalogue_invalid") from error
 
 
 def _verify_connection(
-    connection: sqlite3.Connection,
+    opened: StoreConnection,
     instance_id: UUID,
     *,
     verify_scope_index: bool = True,
+    engine: ModuleType = sqlite_verifier,
+    check_audit_heads: Callable[[list[Any]], None] | None = None,
 ) -> VerificationReport:
-    _verify_sqlite(connection)
-    _verify_migrations(connection)
+    connection = as_connection(opened)
+    if engine.ENGINE_CHECKS_FIRST:
+        _verify_engine(connection, engine)
+        _verify_migrations(connection, engine)
+    else:
+        _verify_migrations(connection, engine)
+        _verify_engine(connection, engine)
     realm_count = _verify_identity(connection, instance_id)
     audit = _verify_audit(connection, verify_scope_index=verify_scope_index)
-    _verify_heads(connection, instance_id, audit)
-    idempotency_count = _verify_idempotency(connection, audit.events)
+    heads = _verify_heads(connection, instance_id, audit)
+    if check_audit_heads is not None:
+        check_audit_heads(heads)
+    descriptor_evidence: dict[str, str] = {}
+    idempotency_count = _verify_idempotency(
+        connection, audit.events, descriptor_evidence
+    )
     principal_count, credential_count, grant_count = _verify_authority(connection)
-    custody = _verify_custody(connection, audit.events)
+    custody = _verify_custody(connection, audit.events, engine, descriptor_evidence)
     _verify_memory(connection, audit.events)
     try:
         verify_sessions(connection, instance_id, audit.events)
@@ -189,7 +404,7 @@ def _verify_connection(
     except ProposalVerificationError as error:
         raise VerificationError("proposal_integrity_invalid") from error
     return VerificationReport(
-        schema_version=CURRENT_SCHEMA_VERSION,
+        schema_version=engine.current_schema_version(),
         instance_id=instance_id,
         realm_count=realm_count,
         event_count=len(audit.events),
@@ -206,78 +421,46 @@ def _verify_connection(
     )
 
 
-def _verify_sqlite(connection: sqlite3.Connection) -> None:
+def _verify_engine(connection: StoreConnection, engine: ModuleType) -> None:
     try:
-        integrity = connection.execute("PRAGMA integrity_check").fetchall()
-    except sqlite3.Error as error:
-        raise VerificationError("sqlite_integrity_failed") from error
-    if integrity != [("ok",)]:
-        raise VerificationError("sqlite_integrity_failed")
-    try:
-        foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
-    except sqlite3.Error as error:
-        raise VerificationError("foreign_key_failed") from error
-    if foreign_keys:
-        raise VerificationError("foreign_key_failed")
+        engine.check_engine(connection)
+    except engine.EngineCheckFailed as error:
+        raise VerificationError(error.code) from error
 
 
-def _verify_migrations(connection: sqlite3.Connection) -> None:
+def _confirm_unchanged(connection: StoreConnection, engine: ModuleType) -> None:
+    """The engine's closing check, for an engine whose checks and logical
+    reads do not share one transaction: what the engine checks established
+    still holds."""
     try:
-        migrations = load_migration_set(_PACKAGED_MIGRATIONS)
-        expected_schema = _expected_schema(migrations)
+        engine.confirm_unchanged(connection)
+    except engine.EngineCheckFailed as error:
+        raise VerificationError(error.code) from error
+
+
+def _verify_migrations(connection: StoreConnection, engine: ModuleType) -> None:
+    try:
+        expected_rows, expected_schema = engine.expected_history()
     except MigrationError as error:
         raise VerificationError("packaged_migrations_invalid") from error
     try:
-        application_id = connection.execute("PRAGMA application_id").fetchone()
-        user_version = connection.execute("PRAGMA user_version").fetchone()
+        identity = engine.read_schema_identity(connection)
         rows = connection.execute(
             "SELECT version, name, sql_sha256 FROM schema_migrations ORDER BY version"
         ).fetchall()
-        schema = _read_schema(connection)
-    except sqlite3.Error as error:
+        schema = engine.read_schema(connection)
+    except StoreError as error:
         raise VerificationError("migration_history_invalid") from error
-    if application_id != (APPLICATION_ID,):
-        raise VerificationError("application_id_mismatch")
-    if user_version != (CURRENT_SCHEMA_VERSION,):
-        raise VerificationError("schema_version_mismatch")
-    expected_rows = [
-        (migration.version, migration.name, migration.sha256)
-        for migration in migrations
-    ]
+    identity_failure = engine.schema_identity_failure(identity)
+    if identity_failure is not None:
+        raise VerificationError(identity_failure)
     if rows != expected_rows:
         raise VerificationError("migration_history_invalid")
     if schema != expected_schema:
         raise VerificationError("catalogue_schema_invalid")
 
 
-def _expected_schema(
-    migrations: tuple[Migration, ...],
-) -> tuple[tuple[str, str, str, str], ...]:
-    connection = sqlite3.connect(":memory:")
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        for migration in migrations:
-            execute_migration_statements(connection, migration.statements)
-        return _read_schema(connection)
-    finally:
-        connection.close()
-
-
-def _read_schema(
-    connection: sqlite3.Connection,
-) -> tuple[tuple[str, str, str, str], ...]:
-    return tuple(
-        cast(
-            list[tuple[str, str, str, str]],
-            connection.execute(
-                "SELECT type, name, tbl_name, sql FROM sqlite_schema "
-                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
-            ).fetchall(),
-        )
-    )
-
-
-def _verify_identity(connection: sqlite3.Connection, instance_id: UUID) -> int:
+def _verify_identity(connection: StoreConnection, instance_id: UUID) -> int:
     try:
         metadata = connection.execute(
             "SELECT format, instance_id, created_at FROM catalogue_metadata"
@@ -285,7 +468,7 @@ def _verify_identity(connection: sqlite3.Connection, instance_id: UUID) -> int:
         realms = connection.execute(
             "SELECT realm_id, created_at FROM realms ORDER BY realm_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("catalogue_identity_invalid") from error
     expected_id = str(instance_id)
     if len(metadata) != 1 or metadata[0][0] != _CATALOGUE_FORMAT:
@@ -301,7 +484,7 @@ def _verify_identity(connection: sqlite3.Connection, instance_id: UUID) -> int:
 
 
 def _verify_audit(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     *,
     verify_scope_index: bool,
 ) -> _VerifiedAudit:
@@ -312,7 +495,7 @@ def _verify_audit(
             "reason_code, canonical_event FROM audit_events "
             "ORDER BY chain_kind, chain_identity, sequence"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("audit_event_invalid") from error
     parsed: list[_ParsedAudit] = []
     event_ids: set[str] = set()
@@ -377,7 +560,7 @@ def _verify_audit(
 
 
 def _verify_scope_projection(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     event: AuditEvent,
 ) -> None:
     draft = event.draft
@@ -388,7 +571,7 @@ def _verify_scope_projection(
             "AND chain_identity = ? AND sequence = ? ORDER BY role, ordinal",
             (draft.chain_kind.value, draft.chain_identity, event.sequence),
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("scope_index_invalid") from error
     if actual != _scope_rows(event):
         raise VerificationError("scope_index_invalid")
@@ -421,17 +604,17 @@ def _scope_segments(
 
 
 def _verify_heads(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     instance_id: UUID,
     audit: _VerifiedAudit,
-) -> None:
+) -> list[Any]:
     try:
         realms = [row[0] for row in connection.execute("SELECT realm_id FROM realms")]
         rows = connection.execute(
             "SELECT chain_kind, chain_identity, last_sequence, last_hash "
             "FROM audit_heads ORDER BY chain_kind, chain_identity"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("audit_head_invalid") from error
     expected_chains = {("instance", str(instance_id))}
     expected_chains.update(("realm", realm) for realm in realms)
@@ -443,11 +626,13 @@ def _verify_heads(
             raise VerificationError("audit_head_invalid")
     if not set(audit.heads).issubset(expected_chains):
         raise VerificationError("audit_chain_invalid")
+    return rows
 
 
 def _verify_idempotency(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     events: dict[str, AuditEvent],
+    descriptor_evidence: dict[str, str] | None = None,
 ) -> int:
     try:
         rows = connection.execute(
@@ -456,8 +641,19 @@ def _verify_idempotency(
             "original_event_id, created_at FROM idempotency_records "
             "ORDER BY principal_id, operation, idempotency_key"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("idempotency_invalid") from error
+    parents: list[tuple[dict[str, Any], AuditEvent]] = []
+    children: dict[tuple[str, str], tuple[bytes, bytes, AuditEvent]] = {}
+    # Every correction a superseding ingest recorded names that ingest in its
+    # own hashed event. Counting them here, from the chain, is what makes the
+    # stored receipt answer for all of them: a receipt edited to drop one, or
+    # to drop the list, leaves a linked event that nothing claims.
+    linked: dict[str, int] = {}
+    for candidate in events.values():
+        parent_id = candidate.draft.parent_mutation_id
+        if parent_id is not None:
+            linked[str(parent_id)] = linked.get(str(parent_id), 0) + 1
     for row in rows:
         if len(row) != 10:
             raise VerificationError("idempotency_invalid")
@@ -503,15 +699,180 @@ def _verify_idempotency(
             operation in ("memory-propose", "memory-proposal-reject")
             and result_schema == "cairn.proposal.recorded/v1"
         ):
-            _verify_result_bytes(result_bytes, mutation_id, command_digest)
+            document = _verify_result_bytes(result_bytes, mutation_id, command_digest)
+            if operation == "ingest":
+                result = document.get("result")
+                if isinstance(result, dict) and "descriptor_sha256" in result:
+                    _collect_descriptor_evidence(
+                        result,
+                        result_schema,
+                        event,
+                        {} if descriptor_evidence is None else descriptor_evidence,
+                    )
+                if isinstance(result, dict) and "supersessions" in result:
+                    if result_schema != "cairn.authority.assertion/v1":
+                        raise VerificationError("idempotency_invalid")
+                    parents.append((result, event))
+            elif (
+                operation == "invalidate"
+                and result_schema == "cairn.authority.invalidation/v1"
+            ):
+                children[principal_id, idempotency_key] = (
+                    command_digest,
+                    result_bytes,
+                    event,
+                )
+    for result, parent in parents:
+        _verify_superseding_result(connection, result, parent, children)
+        if linked.pop(str(parent.draft.mutation_id), 0) != len(result["supersessions"]):
+            raise VerificationError("idempotency_invalid")
+    if linked:
+        raise VerificationError("idempotency_invalid")
     return len(rows)
+
+
+def _verify_superseding_result(
+    connection: StoreConnection,
+    result: dict[str, Any],
+    parent: AuditEvent,
+    children: dict[tuple[str, str], tuple[bytes, bytes, AuditEvent]],
+) -> None:
+    draft = parent.draft
+    fact_ids = [str(fact_id) for fact_id in draft.affected_fact_ids]
+    entries = result["supersessions"]
+    if (
+        draft.chain_kind != ChainKind.REALM
+        or draft.action_kind != ActionKind.DATA
+        or draft.action_code != "ingest"
+        or draft.outcome != Outcome.ALLOW
+        or draft.reason_code != "assertion_ingested"
+        or [result.get("assertion_id")]
+        != [str(id_) for id_ in draft.affected_assertion_ids]
+        or "evidence_id" not in result
+        or result["evidence_id"]
+        != (str(draft.evidence_reference) if draft.evidence_reference else None)
+        or result.get("fact_ids") != fact_ids
+        or not isinstance(entries, list)
+        or not entries
+    ):
+        raise VerificationError("idempotency_invalid")
+    replacements: set[str] = set()
+    for offset, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise VerificationError("idempotency_invalid")
+        replacement = entry.get("fact_id")
+        targets = entry.get("supersedes")
+        # The preview that omitted child keys cannot replay. No released
+        # catalogue contains that receipt shape.
+        key = entry.get("child_key")
+        if (
+            not _canonical_uuid(replacement)
+            or replacement not in fact_ids
+            or replacement in replacements
+            or not _canonical_idempotency_uuid(key)
+            or not isinstance(targets, list)
+            or not targets
+            or not all(_canonical_uuid(target) for target in targets)
+            or targets != sorted(set(targets))
+        ):
+            raise VerificationError("idempotency_invalid")
+        replacements.add(replacement)
+        # The preview with child keys stored only sorted targets. Those are
+        # enough to rederive the digest when the input was already sorted.
+        ordered = entry.get("command_fact_ids", targets)
+        if (
+            not isinstance(ordered, list)
+            or not all(_canonical_uuid(target) for target in ordered)
+            or sorted(ordered) != targets
+        ):
+            raise VerificationError("idempotency_invalid")
+        child = children.get((str(draft.principal_id), cast(str, key)))
+        if child is None:
+            raise VerificationError("idempotency_invalid")
+        digest, raw, event = child
+        child_draft = event.draft
+        if (
+            event.sequence != parent.sequence + offset
+            or child_draft.parent_mutation_id != draft.mutation_id
+            or child_draft.chain_kind != ChainKind.REALM
+            or child_draft.chain_identity != draft.chain_identity
+            or child_draft.requested_scope != draft.requested_scope
+            or child_draft.correlation_id != draft.correlation_id
+            or child_draft.action_kind != ActionKind.DATA
+            or child_draft.action_code != "invalidate"
+            or child_draft.outcome != Outcome.ALLOW
+            or child_draft.reason_code
+            not in ("facts_invalidated", "own_facts_superseded")
+            or [str(fact_id) for fact_id in child_draft.affected_fact_ids] != targets
+        ):
+            raise VerificationError("idempotency_invalid")
+        _verify_superseding_command(
+            connection,
+            str(draft.principal_id),
+            replacement,
+            ordered,
+            targets,
+            digest,
+            json.loads(raw).get("result"),
+        )
+
+
+def _verify_superseding_command(
+    connection: StoreConnection,
+    principal_id: str,
+    replacement: str,
+    ordered: list[str],
+    targets: list[str],
+    digest: bytes,
+    result: object,
+) -> None:
+    if (
+        not isinstance(result, dict)
+        or result.get("fact_ids") != targets
+        or not _canonical_timestamp(result.get("invalidated_at"))
+    ):
+        raise VerificationError("idempotency_invalid")
+    invalidated_at = result["invalidated_at"]
+    reason: str | None = None
+    for target in targets:
+        try:
+            row = connection.execute(
+                "SELECT superseded_by, principal_id, reason, invalidated_at "
+                "FROM fact_invalidations WHERE fact_id = ?",
+                (target,),
+            ).fetchone()
+        except StoreError as error:
+            raise VerificationError("idempotency_invalid") from error
+        if row is None or type(row[2]) is not str:
+            raise VerificationError("idempotency_invalid")
+        if reason is None:
+            reason = row[2]
+        if row != (replacement, principal_id, reason, invalidated_at):
+            raise VerificationError("idempotency_invalid")
+    # The writer stamps the replacement fact and its child invalidation with
+    # one clock reading, so a child time moved in both receipt and rows still
+    # disagrees with the fact's own recording time.
+    try:
+        fact = connection.execute(
+            "SELECT realm_id, scope_segments, classification, recorded_at FROM facts WHERE fact_id = ?",
+            (replacement,),
+        ).fetchone()
+    except StoreError as error:
+        raise VerificationError("idempotency_invalid") from error
+    if fact is None or fact[3] != invalidated_at:
+        raise VerificationError("idempotency_invalid")
+    if (
+        reason is None
+        or invalidation_command_digest(ordered, reason, replacement) != digest
+    ):
+        raise VerificationError("idempotency_invalid")
 
 
 def _verify_result_bytes(
     result_bytes: bytes,
     mutation_id: str,
     command_digest: bytes,
-) -> None:
+) -> dict[str, Any]:
     try:
         document = json.loads(result_bytes.decode("utf-8", errors="strict"))
         canonical = json.dumps(
@@ -531,9 +892,10 @@ def _verify_result_bytes(
         "mutation_id": mutation_id,
     }:
         raise VerificationError("idempotency_invalid")
+    return document
 
 
-def _verify_authority(connection: sqlite3.Connection) -> tuple[int, int, int]:
+def _verify_authority(connection: StoreConnection) -> tuple[int, int, int]:
     principals = _verify_principals(connection)
     credentials = _verify_credentials(connection)
     grants = _verify_grants(connection, principals)
@@ -542,13 +904,13 @@ def _verify_authority(connection: sqlite3.Connection) -> tuple[int, int, int]:
     return len(principals), len(credentials), len(grants)
 
 
-def _verify_principals(connection: sqlite3.Connection) -> dict[str, str]:
+def _verify_principals(connection: StoreConnection) -> dict[str, str]:
     try:
         rows = connection.execute(
             "SELECT principal_id, kind, label, created_at FROM principals "
             "ORDER BY principal_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("authority_value_invalid") from error
     principals: dict[str, str] = {}
     for principal_id, kind, label, created_at in rows:
@@ -562,7 +924,7 @@ def _verify_principals(connection: sqlite3.Connection) -> dict[str, str]:
     return principals
 
 
-def _verify_credentials(connection: sqlite3.Connection) -> dict[str, str]:
+def _verify_credentials(connection: StoreConnection) -> dict[str, str]:
     """A credential row's values.
 
     ``principal_id`` is selected here and nowhere else in this phase. It is
@@ -576,7 +938,7 @@ def _verify_credentials(connection: sqlite3.Connection) -> dict[str, str]:
     Deliberately not added to ``_verify_principals``. ``principals.principal_id``
     is the parent of five foreign keys — ``credentials``, ``grants``
     (twice), ``assertions``, ``facts.promoted_by`` and
-    ``fact_invalidations`` — and ``PRAGMA foreign_key_check`` has already
+    ``fact_invalidations`` — and the engine's foreign-key check has already
     proven every child value equals a parent value. Validating it there would
     therefore make all five of those downstream checks unreachable, turning
     proven checks into dead code and their tamper cases into tests that pass
@@ -589,7 +951,7 @@ def _verify_credentials(connection: sqlite3.Connection) -> dict[str, str]:
             "SELECT credential_id, principal_id, verifier, created_at, expires_at "
             "FROM credentials ORDER BY credential_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("authority_value_invalid") from error
     credentials: dict[str, str] = {}
     for credential_id, principal_id, verifier, created_at, expires_at in rows:
@@ -609,7 +971,7 @@ def _verify_credentials(connection: sqlite3.Connection) -> dict[str, str]:
 
 
 def _verify_grants(
-    connection: sqlite3.Connection, principals: dict[str, str]
+    connection: StoreConnection, principals: dict[str, str]
 ) -> dict[str, str]:
     """A grant row's values, checked against what ``gate._row_to_grant``
     refuses at read time.
@@ -629,7 +991,7 @@ def _verify_grants(
             "read_clearance, write_classifications, delegable_operations, "
             "issued_by, expires_at, created_at FROM grants ORDER BY grant_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("authority_value_invalid") from error
     grants: dict[str, str] = {}
     for (
@@ -703,13 +1065,13 @@ def _outside_set(values: list[str], allowed: tuple[str, ...]) -> bool:
 
 
 def _verify_credential_revocations(
-    connection: sqlite3.Connection, credentials: dict[str, str]
+    connection: StoreConnection, credentials: dict[str, str]
 ) -> None:
     try:
         rows = connection.execute(
             "SELECT credential_id, revoked_at FROM credential_revocations"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("authority_value_invalid") from error
     for credential_id, revoked_at in rows:
         if not _canonical_timestamp(revoked_at):
@@ -720,13 +1082,13 @@ def _verify_credential_revocations(
 
 
 def _verify_grant_revocations(
-    connection: sqlite3.Connection, grants: dict[str, str]
+    connection: StoreConnection, grants: dict[str, str]
 ) -> None:
     try:
         rows = connection.execute(
             "SELECT grant_id, revoked_at FROM grant_revocations"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("authority_value_invalid") from error
     for grant_id, revoked_at in rows:
         if not _canonical_timestamp(revoked_at):
@@ -737,11 +1099,23 @@ def _verify_grant_revocations(
 
 
 def _verify_custody(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     events: dict[str, AuditEvent],
+    engine: ModuleType = sqlite_verifier,
+    descriptor_evidence: dict[str, str] | None = None,
 ) -> _CustodyInventory:
     """Custody content: assertions, facts, invalidations, evidence and the two
-    outbox queues.
+    outbox queues, and, where the engine keeps the Attic in the catalogue
+    (``ATTIC_IN_CATALOGUE``, PostgreSQL's), the payload copies.
+
+    The scan of the evidence outbox is chosen here, once per backend
+    (design note 2, decision 2): SQLite's is its one statement, as before;
+    PostgreSQL's reads the queue in pages, since a result there is
+    received whole however it is iterated. The row rules are the same. On
+    PostgreSQL the Attic checks follow it, in the precedence of the plan's
+    "Custody states": a payload for an external-custody record, a damaged
+    payload, duplicate outbox entries, two copies that disagree, custody
+    lost.
 
     The order is a dependency order, not a preference. Evidence records name
     assertions, facts name both, invalidations name facts, and the outbox rows
@@ -750,7 +1124,7 @@ def _verify_custody(
     judged against a row already verified.
 
     What this phase deliberately does not do is re-derive what
-    ``PRAGMA foreign_key_check`` has already proven in ``_verify_sqlite``. An
+    the engine's foreign-key check has already proven in ``_verify_engine``. An
     invalidation for a missing fact, an orphan outbox row and a
     ``superseded_by`` naming no fact are all reported there as
     ``foreign_key_failed``; a second check of the same thing here could not be
@@ -763,13 +1137,32 @@ def _verify_custody(
     evidence = _verify_evidence_records(connection, assertions)
     facts = _verify_facts(connection, assertions, evidence)
     invalidations = _verify_invalidations(connection, facts)
+    if not engine.DESCRIPTORS_IN_CATALOGUE and descriptor_evidence:
+        # A SQLite store refuses descriptors, so no ingest of it can have
+        # recorded descriptor evidence.
+        raise VerificationError("idempotency_invalid")
+    if engine.DESCRIPTORS_IN_CATALOGUE:
+        _verify_descriptors(
+            connection,
+            facts,
+            {} if descriptor_evidence is None else descriptor_evidence,
+        )
+        _verify_derived_descriptors(connection)
     mutations = _audit_mutation_ids(events)
+    if engine.ATTIC_IN_CATALOGUE:
+        outbox_depth = _paged_evidence_outbox(connection, evidence, mutations)
+        _verify_attic_payloads(connection, evidence)
+        _verify_outbox_unique(connection)
+        _verify_copies_agree(connection)
+        _verify_custody_held(connection)
+    else:
+        outbox_depth = _verify_evidence_outbox(connection, evidence, mutations)
     return _CustodyInventory(
         assertion_count=len(assertions),
         fact_count=len(facts),
         invalidation_count=invalidations,
         evidence_count=len(evidence),
-        evidence_outbox_depth=_verify_evidence_outbox(connection, evidence, mutations),
+        evidence_outbox_depth=outbox_depth,
         projection_outbox_depth=_verify_projection_outbox(connection, mutations),
     )
 
@@ -790,15 +1183,15 @@ def _audit_mutation_ids(events: dict[str, AuditEvent]) -> set[str]:
     }
 
 
-def _verify_assertions(connection: sqlite3.Connection) -> dict[str, str]:
+def _verify_assertions(connection: StoreConnection) -> dict[str, str]:
     try:
         rows = connection.execute(
-            "SELECT assertion_id, realm_id, CAST(scope_segments AS BLOB), "
+            f"SELECT assertion_id, realm_id, {connection.octets('scope_segments')}, "
             "classification, source_type, principal_id, observed_at, "
-            "CAST(metadata AS BLOB), recorded_at FROM assertions "
+            f"{connection.octets('metadata')}, recorded_at FROM assertions "
             "ORDER BY assertion_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     assertions: dict[str, str] = {}
     for (
@@ -832,16 +1225,16 @@ def _verify_assertions(connection: sqlite3.Connection) -> dict[str, str]:
 
 
 def _verify_evidence_records(
-    connection: sqlite3.Connection, assertions: dict[str, str]
+    connection: StoreConnection, assertions: dict[str, str]
 ) -> dict[str, _StoredEvidence]:
     try:
         rows = connection.execute(
-            "SELECT evidence_id, realm_id, CAST(scope_segments AS BLOB), "
+            f"SELECT evidence_id, realm_id, {connection.octets('scope_segments')}, "
             "classification, payload_digest, assertion_id, payload_length, "
-            "length(CAST(external_uri AS BLOB)), recorded_at "
+            f"{connection.octet_length('external_uri')}, recorded_at "
             "FROM evidence_records ORDER BY evidence_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     evidence: dict[str, _StoredEvidence] = {}
     for (
@@ -891,18 +1284,18 @@ def _verify_evidence_records(
 
 
 def _verify_facts(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     assertions: dict[str, str],
     evidence: dict[str, _StoredEvidence],
 ) -> dict[str, _StoredFact]:
     try:
         rows = connection.execute(
-            "SELECT fact_id, realm_id, CAST(scope_segments AS BLOB), "
-            "length(CAST(body AS BLOB)), trust, classification, assertion_id, "
+            f"SELECT fact_id, realm_id, {connection.octets('scope_segments')}, "
+            f"{connection.octet_length('body')}, trust, classification, assertion_id, "
             "derived_from, promoted_by, evidence_id, valid_from, valid_to, "
             "recorded_at FROM facts ORDER BY fact_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     facts: dict[str, _StoredFact] = {}
     lineage: list[tuple[str, str]] = []
@@ -923,7 +1316,7 @@ def _verify_facts(
     ) in rows:
         _verify_scope_segments(scope_segments)
         # The body is never selected, only measured. Verification must not
-        # handle fact bodies, and a TEXT column can hold octets sqlite3
+        # handle fact bodies, and a TEXT column can hold octets the driver
         # refuses to decode, which would fail the read before any check.
         ingested = (
             assertion_id is not None
@@ -977,14 +1370,14 @@ def _verify_facts(
 
 
 def _verify_invalidations(
-    connection: sqlite3.Connection, facts: dict[str, _StoredFact]
+    connection: StoreConnection, facts: dict[str, _StoredFact]
 ) -> int:
     try:
         rows = connection.execute(
             "SELECT fact_id, invalidated_at, principal_id, superseded_by, "
-            "length(CAST(reason AS BLOB)) FROM fact_invalidations ORDER BY fact_id"
+            f"{connection.octet_length('reason')} FROM fact_invalidations ORDER BY fact_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     for fact_id, invalidated_at, principal_id, superseded_by, reason_length in rows:
         if (
@@ -1008,17 +1401,187 @@ def _verify_invalidations(
     return len(rows)
 
 
+def _collect_descriptor_evidence(
+    result: dict[str, Any],
+    result_schema: object,
+    event: AuditEvent,
+    evidence: dict[str, str],
+) -> None:
+    """An ingest's stored ``descriptor_sha256``: per described fact of that
+    ingest, sorted, the SHA-256 of the descriptor bytes it wrote. Collected
+    only from an assertion result whose original event is a successful
+    realm ``ingest`` naming exactly the result's assertion and facts, so a
+    stored result cannot claim a fact another ingest wrote: the event is
+    hash-chained, the stored result is not. A fact claimed by
+    two results, or not one of that event's facts, is
+    ``idempotency_invalid``."""
+    entries = result["descriptor_sha256"]
+    fact_ids = result.get("fact_ids")
+    draft = event.draft
+    if (
+        result_schema != "cairn.authority.assertion/v1"
+        or draft.chain_kind != ChainKind.REALM
+        or draft.action_kind != ActionKind.DATA
+        or draft.action_code != "ingest"
+        or draft.outcome != Outcome.ALLOW
+        or draft.reason_code != "assertion_ingested"
+        or [result.get("assertion_id")]
+        != [str(identity) for identity in draft.affected_assertion_ids]
+        or fact_ids != [str(identity) for identity in draft.affected_fact_ids]
+    ):
+        raise VerificationError("idempotency_invalid")
+    if not isinstance(entries, list) or not entries or not isinstance(fact_ids, list):
+        raise VerificationError("idempotency_invalid")
+    seen: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"fact_id", "sha256"}:
+            raise VerificationError("idempotency_invalid")
+        fact_id, sha256 = entry["fact_id"], entry["sha256"]
+        if (
+            not _canonical_uuid(fact_id)
+            or fact_id not in fact_ids
+            or fact_id in evidence
+            or not isinstance(sha256, str)
+            or len(sha256) != 64
+            or sha256.strip("0123456789abcdef")
+        ):
+            raise VerificationError("idempotency_invalid")
+        evidence[fact_id] = sha256
+        seen.append(fact_id)
+    if seen != sorted(seen):
+        raise VerificationError("idempotency_invalid")
+
+
+def _descriptor_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT d.fact_id, octet_length(d.descriptor), "
+            "d.recorded_at = f.recorded_at, f.assertion_id IS NOT NULL "
+            "FROM fact_descriptors d "
+            "JOIN facts f ON f.fact_id = d.fact_id ORDER BY d.fact_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT d.fact_id, octet_length(d.descriptor), "
+        "d.recorded_at = f.recorded_at, f.assertion_id IS NOT NULL "
+        "FROM fact_descriptors d "
+        "JOIN facts f ON f.fact_id = d.fact_id WHERE d.fact_id > ? "
+        "ORDER BY d.fact_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _descriptor_range(connection: StoreConnection, span: "_Span") -> dict[object, Any]:
+    if span.after is None:
+        rows = connection.execute(
+            "SELECT fact_id, descriptor FROM fact_descriptors "
+            "WHERE fact_id <= ? ORDER BY fact_id",
+            (span.last,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT fact_id, descriptor FROM fact_descriptors "
+            "WHERE fact_id > ? AND fact_id <= ? ORDER BY fact_id",
+            (span.after, span.last),
+        ).fetchall()
+    return _matched(rows, span)
+
+
+def _verify_descriptors(
+    connection: StoreConnection,
+    facts: dict[str, _StoredFact],
+    evidence: dict[str, str],
+) -> None:
+    """``fact_descriptors``, paged in the verification snapshot like the
+    other custody reads, each length checked before any descriptor bytes
+    are fetched. A row must be the canonical bytes of a legal descriptor
+    (the shared rules of ``cairn.catalogue.descriptors``, else
+    ``custody_value_invalid``), of an ingested fact, at exactly that fact's
+    ``recorded_at`` (compared in SQL), and must match exactly the SHA-256 the ingest that
+    wrote the fact recorded for it in its stored result (else
+    ``custody_reference_invalid``): a row with no such record, a record
+    with no row, and changed bytes all fail.
+
+    What the binding proves: each row is the one the fact's own ingest
+    committed with it, in the same transaction. What it does not: stored
+    results are not themselves hash-chained, so a writer able
+    to rewrite both the row and the idempotency record consistently is not
+    detected here."""
+    pending = dict(evidence)
+    after: object = None
+    while True:
+        try:
+            page = _descriptor_page(connection, after)
+        except StoreError as error:
+            raise _custody_failure(error, "custody_value_invalid") from error
+        if not page:
+            break
+        # Only bounded values cross: the key (the fact's, 36 characters by
+        # its CHECK), a length, and two flags computed in SQL, so neither
+        # the row's own timestamp text nor any descriptor byte is fetched
+        # before the whole page is judged.
+        for fact_id, length, same_time, ingested in page:
+            if (
+                type(length) is not int
+                or not descriptor_rules.MIN_DESCRIPTOR_BYTES
+                <= length
+                <= descriptor_rules.MAX_DESCRIPTOR_BYTES
+            ):
+                raise VerificationError("custody_value_invalid")
+            if (
+                cast(str, fact_id) not in facts
+                # The store gives a boolean as 1 or 0; NULL, a missing
+                # fact time, is neither.
+                or same_time != 1
+                or ingested != 1
+                or fact_id not in pending
+            ):
+                raise VerificationError("custody_reference_invalid")
+        for span in _spans(after, [(row[0], row[1], True) for row in page]):
+            try:
+                fetched = _descriptor_range(connection, span)
+            except StoreError as error:
+                raise _custody_failure(error, "custody_value_invalid") from error
+            for fact_id, (descriptor,) in fetched.items():
+                if descriptor_rules.parse_stored(descriptor) is None:
+                    raise VerificationError("custody_value_invalid")
+                if descriptor_rules.digest(cast(bytes, descriptor)) != pending.pop(
+                    cast(str, fact_id)
+                ):
+                    raise VerificationError("custody_reference_invalid")
+        after = page[-1][0]
+    if pending:
+        raise VerificationError("custody_reference_invalid")
+
+
+def _verify_derived_descriptors(connection: StoreConnection) -> None:
+    """``fact_derived_descriptors`` has no writer before slice S6, so any
+    row is one Cairn did not write: ``custody_value_invalid``."""
+    try:
+        rows = connection.execute(
+            "SELECT fact_id FROM fact_derived_descriptors LIMIT ?", (1,)
+        ).fetchall()
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    if rows:
+        raise VerificationError("custody_value_invalid")
+
+
 def _verify_evidence_outbox(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     evidence: dict[str, _StoredEvidence],
     mutations: set[str],
 ) -> int:
     depth = 0
     try:
-        # Iterated rather than fetched whole: this is the one query that reads
+        # SQLite's scan. Iterated rather than fetched whole: this query reads
         # payload bytes, up to 1 MiB a row, and an operator running verify
         # against a backlogged queue must not need the whole queue in memory
-        # at once to find out that it is backlogged.
+        # at once to find out that it is backlogged. That holds on SQLite,
+        # whose cursor steps the statement row by row as it is iterated. It
+        # does not hold on PostgreSQL, where a result is received whole
+        # however it is iterated, so that backend reads the queue in pages
+        # instead (_paged_evidence_outbox), under the same row rules.
         for (
             work_id,
             kind,
@@ -1058,20 +1621,472 @@ def _verify_evidence_outbox(
                 or record.payload_digest != hashlib.sha256(bytes_payload).digest()
             ):
                 raise VerificationError("custody_outbox_invalid")
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     return depth
 
 
-def _verify_projection_outbox(
-    connection: sqlite3.Connection, mutations: set[str]
+# --- PostgreSQL's custody reads (slice 5, design note 2) ---------------------
+#
+# Each runs in the verifier's one read-only snapshot (or, in the scope-index
+# rebuild, in its write transaction, which holds the gate). A table that
+# carries payloads is read in metadata pages of keys and octet lengths, never
+# a payload or a digest; then the page's eligible rows, a range of contiguous
+# keys at a time. A row that is not eligible is judged from its metadata and
+# never fetched, and a range ends at it: the next range starts after it, so
+# that within the snapshot the keys between a range's bounds are exactly the
+# rows listed for it. Bounds are exclusive below and inclusive above, with
+# the key's own ordering and collation (work_id is COLLATE "C"); the first
+# page and a range starting at its first key have no lower bound, so a key
+# that sorts first, whatever it is, is still read.
+
+
+def _custody_failure(error: StoreError, code: str) -> VerificationError:
+    """The finding ``code`` for a custody read that failed, except a
+    statement or lock timeout, mapped first: the catalogue was not read,
+    which is ``catalogue_unavailable`` (decision 7)."""
+    if getattr(error, "sqlstate", None) in _UNREAD_STATES:
+        return VerificationError("catalogue_unavailable")
+    return VerificationError(code)
+
+
+@dataclass(frozen=True, slots=True)
+class _Span:
+    """One payload range: the keys after ``after`` (exclusive; None for a
+    range from the first key of all) up to ``last`` (inclusive), which
+    within the snapshot are exactly ``keys``."""
+
+    after: object
+    last: object
+    keys: tuple[object, ...]
+
+
+def _spans(after: object, rows: list[tuple[object, int, bool]]) -> list[_Span]:
+    """The payload ranges of one metadata page, ``rows`` its (key, payload
+    octet length, eligible) in key order and ``after`` the key the page
+    started after (None for the first page). Contiguous eligible rows only,
+    whose lengths sum to at most ``_RANGE_BYTES``: a range ends before a
+    row that would pass the budget and at each row that is not eligible,
+    and the next starts after the key before it."""
+    spans: list[_Span] = []
+    keys: list[object] = []
+    start: object = None
+    total = 0
+    previous = after
+    for key, length, eligible in rows:
+        if keys and (not eligible or total + length > _RANGE_BYTES):
+            spans.append(_Span(start, keys[-1], tuple(keys)))
+            keys = []
+        if eligible:
+            if not keys:
+                start, total = previous, 0
+            keys.append(key)
+            total += length
+        previous = key
+    if keys:
+        spans.append(_Span(start, keys[-1], tuple(keys)))
+    return spans
+
+
+def _matched(rows: list[Any], span: _Span) -> dict[object, Any]:
+    """A range's rows by key, each key's columns after the first. Within the
+    snapshot a range holds exactly its listed keys; rows that do not are
+    two states of the catalogue, which proves no damage, so they are
+    ``catalogue_unavailable`` (the scope-index rebuild reads committed
+    state, under the gate, and so would see only a change made outside
+    Cairn)."""
+    if tuple(row[0] for row in rows) != span.keys:
+        raise VerificationError("catalogue_unavailable")
+    return {row[0]: row[1:] for row in rows}
+
+
+def _outbox_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT work_id, kind, evidence_id, mutation_id, octet_length(payload), "
+            "created_at, attempts, last_attempt_at FROM evidence_outbox "
+            "ORDER BY work_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT work_id, kind, evidence_id, mutation_id, octet_length(payload), "
+        "created_at, attempts, last_attempt_at FROM evidence_outbox "
+        "WHERE work_id > ? ORDER BY work_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _outbox_range(connection: StoreConnection, span: _Span) -> dict[object, Any]:
+    if span.after is None:
+        rows = connection.execute(
+            "SELECT work_id, payload FROM evidence_outbox WHERE work_id <= ? "
+            "ORDER BY work_id",
+            (span.last,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT work_id, payload FROM evidence_outbox "
+            "WHERE work_id > ? AND work_id <= ? ORDER BY work_id",
+            (span.after, span.last),
+        ).fetchall()
+    return _matched(rows, span)
+
+
+def _paged_evidence_outbox(
+    connection: StoreConnection,
+    evidence: dict[str, _StoredEvidence],
+    mutations: set[str],
 ) -> int:
+    """PostgreSQL's scan of the evidence outbox: ``_verify_evidence_outbox``'s
+    rules, row by row in ``work_id`` order and with the same first failure,
+    on metadata pages and payload ranges. An entry's length is judged from
+    its metadata before its bytes are read, so an entry longer than the
+    record bound is ``custody_outbox_invalid`` unfetched; an entry's range
+    is fetched when the walk reaches it, the previous range released
+    first. The metadata page, which carries no payload, is held with the
+    current range until the page advances, and is released before the next
+    page's statement. ``_outbox_range`` fetches a range's payloads;
+    ``_outbox_copy_intact`` alone unpacks and hashes one, so that no payload
+    outlives its range into the next statement."""
+    depth = 0
+    after: object = None
+    try:
+        while page := _outbox_page(connection, after):
+            spans = _spans(
+                after,
+                [
+                    (row[0], row[4], type(row[4]) is int and row[4] <= _PAYLOAD_MAX)
+                    for row in page
+                ],
+            )
+            span_of = {key: span for span in spans for key in span.keys}
+            fetched: dict[object, Any] = {}
+            for (
+                work_id,
+                kind,
+                evidence_id,
+                mutation_id,
+                length,
+                created_at,
+                attempts,
+                last_attempt_at,
+            ) in page:
+                depth += 1
+                _verify_outbox_row(
+                    work_id=work_id,
+                    mutation_id=mutation_id,
+                    created_at=created_at,
+                    attempts=attempts,
+                    last_attempt_at=last_attempt_at,
+                    mutations=mutations,
+                )
+                if kind != "store-payload":
+                    raise VerificationError("custody_value_invalid")
+                record = evidence.get(cast(str, evidence_id))
+                if record is None:
+                    continue
+                # A record's length is 1 to 1 MiB (_verify_evidence_records),
+                # so an entry that matches it is eligible and in a range.
+                if record.payload_length != length:
+                    raise VerificationError("custody_outbox_invalid")
+                if work_id not in fetched:
+                    fetched = {}
+                    fetched = _outbox_range(connection, span_of[work_id])
+                if not _outbox_copy_intact(fetched, work_id, record):
+                    raise VerificationError("custody_outbox_invalid")
+            after = page[-1][0]
+            del page, spans, span_of, fetched
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    return depth
+
+
+def _outbox_copy_intact(
+    fetched: dict[object, Any], work_id: object, record: _StoredEvidence
+) -> bool:
+    """Whether the fetched entry's bytes have the record's digest. Its
+    locals, the payload among them, end with it."""
+    (payload,) = fetched[work_id]
+    return record.payload_digest == hashlib.sha256(payload).digest()
+
+
+def _attic_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT id, evidence_id, octet_length(payload), octet_length(digest) "
+            "FROM attic_payloads ORDER BY id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT id, evidence_id, octet_length(payload), octet_length(digest) "
+        "FROM attic_payloads WHERE id > ? ORDER BY id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _attic_range(connection: StoreConnection, span: _Span) -> dict[object, Any]:
+    if span.after is None:
+        rows = connection.execute(
+            "SELECT id, payload, digest FROM attic_payloads WHERE id <= ? ORDER BY id",
+            (span.last,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT id, payload, digest FROM attic_payloads "
+            "WHERE id > ? AND id <= ? ORDER BY id",
+            (span.after, span.last),
+        ).fetchall()
+    return _matched(rows, span)
+
+
+def _verify_attic_payloads(
+    connection: StoreConnection, evidence: dict[str, _StoredEvidence]
+) -> None:
+    """Check 2, the payload rows, against the evidence map. A row of an
+    external-custody record is ``custody_payload_unexpected``, from its
+    metadata. A row whose length is not its record's or whose digest is
+    not 32 bytes is ``custody_payload_invalid`` unfetched; so is a row
+    whose bytes' SHA-256 differs from the record's or from the row's own
+    ``digest``. The pass completes before it raises, so that an unexpected
+    row anywhere wins over damage found before it. The foreign key holds
+    every row to a record (the engine phase), and a row with none would be
+    judged damaged."""
+    unexpected = False
+    invalid = False
+    after: object = None
+    try:
+        while page := _attic_page(connection, after):
+            records: dict[object, _StoredEvidence] = {}
+            judged: list[tuple[object, int, bool]] = []
+            for key, evidence_id, length, digest_length in page:
+                record = evidence.get(cast(str, evidence_id))
+                if record is not None and record.payload_length is None:
+                    unexpected = True
+                    judged.append((key, length, False))
+                    continue
+                # A record's length is 1 to 1 MiB (_verify_evidence_records),
+                # so a row of its length is within the payload bound.
+                if (
+                    record is not None
+                    and length == record.payload_length
+                    and digest_length == _DIGEST_LENGTH
+                ):
+                    records[key] = record
+                    judged.append((key, length, True))
+                else:
+                    invalid = True
+                    judged.append((key, length, False))
+            spans = _spans(after, judged)
+            after = page[-1][0]
+            del page, judged
+            for span in spans:
+                fetched: dict[object, Any] = {}
+                fetched = _attic_range(connection, span)
+                for key in span.keys:
+                    if not _attic_copy_intact(fetched, key, records[key]):
+                        invalid = True
+                del fetched
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    if unexpected:
+        raise VerificationError("custody_payload_unexpected")
+    if invalid:
+        raise VerificationError("custody_payload_invalid")
+
+
+def _attic_copy_intact(
+    fetched: dict[object, Any], key: object, record: _StoredEvidence
+) -> bool:
+    """Whether the fetched row's bytes have the record's digest and its own.
+    Its locals, the payload and the digests among them, end with it, so
+    none outlives the range into the next statement."""
+    payload, digest = fetched[key]
+    actual = hashlib.sha256(payload).digest()
+    return actual == record.payload_digest and actual == digest
+
+
+def _verify_outbox_unique(connection: StoreConnection) -> None:
+    """Check 3: no evidence identity has two outbox entries."""
+    try:
+        duplicate = connection.execute(
+            "SELECT evidence_id FROM evidence_outbox GROUP BY evidence_id "
+            "HAVING count(*) >= 2 LIMIT 1"
+        ).fetchone()
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    if duplicate is not None:
+        raise VerificationError("custody_outbox_duplicate")
+
+
+def _verify_copies_agree(connection: StoreConnection) -> None:
+    """Check 4: an outbox entry and the payload row of its evidence hold the
+    same bytes, compared on the server. Two copies that both passed the
+    checks before match the record's digest, so this fails through the
+    whole verifier only on a SHA-256 collision; it is proved alone."""
+    try:
+        differing = connection.execute(
+            "SELECT o.work_id FROM evidence_outbox o JOIN attic_payloads p "
+            "ON p.evidence_id = o.evidence_id WHERE NOT (o.payload = p.payload) "
+            "LIMIT 1"
+        ).fetchone()
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    if differing is not None:
+        raise VerificationError("custody_copies_disagree")
+
+
+def _verify_custody_held(connection: StoreConnection) -> None:
+    """Check 5: every exact-custody record has its payload in the outbox or
+    in the Attic."""
+    try:
+        lost = connection.execute(
+            "SELECT r.evidence_id FROM evidence_records r "
+            "WHERE r.payload_length IS NOT NULL AND NOT EXISTS "
+            "(SELECT 1 FROM evidence_outbox o WHERE o.evidence_id = r.evidence_id) "
+            "AND NOT EXISTS "
+            "(SELECT 1 FROM attic_payloads p WHERE p.evidence_id = r.evidence_id) "
+            "LIMIT 1"
+        ).fetchone()
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+    if lost is not None:
+        raise VerificationError("custody_payload_missing")
+
+
+# --- PostgreSQL's search check, ``cairn verify`` only (slice 5, PR 5.5c) -------
+#
+# After custody has verified and its snapshot has closed, each in a read of
+# its own (design note 5, decision 13): the Attic's metadata pages and
+# payload ranges as custody reads them, the page's search rows (key and
+# whether a vector is held, never the vector), and for each present row the
+# builder's verdict (``pg_attic.search_row_verdict``). Nothing is written,
+# and no payload, text or vector is reported.
+
+
+def _verify_attic_search(target: CatalogueStore) -> AtticSearchCheck:
+    """Every payload row's search row against the builder. A payload with
+    no search row is ``missing`` and its bytes are not fetched. A seam
+    failure stops the check, incomplete, with the counts so far, except a
+    statement the store refuses before sending, a defect that goes on as
+    ``_verify_store`` maps any. A read refused because another owner has
+    taken the catalogue since custody verified (``StoreFenced``) is
+    ``catalogue_unavailable``, and so is a range that returns other keys, as
+    custody's."""
+    # Imported here: the builder is the evidence package's, which imports
+    # this one.
+    from cairn.evidence.pg_attic import search_row_verdict
+
+    counts = {"searchable": 0, "unsearchable": 0, "missing": 0, "mismatched": 0}
+    after: object = None
+    try:
+        while True:
+            with target.read() as connection:
+                page = _attic_page(connection, after)
+                if not page:
+                    break
+                stored = _search_rows(connection, after, page[-1][0])
+            judged = [(key, length, key in stored) for key, _, length, _ in page]
+            counts["missing"] += sum(1 for _, _, present in judged if not present)
+            spans = _spans(after, judged)
+            after = page[-1][0]
+            del page, judged
+            for span in spans:
+                with target.read() as connection:
+                    fetched = _attic_range(connection, span)
+                for key in span.keys:
+                    verdict = search_row_verdict(
+                        target, cast(int, key), fetched[key][0], stored_null=stored[key]
+                    )
+                    counts[verdict] += 1
+                del fetched
+    except StoreFenced as error:
+        raise VerificationError("catalogue_unavailable") from error
+    except StoreError as error:
+        if isinstance(error, StatementRefused):
+            raise
+        return AtticSearchCheck(complete=False, **counts)
+    return AtticSearchCheck(complete=True, **counts)
+
+
+def _verify_index_coverage(
+    target: CatalogueStore, recipe: EmbeddingRecipe
+) -> IndexCoverageCheck:
+    """The start-up repair's audit, counted (``repair.coverage_counts``)
+    through an index that calls no provider and reads no key. A read refused
+    because another owner has taken the catalogue is
+    ``catalogue_unavailable``, as the Attic's check makes it; any other
+    failure of the store or the index leaves the check incomplete."""
+    # Imported here: the projection package imports this one.
+    from cairn.catalogue.transactions import (
+        CatalogueTransactionError,
+        CatalogueTransactions,
+    )
+    from cairn.projection.pg_index import (
+        REBUILD_REQUIRED,
+        PostgresIndexError,
+        offline_index,
+    )
+    from cairn.projection.repair import coverage_counts
+
+    transactions = CatalogueTransactions(
+        target,
+        writer_gate=threading.Lock(),
+        clock=lambda: datetime.now(UTC),
+        uuid_factory=uuid4,
+    )
+    index = offline_index(
+        transactions, "test" if recipe.route == "test" else "production", recipe=recipe
+    )
+    try:
+        index.check_space()
+        counts = coverage_counts(transactions, index)
+    except StoreFenced as error:
+        raise VerificationError("catalogue_unavailable") from error
+    except StoreError as error:
+        if isinstance(error, StatementRefused):
+            raise
+        return IndexCoverageCheck(False, 0, 0, 0)
+    except PostgresIndexError as error:
+        if error.code == REBUILD_REQUIRED:
+            raise VerificationError(REBUILD_REQUIRED) from None
+        return IndexCoverageCheck(False, 0, 0, 0)
+    except (
+        StoreContention,
+        StoreCommitUnknown,
+        CatalogueTransactionError,
+    ):
+        return IndexCoverageCheck(False, 0, 0, 0)
+    finally:
+        index.close()
+    return IndexCoverageCheck(True, counts.indexed, counts.missing, counts.defective)
+
+
+def _search_rows(
+    connection: StoreConnection, after: object, last: object
+) -> dict[object, bool]:
+    """The search rows of one Attic page's keys, each with whether it holds
+    no vector (the store reads a boolean as 1 or 0)."""
+    if after is None:
+        rows = connection.execute(
+            "SELECT payload_id, vector IS NULL FROM attic_search WHERE payload_id <= ?",
+            (last,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT payload_id, vector IS NULL FROM attic_search "
+            "WHERE payload_id > ? AND payload_id <= ?",
+            (after, last),
+        ).fetchall()
+    return {row[0]: row[1] == 1 for row in rows}
+
+
+def _verify_projection_outbox(connection: StoreConnection, mutations: set[str]) -> int:
     try:
         rows = connection.execute(
             "SELECT work_id, kind, mutation_id, created_at, attempts, "
             "last_attempt_at FROM projection_outbox ORDER BY work_id"
         ).fetchall()
-    except sqlite3.Error as error:
+    except StoreError as error:
         raise VerificationError("custody_value_invalid") from error
     for work_id, kind, mutation_id, created_at, attempts, last_attempt_at in rows:
         if kind not in (
@@ -1134,8 +2149,8 @@ def _realm_disagrees(referenced_realm: str | None, realm_id: object) -> bool:
     """Whether a custody reference crosses a realm boundary.
 
     Absence is not disagreement, and is deliberately not reported here: a
-    reference naming no row has already failed ``PRAGMA foreign_key_check``
-    in ``_verify_sqlite``, the same division ``_verify_credential_revocations``
+    reference naming no row has already failed the engine's foreign-key check
+    in ``_verify_engine``, the same division ``_verify_credential_revocations``
     draws for a missing credential. What this phase adds is the part no
     foreign key can express — that the row it names is in the *same realm*.
     Every writer enforces it (promotion refuses a cross-realm target as
@@ -1157,7 +2172,7 @@ def _verify_scope_segments(value: object) -> None:
     """A custody ``scope_segments`` column, read as raw octets.
 
     ``json_valid()`` accepts an invalid UTF-8 byte inside a JSON string
-    literal, so a value every CHECK admits can still be octets sqlite3
+    literal, so a value every CHECK admits can still be octets the driver
     refuses to decode — selecting the column as TEXT raises inside the driver
     before any check of ours could run. Reading the octets keeps that
     corruption here, where it is a canonicality failure like any other.
@@ -1293,54 +2308,112 @@ def _digest(value: object) -> bool:
 
 
 def _rebuild_scope_index(config: CairnConfig) -> VerificationReport:
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
+    """``rebuild_scope_index_store`` on the catalogue ``config`` names, as
+    its owner, from ``open_owner``. On PostgreSQL its store has an offline
+    command's write idle allowance, since the rebuild re-verifies the
+    whole catalogue inside its write transaction."""
+    # Imported here: ownership imports this package.
+    from cairn.runtime.ownership import open_owner
+
+    owner = None
     try:
-        lease.acquire()
-        with _open_write_connection(config.paths.data, create=False) as connection:
-            report = _verify_connection(
-                connection,
-                config.instance_id,
-                verify_scope_index=False,
-            )
-            events = connection.execute(
-                "SELECT canonical_event FROM audit_events "
-                "ORDER BY chain_kind, chain_identity, sequence"
-            ).fetchall()
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                connection.execute("DELETE FROM audit_scope_index")
-                for (canonical_event,) in events:
-                    event = parse_canonical_audit_bytes(canonical_event)
-                    coordinates = (
-                        event.draft.chain_kind.value,
-                        event.draft.chain_identity,
-                        event.sequence,
-                    )
-                    connection.executemany(
-                        "INSERT INTO audit_scope_index (chain_kind, "
-                        "chain_identity, sequence, role, ordinal, segment_kind, "
-                        "segment_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [(*coordinates, *row) for row in _scope_rows(event)],
-                    )
-                connection.commit()
-            except BaseException:
-                connection.rollback()
-                raise
-            return report
+        owner = open_owner(config, write_idle_timeout_ms=_REBUILD_WRITE_IDLE_MS)
+        owned = owner.acquire()
+        return rebuild_scope_index_store(owned.store, config.instance_id)
     except VerificationError:
         raise
-    except (CatalogueStorageError, LeaseError, sqlite3.Error) as error:
+    except LeaseError as error:
+        if error.code == "instance_mismatch":
+            # The owner's own comparison, made before it published (I-41).
+            raise VerificationError("instance_mismatch") from error
+        raise VerificationError("catalogue_unavailable", detail=error.detail) from error
+    except (CatalogueStorageError, StoreError, StoreContention) as error:
         raise VerificationError("catalogue_unavailable") from error
     finally:
-        try:
-            lease.release()
-        except LeaseError as error:
-            raise VerificationError("catalogue_unavailable") from error
+        if owner is not None:
+            try:
+                owner.release()
+            except LeaseError as error:
+                raise VerificationError("catalogue_unavailable") from error
 
 
-def _verify_memory(
-    connection: sqlite3.Connection, events: dict[str, AuditEvent]
-) -> None:
+def rebuild_scope_index_store(
+    target: CatalogueStore, instance_id: UUID
+) -> VerificationReport:
+    """The rebuild both backends share, with no lease: ``_rebuild_scope_index``
+    takes ownership through ``open_owner``. Every failure to open or write the store, and
+    contention, is ``catalogue_unavailable``."""
+    engine = _engine_for(target)
+    try:
+        with engine.open_verification_connection(target, write=True) as connection:
+            return _rebuild_scope_index_locked(
+                cast(StoreWriteConnection, connection), instance_id, engine
+            )
+    except VerificationError:
+        raise
+    except engine.EngineCheckFailed as error:
+        # The engine refused the catalogue before it opened it.
+        raise VerificationError(error.code) from error
+    except (
+        CatalogueStorageError,
+        StoreError,
+        StoreContention,
+        *engine.UNAVAILABLE,
+    ) as error:
+        raise VerificationError("catalogue_unavailable") from error
+
+
+def _rebuild_scope_index_locked(
+    connection: StoreWriteConnection,
+    instance_id: UUID,
+    engine: ModuleType = sqlite_verifier,
+) -> VerificationReport:
+    """Verifies everything but the index, then replaces the index, in the
+    one write transaction the caller opened. On SQLite nothing can change
+    between the verification and the rebuild. On PostgreSQL the write gate
+    shuts out every other writer through the store and, held to the
+    commit, Cairn's migration runner, which takes it before it changes an
+    existing catalogue; the engine's closing check, before the commit,
+    refuses a catalogue whose definition or identity a session outside
+    Cairn changed meanwhile; and the lease is resampled last, so a run
+    that is no longer the owner commits nothing."""
+    report = _verify_connection(
+        connection,
+        instance_id,
+        verify_scope_index=False,
+        engine=engine,
+    )
+    events = connection.execute(
+        "SELECT canonical_event FROM audit_events "
+        "ORDER BY chain_kind, chain_identity, sequence"
+    ).fetchall()
+    try:
+        connection.execute("DELETE FROM audit_scope_index")
+        for (canonical_event,) in events:
+            event = parse_canonical_audit_bytes(canonical_event)
+            coordinates = (
+                event.draft.chain_kind.value,
+                event.draft.chain_identity,
+                event.sequence,
+            )
+            connection.executemany(
+                "INSERT INTO audit_scope_index (chain_kind, "
+                "chain_identity, sequence, role, ordinal, segment_kind, "
+                "segment_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(*coordinates, *row) for row in _scope_rows(event)],
+            )
+        _confirm_unchanged(connection, engine)
+        # Last before the commit: this run is still the owner. The engine's
+        # refusal is one of its UNAVAILABLE, which the caller maps.
+        engine.confirm_owned_write(connection)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    return report
+
+
+def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -> None:
     """Reconcile immutable opinions against facts, evidence and their audited receipt."""
     mutations = {
         str(event.draft.mutation_id): event
@@ -1472,7 +2545,7 @@ def _verify_memory_value(
 
 
 def _verify_memory_receipt(
-    connection: sqlite3.Connection,
+    connection: StoreConnection,
     mutations: dict[str, AuditEvent],
     identity: str,
     mutation: str,

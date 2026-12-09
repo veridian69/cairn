@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import test_retrieval as f
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
 from test_ingest_composed_guard import _revoke, _seed
 
 from cairn.authority.credentials import GrantOperation
@@ -53,11 +55,14 @@ def _service(
             return super().mutate_idempotent(*args, **kwargs)
 
     tx = Transactions(
-        path, writer_gate=threading.Lock(), clock=clock, uuid_factory=uuid4
+        catalogue_store(path),
+        writer_gate=threading.Lock(),
+        clock=clock,
+        uuid_factory=uuid4,
     )
     screen = SecretScreen()
-    authority = CairnAuthority(path, tx, clock, uuid4, True, screen)
-    return CairnSessions(path, tx, clock, uuid4, screen, authority)
+    authority = CairnAuthority(catalogue_store(path), tx, clock, uuid4, True, screen)
+    return CairnSessions(catalogue_store(path), tx, clock, uuid4, screen, authority)
 
 
 def _call(
@@ -71,6 +76,40 @@ def _call(
     )
 
 
+_CHAINS = (
+    "SELECT outcome FROM audit_events WHERE chain_kind = '{kind}' ORDER BY sequence"
+)
+
+# The competing revocation of a race, the test's own statement, sent
+# through the catalogue's store and registered for it (Catalogue.extend,
+# before the test's first store is built).
+_REVOKE = "INSERT INTO grant_revocations VALUES (?, ?, ?, ?)"
+_SITE = "tests/authority/test_sessions.py"
+
+
+def _revoking(
+    catalogue: Catalogue, path: Path, grant: UUID, fires: list[int]
+) -> Callable[[], None]:
+    """A writer revoking ``grant`` through the store at the boundary; each
+    firing appends what it cost in admissions of the fixture's stores (one
+    write transaction on PostgreSQL, where every admission is counted)."""
+
+    def revoke() -> None:
+        before = catalogue.admissions
+        with catalogue_store(path).write() as connection:
+            connection.execute(
+                _REVOKE, (str(grant), f._TS, str(f._AGENT_ID), "synthetic_revocation")
+            )
+            connection.commit()
+        fires.append(catalogue.admissions - before)
+
+    return revoke
+
+
+def _one_write(catalogue: Catalogue) -> list[int]:
+    return [1 if catalogue.backend == "postgres" else 0]
+
+
 @pytest.fixture
 def api() -> ModuleType:
     assert importlib.util.find_spec("cairn.authority.sessions") is not None, (
@@ -79,8 +118,10 @@ def api() -> ModuleType:
     return importlib.import_module("cairn.authority.session_types")
 
 
-def _start(path: Path, api: ModuleType) -> tuple[CairnSessions, UUID, UUID, UUID]:
-    _seed(path)
+def _start(
+    path: Path, api: ModuleType, *, catalogue: Catalogue | None = None
+) -> tuple[CairnSessions, UUID, UUID, UUID]:
+    _seed(path, catalogue=catalogue)
     service = _service(path)
     sid, tid, attempt = uuid4(), uuid4(), uuid4()
     assert isinstance(
@@ -94,7 +135,7 @@ def _start(path: Path, api: ModuleType) -> tuple[CairnSessions, UUID, UUID, UUID
 
 
 def test_preparation_survives_restart_and_has_no_fact_custody(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     command = api.PrepareTurn(
@@ -128,7 +169,7 @@ def test_preparation_survives_restart_and_has_no_fact_custody(
 
 
 def test_begin_replay_and_contender_never_permit_generation(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, _, _ = _start(tmp_path, api)
     command = api.BeginTurn(f._SCOPE, sid, uuid4(), uuid4())
@@ -144,7 +185,7 @@ def test_begin_replay_and_contender_never_permit_generation(
 
 
 def test_immutable_preparation_and_attempt_fence(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     command = api.PrepareTurn(f._SCOPE, sid, tid, attempt, "", ())
@@ -184,7 +225,7 @@ def test_immutable_preparation_and_attempt_fence(
     ],
 )
 def test_preparation_rejects_invalid_or_secret_output_without_storage(
-    tmp_path: Path, api: ModuleType, case: str
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType, case: str
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     response = "ok"
@@ -235,7 +276,7 @@ def test_preparation_rejects_invalid_or_secret_output_without_storage(
 
 
 def test_abandonment_fences_late_prepare_and_unique_replacement(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     replacement = api.BeginTurn(f._SCOPE, sid, uuid4(), uuid4(), tid)
@@ -263,7 +304,7 @@ def test_abandonment_fences_late_prepare_and_unique_replacement(
 
 
 def test_owner_and_exact_scope_denials_are_opaque(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
     f._seed_outsider(tmp_path)
@@ -294,15 +335,18 @@ def test_owner_and_exact_scope_denials_are_opaque(
 @pytest.mark.parametrize("grant", [f._DATA_GRANT_ID, f._SECOND_GRANT_ID])
 @pytest.mark.parametrize("replay", [False, True])
 def test_grants_rechecked_at_writer_boundary_including_replay(
-    tmp_path: Path, api: ModuleType, grant: UUID, replay: bool
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType, grant: UUID, replay: bool
 ) -> None:
+    catalogue.extend([_REVOKE], _SITE)
     service, sid, tid, attempt = _start(tmp_path, api)
     command = api.PrepareTurn(f._SCOPE, sid, tid, attempt, "ready", ())
     key = uuid4()
     if replay:
         assert isinstance(_call(service, "prepare", command, key), Committed)
-    racing = _service(tmp_path, boundary=lambda: _revoke(tmp_path, grant))
+    fires: list[int] = []
+    racing = _service(tmp_path, boundary=_revoking(catalogue, tmp_path, grant, fires))
     result = _call(racing, "prepare", command, key)
+    assert fires == _one_write(catalogue)
     assert (
         isinstance(result, Rejected) and result.failure.code == "authorisation_denied"
     )
@@ -312,7 +356,7 @@ def test_grants_rechecked_at_writer_boundary_including_replay(
 
 
 def test_read_needs_retrieve_only_and_expiry_denies_recovery(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
     _revoke(tmp_path, f._DATA_GRANT_ID)
@@ -336,7 +380,7 @@ def test_read_needs_retrieve_only_and_expiry_denies_recovery(
 
 
 def test_visit_acknowledgement_is_explicit_and_monotonic(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
     visit1 = _call(service, "issue_visit", api.IssueVisit(f._SCOPE, sid))
@@ -376,13 +420,16 @@ def test_visit_acknowledgement_is_explicit_and_monotonic(
     assert older.value.acknowledged_at == visit2.value.visit_at
 
 
-def test_simultaneous_hosts_cannot_both_begin(tmp_path: Path, api: ModuleType) -> None:
+def test_simultaneous_hosts_cannot_both_begin(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
     _, sid, _, _ = _start(tmp_path, api)
     barrier = threading.Barrier(2)
     tid = uuid4()
+    waited: list[int] = []
 
     def wait_at_gate() -> None:
-        barrier.wait()
+        waited.append(barrier.wait())
 
     def compete() -> Any:
         return _call(
@@ -394,8 +441,73 @@ def test_simultaneous_hosts_cannot_both_begin(tmp_path: Path, api: ModuleType) -
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.submit(compete), pool.submit(compete)
         outcomes = [left.result(timeout=10), right.result(timeout=10)]
+    assert sorted(waited) == [0, 1]
     assert sum(isinstance(o, Committed) for o in outcomes) == 1
     assert sum(isinstance(o, Rejected) for o in outcomes) == 1
+
+
+@pytest.mark.parametrize(
+    "contenders",
+    [("prepare", "abandon"), ("prepare", "prepare"), ("abandon", "abandon")],
+)
+def test_racing_preparations_and_abandonments_leave_the_turn_one_outcome(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    api: ModuleType,
+    contenders: tuple[str, str],
+) -> None:
+    """Two writers race to prepare or abandon one turn, each with a key of
+    its own (plan slice 4, PR C Step 4; slice 3 plan, "PR C and slice 4").
+
+    What the product guarantees: whichever is admitted first commits; the
+    other, whose outer checks passed before either wrote, is refused with
+    ``idempotency_conflict`` by its writer's own check inside its
+    transaction, which reads the turn's preparation and abandonment under
+    the one writer gate, and the turn keeps exactly the winner's row. On
+    PostgreSQL the gate row is taken before any statement of the writer,
+    at READ COMMITTED, and the insert guards of the two tables stand
+    behind that check. Both writers are the service's own, through the
+    catalogue's store; the hook is a barrier at the boundary before each
+    writer's admission, and both must have met there."""
+    _, sid, tid, attempt = _start(tmp_path, api)
+    barrier = threading.Barrier(2)
+    waited: list[int] = []
+
+    def wait_at_gate() -> None:
+        waited.append(barrier.wait(timeout=10))
+
+    commands = {
+        "prepare": api.PrepareTurn(f._SCOPE, sid, tid, attempt, "ready", ()),
+        "abandon": api.AbandonTurn(f._SCOPE, sid, tid, "interrupted"),
+    }
+
+    def compete(method: str) -> Any:
+        return _call(
+            _service(tmp_path, boundary=wait_at_gate), method, commands[method]
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        racing = [pool.submit(compete, method) for method in contenders]
+        outcomes = [race.result(timeout=20) for race in racing]
+    assert sorted(waited) == [0, 1]
+    winners = [
+        m for m, o in zip(contenders, outcomes, strict=True) if isinstance(o, Committed)
+    ]
+    losers = [o for o in outcomes if isinstance(o, Rejected)]
+    assert len(winners) == 1 and len(losers) == 1
+    assert losers[0].failure.code == "idempotency_conflict"
+    held = tuple(
+        f._rows(tmp_path, f"SELECT count(*) FROM {table}")[0][0]
+        for table in ("memory_session_preparations", "memory_session_abandonments")
+    )
+    assert held == ((1, 0) if winners == ["prepare"] else (0, 1))
+    state = _service(tmp_path).read(
+        f._agent_actor(),
+        api.ReadSession(f._SCOPE, sid, tid),
+        correlation_id=f._CORRELATION_ID,
+    )
+    assert not isinstance(state, Rejected)
+    assert state.state == ("prepared" if winners == ["prepare"] else "abandoned")
 
 
 @pytest.mark.parametrize(
@@ -403,8 +515,9 @@ def test_simultaneous_hosts_cannot_both_begin(tmp_path: Path, api: ModuleType) -
 )
 @pytest.mark.parametrize("replay", [False, True])
 def test_every_write_reauthorises_before_fresh_or_replay(
-    tmp_path: Path, api: ModuleType, method: str, replay: bool
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType, method: str, replay: bool
 ) -> None:
+    catalogue.extend([_REVOKE], _SITE)
     service, sid, tid, _ = _start(tmp_path, api)
     visit = _call(service, "issue_visit", api.IssueVisit(f._SCOPE, sid))
     command = {
@@ -418,30 +531,41 @@ def test_every_write_reauthorises_before_fresh_or_replay(
     if replay:
         assert isinstance(_call(service, method, command, key), Committed)
     before = f._rows(tmp_path, "SELECT count(*) FROM memory_session_operations")
-    racing = _service(tmp_path, boundary=lambda: _revoke(tmp_path, f._SECOND_GRANT_ID))
+    chains = _CHAINS.format(kind="instance"), _CHAINS.format(kind="realm")
+    instance_before, realm_before = (f._rows(tmp_path, sql) for sql in chains)
+    fires: list[int] = []
+    racing = _service(
+        tmp_path,
+        boundary=_revoking(catalogue, tmp_path, f._SECOND_GRANT_ID, fires),
+    )
     denied = _call(racing, method, command, key)
+    assert fires == _one_write(catalogue)
     assert (
         isinstance(denied, Rejected) and denied.failure.code == "authorisation_denied"
     )
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_operations") == before
-    assert f._rows(
-        tmp_path, "SELECT outcome FROM audit_events ORDER BY rowid DESC LIMIT 1"
-    ) == [("deny",)]
+    # The one event the denial appends, and the newest of all: the instance
+    # chain gains a deny and the realm chain nothing.
+    assert f._rows(tmp_path, chains[0]) == [*instance_before, ("deny",)]
+    assert f._rows(tmp_path, chains[1]) == realm_before
 
 
 def test_expiry_while_waiting_for_writer_denies_preparation(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     _, sid, tid, attempt = _start(tmp_path, api)
     moments = [f._NOW]
+    expired: list[datetime] = []
 
     def expire() -> None:
         moments[0] += timedelta(minutes=2)
+        expired.append(moments[0])
 
     racing = _service(tmp_path, lambda: moments[0], expire)
     denied = _call(
         racing, "prepare", api.PrepareTurn(f._SCOPE, sid, tid, attempt, "ready", ())
     )
+    assert expired == [f._NOW + timedelta(minutes=2)]
     assert (
         isinstance(denied, Rejected) and denied.failure.code == "authorisation_denied"
     )
@@ -451,7 +575,7 @@ def test_expiry_while_waiting_for_writer_denies_preparation(
 
 
 def test_exact_limits_and_common_offset_observation_times(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     from datetime import timezone
 
@@ -474,7 +598,7 @@ def test_exact_limits_and_common_offset_observation_times(
 
 
 def test_secret_abandonment_has_no_raw_audit_or_storage(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
     secret = "-----BEGIN RSA PRIVATE KEY-----"
@@ -489,17 +613,18 @@ def test_secret_abandonment_has_no_raw_audit_or_storage(
 
 
 def test_instance_binding_is_rechecked_and_unknown_owner_stays_opaque(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
-    service, sid, tid, _ = _start(tmp_path, api)
+    service, sid, tid, _ = _start(tmp_path, api, catalogue=catalogue)
     # Synthetic corruption: the writer gate must not mistake a foreign-instance
-    # recovery record for local authority. Normal SQL cannot mutate this row.
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("DROP TRIGGER memory_sessions_no_update")
+    # recovery record for local authority. Normal SQL cannot mutate this row:
+    # memory_sessions_no_update refuses it, and the write is made past it.
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
         connection.execute(
             "UPDATE memory_sessions SET instance_id = ?", (str(uuid4()),)
         )
-        connection.commit()
     denied = service.read(
         f._agent_actor(),
         api.ReadSession(f._SCOPE, sid, tid),
@@ -511,7 +636,7 @@ def test_instance_binding_is_rechecked_and_unknown_owner_stays_opaque(
 
 
 def test_classification_requires_both_clearance_and_write_grant(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     _seed(tmp_path)
     _revoke(tmp_path, f._SECOND_GRANT_ID)
@@ -531,14 +656,23 @@ def test_classification_requires_both_clearance_and_write_grant(
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_sessions") == [(0,)]
 
 
-def test_operation_records_are_immutable_and_bind_real_audit_receipts(
-    tmp_path: Path, api: ModuleType
-) -> None:
-    service, sid, tid, attempt = _start(tmp_path, api)
+def _prepared(path: Path, api: ModuleType) -> None:
+    service, sid, tid, attempt = _start(path, api)
     prepared = _call(
         service, "prepare", api.PrepareTurn(f._SCOPE, sid, tid, attempt, "output", ())
     )
     assert isinstance(prepared, Committed)
+
+
+def test_operation_records_are_immutable_and_bind_real_audit_receipts(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
+    """The receipt links, on both backends. The records' immutability
+    triggers are SQLite's in the test below; on PostgreSQL cairn_app holds
+    neither DELETE nor UPDATE on these tables, so the privilege refuses
+    first, the triggers are tests/catalogue/test_pg_triggers.py's, and the
+    foreign keys are the server's own, never switched off."""
+    _prepared(tmp_path, api)
     records = f._rows(
         tmp_path,
         "SELECT o.mutation_id, o.command_digest, i.mutation_id, i.command_digest, i.original_event_id, a.canonical_event FROM memory_session_operations o JOIN idempotency_records i ON i.principal_id=o.principal_id AND i.operation=o.operation AND i.idempotency_key=o.idempotency_key JOIN audit_events a ON a.event_id=i.original_event_id",
@@ -549,6 +683,13 @@ def test_operation_records_are_immutable_and_bind_real_audit_receipts(
         assert isinstance(event, bytes)
         assert json.loads(event)["mutation_id"] == mid
         assert event_id is not None
+
+
+@pytest.mark.sqlite_only
+def test_session_records_refuse_delete_and_update_by_sqlite_trigger(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
+    _prepared(tmp_path, api)
     with _open_write_connection(tmp_path, create=False) as connection:
         for table in (
             "memory_sessions",
@@ -568,7 +709,7 @@ def test_operation_records_are_immutable_and_bind_real_audit_receipts(
 
 
 def test_visit_replay_and_clock_rollback_never_advance_automatically(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, _, _ = _start(tmp_path, api)
     key = uuid4()
@@ -587,7 +728,7 @@ def test_visit_replay_and_clock_rollback_never_advance_automatically(
 
 
 def test_host_generated_stable_uuid5_identities_are_accepted(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     _seed(tmp_path)
     service = _service(tmp_path)
@@ -605,7 +746,7 @@ def test_host_generated_stable_uuid5_identities_are_accepted(
 
 @pytest.mark.parametrize("field", ["observed_at", "valid_from", "valid_to"])
 def test_unserialisable_custody_timestamp_is_rejected_before_preparation(
-    tmp_path: Path, api: ModuleType, field: str
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType, field: str
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     observation = api.DurableObservation(
@@ -623,7 +764,7 @@ def test_unserialisable_custody_timestamp_is_rejected_before_preparation(
 
 
 def test_dst_fold_window_invalid_after_normalisation_rejects_preparation(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     zone = ZoneInfo("Europe/Zurich")
@@ -672,7 +813,7 @@ def test_dst_fold_window_invalid_after_normalisation_rejects_preparation(
 
 @pytest.mark.parametrize("representation", ["zurich", "utc"])
 def test_valid_dst_fold_window_reopens_as_valid_future_ingest(
-    tmp_path: Path, api: ModuleType, representation: str
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType, representation: str
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     expected_from = datetime(2026, 10, 25, 0, 15, tzinfo=UTC)
@@ -721,7 +862,7 @@ def test_valid_dst_fold_window_reopens_as_valid_future_ingest(
 
 
 def test_original_invalid_dst_fold_window_is_not_repaired_by_normalisation(
-    tmp_path: Path, api: ModuleType
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
     zone = ZoneInfo("Europe/Zurich")

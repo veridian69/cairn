@@ -24,10 +24,10 @@ const token = "synthetic-credential-never-echo-this"
 
 // This fixture follows Cairn's actual flat REST DiagnoseBody, including fields
 // its Python client requires. MCP's structuredContent envelope is not REST.
-const diagnostic = `{"instance_id":"84995229-fc82-4ed7-a03d-cdff053b025b","product_version":"0.1.0","contract_identity":"cairn.memory/v1","contract_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mcp_contract_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","principal_id":"d1dc7c3d-3808-49b6-8334-a632b958f458","principal_kind":"workload","scope":{"realm":"garden","segments":[{"kind":"job","identifier":"chat-1"}]},"classification":"internal","permissions":{"retrieve":true,"ingest":true,"promote":false,"invalidate":false},"evaluated_at":"2026-09-17T01:02:03.123456Z","permission_basis":"current_grants_only"}`
+const diagnostic = `{"instance_id":"84995229-fc82-4ed7-a03d-cdff053b025b","product_version":"0.1.0","contract_identity":"cairn.memory/v2","contract_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mcp_contract_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","principal_id":"d1dc7c3d-3808-49b6-8334-a632b958f458","principal_kind":"workload","scope":{"realm":"garden","segments":[{"kind":"job","identifier":"chat-1"}]},"classification":"internal","permissions":{"retrieve":true,"ingest":true,"promote":false,"invalidate":false},"evaluated_at":"2026-09-17T01:02:03.123456Z","permission_basis":"current_grants_only"}`
 
 func config(endpoint string) gardenauth.Config {
-	return gardenauth.Config{Endpoint: endpoint + "/memory/v1/diagnose", InstanceID: instance,
+	return gardenauth.Config{Endpoint: endpoint + "/memory/v2/diagnose", InstanceID: instance,
 		Scope: gardenauth.Scope{Realm: "garden", Segments: []gardenauth.Segment{{Kind: "job", Identifier: "chat-1"}}}, Classification: "internal"}
 }
 
@@ -42,7 +42,7 @@ func client(t *testing.T, endpoint string) *gardenauth.Client {
 
 func TestAuthenticateUsesExactDiagnosticRequest(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.RequestURI() != "/memory/v1/diagnose" {
+		if r.Method != "POST" || r.URL.RequestURI() != "/memory/v2/diagnose" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 		}
 		if r.Header.Get("Authorization") != "Bearer "+token {
@@ -156,7 +156,7 @@ func TestMalformedDiagnosticsCannotEstablishIdentity(t *testing.T) {
 		"duplicate permission":   strings.Replace(diagnostic, `"retrieve":true`, `"retrieve":false,"retrieve":true`, 1),
 		"duplicate root":         strings.Replace(diagnostic, `"principal_kind":"workload"`, `"principal_kind":"human","principal_kind":"workload"`, 1),
 		"case alias":             strings.Replace(diagnostic, `"principal_kind":"workload"`, `"PRINCIPAL_KIND":"workload"`, 1),
-		"wrong contract":         strings.Replace(diagnostic, "cairn.memory/v1", "cairn.memory/v2", 1),
+		"wrong contract":         strings.Replace(diagnostic, "cairn.memory/v2", "cairn.memory/v1", 1),
 		"wrong permission basis": strings.Replace(diagnostic, "current_grants_only", "cached_permissions", 1),
 		"invalid digest":         strings.Replace(diagnostic, strings.Repeat("a", 64), "invalid", 1),
 		"invalid version":        strings.Replace(diagnostic, `"0.1.0"`, `"untrusted prose"`, 1),
@@ -403,5 +403,24 @@ func TestExplicitIdentityEncodingIsAccepted(t *testing.T) {
 	defer srv.Close()
 	if _, err := client(t, srv.URL).Authenticate(context.Background(), token); err != nil {
 		t.Fatalf("identity encoding: %v", err)
+	}
+}
+
+func TestDiagnosePathIsTheEmbeddedReleaseValue(t *testing.T) {
+	// The installer reads diagnose_path.txt from a release checkout; the
+	// validator must consume exactly that value.
+	if gardenauth.DiagnosePath != "/memory/v2/diagnose" {
+		t.Fatalf("diagnose path %q", gardenauth.DiagnosePath)
+	}
+	// The valid fixture, changing only the endpoint path.
+	valid := config("https://cairn.example.test")
+	if _, err := gardenauth.New(valid); err != nil {
+		t.Fatalf("v2 diagnose endpoint refused: %v", err)
+	}
+	legacy := valid
+	legacy.Endpoint = "https://cairn.example.test/memory/v1/diagnose"
+	_, err := gardenauth.New(legacy)
+	if err == nil || err.Error() != "invalid Cairn diagnostic endpoint" {
+		t.Fatalf("v1 diagnose endpoint: %v", err)
 	}
 }

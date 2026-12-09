@@ -45,7 +45,7 @@ func seedGatewayRuntime(t *testing.T, root, dataDir string) {
 	gateway, err := garden.New(ctx, garden.Config{
 		Listen: "127.0.0.1:0", DataDir: dataDir, DaemonURLFile: urlFile,
 		Auth: gardenauth.Config{
-			Endpoint: "http://127.0.0.1:9/memory/v1/diagnose", InstanceID: gatewayInstance,
+			Endpoint: "http://127.0.0.1:9/memory/v2/diagnose", InstanceID: gatewayInstance,
 			Scope:          gardenauth.Scope{Realm: "test", Segments: []gardenauth.Segment{}},
 			Classification: "internal",
 		},

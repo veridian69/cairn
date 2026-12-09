@@ -18,7 +18,7 @@ from cairn.authority.retrieval import (
     _covering_retrieve_grants,
     _load_candidates,
 )
-from cairn.catalogue.sqlite import CatalogueStorageError, read_connection
+from cairn.catalogue.sqlite import CatalogueStorageError
 from cairn.catalogue.transactions import FailureCode, MutationRejection, Rejected
 
 if TYPE_CHECKING:
@@ -62,11 +62,17 @@ def suggest(
     memory: CairnMemory, actor: Actor, command: Suggest, *, correlation_id: UUID
 ) -> SuggestionResult | Rejected:
     # Local import keeps the helper within the same component without a cycle.
-    from cairn.authority.memory import _ALL_TRUST, _can_read, _json, _visible
+    from cairn.authority.memory import (
+        _ALL_TRUST,
+        _can_read,
+        _json,
+        _superseded,
+        _visible,
+    )
 
     try:
         now = memory._clock()
-        with read_connection(memory._data_path) as connection:
+        with memory._store.read() as connection:
             fetch = fetch_from(connection)
             _, initial_ceiling = memory._access(
                 fetch, actor, command.scope, now, correlation_id, ACTION
@@ -99,7 +105,9 @@ def suggest(
             roots_by_id = {fact.fact_id: fact for fact in roots}
 
         candidates: list[Suggestion] = []
-        observed: dict[UUID, MemoryFact] = {}
+        # The nested limits bound this list even when the byte budget omits a
+        # fact. Those omitted copies also influence the outward result.
+        buffered: list[MemoryFact] = []
         query_roots: dict[UUID, MemoryFact] = {}
         exhausted = False
         degraded = False
@@ -114,13 +122,15 @@ def suggest(
                 History(command.scope, identity, READ_BYTES),
                 correlation_id=correlation_id,
                 _record_limit=RECORD_LIMIT,
+                _audit_predecessors=False,
+                _before_budget=buffered,
+                _descriptors=False,
             )
             if isinstance(history, Rejected):
                 return history
             work_bytes += history.budget_consumed
             exhausted |= history.budget_exhausted
             facts = {fact.fact.fact_id: fact for fact in history.facts}
-            observed.update(facts)
             if identity in facts:
                 query_roots[identity] = facts[identity]
                 queries.append((roots_by_id[identity].body, identity))
@@ -160,6 +170,7 @@ def suggest(
                         )
                     )
 
+        on_invalid = memory._semantic_failure(correlation_id)
         for query, root_id in queries:
             recalled = memory.recall(
                 actor,
@@ -167,12 +178,22 @@ def suggest(
                 correlation_id=correlation_id,
                 _candidate_limit=RECORD_LIMIT,
                 _include_relationships=True,
+                # The final suggestion audit records only the references disclosed.
+                _audit_predecessors=False,
+                _before_budget=buffered,
+                # Duplicates are what suggest looks for: never fold them.
+                _fold=False,
+                # Current facts only: no history-intent predecessors.
+                _predecessors=False,
+                _on_semantic_invalid=on_invalid,
             )
             if isinstance(recalled, Rejected):
                 return recalled
             work_bytes += recalled.budget_consumed
             exhausted |= recalled.budget_exhausted
-            degraded |= recalled.semantic_degraded or memory._index is None
+            degraded |= recalled.semantic_degraded or (
+                memory._store.dialect == "sqlite" and memory._index is None
+            )
             policy = recalled.policy
             recalled_facts = {hit.fact.fact_id: hit for hit in recalled.hits}
             for disagreement in recalled.disagreements:
@@ -193,7 +214,6 @@ def suggest(
                         )
                     )
             for hit in recalled.hits:
-                observed[hit.fact.fact_id] = hit
                 if hit.fact.fact_id == root_id:
                     continue
                 historical_root = root_id is not None and not _admitted(
@@ -246,8 +266,11 @@ def suggest(
 
         # Final current-authority check covers buffered evidence too: otherwise
         # omission flags could retain information from a now-hidden candidate.
+        observed: dict[UUID, list[MemoryFact]] = {}
+        for buffered_fact in buffered:
+            observed.setdefault(buffered_fact.fact.fact_id, []).append(buffered_fact)
         now = memory._clock()
-        with read_connection(memory._data_path) as connection:
+        with memory._store.read() as connection:
             fetch = fetch_from(connection)
             grants, ceiling = memory._access(
                 fetch, actor, command.scope, now, correlation_id, ACTION
@@ -265,15 +288,37 @@ def suggest(
                     raise memory._refuse(fetch, actor, correlation_id, ACTION)
                 if identity in roots_by_id and fact != roots_by_id[identity]:
                     raise memory._refuse(fetch, actor, correlation_id, ACTION)
-                if identity in observed:
-                    fresh = memory._fact(fetch, fact, command.scope, ceiling, now)
-                    prior = observed[identity]
-                    if (fresh.fact, fresh.source_principal_id, fresh.source_type) != (
+            observed_facts = [fact for fact in loaded if fact.fact_id in observed]
+            prepared = memory._prepare_provenance(
+                fetch, observed_facts, command.scope, ceiling, now
+            )
+            predecessors = _superseded(fetch, observed, command.scope, ceiling, now)
+            for fact in observed_facts:
+                fresh = memory._fact(
+                    fetch,
+                    fact,
+                    command.scope,
+                    ceiling,
+                    now,
+                    prepared=prepared,
+                    supersedes=predecessors.get(fact.fact_id, ()),
+                )
+                if any(
+                    (
+                        fresh.fact,
+                        fresh.source_principal_id,
+                        fresh.source_type,
+                        fresh.supersedes,
+                    )
+                    != (
                         prior.fact,
                         prior.source_principal_id,
                         prior.source_type,
-                    ):
-                        raise memory._refuse(fetch, actor, correlation_id, ACTION)
+                        prior.supersedes,
+                    )
+                    for prior in observed[fact.fact_id]
+                ):
+                    raise memory._refuse(fetch, actor, correlation_id, ACTION)
             for candidate in selected:
                 if candidate.kind in ("exact_duplicate", "possible_duplicate") and any(
                     not _admitted(
@@ -301,16 +346,14 @@ def suggest(
             grant.grant_id,
             correlation_id,
             ACTION,
-            tuple(
-                dict.fromkeys(f.fact.fact_id for item in selected for f in item.facts)
-            ),
+            (fact for item in selected for fact in item.facts),
         )
         return SuggestionResult(tuple(selected), consumed, exhausted, degraded, policy)
     except MutationRejection as error:
         return memory._reject(error)
     except CatalogueStorageError:
         # Stored-value corruption must not turn into raw content-bearing errors.
-        with read_connection(memory._data_path) as connection:
+        with memory._store.read() as connection:
             refusal = memory._refuse(
                 fetch_from(connection), actor, correlation_id, ACTION
             )

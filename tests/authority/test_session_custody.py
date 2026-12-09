@@ -1,28 +1,49 @@
-"""Real custody, response loss and writer-fence regressions for durable turns."""
+"""Real custody, response loss and writer-fence regressions for durable turns.
+
+On both backends (plan slice 4, PR C4). A write the code under test makes
+in its own transaction stays its own where ``cairn_app`` may make it: the
+revocation of a grant, registered for the test (``Catalogue.extend``). A
+write PostgreSQL refuses there, a change to an immutable row past its
+trigger, is on PostgreSQL a ``catalogue.tamper`` block of its own in the
+narrowest mode, committed while the writer waits in its hook, so that the
+writer's next read, at READ COMMITTED, sees it; on SQLite it stays the
+writer's own statement, rolled back with the denial. The competing write
+of a race goes through the catalogue's store, and each test counts its
+hook's firings.
+"""
 
 import json
-import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
+import psycopg
 import pytest
 import test_retrieval as f
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
 from test_ingest_composed_guard import _revoke
-from test_sessions import _call, _service, _start
+from test_mutations import _tampered
+from test_sessions import _call, _one_write, _revoking, _service, _start
 
 from cairn.authority import session_types as api
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.mutations import IngestAssertion
 from cairn.authority.sessions import CairnSessions
 from cairn.catalogue.audit import Classification
-from cairn.catalogue.sqlite import _open_write_connection, read_connection
 from cairn.catalogue.transactions import Committed, Rejected, Replayed
+
+# The revocation a writer makes in its own transaction, or a race makes
+# through the store: the test's own statement, registered for it
+# (Catalogue.extend, before the test's first store is built).
+_REVOKE = "INSERT INTO grant_revocations VALUES (?, ?, ?, ?)"
+_SITE = "tests/authority/test_session_custody.py"
 
 
 def _prepared(path: Path, *, empty: bool = False) -> tuple[CairnSessions, UUID, UUID]:
@@ -92,7 +113,93 @@ def _another_prepared(service: CairnSessions, sid: UUID) -> UUID:
     return tid
 
 
+def _custody_rows(path: Path) -> tuple[int, int]:
+    """The ingest idempotency records and the terminals, by count."""
+    (ingests,) = f._rows(
+        path, "SELECT count(*) FROM idempotency_records WHERE operation='ingest'"
+    )
+    (terminals,) = f._rows(path, "SELECT count(*) FROM memory_session_terminals")
+    return (cast(int, ingests[0]), cast(int, terminals[0]))
+
+
+def _name(catalogue: Catalogue, path: Path) -> str:
+    """The fixture's name for the PostgreSQL catalogue at ``path``."""
+    assert catalogue.backend == "postgres"
+    name = catalogue.name_of(path)
+    assert name is not None, path
+    return name
+
+
+# The bindings the custody writer reads again, each changed by the test
+# inside that writer (``test_custody_writer_checks_every_preparation_binding_
+# before_replay``), with the value SQLite's statement writes.
+_BINDINGS = {
+    "instance": ("memory_sessions", "instance_id"),
+    "owner": ("memory_sessions", "principal_id"),
+    "scope": ("memory_sessions", "scope_segments"),
+    "classification": ("memory_sessions", "classification"),
+    "attempt": ("memory_session_turns", "attempt_id"),
+    "digest": ("memory_session_preparations", "payload_digest"),
+    "payload": ("memory_session_preparations", "payload"),
+}
+_PREPARATION = (
+    "SELECT session_id, turn_id, payload, payload_digest, mutation_id "
+    "FROM memory_session_preparations"
+)
+
+
+def _changed_on_postgres(
+    catalogue: Catalogue, path: Path, field: str, value: object
+) -> Callable[[], None]:
+    """PostgreSQL: the binding ``field`` changed to ``value`` by a ``data``
+    tamper block, committed; returns what puts it back.
+
+    The table's no-update or no-delete trigger is what refuses the change,
+    and the foreign keys are judged when the block closes. SQLite's
+    statement must first delete the claims and terminals that refer to a
+    preparation's digest, since its keys are immediate; here the keys are
+    the block's bypass, and the reference left dangling is a refusal of the
+    block's own, so the one row is all that changes. What is put back is
+    that row, so that what the call left is judged by the same assertions
+    as on SQLite, where the denial's rollback takes the change with it."""
+    name = _name(catalogue, path)
+    if field == "missing":
+        (row,) = catalogue_rows.rows(path, _PREPARATION)
+        with catalogue.tamper(name, "data") as connection:
+            connection.execute("DELETE FROM memory_session_preparations")
+
+        def put_back_row() -> None:
+            with catalogue_rows.write(path) as connection:
+                connection.execute(
+                    "INSERT INTO memory_session_preparations (session_id, turn_id, "
+                    "payload, payload_digest, mutation_id) VALUES (?, ?, ?, ?, ?)",
+                    row,
+                )
+
+        return put_back_row
+    table, column = _BINDINGS[field]
+    (old,) = catalogue_rows.rows(path, f"SELECT {column} FROM {table}")
+    with catalogue.tamper(name, "data") as connection:
+        if field == "owner":
+            connection.execute(
+                "INSERT INTO principals VALUES (?, 'workload', 'synthetic-other', ?)",
+                (value, f._TS),
+            )
+        connection.execute(f"UPDATE {table} SET {column} = ?", (value,))
+
+    def put_back() -> None:
+        with catalogue.tamper(name, "data") as connection:
+            connection.execute(f"UPDATE {table} SET {column} = ?", old)
+            if field == "owner":
+                connection.execute(
+                    "DELETE FROM principals WHERE principal_id = ?", (value,)
+                )
+
+    return put_back
+
+
 def test_cross_turn_caller_key_reuse_rejects_before_any_new_custody(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     service, sid, first = _prepared(tmp_path)
@@ -108,6 +215,7 @@ def test_cross_turn_caller_key_reuse_rejects_before_any_new_custody(
 
 
 def test_concurrent_cross_turn_caller_key_reuse_has_only_winners_custody(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     service, sid, first = _prepared(tmp_path)
@@ -139,7 +247,7 @@ def test_concurrent_cross_turn_caller_key_reuse_has_only_winners_custody(
 
 
 def test_claim_response_loss_reserves_key_without_custody_and_recovers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, sid, first = _prepared(tmp_path)
     second = _another_prepared(service, sid)
@@ -172,8 +280,9 @@ def test_claim_response_loss_reserves_key_without_custody_and_recovers(
 
 @pytest.mark.parametrize("replay", [False, True])
 def test_claim_writer_requires_current_authority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
 ) -> None:
+    catalogue.extend([_REVOKE], _SITE)
     service, sid, tid = _prepared(tmp_path)
     key = uuid4()
     if replay:
@@ -187,7 +296,7 @@ def test_claim_writer_requires_current_authority(
 
             def revoke(transaction: Any) -> None:
                 transaction.execute(
-                    "INSERT INTO grant_revocations VALUES (?, ?, ?, ?)",
+                    _REVOKE,
                     (
                         str(f._SECOND_GRANT_ID),
                         f._TS,
@@ -210,7 +319,7 @@ def test_claim_writer_requires_current_authority(
 
 @pytest.mark.parametrize("replay", [False, True])
 def test_ingest_writer_requires_exact_durable_claim_before_replay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
     key = uuid4()
@@ -218,50 +327,63 @@ def test_ingest_writer_requires_exact_durable_claim_before_replay(
         assert isinstance(_commit(service, sid, tid, key), Committed)
     before = _facts(tmp_path)
     actual = service._authority.ingest
+    changes: list[str] = []
+    ingested: list[Any] = []
 
     def changed_claim(*args: Any, **kwargs: Any) -> Any:
         guard = kwargs["commit_guard"]
 
         def change(transaction: Any) -> None:
-            transaction.execute("DROP TRIGGER memory_session_commit_claims_no_update")
-            transaction.execute(
-                "UPDATE memory_session_commit_claims SET command_digest=?", (b"x" * 32,)
-            )
+            if catalogue.backend == "sqlite":
+                transaction.execute(
+                    "DROP TRIGGER memory_session_commit_claims_no_update"
+                )
+                transaction.execute(
+                    "UPDATE memory_session_commit_claims SET command_digest=?",
+                    (b"x" * 32,),
+                )
+            else:
+                # Refused to cairn_app and by the no-update trigger: a data
+                # tamper, committed while this writer waits here.
+                with catalogue.tamper(_name(catalogue, tmp_path), "data") as raw:
+                    raw.execute(
+                        "UPDATE memory_session_commit_claims SET command_digest = ?",
+                        (b"x" * 32,),
+                    )
+            changes.append("claim")
             guard(transaction)
 
         kwargs["commit_guard"] = change
-        return actual(*args, **kwargs)
+        ingested.append(actual(*args, **kwargs))
+        return ingested[-1]
 
     monkeypatch.setattr(service._authority, "ingest", changed_claim)
-    assert isinstance(_commit(service, sid, tid, key), Rejected)
+    outcome = _commit(service, sid, tid, key)
+    assert changes == ["claim"]
+    # The ingest's own writer refused, by its custody fence, and its refusal
+    # is the commit's.
+    (refused,) = ingested
+    assert isinstance(refused, Rejected) and outcome == refused
+    assert refused.failure.code == "idempotency_conflict"
     assert _facts(tmp_path) == before
+    assert _custody_rows(tmp_path) == (int(replay), int(replay))
 
 
 def test_historical_terminal_without_claim_still_reserves_caller_key(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     service, sid, first = _prepared(tmp_path)
     key = uuid4()
     original = _commit(service, sid, first, key)
     assert isinstance(original, Committed)
-    # Retain exactly the terminal/ingest state that pre-0011 code persisted.
-    with _open_write_connection(tmp_path, create=False) as connection:
-        for name in (
-            "memory_session_commit_claims_no_delete",
-            "trg_idempotency_records_no_delete",
-        ):
-            sql = connection.execute(
-                "SELECT sql FROM sqlite_schema WHERE name=?", (name,)
-            ).fetchone()[0]
-            connection.execute(f"DROP TRIGGER {name}")
-            if name == "memory_session_commit_claims_no_delete":
-                connection.execute("DELETE FROM memory_session_commit_claims")
-            else:
-                connection.execute(
-                    "DELETE FROM idempotency_records WHERE operation='session-commit-claim'"
-                )
-            connection.execute(sql)
-        connection.commit()
+    # Retain exactly the terminal/ingest state that pre-0011 code persisted:
+    # both rows past their no-delete triggers, in one data tamper block.
+    with _tampered(catalogue, tmp_path, "data") as connection:
+        connection.execute("DELETE FROM memory_session_commit_claims")
+        connection.execute(
+            "DELETE FROM idempotency_records WHERE operation='session-commit-claim'"
+        )
     second = _another_prepared(service, sid)
     before = _facts(tmp_path)
     assert isinstance(_commit(service, sid, second, key), Rejected)
@@ -271,6 +393,7 @@ def test_historical_terminal_without_claim_still_reserves_caller_key(
 
 
 def test_commit_preserves_actual_complete_receipts_and_exact_response_loss_replay(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
@@ -308,7 +431,7 @@ def test_commit_preserves_actual_complete_receipts_and_exact_response_loss_repla
 
 
 def test_crash_gap_reopens_and_replays_real_ingest_without_callback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
     actual = service._authority.ingest
@@ -330,20 +453,20 @@ def test_crash_gap_reopens_and_replays_real_ingest_without_callback(
     assert recovered.value.custody_result == captured[0].value
     assert recovered.value.custody_receipt == captured[0].mutation_receipt
     assert recovered.value.custody_audit_receipt is not None
-    with read_connection(tmp_path) as connection:
-        row = connection.execute(
-            "SELECT canonical_event FROM audit_events WHERE event_id=?",
-            (str(recovered.value.custody_audit_receipt.event_id),),
-        ).fetchone()
-        assert json.loads(row[0])["replay_of_mutation_id"] == str(
-            captured[0].mutation_receipt.mutation_id
-        )
+    (row,) = catalogue_rows.rows(
+        tmp_path,
+        "SELECT canonical_event FROM audit_events WHERE event_id=?",
+        (str(recovered.value.custody_audit_receipt.event_id),),
+    )
+    assert json.loads(row[0])["replay_of_mutation_id"] == str(
+        captured[0].mutation_receipt.mutation_id
+    )
     assert _facts(tmp_path) == before
     # The authority accepts no model callback; reopening uses stored output only.
 
 
 def test_empty_preparation_skips_without_any_custody(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, sid, tid = _prepared(tmp_path, empty=True)
 
@@ -366,7 +489,9 @@ def test_empty_preparation_skips_without_any_custody(
 
 
 @pytest.mark.parametrize("state", ["missing", "started", "abandoned"])
-def test_unprepared_turn_never_commits(tmp_path: Path, state: str) -> None:
+def test_unprepared_turn_never_commits(
+    catalogue: Catalogue, tmp_path: Path, state: str
+) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
     if state == "missing":
         tid = uuid4()
@@ -384,8 +509,13 @@ def test_unprepared_turn_never_commits(tmp_path: Path, state: str) -> None:
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("grant", [f._SECOND_GRANT_ID, f._DATA_GRANT_ID])
 def test_current_grant_loss_inside_actual_custody_transaction_denies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool, grant: UUID
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: bool,
+    grant: UUID,
 ) -> None:
+    catalogue.extend([_REVOKE], _SITE)
     service, sid, tid = _prepared(tmp_path)
     key = uuid4()
     if replay:
@@ -398,7 +528,7 @@ def test_current_grant_loss_inside_actual_custody_transaction_denies(
 
         def revoke_then_guard(transaction: Any) -> None:
             transaction.execute(
-                "INSERT INTO grant_revocations VALUES (?, ?, ?, ?)",
+                _REVOKE,
                 (str(grant), f._TS, str(f._AGENT_ID), "synthetic_revocation"),
             )
             guard(transaction)
@@ -415,7 +545,7 @@ def test_current_grant_loss_inside_actual_custody_transaction_denies(
 
 
 def test_revoked_owner_cannot_recover_crash_gap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
     actual = service._authority.ingest
@@ -436,7 +566,7 @@ def test_revoked_owner_cannot_recover_crash_gap(
 
 @pytest.mark.parametrize("same_key", [False, True])
 def test_competing_commits_produce_one_fact_batch_and_one_terminal(
-    tmp_path: Path, same_key: bool
+    catalogue: Catalogue, tmp_path: Path, same_key: bool
 ) -> None:
     _, sid, tid = _prepared(tmp_path)
     barrier = threading.Barrier(2)
@@ -470,6 +600,7 @@ def test_competing_commits_produce_one_fact_batch_and_one_terminal(
     ],
 )
 def test_custody_writer_checks_every_preparation_binding_before_replay(
+    catalogue: Catalogue,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     replay: bool,
@@ -481,6 +612,9 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
         assert isinstance(_commit(service, sid, tid, key), Committed)
     before = _facts(tmp_path)
     actual = service._authority.ingest
+    changes: list[str] = []
+    put_back: list[Callable[[], None]] = []
+    ingested: list[Any] = []
 
     def tamper(*args: Any, **kwargs: Any) -> Any:
         guard = kwargs["commit_guard"]
@@ -530,6 +664,13 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
                     (),
                 ),
             }[field]
+            if catalogue.backend == "postgres":
+                literal = {"scope": "[]", "classification": "restricted"}
+                value = values[0] if values else literal.get(field)
+                put_back.append(_changed_on_postgres(catalogue, tmp_path, field, value))
+                changes.append(field)
+                guard(transaction)
+                return
             transaction.execute(
                 f"DROP TRIGGER {table}_no_{'delete' if field == 'missing' else 'update'}"
             )
@@ -547,13 +688,31 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
                     (values[0], f._TS),
                 )
             transaction.execute(sql, values)
+            changes.append(field)
             guard(transaction)
 
         kwargs["commit_guard"] = changed
-        return actual(*args, **kwargs)
+        ingested.append(actual(*args, **kwargs))
+        return ingested[-1]
 
     monkeypatch.setattr(service._authority, "ingest", tamper)
-    assert isinstance(_commit(service, sid, tid, key), Rejected)
+    outcome = _commit(service, sid, tid, key)
+    assert changes == [field]
+    # Judged before anything is put back: the ingest's own writer refused,
+    # by its custody fence, and that refusal is the commit's; no fact, no
+    # ingest record and no terminal was added.
+    (refused,) = ingested
+    assert isinstance(refused, Rejected) and outcome == refused
+    assert refused.failure.code == (
+        "authorisation_denied"
+        if field in {"instance", "owner", "scope"}
+        else "invalid_request"
+    )
+    assert _facts(tmp_path) == before
+    assert _custody_rows(tmp_path) == (int(replay), int(replay))
+    assert len(put_back) == (1 if catalogue.backend == "postgres" else 0)
+    for restore in put_back:
+        restore()
     assert _facts(tmp_path) == before
     assert _read(_service(tmp_path), sid, tid).state == (
         "committed" if replay else "prepared"
@@ -562,30 +721,44 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_grant_loss_at_terminal_writer_never_records_completion(
-    tmp_path: Path, empty: bool
+    catalogue: Catalogue, tmp_path: Path, empty: bool
 ) -> None:
+    catalogue.extend([_REVOKE], _SITE)
     _, sid, tid = _prepared(tmp_path, empty=empty)
     calls = 0
+    fires: list[int] = []
+    revoke = _revoking(catalogue, tmp_path, f._SECOND_GRANT_ID, fires)
 
     def boundary() -> None:
         nonlocal calls
         calls += 1
         if calls == (2 if empty else 3):
-            _revoke(tmp_path, f._SECOND_GRANT_ID)
+            revoke()
 
     outcome = _commit(_service(tmp_path, boundary=boundary), sid, tid)
+    assert fires == _one_write(catalogue)
     assert isinstance(outcome, Rejected)
     assert len(_facts(tmp_path)) == (0 if empty else 2)
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_terminals") == [(0,)]
 
 
-def test_real_process_exit_after_custody_recovers_same_batch(tmp_path: Path) -> None:
+@pytest.mark.sqlite_only
+def test_real_process_exit_after_custody_recovers_same_batch(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """SQLite only: the child process builds its own service on the data
+    path, which there is the catalogue file. On PostgreSQL the fixture's
+    store and its lease live in this process; a child would need the
+    database's login and a lease of its own, taken after the fixture
+    released its lease without dropping the database, which is PR D's
+    (plan slice 4, PR D Step 6b)."""
     _, sid, tid = _prepared(tmp_path)
     code = """
 import os, sys
 from pathlib import Path
 from uuid import UUID
 sys.path.insert(0, 'tests/authority')
+sys.path.insert(0, 'tests')
 from test_session_custody import _commit
 from test_sessions import _service
 from cairn.catalogue.transactions import Committed
@@ -615,7 +788,7 @@ _commit(service, UUID(sys.argv[2]), UUID(sys.argv[3]))
 
 @pytest.mark.parametrize("wrong", ["preparation", "digest"])
 def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
-    tmp_path: Path, wrong: str
+    catalogue: Catalogue, tmp_path: Path, wrong: str
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
     assert isinstance(_commit(service, sid, tid), Committed)
@@ -627,9 +800,18 @@ def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
         service, "prepare", api.PrepareTurn(f._SCOPE, sid, other, attempt, "", ())
     )
     assert isinstance(prepared, Committed)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("DROP TRIGGER memory_session_terminals_no_update")
-        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+    # The database's own key refuses: the no-update trigger is put out of
+    # the way by a schema block (dropped on SQLite, disabled on PostgreSQL,
+    # where a foreign key's own triggers stay enabled), and the update is
+    # made by the schema's owner with every key in force.
+    with _tampered(catalogue, tmp_path, "schema") as connection:
+        connection.execute(
+            "DROP TRIGGER memory_session_terminals_no_update"
+            if catalogue.backend == "sqlite"
+            else "ALTER TABLE memory_session_terminals "
+            "DISABLE TRIGGER memory_session_terminals_no_update"
+        )
+        with pytest.raises(Exception, match="(?i)foreign key") as refused:
             if wrong == "preparation":
                 connection.execute(
                     "UPDATE memory_session_terminals SET preparation_mutation_id=?",
@@ -640,10 +822,29 @@ def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
                     "UPDATE memory_session_terminals SET preparation_digest=?",
                     (b"x" * 32,),
                 )
-        connection.rollback()
+    if catalogue.backend == "sqlite":
+        assert (type(refused.value).__name__, str(refused.value)) == (
+            "IntegrityError",
+            "FOREIGN KEY constraint failed",
+        )
+        return
+    # The key of four columns, to the preparation's identity and digest:
+    # the single-column key to its mutation alone would admit the first.
+    assert isinstance(refused.value, psycopg.errors.ForeignKeyViolation)
+    assert catalogue_rows.rows(
+        tmp_path,
+        "SELECT con.conname::pg_catalog.text FROM pg_catalog.pg_constraint con "
+        "JOIN pg_catalog.pg_class c ON c.oid = con.conrelid "
+        "JOIN pg_catalog.pg_class p ON p.oid = con.confrelid "
+        "WHERE c.relname = 'memory_session_terminals' "
+        "AND p.relname = 'memory_session_preparations' AND con.contype = 'f' "
+        "AND pg_catalog.cardinality(con.conkey) = 4",
+    ) == [(refused.value.diag.constraint_name,)]
 
 
-def test_rejected_normal_ingest_cannot_become_terminal(tmp_path: Path) -> None:
+def test_rejected_normal_ingest_cannot_become_terminal(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     service, sid, tid = _prepared(tmp_path)
     key = uuid5(UUID("4e14ee38-0e14-5069-8d36-502c18b1c324"), f"{sid}:{tid}")
     existing = service._authority.ingest(
@@ -667,6 +868,7 @@ def test_rejected_normal_ingest_cannot_become_terminal(tmp_path: Path) -> None:
 
 
 def test_commit_uses_canonical_times_and_normal_candidate_provenance(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     service, sid, tid, attempt = _start(tmp_path, api)
@@ -713,7 +915,7 @@ def test_commit_uses_canonical_times_and_normal_candidate_provenance(
 
 
 def test_loss_of_terminal_acknowledgement_replays_exact_recorded_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, sid, tid = _prepared(tmp_path)
     actual = service._transactions.mutate_idempotent

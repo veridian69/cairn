@@ -29,7 +29,7 @@ item bytes, default 16384; the item limit is 1–16, default 8. Complete evidenc
 items count towards that budget, including comparison roots and relationship
 endpoints. An item that does not fit is omitted, not stripped of its attribution.
 
-REST uses `POST /memory/v1/suggest`; memory MCP exposes `suggest` with read-only,
+REST uses `POST /memory/v2/suggest`; memory MCP exposes `suggest` with read-only,
 non-destructive annotations. Both use the same authority. No idempotency key or
 mutation authority override is accepted. The client checks its expected instance
 before sending content; the server checks that restriction again before invoking

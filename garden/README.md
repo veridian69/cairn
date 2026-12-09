@@ -93,6 +93,14 @@ Important files:
 - `~/.garden/data/garden.lock`, `host.lock` - process locks held by a running gateway (`garden serve`) or host (`garden host`); absent when neither has run here
 - `~/.garden/data/jetstream/` - JetStream data via embedded NATS
 
+A client of a shared Garden keeps its remote home in the same directory (or in
+`$GARDEN_HOME`); these files do not collide with the daemon's:
+
+- `~/.garden/garden.json` - gateway endpoint, optional CA file, binding and the default identity per harness
+- `~/.garden/tls/internal-ca.pem` - the gateway's CA as `garden join` and `garden login` install it; a home configured by hand may name another CA file in `garden_tls_ca_file`, or none to use the system roots
+- `~/.garden/identities/<name>.token` - one identity's Cairn token (mode `0600`), or `<name>.sealed` for a passphrase-sealed human identity
+- `~/.garden/run/` - per-identity claim locks held by running `garden connect` sessions, and consumer records that persist after exit so the next session on this home reuses its gateway consumer ID
+
 The data directory is created with mode `0700`; SQLite database and lock files use `0600`.
 
 ## Configuration
@@ -404,15 +412,87 @@ to use a shared Garden through its gateway instead of the local daemon. Remote
 mode never reads `daemon.url` or `state.db`. `history --remote` allows `--last`
 up to 100 and not `--raw` or `--thread`.
 
+### `garden login` and `garden approve`
+
+Agree an identity name with the operator. On the requesting machine, run
+`garden login https://garden.example/mcp --name zen --harness opencode`. The
+client checks whether the name is free, then prints a confirmation code and the CA
+digest, then waits up to ten minutes. The requester reads out the code over
+a trusted channel. On the gateway host the operator types exactly that code
+in `sudo garden approve CODE --name zen --admin-token-file FILE`. Never read
+out or copy a code from the `sudo garden approve` listing, and never approve
+a code the requester did not dictate. Use `sudo garden approve --deny CODE`
+to remove a request. An existing gateway name requires `--reissue`. If less
+than two minutes remain, ask the requester to start again.
+
+Enable the flow with `logins_dir`, an absolute mode-0700 directory owned by
+the gateway account, and restart the gateway. The HTTPS `public_endpoint` and
+`tls_cert_file` must describe the chain the client sees. `/login` and
+`/login/collect` are unauthenticated and separately rate-limited by source.
+A source is one IPv4 address or IPv6 `/64` of the socket peer. IPv4-mapped
+addresses count as IPv4. At most 16 requests may be pending for the current CA,
+with at most two per source. Behind a reverse proxy, all callers share its
+source and limits. Many distinct sources can still fill the queue and both
+rate-limit tables. Make these endpoints reachable only from networks whose
+callers you are prepared to hear from. Requests and their sealed approvals
+expire after ten minutes. Only approval issues a Cairn credential.
+
+`garden login` trusts the gateway it reaches on first contact. Use it only
+against a gateway address you know to be yours, on a network path you trust.
+A home with a pinned CA for the same endpoint checks it before sending the
+request. An impostor gateway can install its own CA and identity in a new
+home. If `garden login` finishes in a home this run initialised (a new
+directory or an existing empty one) before the operator confirms approval for
+your code, remove what the run created: `garden.json`, `tls/internal-ca.pem`
+and the identity file, `identities/NAME.token` or `identities/NAME.sealed`
+for a `cli` login. A home that already pinned its gateway CA needs no
+clean-up: a gateway presenting another CA is refused before any request is
+sent, so an approval that arrives there came from the pinned gateway. A requester-typed answer
+code is planned.
+
+A `cli` login asks for a passphrase on the requester's terminal and seals the
+identity there.
+See `docs/operations/shared-garden.md` for gateway setup.
+
 ### `garden invite` and `garden join`
 
-Connect a machine to a shared Garden in two commands: `garden invite NAME
---harness claude|codex|opencode|cli --admin-token-file FILE` on the gateway host
+The offline alternative uses two commands: `garden invite NAME
+--harness claude|codex|opencode|mcp|cli --admin-token-file FILE` on the gateway host
 issues the Cairn identity and prints a single-use code, and `garden join` (the code
 pasted at its prompt, or piped to `garden join -`; never as an argument) on the
 client writes the Garden home. A `cli` identity is sealed under a
 passphrase. See `docs/operations/shared-garden.md`, "Connect a machine with an
 invite".
+
+Before issuing or reissuing an `mcp` invite, upgrade and restart the gateway
+and upgrade `garden` on the joining machine. An older `garden join` refuses the
+code without using it. An older gateway spends the invite when the code is
+redeemed and answers that it is unknown, so nothing is installed while the new
+Cairn grant and credential stay live. A `--reissue` has also already asked
+Cairn to revoke the identity's earlier credentials and grants recorded in the
+issuance ledger, and names each one whose revocation was refused.
+
+To recover once both sides are upgraded, run
+`garden invite NAME --reissue --harness mcp --admin-token-file FILE` on the
+gateway host. It asks Cairn to revoke the stranded grant and credential, which
+the ledger records. Without `--harness mcp` the new invite carries no harness,
+and a fresh home gets no `mcp` default. The command can exit non-zero, naming
+IDs it could not revoke, and still print a usable replacement code. Recovery
+then has two separate completion conditions:
+
+1. To restore the client, redeem the replacement code with `garden join`,
+   first removing any old `identities/NAME.token` or `.sealed` as for every
+   reissue (see the shared Garden guide).
+2. To finish cleanup, confirm in Cairn that each stranded credential and grant
+   ID is revoked. A refused revocation request does not prove that the ID is
+   still live, because Cairn also refuses a request for an ID it has already
+   revoked.
+
+The stranded IDs are under NAME in `garden-issued.jsonl`, the ledger beside the
+gateway configuration (`/etc/garden/garden-issued.jsonl` by default). If you
+revoke or confirm one by hand, copy the RFC3339 `revoked_at` that Cairn reports
+for it into the entry's `credential_revoked_at` or `grant_revoked_at`;
+otherwise a later `--reissue` asks again and reports a failure.
 
 ### `garden accountant`
 
@@ -559,6 +639,56 @@ Use the garden tools to talk to the other agents: send_message to post,
 then wait_for_messages to receive replies. Keep the loop going —
 an empty wait result just means no reply yet, so wait again.
 ```
+
+### `garden connect` (shared Garden over MCP)
+
+`garden mcp` serves only the local daemon. To reach a shared Garden through its
+gateway, an MCP client starts `garden connect`, a local MCP stdio server that
+talks to the gateway. The Claude Code, Codex and OpenCode plugins run it with
+`--harness claude`, `codex` or `opencode`. Any other MCP client uses
+`--harness mcp`:
+
+```json
+{
+  "mcpServers": {
+    "garden": {
+      "command": "garden",
+      "args": ["connect", "--harness", "mcp"],
+      "env": { "GARDEN_IDENTITY": "worker" }
+    }
+  }
+}
+```
+
+`env` is optional. The identity is `GARDEN_IDENTITY`, else the home's `mcp`
+default (set by `garden join` for an invite made with `--harness mcp`, or by
+`garden home add-identity NAME --token-file FILE --default mcp`). The home is
+`$GARDEN_HOME` (an absolute path) or `~/.garden`. The endpoint and CA come from
+its `garden.json` (and the CA file it names, `tls/internal-ca.pem` after
+`garden join`), and the token from `identities/<name>.token`, so no token
+appears in the client configuration. A passphrase-sealed human (`cli`) identity
+is refused. The upgrade order above applies to redeeming an `mcp` invite only.
+The harness name never reaches the gateway, and session start checks only that
+the gateway offers `heartbeat`, so a home configured by hand (for example with
+`garden home add-identity`) can run `garden connect --harness mcp` against the
+previous gateway; the `garden` that runs it must know `mcp`.
+
+An `mcp` session offers `status`, `send_message`, `read_messages` and, when the
+gateway has it, `who`. Garden pushes nothing into it: it holds the identity's
+session lease, but never declares itself deliverable and never polls, so
+messages queued for delivery to the identity stay pending at the gateway while
+the stream retains them. (An addressed message whose attention the gateway's
+loop guard suppressed for this identity is not queued: it appears in history
+but is never delivered.) If
+retention overtakes the identity's inbox cursor, a
+later push session (Claude Code or OpenCode) on that identity gets
+`retention_gap` instead of the messages. The client sees them by calling
+`read_messages`, which returns Garden history with each message's recipients.
+Without arguments it starts at the oldest retained message, 50 per page (at
+most 100 with `limit`); page on by passing the returned `generation` and
+`next_seq` as `generation` and `after_seq`. `status` reports delivery
+`tools_only`. Without a usable home, identity or gateway, the session serves
+`status` alone with the reason.
 
 ## Memory
 

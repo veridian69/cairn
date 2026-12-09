@@ -90,7 +90,7 @@ def run_dir(tmp_path: Path) -> Path:
         con.commit()
     (out / "workspaces" / "t7-spike-cold").mkdir(parents=True)
     (out / "workspaces" / "t7-spike-cold" / "PR.md").write_text(
-        "# Fix #550\n\nCites fact-2.\n"
+        "# Fix deepdiff #550\n\nCites fact-2.\n"
     )
     (out / "snapshot" / "evidence").mkdir()
     (out / "snapshot" / "evidence" / "ev-9").write_text(
@@ -165,4 +165,4 @@ def test_the_original_verdict_comes_first_and_a_re_verification_is_labelled(
 def test_the_cold_sessions_pr_text_is_included_in_full(tmp_path: Path) -> None:
     text = transcript.render(run_dir(tmp_path))
     assert "## Pull request text written by the cold session" in text
-    assert "# Fix #550\n\nCites fact-2." in text
+    assert "# Fix deepdiff #550\n\nCites fact-2." in text

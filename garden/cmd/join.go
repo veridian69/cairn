@@ -57,22 +57,25 @@ func newJoinCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		out := cmd.OutOrStdout()
-		fmt.Fprintf(out, "joined Garden as %s in %s\n", result.Name, result.Home)
-		for _, path := range result.Written {
-			fmt.Fprintf(out, "  wrote %s\n", path)
-		}
-		if result.Sealed {
-			fmt.Fprintln(out, "  identity is passphrase-sealed; harness sessions cannot use it")
-		}
-		if result.DefaultSet {
-			fmt.Fprintf(out, "  default for %s is now %s\n", result.Harness, result.Name)
-		} else if result.Harness != "" {
-			fmt.Fprintf(out, "  default for %s already %s; garden.json unchanged\n", result.Harness, result.Name)
-		}
+		printJoined(cmd.OutOrStdout(), result)
 		return nil
 	}
 	return command
+}
+
+func printJoined(out io.Writer, result attention.JoinResult) {
+	fmt.Fprintf(out, "joined Garden as %s in %s\n", result.Name, result.Home)
+	for _, path := range result.Written {
+		fmt.Fprintf(out, "  wrote %s\n", path)
+	}
+	if result.Sealed {
+		fmt.Fprintln(out, "  identity is passphrase-sealed; harness sessions cannot use it")
+	}
+	if result.DefaultSet {
+		fmt.Fprintf(out, "  default for %s is now %s\n", result.Harness, result.Name)
+	} else if result.Harness != "" {
+		fmt.Fprintf(out, "  default for %s already %s; garden.json unchanged\n", result.Harness, result.Name)
+	}
 }
 
 // stdinIsTerminal is a test seam.

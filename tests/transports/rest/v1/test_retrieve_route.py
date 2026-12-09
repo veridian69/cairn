@@ -18,6 +18,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support.store import catalogue_store
 
 from cairn.authority.credentials import mint_token
 from cairn.catalogue.migration import migrate_catalogue
@@ -37,7 +38,7 @@ PRINCIPAL_ID = UUID("22222222-2222-4222-8222-222222222222")
 CREDENTIAL_ID = UUID("33333333-3333-4333-8333-333333333333")
 NOW = datetime(2026, 8, 7, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-FUTURE_TS = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 IDEMPOTENCY_KEY = "3fa85f64-5717-4562-b3fc-2c963f66afa6"
 REPO = {"kind": "repository", "identifier": "acme-repo"}
@@ -457,7 +458,7 @@ def _drain(config: CairnConfig, index: MemoryIndex) -> None:
 
     deliver_projection_outbox(
         CatalogueTransactions(
-            config.paths.data,
+            catalogue_store(config.paths.data),
             writer_gate=threading.Lock(),
             clock=lambda: NOW,
             uuid_factory=uuid4,

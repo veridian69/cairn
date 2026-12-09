@@ -67,7 +67,7 @@ func TestAttentionAdaptersEndToEndWithCentralGarden(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"instance_id": e2eInstance, "product_version": "0.1.0",
-			"contract_identity": "cairn.memory/v1", "contract_digest": strings.Repeat("a", 64),
+			"contract_identity": "cairn.memory/v2", "contract_digest": strings.Repeat("a", 64),
 			"mcp_contract_digest": strings.Repeat("b", 64), "principal_id": principal,
 			"principal_kind": "workload", "scope": scope, "classification": "internal",
 			"permissions":  map[string]bool{"retrieve": true, "ingest": true, "promote": false, "invalidate": false},
@@ -93,7 +93,7 @@ func TestAttentionAdaptersEndToEndWithCentralGarden(t *testing.T) {
 	}
 	central, err := garden.New(ctx, garden.Config{
 		Listen: "127.0.0.1:0", DataDir: dir, DaemonURLFile: daemonURL,
-		Auth:       gardenauth.Config{Endpoint: auth.URL + "/memory/v1/diagnose", InstanceID: e2eInstance, Scope: scope, Classification: "internal"},
+		Auth:       gardenauth.Config{Endpoint: auth.URL + "/memory/v2/diagnose", InstanceID: e2eInstance, Scope: scope, Classification: "internal"},
 		Principals: map[string]string{e2eAlicePrincipal: "alice", e2eBobPrincipal: "bob"},
 	})
 	if err != nil {

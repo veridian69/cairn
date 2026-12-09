@@ -17,23 +17,13 @@ text can reach a log line.
 """
 
 import logging
-import sqlite3
 from _thread import LockType
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    read_connection,
-)
-from cairn.catalogue.transactions import (
-    CatalogueContention,
-    CatalogueTransactionError,
-    _begin_immediate,
-    _write_transaction,
-)
+from cairn.catalogue.sqlite import CatalogueStorageError, canonical_timestamp
+from cairn.catalogue.store import CatalogueStore, StoreContention, StoreError
+from cairn.catalogue.transactions import CatalogueTransactionError
 from cairn.runtime.logging import CacheKind, CacheReason, LogEvent, SafeLogger
 
 _CACHE_KIND_BY_TABLE = {
@@ -45,16 +35,16 @@ _CACHE_KIND_BY_TABLE = {
 class ExtractionCacheStore:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         *,
         writer_gate: LockType,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         logger: SafeLogger | None = None,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._logger = logger
         # I3/R5: every catalogue writer takes CatalogueTransactions'
-        # in-process writer gate before opening BEGIN IMMEDIATE — one
+        # in-process writer gate before taking the store's write lock — one
         # gate, required, never optional: an ungated store is how a burst
         # of cache writes could exhaust the busy timeout and make a real
         # mutation fail as dependency_unavailable. Composition passes the
@@ -71,7 +61,7 @@ class ExtractionCacheStore:
         kind: CacheKind | None = None,
     ) -> str | None:
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 if fact_id is None:
                     # R3: extraction rows are fact-owned, so one cache_key
                     # may hold several rows there. A keyless read (the
@@ -100,7 +90,7 @@ class ExtractionCacheStore:
                         " WHERE cache_key = ? AND fact_id = ?",
                         (cache_key, fact_id),
                     ).fetchone()
-        except (CatalogueStorageError, sqlite3.Error):
+        except (CatalogueStorageError, StoreError):
             if self._logger is not None:
                 self._logger.emit(
                     LogEvent.PROJECTION_CACHE_MISS,
@@ -126,8 +116,7 @@ class ExtractionCacheStore:
             return
         try:
             with self._writer_gate:
-                with _write_transaction(self._data_path) as connection:
-                    _begin_immediate(connection)
+                with self._store.write() as connection:
                     try:
                         connection.executemany(statement, rows)
                         connection.commit()
@@ -136,9 +125,9 @@ class ExtractionCacheStore:
                         raise
         except (
             CatalogueStorageError,
-            CatalogueContention,
+            StoreContention,
             CatalogueTransactionError,
-            sqlite3.Error,
+            StoreError,
         ):
             if self._logger is not None:
                 self._logger.emit(
@@ -179,8 +168,9 @@ class ExtractionCacheStore:
         created_at = canonical_timestamp(self._clock())
         self._write(
             "projection_extraction_cache",
-            "INSERT OR IGNORE INTO projection_extraction_cache"
-            " (cache_key, fact_id, payload, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO projection_extraction_cache"
+            " (cache_key, fact_id, payload, created_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT DO NOTHING",
             [(key, fact_id, payload, created_at) for key, fact_id, payload in rows],
             kind,
         )
@@ -195,8 +185,9 @@ class ExtractionCacheStore:
         created_at = canonical_timestamp(self._clock())
         self._write(
             "projection_embedding_cache",
-            "INSERT OR IGNORE INTO projection_embedding_cache"
-            " (cache_key, payload, created_at) VALUES (?, ?, ?)",
+            "INSERT INTO projection_embedding_cache"
+            " (cache_key, payload, created_at) VALUES (?, ?, ?)"
+            " ON CONFLICT DO NOTHING",
             [(cache_key, payload, created_at) for cache_key, payload in rows],
         )
 
@@ -204,7 +195,7 @@ class ExtractionCacheStore:
         """CAS opaque payloads observed invalid by the projection wrapper.
 
         A changed row wins, even if the caller would also consider it invalid.
-        Ordinary misses continue to use put_embedding_many's INSERT OR IGNORE.
+        Ordinary misses continue to use put_embedding_many's insert that keeps the first row.
         """
         unique: dict[str, tuple[str, str]] = {}
         for key, observed, replacement in rows:

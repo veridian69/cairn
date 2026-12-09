@@ -211,7 +211,7 @@ async def test_proposal_receipt_binding(case: str) -> None:
                 idempotency_key=uuid4(),
             )
         assert error.value.failure.code == "invalid_response"
-        assert calls == ["/memory/v1/diagnose", "/memory/v1/propose"]
+        assert calls == ["/memory/v2/diagnose", "/memory/v2/propose"]
 
 
 @pytest.mark.anyio
@@ -354,7 +354,7 @@ async def test_strict_stream_boundary_and_safe_errors(case: str) -> None:
         with pytest.raises(MemoryOperationFailure) as error:
             await make_client(http).proposal_read(PID)
         assert "private-input" not in repr(error.value.failure)
-        assert calls == ["/memory/v1/diagnose", "/memory/v1/proposal-read"]
+        assert calls == ["/memory/v2/diagnose", "/memory/v2/proposal-read"]
         if case in {"compression", "length_excess", "length_duplicate"}:
             assert stream.consumed == 0
         if case in {"stream_excess", "error_excess"}:
@@ -504,8 +504,8 @@ async def test_acceptance_rejects_foreign_publication_and_operation(case: str) -
                 idempotency_key=uuid4(),
             )
         assert error.value.failure.code == "invalid_response"
-        assert calls == ["/memory/v1/diagnose", "/memory/v1/proposal-read"] + (
-            [] if case == "scope_digest" else ["/memory/v1/proposal-accept"]
+        assert calls == ["/memory/v2/diagnose", "/memory/v2/proposal-read"] + (
+            [] if case == "scope_digest" else ["/memory/v2/proposal-accept"]
         )
 
 
@@ -663,7 +663,7 @@ async def test_diagnosis_precedes_content_and_invalid_input_never_mutates(
                     if case == "bad_key"
                     else uuid5(NAMESPACE_URL, "proposal"),
                 )
-        assert calls == (["/memory/v1/diagnose"] if case == "wrong_instance" else [])
+        assert calls == (["/memory/v2/diagnose"] if case == "wrong_instance" else [])
 
 
 @pytest.mark.anyio
@@ -839,7 +839,7 @@ async def test_acceptance_binds_already_read_decision(case: str) -> None:
             assert result.result.promotions == ((SOURCE, publication),)
             assert result.result.evidence_id == evidence
         assert calls == [
-            "/memory/v1/diagnose",
-            "/memory/v1/proposal-read",
-            "/memory/v1/proposal-accept",
+            "/memory/v2/diagnose",
+            "/memory/v2/proposal-read",
+            "/memory/v2/proposal-accept",
         ]

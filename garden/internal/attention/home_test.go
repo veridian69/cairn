@@ -104,7 +104,7 @@ func TestLoadHomeRefusesSymlinkedConfig(t *testing.T) {
 }
 
 // LoadHome feeds the endpoint that receives the bearer token, so it applies the writing
-// path's ownership rules before reading garden.json (issue #199).
+// path's ownership rules before reading garden.json.
 func TestLoadHomeRefusesHomeOthersCouldReplace(t *testing.T) {
 	t.Run("group-writable parent", func(t *testing.T) {
 		wide := filepath.Join(t.TempDir(), "wide")

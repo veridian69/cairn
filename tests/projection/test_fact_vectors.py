@@ -200,7 +200,7 @@ def test_vector_coverage_rows_share_the_gate_predicate_and_nothing_of_the_search
         assert forbidden not in module._COVERAGE_ROWS
 
 
-# --- #318: partition verdicts ------------------------------------------------
+# --- Partition verdicts ------------------------------------------------------
 
 EVEN = (3, 3, 3)
 
@@ -353,7 +353,7 @@ def test_a_drop_during_a_write_is_not_undone_by_its_end() -> None:
 
 
 def test_reads_of_any_number_of_partitions_retain_nothing() -> None:
-    """Codex security review, P3: a caller may name any partition. Asking
+    """A caller may name any partition. Asking
     about one, or passing the gates of an empty one, must not keep state."""
     verdicts = _verdicts()
     for position in range(1000):

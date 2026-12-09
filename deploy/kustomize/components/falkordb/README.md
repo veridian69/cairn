@@ -1,6 +1,6 @@
 # The per-instance retrieval index
 
-The FalkorDB workload I-91 makes optional and P-63 pins: one replica, one
+The optional, dedicated per-instance FalkorDB workload: one replica, one
 PVC, one ClusterIP Service on 6379, authenticated, and reachable only
 from its own namespace's Cairn pod.
 
@@ -64,7 +64,7 @@ written from one generated secret:
 
 | Key | Read by | Contents |
 | --- | --- | --- |
-| `falkordb-password` | Cairn (I-92) | the bare token |
+| `falkordb-password` | Cairn (adapter credential file) | the bare token |
 | `falkordb.conf` | this index | `requirepass <the same token>` |
 
 `REDIS_ARGS` names the projected path rather than the credential. The
@@ -95,7 +95,7 @@ directive ends at the newline.
 
 ## What the index is worth
 
-It is derived state. The backup bundle excludes it on purpose (P-65),
+It is derived state. The backup bundle excludes it on purpose,
 losing it is a recovery rather than a data loss, and the runbook's
 instruction is to delete the claim and run:
 

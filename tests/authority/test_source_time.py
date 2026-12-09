@@ -2,6 +2,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
 from test_memory import _memory, _seed
 from test_retrieval import (
     _CORRELATION_ID,
@@ -19,7 +21,6 @@ from cairn.authority.mutations import IngestAssertion, PromoteFacts
 from cairn.authority.retrieval import _load_candidates
 from cairn.authority.source_time import SourceProjection, project_sources
 from cairn.catalogue.audit import Classification, Scope, TrustClass
-from cairn.catalogue.sqlite import read_connection
 from cairn.catalogue.transactions import Committed
 
 _RESTRICTED = CLEARANCE_ORDER[Classification.RESTRICTED]
@@ -59,7 +60,7 @@ def _project(
     scope: Scope = _SCOPE,
     ceiling: int = _RESTRICTED,
 ) -> dict[UUID, SourceProjection]:
-    with read_connection(path) as connection:
+    with catalogue_store(path).read() as connection:
         fetch = fetch_from(connection)
         loaded, _ = _load_candidates(fetch, ids)
         return project_sources(
@@ -68,6 +69,7 @@ def _project(
 
 
 def test_ingested_origin_discloses_observation_time_and_exact_evidence(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path)
@@ -80,6 +82,7 @@ def test_ingested_origin_discloses_observation_time_and_exact_evidence(
 
 
 def test_missing_observation_time_is_unavailable_but_evidence_remains(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path)
@@ -116,6 +119,7 @@ def _promote_with_restricted_evidence(path: Path, observed: datetime) -> UUID:
 
 
 def test_promoted_fact_inherits_origin_time_only_when_chain_is_visible(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path)
@@ -128,7 +132,9 @@ def test_promoted_fact_inherits_origin_time_only_when_chain_is_visible(
     assert hidden.evidence_id is None
 
 
-def test_hidden_origin_time_cannot_influence_the_projection(tmp_path: Path) -> None:
+def test_hidden_origin_time_cannot_influence_the_projection(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
     early = _promote_with_restricted_evidence(tmp_path, _NOW - timedelta(days=900))
     late = _promote_with_restricted_evidence(tmp_path, _NOW - timedelta(days=1))
@@ -136,13 +142,15 @@ def test_hidden_origin_time_cannot_influence_the_projection(tmp_path: Path) -> N
     assert projections[early] == projections[late]
 
 
-def test_projection_agrees_with_legacy_provenance_disclosure(tmp_path: Path) -> None:
+def test_projection_agrees_with_legacy_provenance_disclosure(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed(tmp_path)
     promoted = _promote_with_restricted_evidence(tmp_path, _NOW - timedelta(days=3))
     plain, _ = _ingest(tmp_path, "plain", observed_at=_NOW)
     service = _memory(tmp_path)
     for ceiling in (_INTERNAL, _RESTRICTED):
-        with read_connection(tmp_path) as connection:
+        with catalogue_store(tmp_path).read() as connection:
             fetch = fetch_from(connection)
             loaded, _ = _load_candidates(fetch, (promoted, plain))
             projections = project_sources(

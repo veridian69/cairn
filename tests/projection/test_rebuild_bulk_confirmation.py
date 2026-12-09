@@ -9,6 +9,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from support.store import catalogue_store
 from test_rebuild import (
     CORRELATION_ID,
     CREDENTIAL_ID,
@@ -28,6 +29,7 @@ from cairn.authority.gate import Actor
 from cairn.authority.retrieval import Retrieve
 from cairn.catalogue.audit import Scope, TrustClass
 from cairn.catalogue.sqlite import _open_write_connection, read_connection
+from cairn.catalogue.store import StoreWriteConnection
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
@@ -81,7 +83,7 @@ class CommitProbe:
         self.persist_first = persist_first
         self.fail_group = fail_group
 
-    def __call__(self, connection: sqlite3.Connection) -> None:
+    def __call__(self, connection: StoreWriteConnection) -> None:
         current = {
             row[0]
             for row in connection.execute(
@@ -155,11 +157,15 @@ def test_valid_response_confirms_only_successes_in_one_transaction_per_chunk(
     gate = threading.Lock()
     probe = CommitProbe()
     transactions = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     index = ResultsIndex(tmp_path, gate, failures)
     report = rebuild_index(
-        tmp_path, transactions, index, uuid_factory=uuid4, chunk_size=3
+        catalogue_store(tmp_path), transactions, index, uuid_factory=uuid4, chunk_size=3
     )
     assert [len(group) for group in probe.groups] == sizes
     assert report.projected == 5 - len(failures)
@@ -178,9 +184,15 @@ def test_library_chunk_above_configured_limit_splits_confirmation_only(
     probe = CommitProbe()
     index = ResultsIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
-    report = rebuild_index(tmp_path, store, index, uuid_factory=uuid4, chunk_size=count)
+    report = rebuild_index(
+        catalogue_store(tmp_path), store, index, uuid_factory=uuid4, chunk_size=count
+    )
     assert report.projected == count
     assert [len(group) for group in probe.groups] == sizes
     assert set.union(*probe.groups) == set(index.seen)
@@ -212,10 +224,14 @@ def test_default_and_demotion_keep_individual_transactions(
 
     index = DemotingIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     report = rebuild_index(
-        tmp_path,
+        catalogue_store(tmp_path),
         store,
         index,
         uuid_factory=uuid4,
@@ -243,9 +259,15 @@ def test_unreadable_fact_retains_obligation_alongside_bulk_successes(
     probe = CommitProbe()
     index = ResultsIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
-    report = rebuild_index(tmp_path, store, index, uuid_factory=uuid4, chunk_size=3)
+    report = rebuild_index(
+        catalogue_store(tmp_path), store, index, uuid_factory=uuid4, chunk_size=3
+    )
     assert (report.projected, report.failed, report.unreadable) == (3, 0, 1)
     assert [len(group) for group in probe.groups] == [3]
     assert _owed(tmp_path) == {bad_id}
@@ -259,10 +281,16 @@ def test_large_library_interruption_can_retain_more_than_500_successes(
     probe = CommitProbe(KeyboardInterrupt, fail_group=2)
     index = ResultsIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     with pytest.raises(KeyboardInterrupt):
-        rebuild_index(tmp_path, store, index, uuid_factory=uuid4, chunk_size=1001)
+        rebuild_index(
+            catalogue_store(tmp_path), store, index, uuid_factory=uuid4, chunk_size=1001
+        )
     assert index.bulk_sizes == [1001]
     assert [len(group) for group in probe.groups] == [500, 500]
     assert _owed(tmp_path) == set(index.seen[500:])
@@ -296,11 +324,14 @@ def test_confirmation_preserves_exact_other_kind_row(tmp_path: Path) -> None:
 
     index = OtherKindIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
     )
     assert (
         rebuild_index(
-            tmp_path, store, index, uuid_factory=uuid4, chunk_size=3
+            catalogue_store(tmp_path), store, index, uuid_factory=uuid4, chunk_size=3
         ).projected
         == 3
     )
@@ -335,10 +366,20 @@ def test_second_delete_failure_rolls_back_group_not_earlier_group(
 
     index = FailingDeleteIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     with pytest.raises(sqlite3.IntegrityError, match="fixture_second_delete"):
-        rebuild_index(tmp_path, store, index, uuid_factory=uuid4, chunk_size=count)
+        rebuild_index(
+            catalogue_store(tmp_path),
+            store,
+            index,
+            uuid_factory=uuid4,
+            chunk_size=count,
+        )
     confirmed = 500 if count > 500 else 0
     assert _owed(tmp_path) == set(index.seen[confirmed:])
     assert [len(group) for group in probe.groups] == ([500] if confirmed else [])
@@ -358,13 +399,19 @@ def test_commit_interruption_observes_actual_persistence_and_restart_heals(
     probe = CommitProbe(failure, persist_first=persist_first, fail_group=2)
     index = ResultsIndex(tmp_path, gate, set())
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     expected_error = (
         CatalogueTransactionError if failure is CommitAmbiguity else failure
     )
     with pytest.raises(expected_error) as caught:
-        rebuild_index(tmp_path, store, index, uuid_factory=uuid4, chunk_size=2)
+        rebuild_index(
+            catalogue_store(tmp_path), store, index, uuid_factory=uuid4, chunk_size=2
+        )
     if isinstance(caught.value, CatalogueTransactionError):
         assert caught.value.code == "commit_outcome_unknown"
     # First group really committed. Second group's exception is not evidence
@@ -392,7 +439,10 @@ def test_commit_interruption_observes_actual_persistence_and_restart_heals(
     from cairn.projection.delivery import deliver_projection_outbox
 
     fresh_store = CatalogueTransactions(
-        tmp_path, writer_gate=threading.Lock(), clock=lambda: NOW, uuid_factory=uuid4
+        catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
     )
     deliver_projection_outbox(fresh_store, index, clock=lambda: NOW)
     assert not _owed(tmp_path)
@@ -413,7 +463,11 @@ def test_real_cli_reports_ambiguous_confirmation_as_error_not_success(
     index = ResultsIndex(tmp_path, gate, set())
     probe = CommitProbe(CommitAmbiguity, persist_first=persist_first)
     store = CatalogueTransactions(
-        tmp_path, writer_gate=gate, clock=lambda: NOW, uuid_factory=uuid4, commit=probe
+        catalogue_store(tmp_path),
+        writer_gate=gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=probe,
     )
     monkeypatch.setattr(
         "cairn.runtime.cli._default_index", lambda *args, **kwargs: (index, None)

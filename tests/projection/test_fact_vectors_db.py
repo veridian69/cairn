@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from graphiti_core.embedder.openai import OpenAIEmbedder
+from support.store import catalogue_store
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("CAIRN_FACT_DB_TESTS") != "1",
@@ -531,11 +532,15 @@ def test_real_index_rebuild_keeps_pending_work_and_historical_visibility(
     )
     fixture._invalidate(tmp_path, old, now=fixture.NOW + timedelta(minutes=2))
     transactions = fixture._transactions(tmp_path)
-    report = rebuild_index(tmp_path, transactions, adapter, uuid_factory=uuid4)
+    report = rebuild_index(
+        catalogue_store(tmp_path), transactions, adapter, uuid_factory=uuid4
+    )
     assert report.projected == 2 and report.failed == 0
     assert fixture._depth(tmp_path) == 0
     adapter._graphiti.embedder.fail = True
-    report = rebuild_index(tmp_path, transactions, adapter, uuid_factory=uuid4)
+    report = rebuild_index(
+        catalogue_store(tmp_path), transactions, adapter, uuid_factory=uuid4
+    )
     assert report.projected == 0 and report.failed == 2
     assert fixture._depth(tmp_path) == 2
     adapter._graphiti.embedder.fail = False
@@ -644,7 +649,7 @@ def test_deletion_after_preflight_is_not_hidden_by_hits_or_limit(
 def test_audit_names_the_episode_the_vector_gate_refuses(
     adapter: Any, statement: str
 ) -> None:
-    """#204: the audit and the gate agree on what is torn. The damaged
+    """Startup repair: the audit and the gate agree on what is torn. The damaged
     episode is present and defective, its neighbour present and healthy, and
     preflight still refuses the partition."""
     from cairn.projection.graphiti import GraphitiIndexError

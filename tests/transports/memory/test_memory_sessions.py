@@ -1,5 +1,6 @@
 """Public sessions preserve real authority, custody and REST/MCP parity."""
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from cairn.catalogue.sqlite import (
     canonical_timestamp,
     read_connection,
 )
+from cairn.transports.memory.contracts import OPENAPI_NAME, packaged_bytes
 
 
 @pytest.fixture
@@ -57,6 +59,22 @@ async def test_preparation_is_private_and_commit_returns_actual_custody(
         )
         assert prepared["result"]["state"] == "prepared"
         assert prepared["result"]["custody_receipt"] is None
+        # Every key a snapshot sends, an observation's null times included,
+        # is one the published schema requires.
+        schemas = json.loads(packaged_bytes(OPENAPI_NAME))["components"]["schemas"]
+        assert set(prepared["result"]) == set(
+            schemas["SessionSnapshotBody"]["required"]
+        )
+        (observation,) = prepared["result"]["observations"]
+        assert observation == {
+            "body": "The port is 8123.",
+            "valid_from": None,
+            "valid_to": None,
+            "observed_at": None,
+        }
+        assert set(observation) == set(
+            schemas["SessionObservationRecordBody"]["required"]
+        )
         denied = await Api(http, other, transport).call(
             "session-read", {**context, "turn_id": turn}
         )

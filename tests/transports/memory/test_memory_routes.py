@@ -1,8 +1,14 @@
+import json
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from asgi_lifespan import LifespanManager
+from httpx import ASGITransport, AsyncClient
 from memory_support import SCOPE, Api, Instance, serve
+
+from cairn.projection.memory import MemoryIndex
+from cairn.runtime.composition import build_application
 
 
 @pytest.fixture
@@ -35,6 +41,71 @@ async def test_attributed_remember_recall_and_history(
         assert hit["body"] == "SQLite remains the catalogue authority."
         history = await api.call("history", {"scope": SCOPE, "fact_id": hit["fact_id"]})
         assert history["facts"][0]["fact_id"] == hit["fact_id"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_a_recall_on_sqlite_reports_no_query_embedding_wait(
+    tmp_path: Path, transport: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Slice 7, S5 restated: the field times PostgreSQL's query-vector
+    ``Event.wait()`` alone, so a SQLite recall that searches an enabled
+    index never reaches it and has no wait field."""
+
+    class Searched(MemoryIndex):
+        def search(
+            self, query: str, limit: int, partition_keys: tuple[str, ...]
+        ) -> tuple[UUID, ...]:
+            searches.append(query)
+            return super().search(query, limit, partition_keys)
+
+    searches: list[str] = []
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    application = build_application(
+        instance.config, clock=instance.clock, index_adapter=Searched()
+    )
+    async with (
+        LifespanManager(application),
+        AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://127.0.0.1"
+        ) as http,
+    ):
+        api = Api(http, token, transport)
+        await api.remember("SQLite remains the catalogue authority.")
+        recalled = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
+    assert len(recalled["hits"]) == 1, recalled
+    assert searches == ["catalogue"]
+    err = capsys.readouterr().err.splitlines()
+    lines = [json.loads(line) for line in err if line.startswith("{")]
+    assert [set(o) for o in lines if o.get("operation") == "memory_recall"] == [
+        {"correlation_id", "duration_ms", "event", "operation"}
+        | {"outcome_code", "time", "transport"}
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_recall_without_relevant_only_returns_only_matching_memories(
+    tmp_path: Path, transport: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        match = await api.remember("SQLite remains the catalogue authority.")
+        other = await api.remember("The maintenance rota hangs in the cupboard.")
+        assert match["outcome"] == other["outcome"] == "committed"
+        default = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
+        unfiltered = await api.call(
+            "recall", {"scope": SCOPE, "query": "catalogue", "relevant_only": False}
+        )
+        matching = match["result"]["fact_ids"]
+        assert [hit["fact_id"] for hit in default["hits"]] == matching
+        assert {hit["fact_id"] for hit in unfiltered["hits"]} == {
+            *matching,
+            *other["result"]["fact_ids"],
+        }
 
 
 @pytest.mark.anyio

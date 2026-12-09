@@ -371,10 +371,9 @@ def test_falkordb_disables_the_bundled_browser() -> None:
 
 
 def test_falkordb_declares_the_measured_query_controls() -> None:
-    """P-82 gate-5 live evidence (25 August 2026): the declared queue
-    ceiling fixed the original refusal, then the retained graph exposed the
-    pinned image's 1,000 ms timeout. The exact failing read completed in
-    1,207.9 ms under a temporary 5,000 ms bound, which remains bounded and
+    """The declared queue ceiling fixes bulk delivery's refusals, and a
+    large graph's relationship full-text read can exceed the pinned image's
+    1,000 ms timeout, so a 5,000 ms bound replaces it. It remains bounded and
     must be identical on both deployment targets."""
     falkordb = _named(_documents("kind"), "StatefulSet", "falkordb")
     environment = _environment(_container(falkordb, "falkordb"))

@@ -7,13 +7,18 @@ checked at its historical boundary, never against the current live counters.
 
 import hashlib
 import json
-import sqlite3
 from collections import Counter
 from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid5
 
 from cairn.catalogue.audit import AuditEvent, hash_audit_event
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp
+from cairn.catalogue.sqlite import (
+    CatalogueStorageError,
+    canonical_timestamp,
+    parse_timestamp,
+)
+from cairn.catalogue.sqlite_store import as_connection
+from cairn.catalogue.store import StoreConnection, StoreError
 
 
 class SessionVerificationError(ValueError):
@@ -48,11 +53,12 @@ def _uuid(value: str) -> None:
 
 
 def _timestamp(value: str) -> None:
-    _require(
-        type(value) is str
-        and len(value) == 27
-        and canonical_timestamp(parse_timestamp(value)) == value
-    )
+    _require(type(value) is str and len(value) == 27)
+    try:
+        parsed = parse_timestamp(value)
+    except CatalogueStorageError:
+        raise SessionVerificationError("session_integrity_invalid") from None
+    _require(canonical_timestamp(parsed) == value)
 
 
 def _data_audit(event: AuditEvent) -> None:
@@ -70,9 +76,9 @@ def _data_audit(event: AuditEvent) -> None:
     )
 
 
-def _rows(connection: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+def _rows(connection: StoreConnection, table: str) -> list[dict[str, Any]]:
     cursor = connection.execute(f"SELECT * FROM {table}")
-    names = [column[0] for column in cursor.description]
+    names = [column[0] for column in cursor.description or ()]
     return [dict(zip(names, row, strict=True)) for row in cursor]
 
 
@@ -90,11 +96,11 @@ _CUSTODY_FIELDS = ("custody_result", "custody_audit_receipt", "custody_idempoten
 
 
 def verify_sessions(
-    connection: sqlite3.Connection, instance_id: UUID, events: dict[str, AuditEvent]
+    connection: StoreConnection, instance_id: UUID, events: dict[str, AuditEvent]
 ) -> None:
     """Called after structural, audit-chain and general custody verification."""
     try:
-        _History(connection, instance_id, events).verify()
+        _History(as_connection(connection), instance_id, events).verify()
     except SessionVerificationError:
         raise
     except (
@@ -103,7 +109,7 @@ def verify_sessions(
         ValueError,
         OverflowError,
         AttributeError,
-        sqlite3.Error,
+        StoreError,
     ) as error:
         raise SessionVerificationError("session_integrity_invalid") from error
 
@@ -111,7 +117,7 @@ def verify_sessions(
 class _History:
     def __init__(
         self,
-        connection: sqlite3.Connection,
+        connection: StoreConnection,
         instance_id: UUID,
         events: dict[str, AuditEvent],
     ) -> None:

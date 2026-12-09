@@ -142,21 +142,42 @@ def _changes(
         if name != "recall"
         else set()
     )
+    # A recall hit flagged superseded_by is change evidence only when its
+    # successor's supersedes names it: at 16 ids that list may be truncated,
+    # so the validator cannot refuse a flag it does not confirm.
+    confirmed = (
+        {
+            (record["fact_id"], old)
+            for record in _records(packet, "hits")
+            for old in cast(list[str], record.get("supersedes", []))
+        }
+        if name == "recall"
+        else set()
+    )
     return tuple(
         EvidenceReference(name, field, index)
         for field in fields
         for index, record in enumerate(_records(packet, field))
-        if changed(
-            cast(
-                str,
-                record["invalidated_at" if field == "corrections" else "recorded_at"],
-            )
+        if (
+            field != "hits"
+            or "superseded_by" not in record
+            or (record["superseded_by"], record["fact_id"]) in confirmed
         )
-        or (
-            field in {"hits", "facts"}
-            and record["fact_id"] not in corrected
-            and record["invalidated_at"] is not None
-            and changed(cast(str, record["invalidated_at"]))
+        and (
+            changed(
+                cast(
+                    str,
+                    record[
+                        "invalidated_at" if field == "corrections" else "recorded_at"
+                    ],
+                )
+            )
+            or (
+                field in {"hits", "facts"}
+                and record["fact_id"] not in corrected
+                and record["invalidated_at"] is not None
+                and changed(cast(str, record["invalidated_at"]))
+            )
         )
     )
 
@@ -214,7 +235,7 @@ async def build_arrival_briefing(
     recall_calls = 1
     try:
         recalled = await client.recall(
-            query, budget=max(1, budget // 2), relevant_only=True
+            query, budget=max(1, budget // 2), relevant_only=True, as_given=True
         )
     except MemoryOperationFailure as error:
         failures.append(ArrivalFailure("recall", None, error.failure))
@@ -230,7 +251,9 @@ async def build_arrival_briefing(
             warnings.append("semantic_degraded")
         recall_calls += 1
         try:
-            recalled = await client.recall(query, budget=budget, relevant_only=True)
+            recalled = await client.recall(
+                query, budget=budget, relevant_only=True, as_given=True
+            )
         except MemoryOperationFailure as error:
             failures.append(ArrivalFailure("recall", None, error.failure))
     if recalled is not None:
@@ -241,11 +264,18 @@ async def build_arrival_briefing(
         if recalled.data["semantic_degraded"]:
             warnings.append("semantic_degraded")
         hits = _records(recalled, "hits")
+        # A hit with superseded_by is a replaced fact that history intent
+        # placed after its successor, not current knowledge; references keep
+        # each hit's own index in the packet.
+        current = [
+            (index, fact)
+            for index, fact in enumerate(hits)
+            if "superseded_by" not in fact
+        ]
         summaries = tuple(
-            _summary(fact, index)
-            for index, fact in enumerate(hits[:_MAX_SUMMARY_FACTS])
+            _summary(fact, index) for index, fact in current[:_MAX_SUMMARY_FACTS]
         )
-        omitted_summary = max(0, len(hits) - len(summaries))
+        omitted_summary = max(0, len(current) - len(summaries))
         if omitted_summary:
             warnings.append("summary_omitted")
         changes.extend(_changes(recalled, "recall", since, include_boundary))

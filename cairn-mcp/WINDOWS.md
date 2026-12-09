@@ -40,7 +40,7 @@ the operator of your Cairn deployment. The reserved example below does not
 resolve:
 
 ```powershell
-codex mcp add cairn -- "$env:LOCALAPPDATA\Programs\Cairn\cairn-mcp.exe" stdio --upstream-url https://cairn.example.invalid/memory/v1/mcp
+codex mcp add cairn -- "$env:LOCALAPPDATA\Programs\Cairn\cairn-mcp.exe" stdio --upstream-url https://cairn.example.invalid/memory/v2/mcp
 ```
 
 If the `cairn` entry already exists, update `%USERPROFILE%\.codex\config.toml`
@@ -49,7 +49,7 @@ and substitute your actual Windows profile path and trusted upstream:
 ```toml
 [mcp_servers.cairn]
 command = 'C:\Users\YOUR_USERNAME\AppData\Local\Programs\Cairn\cairn-mcp.exe'
-args = ['stdio', '--upstream-url', 'https://cairn.example.invalid/memory/v1/mcp']
+args = ['stdio', '--upstream-url', 'https://cairn.example.invalid/memory/v2/mcp']
 ```
 
 Restart Codex, then inspect `/mcp`. STDIO does not need a local relay token.
@@ -72,7 +72,7 @@ pointing at the same installed binary and trusted upstream:
         "C:\\Users\\YOUR_USERNAME\\AppData\\Local\\Programs\\Cairn\\cairn-mcp.exe",
         "stdio",
         "--upstream-url",
-        "https://cairn.example.invalid/memory/v1/mcp"
+        "https://cairn.example.invalid/memory/v2/mcp"
       ],
       "enabled": true
     }

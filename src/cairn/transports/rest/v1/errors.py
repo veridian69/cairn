@@ -158,11 +158,11 @@ def _is_v1_path(request: Request) -> bool:
     the two transports would disagree about what they had refused.
     """
     path = request.url.path
-    if path in (MCP_MOUNT_PATH, "/memory/v1/mcp"):
+    if path in (MCP_MOUNT_PATH, "/memory/v2/mcp"):
         return False
     return any(
         path == prefix or path.startswith(prefix + "/")
-        for prefix in ("/v1", "/memory/v1")
+        for prefix in ("/v1", "/memory/v2")
     )
 
 

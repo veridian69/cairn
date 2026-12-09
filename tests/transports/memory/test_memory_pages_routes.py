@@ -122,7 +122,7 @@ async def test_rest_page_failure_status_is_400(tmp_path: Path) -> None:
     _, token = instance.add_actor()
     async with serve(instance) as http:
         response = await http.post(
-            "/memory/v1/recall-page",
+            "/memory/v2/recall-page",
             json={"scope": SCOPE, "cursor": "A" * 43},
             headers={"Authorization": f"Bearer {token}"},
         )
@@ -226,7 +226,7 @@ async def test_query_that_is_not_utf8_encodable_is_a_wire_rejection(
     async with serve(instance) as http:
         if transport == "rest":
             response = await http.post(
-                f"/memory/v1/{operation}", content=arguments, headers=headers
+                f"/memory/v2/{operation}", content=arguments, headers=headers
             )
             refused = response.json()
         else:
@@ -238,7 +238,7 @@ async def test_query_that_is_not_utf8_encodable_is_a_wire_rejection(
                 + arguments
                 + b"}}"
             )
-            response = await http.post("/memory/v1/mcp", content=frame, headers=headers)
+            response = await http.post("/memory/v2/mcp", content=frame, headers=headers)
             refused = json.loads(response.json()["result"]["content"][0]["text"])
     assert refused["failure"]["code"] == "invalid_request"
     assert refused["failure"]["detail"]["rule"] == "invalid_value"
@@ -313,7 +313,7 @@ async def test_snapshot_capacity_is_dependency_unavailable_after_delay(
             await api.remember(f"capacity note {i}")
         if transport == "rest":
             response = await http.post(
-                "/memory/v1/recall-page",
+                "/memory/v2/recall-page",
                 json=body,
                 headers={"Authorization": f"Bearer {token}"},
             )

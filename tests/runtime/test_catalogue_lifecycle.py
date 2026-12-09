@@ -13,11 +13,13 @@ from asgi_lifespan import LifespanManager
 import cairn.runtime.composition as composition
 from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import CATALOGUE_FILENAME, CURRENT_SCHEMA_VERSION
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.verification import (
     VerificationError,
     VerificationReport,
-    _verify_catalogue_locked,
+    verify_store,
 )
+from cairn.runtime import ownership
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.lease import DataDirectoryLease
 
@@ -76,13 +78,13 @@ def test_catalogue_verification_runs_outside_the_event_loop(
     migrate_catalogue(config, lambda: NOW)
     loop_thread = threading.get_ident()
     verification_threads: list[int] = []
-    real_verify = _verify_catalogue_locked
+    real_verify = verify_store
 
-    def observe(candidate: CairnConfig) -> VerificationReport:
+    def observe(target: CatalogueStore, instance_id: UUID) -> VerificationReport:
         verification_threads.append(threading.get_ident())
-        return real_verify(candidate)
+        return real_verify(target, instance_id)
 
-    monkeypatch.setattr(composition, "_verify_catalogue_locked", observe)
+    monkeypatch.setattr(composition, "verify_store", observe)
     application = composition.build_application(config)
 
     async def exercise() -> None:
@@ -181,7 +183,7 @@ def test_shutdown_closes_catalogue_state_before_releasing_lease(
             events.append("lease-released")
 
     monkeypatch.setattr(
-        composition,
+        ownership,
         "DataDirectoryLease",
         lambda _path, _instance_id: ObservedLease(),
     )

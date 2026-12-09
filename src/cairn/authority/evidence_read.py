@@ -4,7 +4,6 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER
@@ -27,7 +26,7 @@ from cairn.authority.mutations import (
 )
 from cairn.authority.retrieval import _covering_retrieve_grants
 from cairn.catalogue.audit import ActionKind, Classification, Outcome, Scope
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -68,8 +67,162 @@ class _Verified:
     grant_id: UUID
 
 
+@dataclass(frozen=True, slots=True)
+class _Refused:
+    """A refusal, decided with or without a read open and audited with none.
+    Exactly one of ``grant_id`` and ``instance`` is set: the audit chain is
+    the realm's under ``grant_id``, or, for a refusal decided before a
+    covering grant was found, the instance's, whose identity was read in
+    the admitting snapshot."""
+
+    reason: str
+    code: FailureCode
+    retry: RetryClass
+    grant_id: UUID | None
+    instance: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Admitted:
+    """What an admission carries out of its read: the grant the audit names
+    and the immutable record's length and digest, which every fetched byte
+    is checked against."""
+
+    grant_id: UUID
+    payload_length: int
+    payload_digest: bytes
+
+    def refused(
+        self,
+        reason: str,
+        code: FailureCode,
+        retry: RetryClass = RetryClass.NEVER,
+    ) -> _Refused:
+        return _Refused(reason, code, retry, self.grant_id, None)
+
+
+_MESSAGES = {
+    FailureCode.INVALID_REQUEST: INVALID_REQUEST_MESSAGE,
+    FailureCode.NOT_FOUND: NOT_FOUND_MESSAGE,
+    FailureCode.AUTHORISATION_DENIED: AUTHORISATION_DENIED_MESSAGE,
+    FailureCode.EVIDENCE_PENDING: "Evidence delivery is pending.",
+    FailureCode.EVIDENCE_CORRUPT: "Evidence integrity check failed.",
+    FailureCode.DEPENDENCY_UNAVAILABLE: "Dependency unavailable.",
+    FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
+}
+
+
+def _admit_read(
+    store: CatalogueStore,
+    actor: Actor,
+    scope: Scope,
+    evidence_id: UUID,
+    *,
+    clock: Callable[[], datetime],
+    enabled: bool,
+    admit: Callable[[], tuple[str, FailureCode] | None] | None,
+) -> _Refused | _Admitted:
+    """Every catalogue decision of an evidence read, in one read: scope
+    shape, realm, covering grants, evidence identity, the caller's
+    ``admit``, ``enabled``, then the record, its scope, clearance and
+    assertion. Admission is fixed at this snapshot. Only the decision and
+    the values it names leave the read; it writes nothing and calls no
+    Attic."""
+    with store.read() as connection:
+        fetch = fetch_from(connection)
+
+        def unchained(
+            reason: str, code: FailureCode = FailureCode.INVALID_REQUEST
+        ) -> _Refused:
+            return _Refused(reason, code, RetryClass.NEVER, None, instance_id(fetch))
+
+        shape_failure = _scope_shape_failure(scope)
+        if shape_failure is not None:
+            return unchained(shape_failure)
+        if not realm_exists(fetch, scope.realm):
+            return unchained("realm_not_found", FailureCode.NOT_FOUND)
+        covering = _covering_retrieve_grants(
+            _sorted_grants(fetch, actor.principal_id, scope.realm), scope, clock()
+        )
+        if not covering:
+            return unchained(
+                "retrieve_grant_not_held", FailureCode.AUTHORISATION_DENIED
+            )
+        grant_id = covering[0].grant_id
+
+        def refused(
+            reason: str, code: FailureCode = FailureCode.INVALID_REQUEST
+        ) -> _Refused:
+            return _Refused(reason, code, RetryClass.NEVER, grant_id, None)
+
+        if type(evidence_id) is not UUID or evidence_id.version != 4:
+            return refused("invalid_evidence_id")
+        if admit is not None:
+            decided = admit()
+            if decided is not None:
+                return refused(decided[0], decided[1])
+        if not enabled:
+            return refused("evidence_disabled")
+        row = connection.execute(
+            "SELECT realm_id, scope_segments, classification, payload_digest, "
+            "payload_length, assertion_id FROM evidence_records WHERE evidence_id = ?",
+            (str(evidence_id),),
+        ).fetchone()
+        if row is None:
+            return refused("evidence_not_found", FailureCode.NOT_FOUND)
+        realm, segments, classification, digest, length, assertion_id = row
+        try:
+            record_scope = _stored_scope(realm, segments)
+            clearance = CLEARANCE_ORDER[Classification(classification)]
+        except (TypeError, ValueError):
+            return refused("evidence_not_found", FailureCode.NOT_FOUND)
+        ceiling = max(CLEARANCE_ORDER[g.read_clearance] for g in covering)
+        if (
+            record_scope.realm != scope.realm
+            or not is_scope_prefix(record_scope.segments, scope.segments)
+            or clearance > ceiling
+            or assertion_id is None
+        ):
+            return refused("evidence_not_found", FailureCode.NOT_FOUND)
+        return _Admitted(grant_id, length, digest)
+
+
+def _fetch_checked(
+    attic: AtticAdapter, evidence_id: UUID, admitted: _Admitted
+) -> str | PayloadAbsent | _Refused:
+    """One Attic fetch, with no read open, and the checks every attempt
+    makes: any exception is a failed fetch; a corrupt or unexpected result,
+    bytes whose length or SHA-256 differ from the admitted record's, and
+    invalid UTF-8 are corrupt; an absence is returned for the caller to
+    decide. Otherwise the decoded text."""
+    try:
+        result = attic.fetch(evidence_id)
+    except Exception:
+        return admitted.refused(
+            "evidence_fetch_failed",
+            FailureCode.DEPENDENCY_UNAVAILABLE,
+            RetryClass.AFTER_DELAY,
+        )
+    if isinstance(result, PayloadAbsent):
+        return result
+    corrupt = admitted.refused("evidence_corrupt", FailureCode.EVIDENCE_CORRUPT)
+    if isinstance(result, PayloadCorrupt) or not isinstance(result, FetchedPayload):
+        return corrupt
+    payload = result.payload
+    if (
+        type(payload) is not bytes
+        or len(payload) != admitted.payload_length
+        or hashlib.sha256(payload).digest() != admitted.payload_digest
+    ):
+        return corrupt
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return corrupt
+
+
 def _read_verified(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     scope: Scope,
@@ -86,158 +239,109 @@ def _read_verified(
 ) -> _Verified | Rejected:
     """Catalogue-first verified fetch shared by evidence readers.
 
-    ``admit`` runs after the grant and evidence-ID checks and before the
-    ``enabled`` check, the catalogue row and any Attic I/O.
+    The catalogue decides in one read (``_admit_read``), closed before any
+    Attic call or audit write, so that a request holds at most one store
+    connection at a time. ``admit`` runs in that read after the grant and
+    evidence-ID checks and before the ``enabled`` check and the catalogue
+    row. After an absent fetch, a pending outbox entry seen in a fresh read
+    is ``evidence_pending``; with none, the Attic is asked once more, and a
+    second absence is ``evidence_unavailable``.
     """
-    grant_id: UUID | None = None
-    with read_connection(data_path) as connection:
-        fetch = fetch_from(connection)
 
-        def reject(
-            reason: str,
-            code: FailureCode = FailureCode.INVALID_REQUEST,
-            retry: RetryClass = RetryClass.NEVER,
-        ) -> Rejected:
-            if code is FailureCode.EVIDENCE_CORRUPT:
-                if metrics is not None:
-                    metrics.observe_evidence_digest_mismatch()
-                if logger is not None:
-                    logger.emit(
-                        LogEvent.EVIDENCE_DIGEST_MISMATCH,
-                        evidence_id=evidence_id,
-                        transport=None,
-                    )
-            messages = {
-                FailureCode.INVALID_REQUEST: INVALID_REQUEST_MESSAGE,
-                FailureCode.NOT_FOUND: NOT_FOUND_MESSAGE,
-                FailureCode.AUTHORISATION_DENIED: AUTHORISATION_DENIED_MESSAGE,
-                FailureCode.EVIDENCE_PENDING: "Evidence delivery is pending.",
-                FailureCode.EVIDENCE_CORRUPT: "Evidence integrity check failed.",
-                FailureCode.DEPENDENCY_UNAVAILABLE: "Dependency unavailable.",
-                FailureCode.SECRET_REJECTED: (
-                    "The request contains prohibited secret material."
-                ),
-            }
-            draft = (
-                instance_denial_draft(
-                    instance_id(fetch),
-                    actor,
-                    action_code,
-                    reason,
-                    correlation_id,
-                    action_kind=ActionKind.DATA,
+    def reject(refusal: _Refused) -> Rejected:
+        if refusal.code is FailureCode.EVIDENCE_CORRUPT:
+            if metrics is not None:
+                metrics.observe_evidence_digest_mismatch()
+            if logger is not None:
+                logger.emit(
+                    LogEvent.EVIDENCE_DIGEST_MISMATCH,
+                    evidence_id=evidence_id,
+                    transport=None,
                 )
-                if grant_id is None
-                else realm_draft(
-                    realm_id=scope.realm,
-                    actor=actor,
-                    grant_id=grant_id,
-                    action_kind=ActionKind.DATA,
-                    action_code=action_code,
-                    requested_scope=scope,
-                    outcome=Outcome.DENY,
-                    reason_code=reason,
-                    correlation_id=correlation_id,
-                )
+        draft = (
+            instance_denial_draft(
+                refusal.instance,
+                actor,
+                action_code,
+                refusal.reason,
+                correlation_id,
+                action_kind=ActionKind.DATA,
             )
-            return transactions.reject(
-                draft,
-                StableFailure(
-                    code=code,
-                    safe_message=messages[code],
-                    correlation_id=correlation_id,
-                    retry=retry,
-                ),
+            if refusal.instance is not None
+            else realm_draft(
+                realm_id=scope.realm,
+                actor=actor,
+                grant_id=refusal.grant_id,
+                action_kind=ActionKind.DATA,
+                action_code=action_code,
+                requested_scope=scope,
+                outcome=Outcome.DENY,
+                reason_code=refusal.reason,
+                correlation_id=correlation_id,
             )
-
-        shape_failure = _scope_shape_failure(scope)
-        if shape_failure is not None:
-            return reject(shape_failure)
-        if not realm_exists(fetch, scope.realm):
-            return reject("realm_not_found", FailureCode.NOT_FOUND)
-        covering = _covering_retrieve_grants(
-            _sorted_grants(fetch, actor.principal_id, scope.realm), scope, clock()
         )
-        if not covering:
-            return reject("retrieve_grant_not_held", FailureCode.AUTHORISATION_DENIED)
-        grant_id = covering[0].grant_id
-        if type(evidence_id) is not UUID or evidence_id.version != 4:
-            return reject("invalid_evidence_id")
-        if admit is not None:
-            refused = admit()
-            if refused is not None:
-                return reject(refused[0], refused[1])
-        if not enabled:
-            return reject("evidence_disabled")
-        row = connection.execute(
-            "SELECT realm_id, scope_segments, classification, payload_digest, "
-            "payload_length, assertion_id FROM evidence_records WHERE evidence_id = ?",
-            (str(evidence_id),),
-        ).fetchone()
-        if row is None:
-            return reject("evidence_not_found", FailureCode.NOT_FOUND)
-        realm, segments, classification, digest, length, assertion_id = row
-        try:
-            record_scope = _stored_scope(realm, segments)
-            clearance = CLEARANCE_ORDER[Classification(classification)]
-        except (TypeError, ValueError):
-            return reject("evidence_not_found", FailureCode.NOT_FOUND)
-        ceiling = max(CLEARANCE_ORDER[g.read_clearance] for g in covering)
-        if (
-            record_scope.realm != scope.realm
-            or not is_scope_prefix(record_scope.segments, scope.segments)
-            or clearance > ceiling
-            or assertion_id is None
-        ):
-            return reject("evidence_not_found", FailureCode.NOT_FOUND)
-        if attic is None:
-            return reject(
+        return transactions.reject(
+            draft,
+            StableFailure(
+                code=refusal.code,
+                safe_message=_MESSAGES[refusal.code],
+                correlation_id=correlation_id,
+                retry=refusal.retry,
+            ),
+        )
+
+    admitted = _admit_read(
+        store, actor, scope, evidence_id, clock=clock, enabled=enabled, admit=admit
+    )
+    if isinstance(admitted, _Refused):
+        return reject(admitted)
+    if attic is None:
+        return reject(
+            admitted.refused(
                 "evidence_unavailable",
                 FailureCode.DEPENDENCY_UNAVAILABLE,
                 RetryClass.AFTER_DELAY,
             )
-        try:
-            result = attic.fetch(evidence_id)
-        except Exception:
-            return reject(
-                "evidence_fetch_failed",
-                FailureCode.DEPENDENCY_UNAVAILABLE,
-                RetryClass.AFTER_DELAY,
-            )
-        if isinstance(result, PayloadAbsent):
-            pending = connection.execute(
+        )
+    fetched = _fetch_checked(attic, evidence_id, admitted)
+    if isinstance(fetched, PayloadAbsent):
+        # A fresh read, not the admitting snapshot: whether delivery is
+        # still owed is asked after the Attic answered.
+        with store.read() as after_fetch:
+            pending = after_fetch.execute(
                 "SELECT 1 FROM evidence_outbox WHERE evidence_id = ? LIMIT 1",
                 (str(evidence_id),),
             ).fetchone()
-            if pending:
-                return reject(
+        if pending:
+            return reject(
+                admitted.refused(
                     "evidence_pending",
                     FailureCode.EVIDENCE_PENDING,
                     RetryClass.AFTER_DELAY,
                 )
-            return reject(
-                "evidence_unavailable",
-                FailureCode.DEPENDENCY_UNAVAILABLE,
-                RetryClass.AFTER_DELAY,
             )
-        if isinstance(result, PayloadCorrupt) or not isinstance(result, FetchedPayload):
-            return reject("evidence_corrupt", FailureCode.EVIDENCE_CORRUPT)
-        payload = result.payload
-        if (
-            type(payload) is not bytes
-            or len(payload) != length
-            or hashlib.sha256(payload).digest() != digest
-        ):
-            return reject("evidence_corrupt", FailureCode.EVIDENCE_CORRUPT)
-        try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError:
-            return reject("evidence_corrupt", FailureCode.EVIDENCE_CORRUPT)
-        return _Verified(text, digest.hex(), length, grant_id)
+        # No entry owed: delivery may have finished after the first fetch.
+        fetched = _fetch_checked(attic, evidence_id, admitted)
+        if isinstance(fetched, PayloadAbsent):
+            return reject(
+                admitted.refused(
+                    "evidence_unavailable",
+                    FailureCode.DEPENDENCY_UNAVAILABLE,
+                    RetryClass.AFTER_DELAY,
+                )
+            )
+    if isinstance(fetched, _Refused):
+        return reject(fetched)
+    return _Verified(
+        fetched,
+        admitted.payload_digest.hex(),
+        admitted.payload_length,
+        admitted.grant_id,
+    )
 
 
 def read_evidence(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     command: ReadEvidence,
@@ -256,7 +360,7 @@ def read_evidence(
     and fact invalidation do not erase the source needed to inspect a claim.
     """
     verified = _read_verified(
-        data_path,
+        store,
         transactions,
         actor,
         command.scope,

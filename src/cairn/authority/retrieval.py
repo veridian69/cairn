@@ -9,9 +9,9 @@ trusted: ``IndexAdapter.search`` returns bare fact identities and
 ``AtticAdapter.search`` bare evidence identities, and nothing is disclosed
 until the catalogue confirms the fact exists, sits on the request scope's
 ancestry chain, passes the trust filters, fits under the derived
-classification ceiling and is visible on both I-81 temporal axes. A
-hostile or stale adapter is therefore a recall problem, never a
-disclosure problem — the two modalities widen reach and share one gate.
+classification ceiling and is visible on both I-81 temporal axes.
+PostgreSQL also matches words in eligible catalogue facts during the
+disclosure read. Every source shares the catalogue's disclosure gate.
 
 Unlike the three mutation commands there is no idempotency key and no
 writer gate (I-27's read rule, the P-28 ``read-audit-events`` precedent):
@@ -22,12 +22,19 @@ fingerprint of the request's filter parameters — never the query text,
 which is screened caller content under I-31 and appears in no stored row,
 log or audit byte.
 
-Two conditions the discards deliberately do not cover. A projection outbox
+A projection outbox
 holding undelivered rows relevant to the request — rows whose fact sits on
 the request scope's ancestry chain, queued at or before ``as_of`` — is a
-known-behind index where a retry genuinely helps, so it is the one public
-retrieval failure with the after-delay retry class (I-83 ``index_pending``).
-And a candidate naming an identity the catalogue has never held is evidence
+known-behind index where a retry genuinely helps, so it is a public
+retrieval failure with the after-delay retry class (I-83 ``index_pending``),
+on SQLite with Graphiti only; on PostgreSQL such a row means "not yet
+indexed" and is not checked (I-83 as amended 30 November 2026). On
+PostgreSQL, a query embedding failure leaves the catalogue and Attic
+available; once such a request is answered, a safe log event carrying the
+closed code and an unlabelled counter say so. An index
+failure outside that case answers ``dependency_unavailable`` with the
+after-delay retry class.
+A candidate naming an identity the catalogue has never held is evidence
 of index corruption rather than lag, so it increments the ``stale_index``
 metric and emits a safe log event carrying only the candidate UUID and the
 correlation id (P-47) — an operator signal, never a wire failure, and never
@@ -43,10 +50,10 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
+from cairn.authority import lexical
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
 from cairn.authority.custody import (
     CustodyValueError,
@@ -77,13 +84,15 @@ from cairn.authority.mutations import (
 )
 from cairn.catalogue.audit import (
     ActionKind,
+    AuditDraft,
     AuditValueError,
     Classification,
     Outcome,
     Scope,
     TrustClass,
 )
-from cairn.catalogue.sqlite import canonical_timestamp, read_connection
+from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.store import CatalogueStore, StoreError
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -92,12 +101,16 @@ from cairn.catalogue.transactions import (
     RetryClass,
     StableFailure,
 )
-from cairn.evidence.adapter import AtticAdapter
-from cairn.evidence.reconciliation import ScopeDirection, reconcile_evidence
+from cairn.evidence.adapter import AtticAdapter, SearchPaging
+from cairn.evidence.reconciliation import (
+    DisclosedEvidence,
+    ScopeDirection,
+    reconcile_evidence,
+)
 from cairn.operations.metrics import Metrics
-from cairn.projection.adapter import IndexAdapter
+from cairn.projection.adapter import IndexAdapter, QueryEmbeddingError
 from cairn.projection.partition import canonical_partition, canonical_segments_json
-from cairn.runtime.logging import LogEvent, SafeLogger
+from cairn.runtime.logging import LogEvent, QueryEmbeddingCode, SafeLogger
 from cairn.screening import (
     POLICY_VERSION,
     SecretScreen,
@@ -128,10 +141,12 @@ _CLEARANCE_BY_ORDER = {order: value for value, order in CLEARANCE_ORDER.items()}
 # never share this namespace.
 _FINGERPRINT_DOMAIN = b"cairn.retrieve.request/v1\x00"
 
-# I-83's honest 503: the index is known to be behind and a retry after the
-# deliverer catches up will genuinely help — the only retrieval failure in
-# the after-delay class.
+# I-83's honest 503 (SQLite with Graphiti): the index is known to be behind
+# and a retry after the deliverer catches up will genuinely help.
 _INDEX_PENDING_MESSAGE = "The retrieval index is not yet consistent with the catalogue."
+# An index that raises (PostgreSQL slice 6, note 3a, decision 4): the other
+# retrieval failure in the after-delay class, with the evidence read's text.
+_DEPENDENCY_UNAVAILABLE_MESSAGE = "Dependency unavailable."
 
 
 # --- command and result (closed, frozen; I-77) -------------------------------
@@ -193,7 +208,7 @@ class RetrievalResult:
 
 
 def retrieve(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     actor: Actor,
     command: Retrieve,
@@ -209,146 +224,100 @@ def retrieve(
     effective_at = clock()
     scope = command.scope
 
-    # Caller-supplied scope shape settled before the scope is used anywhere,
-    # including in the event recording its own refusal — the mutation
-    # commands' rule, applied to the read.
-    shape_failure = _scope_shape_failure(scope)
-    if shape_failure is not None:
-        return _reject_instance(
-            data_path,
-            transactions,
-            actor,
-            correlation_id,
-            shape_failure,
-            fingerprint=_realm_fingerprint(scope.realm),
-        )
+    # Read A, admission: every check before the fan-out, in one read that
+    # closes before the index is asked or any audit is written. A retrieve
+    # holds at most one store connection at a time (slice 5, design note
+    # 4, decision 5). Only values leave it: the admitting grant and ceiling
+    # (PostgreSQL slice 6, design note 3a, decision 1).
+    admission = _admit_retrieve(
+        store,
+        actor,
+        command,
+        effective_at=effective_at,
+        index_enabled=index is not None,
+        screen=screen,
+        correlation_id=correlation_id,
+    )
+    if isinstance(admission, _Refusal):
+        return transactions.reject(admission.draft, admission.failure)
+    # The value checks prove index is present past this point.
+    assert index is not None
+    as_of = command.as_of if command.as_of is not None else effective_at
+    trust_filters = (
+        command.trust_filters if command.trust_filters else _DEFAULT_TRUST_FILTERS
+    )
 
-    with read_connection(data_path) as connection:
-        fetch = _fetch_from(connection)
-        if not _realm_exists(fetch, scope.realm):
-            return _reject_instance(
-                data_path,
-                transactions,
-                actor,
-                correlation_id,
-                "realm_not_found",
-                code=FailureCode.NOT_FOUND,
-                message=_NOT_FOUND_MESSAGE,
-                fetch=fetch,
-                fingerprint=_realm_fingerprint(scope.realm),
-            )
-
-        # I-77: a live retrieve grant whose scope covers the request scope
-        # under is_scope_prefix. Every covering grant is kept, not just the
-        # first: I-80's classification ceiling is the maximum read_clearance
-        # across them, while the first in the deterministic order is the one
-        # the audit event names — the same one every evaluation of identical
-        # state would name.
-        grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
-        covering = _covering_retrieve_grants(grants, scope, effective_at)
-        if not covering:
-            # Instance chain, by the data-plane rule the mutation commands
-            # follow: a refusal decided before the actor is proven to have
-            # standing may not touch (or meter) a realm chain.
-            return _reject_instance(
-                data_path,
-                transactions,
-                actor,
-                correlation_id,
-                "retrieve_grant_not_held",
-                code=FailureCode.AUTHORISATION_DENIED,
-                message=_AUTHORISATION_DENIED_MESSAGE,
-                fetch=fetch,
-                fingerprint=_realm_fingerprint(scope.realm),
-            )
-        authorising = covering[0]
-        ceiling = max(CLEARANCE_ORDER[grant.read_clearance] for grant in covering)
-
-        value_failure = _value_failure(command, index_enabled=index is not None)
-        if value_failure is not None:
-            return _deny(
-                transactions,
-                actor,
-                scope,
-                authorising.grant_id,
-                correlation_id,
-                value_failure,
-            )
-        # The value checks above prove index is present past this point.
-        assert index is not None
-
-        # I-31: the query is screened caller content — screened here, after
-        # value validation bounds the scan and before any remote call.
-        finding = first_finding(screen, (("query", command.query),))
-        if finding is not None:
-            return _screen_denial(
-                transactions,
-                finding.rule,
-                finding.field_path,
-                actor,
-                scope,
-                authorising.grant_id,
-                correlation_id,
-            )
-
-        as_of = command.as_of if command.as_of is not None else effective_at
-        trust_filters = (
-            command.trust_filters if command.trust_filters else _DEFAULT_TRUST_FILTERS
-        )
-
-        # I-83: undelivered projection work relevant to this request means
-        # the index is known to be behind and a retry will genuinely help —
-        # checked after the screen (P-42's order) and before the fan-out, so
-        # a lagging index is never even asked.
-        if _index_pending(fetch, scope, as_of):
-            return _deny(
-                transactions,
-                actor,
-                scope,
-                authorising.grant_id,
-                correlation_id,
-                "index_pending",
-                code=FailureCode.INDEX_PENDING,
-                message=_INDEX_PENDING_MESSAGE,
-                retry=RetryClass.AFTER_DELAY,
-            )
-
-        # P-42: fan out with the partition keys of the request scope's
-        # ancestry chain, the realm root through the request scope itself.
-        # The limit is the budget: a disclosed fact costs at least one body
-        # byte, so no query can disclose more than ``budget`` facts — a
-        # deterministic bound owed nothing by the adapter.
+    # P-42: fan out with the partition keys of the request scope's
+    # ancestry chain, the realm root through the request scope itself.
+    # The limit is the budget: a disclosed fact costs at least one body
+    # byte, so no query can disclose more than ``budget`` facts — a
+    # deterministic bound owed nothing by the adapter. No read is open.
+    # On PostgreSQL a query embedding failure leaves catalogue words and
+    # the Attic available. Other index failures are audited against the
+    # admitting grant and end the request. A BaseException propagates.
+    degraded: QueryEmbeddingCode | None = None
+    try:
         candidates = index.search(
             command.query, command.budget, _ancestry_partitions(scope)
         )
-        unique = tuple(dict.fromkeys(candidates))
-        stored, present = _load_candidates(fetch, unique)
+    except Exception as error:
+        if store.dialect == "postgres" and isinstance(error, QueryEmbeddingError):
+            candidates = ()
+            degraded = _embedding_code(error)
+        else:
+            refusal = _deny(
+                actor,
+                scope,
+                admission.grant_id,
+                correlation_id,
+                "index_unavailable",
+                code=FailureCode.DEPENDENCY_UNAVAILABLE,
+                message=_DEPENDENCY_UNAVAILABLE_MESSAGE,
+                retry=RetryClass.AFTER_DELAY,
+            )
+            return transactions.reject(refusal.draft, refusal.failure)
+    unique = tuple(dict.fromkeys(candidates))
 
-        # P-43: the second retrieval modality. Attic returns evidence
-        # identities; each is reconciled by the frozen I-69 rule and then
-        # mapped through the catalogue to the facts of its assertion, which
-        # face the identical I-79/I-80/I-81 filters below. Payload bytes
-        # never reach the wire — I-77's hit shape is the stored fact fields,
-        # and I-82 counts fact bodies — so what the modality contributes is
-        # reach, not a second kind of disclosure.
-        if attic is not None:
-            attic_facts = _attic_candidates(
-                data_path,
-                fetch,
-                attic,
-                scope=scope,
-                query=command.query,
-                limit=command.budget,
-                ceiling=ceiling,
-                metrics=metrics,
-                logger=logger,
-            )
-            # Deduplicated against what the index modality already loaded: a
-            # fact both modalities reach is one hit costing its body once.
-            from_index = {fact.fact_id for fact in stored}
-            stored = stored + tuple(
-                fact for fact in attic_facts if fact.fact_id not in from_index
-            )
+    # P-43: the second retrieval modality. Attic returns evidence
+    # identities; each is reconciled by the frozen I-69 rule under A's
+    # ceiling, before any fetch, and only the reconciled identities leave:
+    # read D maps them to the facts of their assertions, which face the
+    # identical I-79/I-80/I-81 filters below. Payload bytes never reach
+    # the wire — I-77's hit shape is the stored fact fields, and I-82
+    # counts fact bodies — so what the modality contributes is reach, not
+    # a second kind of disclosure.
+    evidence_ids: tuple[UUID, ...] = ()
+    if attic is not None:
+        evidence_ids = _attic_candidates(
+            store,
+            attic,
+            scope=scope,
+            query=command.query,
+            limit=command.budget,
+            ceiling=admission.ceiling,
+            metrics=metrics,
+            logger=logger,
+        )
+
+    # Read D, disclosure: grants, ceiling and invalidations re-evaluated at
+    # the request time; this one snapshot governs every candidate and the
+    # allow audit (note 3a, decisions 1 to 3).
+    disclosure = _disclose(
+        store,
+        actor,
+        command,
+        effective_at=effective_at,
+        as_of=as_of,
+        trust_filters=trust_filters,
+        admitted_ceiling=admission.ceiling,
+        index_ids=unique,
+        evidence_ids=evidence_ids,
+        correlation_id=correlation_id,
+    )
+    if isinstance(disclosure, _Refusal):
+        return transactions.reject(disclosure.draft, disclosure.failure)
+    authorising, ceiling = disclosure.grant_id, disclosure.ceiling
+    stored, present = disclosure.stored, disclosure.present
 
     # P-47: an identity the catalogue has never held is evidence of index
     # corruption, not lag — an operator signal, never a wire failure, and
@@ -377,7 +346,7 @@ def retrieve(
         _realm_draft(
             realm_id=scope.realm,
             actor=actor,
-            grant_id=authorising.grant_id,
+            grant_id=authorising,
             action_kind=ActionKind.DATA,
             action_code=_RETRIEVE,
             requested_scope=scope,
@@ -394,12 +363,269 @@ def retrieve(
     )
     transactions.append_audit(allow_draft)
 
+    # Answered without search by meaning. Only once the allow
+    # is recorded, and outside the handler, so that no exception is active
+    # if the log write itself fails. The reason is in the log line only.
+    if degraded is not None:
+        if metrics is not None:
+            metrics.observe_retrieve_semantic_degraded()
+        if logger is not None:
+            logger.emit(
+                LogEvent.RETRIEVE_SEMANTIC_DEGRADED,
+                transport=None,
+                adapter_code=degraded.value,
+                correlation_id=correlation_id,
+            )
+
     return RetrievalResult(
         hits=hits, budget_consumed=consumed, budget_exhausted=exhausted
     )
 
 
+_EMBEDDING_CODES = {code.value: code for code in QueryEmbeddingCode}
+
+
+def _embedding_code(error: QueryEmbeddingError) -> QueryEmbeddingCode:
+    """The error's closed code, or ``query_embedding_unrecognised``: only an
+    exact ``str`` is looked up, so nothing of the error is called or kept."""
+    code = getattr(error, "code", None)
+    known = _EMBEDDING_CODES.get(code) if type(code) is str else None
+    return known or QueryEmbeddingCode.QUERY_EMBEDDING_UNRECOGNISED
+
+
 # --- authorisation and validation --------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    """A refusal decided in the admitting read and carried out of it whole:
+    the audit draft and the stable failure the denial helpers build, which
+    ``transactions.reject`` appends once the read has closed."""
+
+    draft: AuditDraft
+    failure: StableFailure
+
+
+@dataclass(frozen=True, slots=True)
+class _Admission:
+    """What an admission carries out of its read: the first covering grant
+    in the deterministic order, which the audit names, and the maximum
+    read clearance across every covering grant, the I-80 ceiling."""
+
+    grant_id: UUID
+    ceiling: int
+
+
+def _admit_retrieve(
+    store: CatalogueStore,
+    actor: Actor,
+    command: Retrieve,
+    *,
+    effective_at: datetime,
+    index_enabled: bool,
+    screen: SecretScreen,
+    correlation_id: UUID,
+) -> _Refusal | _Admission:
+    """Every check before the fan-out, in one read and in P-42's order:
+    scope shape, realm, covering live grants, values, the screen, pending
+    projection work. It writes nothing and calls no adapter."""
+    scope = command.scope
+
+    # Caller-supplied scope shape settled before the scope is used anywhere,
+    # including in the event recording its own refusal — the mutation
+    # commands' rule, applied to the read. Pure, so settled before any
+    # connection; its refusal reads the instance identity in a read of its
+    # own.
+    shape_failure = _scope_shape_failure(scope)
+    if shape_failure is not None:
+        fingerprint = _realm_fingerprint(scope.realm)
+        with store.read() as connection:
+            identity = _instance_id(_fetch_from(connection))
+        return _reject_instance(
+            identity,
+            actor,
+            correlation_id,
+            shape_failure,
+            fingerprint=fingerprint,
+        )
+
+    with store.read() as connection:
+        fetch = _fetch_from(connection)
+        if not _realm_exists(fetch, scope.realm):
+            return _reject_instance(
+                _instance_id(fetch),
+                actor,
+                correlation_id,
+                "realm_not_found",
+                code=FailureCode.NOT_FOUND,
+                message=_NOT_FOUND_MESSAGE,
+                fingerprint=_realm_fingerprint(scope.realm),
+            )
+
+        # I-77: a live retrieve grant whose scope covers the request scope
+        # under is_scope_prefix. Every covering grant is kept, not just the
+        # first: I-80's classification ceiling is the maximum read_clearance
+        # across them, while the first in the deterministic order is the one
+        # the audit event names — the same one every evaluation of identical
+        # state would name.
+        grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
+        covering = _covering_retrieve_grants(grants, scope, effective_at)
+        if not covering:
+            # Instance chain, by the data-plane rule the mutation commands
+            # follow: a refusal decided before the actor is proven to have
+            # standing may not touch (or meter) a realm chain.
+            return _reject_instance(
+                _instance_id(fetch),
+                actor,
+                correlation_id,
+                "retrieve_grant_not_held",
+                code=FailureCode.AUTHORISATION_DENIED,
+                message=_AUTHORISATION_DENIED_MESSAGE,
+                fingerprint=_realm_fingerprint(scope.realm),
+            )
+        authorising = covering[0]
+        ceiling = max(CLEARANCE_ORDER[grant.read_clearance] for grant in covering)
+
+        value_failure = _value_failure(command, index_enabled=index_enabled)
+        if value_failure is not None:
+            return _deny(
+                actor, scope, authorising.grant_id, correlation_id, value_failure
+            )
+
+        # I-31: the query is screened caller content — screened here, after
+        # value validation bounds the scan and before any remote call.
+        finding = first_finding(screen, (("query", command.query),))
+        if finding is not None:
+            return _screen_denial(
+                finding.rule,
+                finding.field_path,
+                actor,
+                scope,
+                authorising.grant_id,
+                correlation_id,
+            )
+
+        as_of = command.as_of if command.as_of is not None else effective_at
+
+        # I-83: undelivered projection work relevant to this request means
+        # the index is known to be behind and a retry will genuinely help —
+        # checked after the screen (P-42's order) and before the fan-out, so
+        # a lagging index is never even asked. Not on PostgreSQL, where a
+        # pending or failing row only means "not yet indexed" (slice 6,
+        # ruling 4; I-83 as amended 30 November 2026).
+        if store.dialect != "postgres" and _index_pending(fetch, scope, as_of):
+            return _deny(
+                actor,
+                scope,
+                authorising.grant_id,
+                correlation_id,
+                "index_pending",
+                code=FailureCode.INDEX_PENDING,
+                message=_INDEX_PENDING_MESSAGE,
+                retry=RetryClass.AFTER_DELAY,
+            )
+        return _Admission(authorising.grant_id, ceiling)
+
+
+@dataclass(frozen=True, slots=True)
+class _Disclosure:
+    """What read D carries out: its own first covering grant and ceiling,
+    the candidates' stored state, all sources merged, and the index
+    candidates the catalogue holds at all (P-47's present set)."""
+
+    grant_id: UUID
+    ceiling: int
+    stored: tuple[RetrievedFact, ...]
+    present: frozenset[UUID]
+
+
+def _disclose(
+    store: CatalogueStore,
+    actor: Actor,
+    command: Retrieve,
+    *,
+    effective_at: datetime,
+    as_of: datetime,
+    trust_filters: frozenset[TrustClass],
+    admitted_ceiling: int,
+    index_ids: tuple[UUID, ...],
+    evidence_ids: tuple[UUID, ...],
+    correlation_id: UUID,
+) -> _Refusal | _Disclosure:
+    """Read D (PostgreSQL slice 6, design note 3a, decisions 1 to 3). The
+    caller's covering grants are evaluated again at the request time, as A
+    evaluated them; with none left the caller is refused exactly as an
+    ungranted caller is refused in A. Values, screen and I-83 are not
+    repeated. Every index candidate is loaded here, and the Attic's
+    reconciled evidence is mapped to its facts here, so a fact committed,
+    invalidated or hidden since A is judged by this snapshot alone.
+    PostgreSQL also scans the ancestry chain for eligible word matches.
+
+    If D's ceiling is lower than A's, the Attic's whole contribution is
+    dropped: its evidence was chosen under A's ceiling, and dropping only
+    the now-hidden items would leave a count signal about them where one
+    took a place (note 3a, decision 3). The loss is deliberate; a retry
+    finds what was lost."""
+    scope = command.scope
+    with store.read() as connection:
+        fetch = _fetch_from(connection)
+        grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
+        covering = _covering_retrieve_grants(grants, scope, effective_at)
+        if not covering:
+            return _reject_instance(
+                _instance_id(fetch),
+                actor,
+                correlation_id,
+                "retrieve_grant_not_held",
+                code=FailureCode.AUTHORISATION_DENIED,
+                message=_AUTHORISATION_DENIED_MESSAGE,
+                fingerprint=_realm_fingerprint(scope.realm),
+            )
+        ceiling = max(CLEARANCE_ORDER[grant.read_clearance] for grant in covering)
+        stored, present = _load_candidates(fetch, index_ids)
+        if evidence_ids and ceiling >= admitted_ceiling:
+            # The present-set is the index modality's stale-index signal
+            # (P-47) and means nothing here: these identities came from the
+            # catalogue's own join in this snapshot.
+            mapped, _ = _load_candidates(
+                fetch, _assertion_fact_ids(fetch, evidence_ids)
+            )
+            # Deduplicated against what the index modality loaded: a fact
+            # both modalities reach is one hit costing its body once.
+            from_index = {fact.fact_id for fact in stored}
+            stored = stored + tuple(
+                fact for fact in mapped if fact.fact_id not in from_index
+            )
+        if store.dialect == "postgres":
+            seen = {fact.fact_id for fact in stored}
+            try:
+                word_facts, _ = _load_candidates(
+                    fetch,
+                    tuple(
+                        identity
+                        for identity in _ancestry_fact_ids(fetch, scope)
+                        if identity not in seen
+                    ),
+                )
+            except StoreError:
+                # A refusal leaves read D before retrieve writes its audit.
+                return _deny(
+                    actor,
+                    scope,
+                    covering[0].grant_id,
+                    correlation_id,
+                    "catalogue_unavailable",
+                    code=FailureCode.DEPENDENCY_UNAVAILABLE,
+                    message=_DEPENDENCY_UNAVAILABLE_MESSAGE,
+                    retry=RetryClass.AFTER_DELAY,
+                )
+            stored += tuple(
+                fact
+                for fact in word_facts
+                if _admitted(fact, scope, ceiling, trust_filters, as_of)
+                and lexical.overlap(fact.body, command.query) > 0
+            )
+    return _Disclosure(covering[0].grant_id, ceiling, stored, present)
 
 
 def _covering_retrieve_grants(
@@ -489,8 +715,7 @@ def _index_pending(fetch: _Fetch, scope: Scope, as_of: datetime) -> bool:
 
 
 def _attic_candidates(
-    data_path: Path,
-    fetch: _Fetch,
+    store: CatalogueStore,
     attic: AtticAdapter,
     *,
     scope: Scope,
@@ -499,9 +724,11 @@ def _attic_candidates(
     ceiling: int,
     metrics: Metrics | None,
     logger: SafeLogger | None,
-) -> tuple[RetrievedFact, ...]:
-    """The P-43 modality: Attic candidates reconciled as evidence, then
-    mapped to the facts of their assertions.
+) -> tuple[UUID, ...]:
+    """The P-43 modality: Attic candidates reconciled as evidence. Only the
+    reconciled evidence identities are returned, never the payload bytes;
+    read D maps them to the facts of their assertions (PostgreSQL slice 6,
+    design note 3a, decision 1).
 
     The evidence gate is ``AT_OR_ABOVE`` per P-43 as amended 9 August 2026:
     evidence at the request scope or an ancestor is in reach (`EVIDENCE-01`),
@@ -511,65 +738,141 @@ def _attic_candidates(
     as the I-79 fact filters is what makes the two gates compose to the
     ancestry chain rather than intersect to the request scope alone.
 
-    The ceiling passed to reconciliation is the derived I-80 ceiling, so
-    evidence is never disclosed — even transiently, even as a mapping step —
-    above what the caller's grants admit. Each mapped fact then faces the
-    identical fact filters at the call site: two independent enforcement
-    points, exactly as I-80 pins for classification.
+    The ceiling passed to reconciliation is the derived I-80 ceiling of
+    read A, so evidence is never fetched above what the caller's grants
+    admitted. Each mapped fact then faces the identical fact filters under
+    D's ceiling: two independent enforcement points, exactly as I-80 pins
+    for classification.
 
     A reconciled record with no assertion — external-custody evidence, which
     P-43's "only exact evidence is in Attic" does not cover, since a hostile
     adapter may name any identity it likes — maps to no facts and is simply
     dropped. Its payload never reaches the wire either way.
+
+    An Attic that is ``SearchPaging`` (PostgreSQL's) has the cap applied
+    after eligibility (``_paged_evidence``); any other (SQLite's) is
+    searched once with the cap, before eligibility, as before: a known
+    limit, where a hidden match can still displace a visible one.
     """
+
+    def reconciled(
+        candidates: Sequence[UUID], most: int | None = None
+    ) -> tuple[DisclosedEvidence, ...]:
+        return reconcile_evidence(
+            store,
+            attic,
+            realm_id=scope.realm,
+            segments=scope.segments,
+            read_clearance=_CLEARANCE_BY_ORDER[ceiling],
+            candidates=candidates,
+            scope_direction=ScopeDirection.AT_OR_ABOVE,
+            metrics=metrics,
+            logger=logger,
+            most=most,
+        )
+
+    if isinstance(attic, SearchPaging):
+        disclosed = _paged_evidence(attic, query, limit, reconciled)
+    else:
+        try:
+            candidates = attic.search(query, limit)
+        except Exception:
+            # An Attic outage narrows recall; it must not fail a retrieval
+            # the index modality can already answer. The evidence path logs
+            # its own failures per candidate; a failed search has no
+            # candidate to name.
+            return ()
+        disclosed = reconciled(candidates) if candidates else ()
+    return tuple(evidence.evidence_id for evidence in disclosed)
+
+
+# Matches per Attic page (PR 5.4b), whatever the caller's budget: one
+# larger search and admission read traded against many small ones. With
+# pages the size of a one-byte budget, many hidden matches cost a search
+# each; at 256 they cost one search and one admission read per 256 matches,
+# and the all-rejected test in test_retrieval.py pins
+# the store reads per page. A larger page checks more catalogue records
+# up front (realm, scope and clearance still precede every fetch), so an
+# unreadable record later in a page can log an operator line that a
+# smaller page would not have reached.
+_ATTIC_PAGE = 256
+
+
+def _paged_evidence(
+    attic: SearchPaging,
+    query: str,
+    limit: int,
+    reconciled: Callable[[Sequence[UUID], int], tuple[DisclosedEvidence, ...]],
+) -> tuple[DisclosedEvidence, ...]:
+    """The first ``limit`` matches that survive reconciliation, in payload
+    id order (PR 5.4b): pages of ``_ATTIC_PAGE`` matches, each reconciled
+    as one search's candidates are, fetching only until ``limit`` have
+    survived, and stopping then or when a page comes back short. That is
+    what one capped search returns when nothing the caller may not see
+    matches, so such a match cannot displace one it may see.
+
+    The scan is bounded once, before the first page, by the highest
+    payload id that then has a search row, in a read of its own (0 when
+    the table is empty, which means no page at all); every page stops at
+    that ceiling. So a payload id above the ceiling is never seen by this
+    request and cannot extend the scan. Membership below the ceiling is
+    not frozen: each page is a fresh read, so a payload under the ceiling
+    that gains its search row while the scan runs, ahead of the cursor,
+    can still be a candidate. A row with no vector counts towards the
+    ceiling and matches nothing.
+    Each page is then a search read and one admission read of its own, and
+    none is held across another or across a fetch. The work is pages of
+    ``_ATTIC_PAGE`` over the matching payloads up to the bound, with no cap
+    on pages, since a cap would let hidden matches displace a visible one
+    again. A candidate the catalogue checks reject (unknown, another realm,
+    out of scope, above the ceiling) is never fetched; the fetches are at
+    most ``limit`` plus the admitted candidates met on the way whose
+    payload is absent, fails to fetch or does not match its digest. A
+    search that fails, for the bound or on any page, is a failed search:
+    the modality contributes nothing, as when the one search of an Attic
+    without paging fails, not whatever the earlier pages found."""
+    found: list[DisclosedEvidence] = []
     try:
-        candidates = attic.search(query, limit)
+        through = attic.search_bound()
     except Exception:
-        # An Attic outage narrows recall; it must not fail a retrieval the
-        # index modality can already answer. The evidence path logs its own
-        # failures per candidate; a failed search has no candidate to name.
         return ()
-    if not candidates:
-        return ()
-    disclosed = reconcile_evidence(
-        data_path,
-        attic,
-        realm_id=scope.realm,
-        segments=scope.segments,
-        read_clearance=_CLEARANCE_BY_ORDER[ceiling],
-        candidates=candidates,
-        scope_direction=ScopeDirection.AT_OR_ABOVE,
-        metrics=metrics,
-        logger=logger,
-    )
-    if not disclosed:
-        return ()
-    fact_ids = _assertion_fact_ids(
-        fetch, tuple(evidence.evidence_id for evidence in disclosed)
-    )
-    # The present-set is the index modality's stale-index signal (P-47) and
-    # means nothing here: these identities came from the catalogue's own
-    # join a moment ago, so absence would be a race, not corruption.
-    facts, _ = _load_candidates(fetch, fact_ids)
-    return facts
+    after = 0
+    while len(found) < limit and after < through:
+        try:
+            page = attic.search_after(query, _ATTIC_PAGE, after, through)
+        except Exception:
+            return ()
+        if page:
+            candidates = [identity for _, identity in page]
+            found.extend(reconciled(candidates, limit - len(found)))
+        if len(page) < _ATTIC_PAGE:
+            break
+        after = page[-1][0]
+    return tuple(found)
 
 
 def _assertion_fact_ids(
     fetch: _Fetch, evidence_ids: tuple[UUID, ...]
 ) -> tuple[UUID, ...]:
-    """``evidence_records.assertion_id`` → ``facts.assertion_id``, in a
-    deterministic order. Ordering here is courtesy only — I-82 re-orders
-    every admitted fact by ``recorded_at`` before assembly — but a stable
-    input keeps the pipeline's intermediate values reproducible."""
-    placeholders = ",".join("?" * len(evidence_ids))
-    rows = fetch(
-        "SELECT facts.fact_id FROM facts JOIN evidence_records "
-        "ON evidence_records.assertion_id = facts.assertion_id "
-        f"WHERE evidence_records.evidence_id IN ({placeholders}) "
-        "ORDER BY facts.fact_id",
-        [str(evidence_id) for evidence_id in evidence_ids],
-    )
-    return tuple(UUID(cast(str, row[0])) for row in rows)
+    """``evidence_records.assertion_id`` → ``facts.assertion_id``, once each,
+    in a deterministic order, in chunks of ``_SELECT_CHUNK`` identities: a
+    broad Attic query can admit more than one statement may bind. Ordering
+    here is courtesy only — I-82 re-orders every admitted fact by
+    ``recorded_at`` before assembly — but a stable input keeps the
+    pipeline's intermediate values reproducible."""
+    found: set[UUID] = set()
+    for start in range(0, len(evidence_ids), _SELECT_CHUNK):
+        chunk = evidence_ids[start : start + _SELECT_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        rows = fetch(
+            "SELECT facts.fact_id FROM facts JOIN evidence_records "
+            "ON evidence_records.assertion_id = facts.assertion_id "
+            f"WHERE evidence_records.evidence_id IN ({placeholders}) "
+            "ORDER BY facts.fact_id",
+            [str(evidence_id) for evidence_id in chunk],
+        )
+        found.update(UUID(cast(str, row[0])) for row in rows)
+    return tuple(sorted(found, key=str))
 
 
 def _assemble(
@@ -614,6 +917,24 @@ def _request_fingerprint(command: Retrieve) -> bytes:
 _SELECT_CHUNK = 400
 
 
+def _ancestry_fact_ids(fetch: _Fetch, scope: Scope) -> tuple[UUID, ...]:
+    """Every fact identity on the ancestry chain, for read D's word scan."""
+    segments = tuple(
+        canonical_segments_json(scope.segments[:depth])
+        for depth in range(len(scope.segments) + 1)
+    )
+    placeholders = ",".join("?" for _ in segments)
+    rows = fetch(
+        f"SELECT fact_id FROM facts WHERE realm_id = ? AND scope_segments IN ({placeholders})",
+        (scope.realm, *segments),
+    )
+    try:
+        return tuple(UUID(cast(str, row[0])) for row in rows)
+    except (AttributeError, ValueError):
+        pass
+    raise StoreError("store_value_unreadable")
+
+
 def _load_candidates(
     fetch: _Fetch, fact_ids: tuple[UUID, ...]
 ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID]]:
@@ -628,6 +949,7 @@ def _load_candidates(
     """
     loaded: list[RetrievedFact] = []
     present: set[UUID] = set()
+    scopes: dict[tuple[str, str], Scope] = {}
     for start in range(0, len(fact_ids), _SELECT_CHUNK):
         chunk = fact_ids[start : start + _SELECT_CHUNK]
         placeholders = ",".join("?" * len(chunk))
@@ -650,14 +972,16 @@ def _load_candidates(
         for row in rows:
             present.add(UUID(cast(str, row[0])))
             try:
-                loaded.append(_stored_fact(row, invalidations))
+                loaded.append(_stored_fact(row, invalidations, scopes))
             except (CustodyValueError, AuditValueError):
                 continue
     return tuple(loaded), frozenset(present)
 
 
 def _stored_fact(
-    row: tuple[object, ...], invalidations: dict[str, str]
+    row: tuple[object, ...],
+    invalidations: dict[str, str],
+    scopes: dict[tuple[str, str], Scope],
 ) -> RetrievedFact:
     (
         fact_id,
@@ -705,10 +1029,16 @@ def _stored_fact(
             evidence_id=UUID(cast(str, evidence_id)),
         )
     invalidated_at = invalidations.get(fact_id)
+    key = (realm_id, scope_segments)
+    scope = scopes.get(key)
+    if scope is None:
+        # Every row with the same stored scope shares its validated value.
+        scope = _stored_scope(realm_id, scope_segments)
+        scopes[key] = scope
     return RetrievedFact(
         fact_id=UUID(fact_id),
         body=body,
-        scope=_stored_scope(realm_id, scope_segments),
+        scope=scope,
         classification=Classification(classification),
         trust=TrustClass(trust),
         provenance=provenance,
@@ -774,25 +1104,20 @@ def _disclosed(fact: RetrievedFact, as_of: datetime) -> RetrievedFact:
 
 
 def _reject_instance(
-    data_path: Path,
-    transactions: CatalogueTransactions,
+    identity: str,
     actor: Actor,
     correlation_id: UUID,
     reason_code: str,
     *,
     code: FailureCode = FailureCode.INVALID_REQUEST,
     message: str = _INVALID_REQUEST_MESSAGE,
-    fetch: _Fetch | None = None,
     fingerprint: bytes | None = None,
-) -> Rejected:
+) -> _Refusal:
     """A refusal with no realm chain to record it on, by the mutation
     commands' rule: no refusal decided before the actor is proven to have
-    standing may touch — or meter — a realm chain."""
-    if fetch is None:
-        with read_connection(data_path) as connection:
-            identity = _instance_id(_fetch_from(connection))
-    else:
-        identity = _instance_id(fetch)
+    standing may touch — or meter — a realm chain. ``identity`` is the
+    instance's, read in the admitting snapshot or, for a scope-shape
+    refusal, in a read of its own."""
     draft = _instance_denial_draft(
         identity,
         actor,
@@ -808,11 +1133,10 @@ def _reject_instance(
         correlation_id=correlation_id,
         retry=RetryClass.NEVER,
     )
-    return transactions.reject(draft, failure)
+    return _Refusal(draft, failure)
 
 
 def _deny(
-    transactions: CatalogueTransactions,
     actor: Actor,
     scope: Scope,
     grant_id: UUID,
@@ -822,7 +1146,7 @@ def _deny(
     code: FailureCode = FailureCode.INVALID_REQUEST,
     message: str = _INVALID_REQUEST_MESSAGE,
     retry: RetryClass = RetryClass.NEVER,
-) -> Rejected:
+) -> _Refusal:
     draft = _realm_draft(
         realm_id=scope.realm,
         actor=actor,
@@ -840,18 +1164,17 @@ def _deny(
         correlation_id=correlation_id,
         retry=retry,
     )
-    return transactions.reject(draft, failure)
+    return _Refusal(draft, failure)
 
 
 def _screen_denial(
-    transactions: CatalogueTransactions,
     rule: str,
     field_path: str,
     actor: Actor,
     scope: Scope,
     grant_id: UUID,
     correlation_id: UUID,
-) -> Rejected:
+) -> _Refusal:
     """The retrieval secret denial, by the custody commands' I-74 shape: the
     event's reason_code names the rule and nothing else; the field path
     travels back to the caller in ``detail`` and never into the chain."""
@@ -873,4 +1196,4 @@ def _screen_denial(
         retry=RetryClass.NEVER,
         detail=FailureDetail(policy=POLICY_VERSION, rule=rule, field_path=field_path),
     )
-    return transactions.reject(draft, failure)
+    return _Refusal(draft, failure)

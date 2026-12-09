@@ -30,6 +30,7 @@ import httpx
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
+from support.store import catalogue_store
 
 import cairn.runtime.composition as composition
 import cairn.runtime.delivery as runtime_delivery
@@ -73,14 +74,14 @@ from cairn.runtime.config import (
     HttpConfig,
     PathConfig,
 )
-from cairn.runtime.delivery import run_delivery_loop
+from cairn.runtime.delivery import IndexCheck, IndexStartup, run_delivery_loop
 from cairn.runtime.logging import SafeLogger, configure_logging
 from cairn.screening import SecretScreen
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-FUTURE_TS = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 PRINCIPAL_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 CREDENTIAL_ID = UUID("aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaaa")
@@ -205,6 +206,10 @@ class _RaisingTransactions:
     the unexpected-failure arm the deliverers do *not* convert into a
     recorded attempt, and therefore the one the loop's guard must absorb."""
 
+    # Delivery dispatches on the store's dialect first (design note 1,
+    # decision 15); this stands in for a SQLite catalogue's.
+    dialect = "sqlite"
+
     def __init__(self) -> None:
         self.calls = 0
         self.raised = threading.Event()
@@ -233,6 +238,314 @@ def test_the_loop_drains_both_queues_each_pass(tmp_path: Path) -> None:
     assert index.calls >= 1
     assert _depth(tmp_path, "evidence_outbox") == 0
     assert _depth(tmp_path, "projection_outbox") == 0
+
+
+def test_startup_retry_runs_evidence_passes_while_projection_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attic, index = _CountingAttic(), _CountingIndex()
+    monkeypatch.setattr(runtime_delivery, "INDEX_START_RETRY_SECONDS", 0.01)
+
+    async def exercise() -> None:
+        recovered = anyio.Event()
+        retried = anyio.Event()
+        projected = anyio.Event()
+        evidence_only = 0
+        attempts = 0
+
+        async def check() -> IndexStartup:
+            nonlocal attempts
+            attempts += 1
+            retried.set()
+            return IndexStartup.READY if recovered.is_set() else IndexStartup.RETRY
+
+        async def drain(*args: object, **options: object) -> tuple[int, int]:
+            nonlocal evidence_only
+            assert options["attic"] is attic
+            if options["index"] is None:
+                evidence_only += 1
+            else:
+                assert options["index"] is index
+                assert recovered.is_set()
+                projected.set()
+            return 0, 0
+
+        monkeypatch.setattr(runtime_delivery, "_drain_once", drain)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_delivery_loop(
+                    cast(CatalogueTransactions, _RaisingTransactions()),
+                    attic=attic,
+                    index=index,
+                    interval_seconds=30,
+                    clock=lambda: NOW,
+                    retry_index=check,
+                )
+            )
+            with anyio.fail_after(5):
+                await retried.wait()
+                assert evidence_only > 0
+                assert not projected.is_set()
+                recovered.set()
+                await projected.wait()
+            assert attempts >= 2
+            group.cancel_scope.cancel()
+
+    anyio.run(exercise)
+
+
+def _virtual_watch(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The index watcher's sleeps on a virtual clock: each advances it by
+    exactly the delay asked for and yields once. Returns the clock."""
+    now = [0.0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+        await anyio.lowlevel.checkpoint()
+
+    monkeypatch.setattr(runtime_delivery, "_watch_sleep", sleep)
+    return now
+
+
+async def _until(reached: Callable[[], bool]) -> None:
+    """Poll a count the loop's passes advance; they set no event."""
+    while not reached():  # noqa: ASYNC110 - a counter, not an event
+        await anyio.sleep(0.005)
+
+
+def test_index_checks_follow_the_start_at_their_cadence_and_hold_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the watcher's own clock: the start's retries at 1 s and then 2 s
+    later; the first check a full ``INDEX_CHECK_SECONDS`` after the start
+    passed, never at once; each later one a full interval after the last,
+    or ``INDEX_CHECK_RETRY_SECONDS`` after a ``RECHECK`` (an unanswered or
+    suspected check), again after another, and a full interval once a check
+    is answered. ``HOLD`` keeps
+    projection out of the passes and samples the held backlog while
+    evidence still drains; ``SERVE`` releases it."""
+    now = _virtual_watch(monkeypatch)
+    attic, index = _CountingAttic(), _CountingIndex()
+    interval = runtime_delivery.INDEX_CHECK_SECONDS
+    soon = runtime_delivery.INDEX_CHECK_RETRY_SECONDS
+
+    async def exercise() -> None:
+        starts: list[float] = []
+        checks: list[float] = []
+        verdicts = [
+            IndexCheck.SERVE,
+            IndexCheck.RECHECK,
+            IndexCheck.RECHECK,
+            IndexCheck.SERVE,
+            IndexCheck.HOLD,
+            *[IndexCheck.SERVE] * 10,
+        ]
+        passes: list[tuple[int, bool]] = []
+        samples: list[int] = []
+        done = anyio.Event()
+
+        async def start() -> IndexStartup:
+            starts.append(now[0])
+            return IndexStartup.READY if len(starts) == 2 else IndexStartup.RETRY
+
+        async def check() -> IndexCheck:
+            # Let two passes see the last verdict before the next check.
+            seen = len(passes)
+            await _until(lambda: len(passes) >= seen + 2)
+            checks.append(now[0])
+            if len(checks) == 6:
+                done.set()
+            return verdicts[len(checks) - 1]
+
+        async def drain(*args: object, **options: object) -> tuple[int, int]:
+            assert options["attic"] is attic
+            passes.append((len(checks), options["index"] is index))
+            return 0, 0
+
+        monkeypatch.setattr(runtime_delivery, "_drain_once", drain)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_delivery_loop(
+                    cast(CatalogueTransactions, _RaisingTransactions()),
+                    attic=attic,
+                    index=index,
+                    interval_seconds=0.01,
+                    clock=lambda: NOW,
+                    retry_index=start,
+                    check_index=check,
+                    sample_held=lambda: samples.append(len(checks)),
+                )
+            )
+            with anyio.fail_after(10):
+                await done.wait()
+                seen = len(passes)
+                await _until(lambda: len(passes) >= seen + 2)
+            group.cancel_scope.cancel()
+        assert starts == [1.0, 3.0]
+        assert checks[:6] == [
+            3.0 + interval,
+            3.0 + 2 * interval,
+            3.0 + 2 * interval + soon,
+            3.0 + 2 * interval + 2 * soon,
+            3.0 + 3 * interval + 2 * soon,
+            3.0 + 4 * interval + 2 * soon,
+        ]
+        by_count: dict[int, set[bool]] = {}
+        for count, projected in passes:
+            by_count.setdefault(count, set()).add(projected)
+        assert all(by_count[count] == {True} for count in (1, 2, 3, 4))
+        assert by_count[5] == {False}  # held
+        assert by_count[6] == {True}
+        # Sampled while held only (a sample on a worker thread can read the
+        # count after the release).
+        assert samples and min(samples) == 5
+
+    anyio.run(exercise)
+
+
+def test_a_slow_index_check_does_not_hold_up_evidence_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A check that does not return (a provider at the end of its timers)
+    runs beside the loop: evidence passes go on meanwhile."""
+    _virtual_watch(monkeypatch)
+    attic, index = _CountingAttic(), _CountingIndex()
+
+    async def exercise() -> None:
+        checking, released = anyio.Event(), anyio.Event()
+        passes = 0
+
+        async def check() -> IndexCheck:
+            checking.set()
+            await released.wait()
+            return IndexCheck.SERVE
+
+        async def drain(*args: object, **options: object) -> tuple[int, int]:
+            nonlocal passes
+            passes += 1
+            return 0, 0
+
+        monkeypatch.setattr(runtime_delivery, "_drain_once", drain)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_delivery_loop(
+                    cast(CatalogueTransactions, _RaisingTransactions()),
+                    attic=attic,
+                    index=index,
+                    interval_seconds=0.01,
+                    clock=lambda: NOW,
+                    check_index=check,
+                )
+            )
+            with anyio.fail_after(5):
+                await checking.wait()
+                during = passes
+                await _until(lambda: passes >= during + 5)
+            released.set()
+            group.cancel_scope.cancel()
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize("found", ["at_start", "on_retry"])
+def test_a_start_that_finds_drift_holds_projection_and_keeps_checking(
+    monkeypatch: pytest.MonkeyPatch, found: str
+) -> None:
+    """A start that found embedding drift, at once (``held``) or on a
+    retry (``HELD``), serves: evidence drains, projection is held from the
+    first pass, the held backlog is sampled, and the checks run at their
+    cadence (each says ``HOLD``, retrying a drift record the store has
+    not yet taken)."""
+    now = _virtual_watch(monkeypatch)
+    attic, index = _CountingAttic(), _CountingIndex()
+    interval = runtime_delivery.INDEX_CHECK_SECONDS
+
+    async def exercise() -> None:
+        checks: list[float] = []
+        passes: list[bool] = []
+        samples: list[int] = []
+        done = anyio.Event()
+
+        async def start() -> IndexStartup:
+            return IndexStartup.HELD
+
+        async def check() -> IndexCheck:
+            checks.append(now[0])
+            if len(checks) == 2:
+                done.set()
+            return IndexCheck.HOLD
+
+        async def drain(*args: object, **options: object) -> tuple[int, int]:
+            assert options["attic"] is attic
+            passes.append(options["index"] is None)
+            return 0, 0
+
+        monkeypatch.setattr(runtime_delivery, "_drain_once", drain)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_delivery_loop(
+                    cast(CatalogueTransactions, _RaisingTransactions()),
+                    attic=attic,
+                    index=index,
+                    interval_seconds=0.01,
+                    clock=lambda: NOW,
+                    retry_index=start if found == "on_retry" else None,
+                    check_index=check,
+                    sample_held=lambda: samples.append(len(checks)),
+                    held=found == "at_start",
+                )
+            )
+            with anyio.fail_after(5):
+                await done.wait()
+                seen = len(passes)
+                await _until(lambda: len(passes) >= seen + 2)
+            group.cancel_scope.cancel()
+        assert passes and all(passes)
+        assert samples
+        begun = 1.0 if found == "on_retry" else 0.0
+        assert checks[:2] == [begun + interval, begun + 2 * interval]
+
+    anyio.run(exercise)
+
+
+def test_no_check_runs_for_a_refused_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    _virtual_watch(monkeypatch)
+
+    async def exercise() -> None:
+        drained = anyio.Event()
+        passes: list[bool] = []
+
+        async def start() -> IndexStartup:
+            return IndexStartup.REFUSED
+
+        async def check() -> IndexCheck:
+            raise AssertionError("a refused index is never checked")
+
+        async def drain(*args: object, **options: object) -> tuple[int, int]:
+            passes.append(options["index"] is None)
+            if len(passes) >= 5:
+                drained.set()
+            return 0, 0
+
+        monkeypatch.setattr(runtime_delivery, "_drain_once", drain)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_delivery_loop(
+                    cast(CatalogueTransactions, _RaisingTransactions()),
+                    attic=None,
+                    index=_CountingIndex(),
+                    interval_seconds=0.01,
+                    clock=lambda: NOW,
+                    retry_index=start,
+                    check_index=check,
+                )
+            )
+            with anyio.fail_after(5):
+                await drained.wait()
+            group.cancel_scope.cancel()
+        assert all(passes)
+
+    anyio.run(exercise)
 
 
 def test_a_raising_drain_is_logged_and_the_loop_survives() -> None:
@@ -296,7 +609,7 @@ def test_the_loop_forwards_chunk_size_to_the_bulk_path(tmp_path: Path) -> None:
     _ingest(tmp_path, with_payload=False)
     index = _BulkRecordingIndex()
     transactions = CatalogueTransactions(
-        tmp_path,
+        catalogue_store(tmp_path),
         writer_gate=threading.Lock(),
         clock=lambda: NOW,
         uuid_factory=uuid4,
@@ -343,6 +656,38 @@ def test_the_loop_runs_with_both_subsystems_absent() -> None:
     anyio.run(exercise)
 
     assert transactions.calls == 0
+
+
+def test_the_search_repair_pass_does_nothing_on_sqlite(tmp_path: Path) -> None:
+    """Design note 5, decision 2: SQLite's Attic indexes in its own file, so
+    a pass delivers as before and runs no repair, and logs no repair
+    failure."""
+    from cairn.evidence.attic import SqliteAttic
+    from cairn.runtime.delivery import _drain_once
+
+    config = _config(tmp_path, attic_enabled=True)
+    _seed_instance(config)
+    _ingest(tmp_path, with_payload=True)
+    stream = StringIO()
+    transactions = CatalogueTransactions(
+        catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+    )
+    report = anyio.run(
+        lambda: _drain_once(
+            transactions,
+            attic=SqliteAttic(tmp_path),
+            index=None,
+            clock=lambda: NOW,
+            metrics=None,
+            logger=configure_logging(stream),
+        )
+    )
+    assert report == (1, 0)
+    assert "evidence_search" not in stream.getvalue()
+    assert '"event": "evidence_delivery_completed"' in stream.getvalue()
 
 
 # --- the composed application ------------------------------------------------
@@ -569,9 +914,9 @@ def _ingest(data_path: Path, *, with_payload: bool) -> None:
     """One assertion through the real authority, so the outbox rows the loop
     drains are the ones production would write."""
     authority = CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         CatalogueTransactions(
-            data_path,
+            catalogue_store(data_path),
             writer_gate=threading.Lock(),
             clock=lambda: NOW,
             uuid_factory=uuid4,
@@ -628,7 +973,7 @@ def _run_loop_until(
     until: tuple[_CountingAttic | _CountingIndex, ...],
 ) -> None:
     transactions = CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: NOW,
         uuid_factory=uuid4,
@@ -827,11 +1172,11 @@ def test_the_outbox_fetch_ceiling_follows_chunk_size(
         assert seen and seen[0] == expected_limit
 
 
-# --- startup repair (#204) ----------------------------------------------------
+# --- startup repair after a host hard reset -----------------------------------
 
 
 class _AuditingIndex(_CountingIndex):
-    """#204: a counting index that also audits coverage and takes the
+    """Startup repair: a counting index that also audits coverage and takes the
     verification gate. By default it holds nothing, so every fact with no
     outbox row is owed. Each audit sets ``audited``; each projection records
     how many audits had already run. ``audit_failures`` makes that many
@@ -868,7 +1213,7 @@ class _AuditingIndex(_CountingIndex):
 
 def _transactions(data_path: Path) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: NOW,
         uuid_factory=uuid4,
@@ -934,7 +1279,7 @@ def test_startup_repair_runs_once_before_the_first_drain(tmp_path: Path) -> None
 def test_the_index_stays_unverified_until_the_repair_rows_drain(
     tmp_path: Path,
 ) -> None:
-    """Codex review of PR #207: graded memory recall does not read the
+    """Graded memory recall does not read the
     outbox, so an enqueued repair is not yet coverage. Verification waits
     until the owed fact has actually projected and its row is gone."""
     config = _config(tmp_path, graphiti_enabled=True)
@@ -975,7 +1320,7 @@ def test_the_index_stays_unverified_until_the_repair_rows_drain(
 def test_a_fact_left_to_its_own_failing_row_keeps_the_index_unverified(
     tmp_path: Path,
 ) -> None:
-    """Sol re-review of PR #207: the audit leaves a torn fact that already
+    """The audit leaves a torn fact that already
     has a custody row to that row. Until that row delivers, the fact is
     still missing, so verification must wait on it as on a repair row."""
     config = _config(tmp_path, graphiti_enabled=True)

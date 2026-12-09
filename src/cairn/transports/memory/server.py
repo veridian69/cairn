@@ -36,13 +36,17 @@ from cairn.transports.memory.operations import (
     PROPOSAL_TOOL_NAMES,
     SESSION_TOOL_NAMES,
 )
-from cairn.transports.memory.page_failures import page_failure_result
+from cairn.transports.memory.page_failures import (
+    page_failure_result,
+    question_refusal,
+)
+from cairn.transports.memory.translation import QuestionShapedQuery
 from cairn.transports.rest.middleware import OPERATION_STATE_KEY, OUTCOME_STATE_KEY
 from cairn.transports.v1.operations import OperationEntry
 from cairn.transports.v1.parsing import WireRejection
 from cairn.transports.v1.wire import failure_envelope
 
-MOUNT_PATH = "/memory/v1/mcp"
+MOUNT_PATH = "/memory/v2/mcp"
 
 # I-27: mutation identity, not a Cairn-assigned UUIDv4 object reference.
 PROPOSAL_KEY_SCHEMA = {
@@ -114,6 +118,12 @@ def build_server(
                     result = failure_result(failure_envelope(value.failure))
                 else:
                     result = success_result(value)
+            except QuestionShapedQuery:
+                # The same safe denial event as a wire refusal of this read.
+                await dispatch.audit_read_rejection(
+                    actor, cid, argument_fingerprint(arguments), name
+                )
+                result = page_failure_result(question_refusal(cid))
             except WireRejection as rejection:
                 if name in AUDITED_READ_TOOL_NAMES:
                     await dispatch.audit_read_rejection(

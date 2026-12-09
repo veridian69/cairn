@@ -57,6 +57,10 @@ FINGERPRINT_EXCLUDED = frozenset(
 )
 MAX_RESPONSE = 128 * 1024
 READY_SECONDS = 120
+# Named by both refusals of a Garden still bound to /memory/v1/diagnose.
+CUTOVER = (
+    "see 'Move Garden to the memory v2 surface' in docs/operations/managed-garden.md"
+)
 
 
 class _Unavailable(InstallError):
@@ -545,7 +549,7 @@ def _diagnose(ctx: Context, name: str, agent: dict[str, Any], token: str) -> Non
     options = _state(ctx)["options"]
     response = request(
         ctx,
-        "/memory/v1/diagnose",
+        "/memory/v2/diagnose",
         token,
         data=_json(
             {"scope": options["scope"], "classification": options["classification"]}
@@ -568,7 +572,7 @@ def _diagnose(ctx: Context, name: str, agent: dict[str, Any], token: str) -> Non
     }
     if (
         set(response) != fields
-        or response.get("contract_identity") != "cairn.memory/v1"
+        or response.get("contract_identity") != "cairn.memory/v2"
         or response.get("instance_id") != ctx.instance_id
         or response.get("principal_id") != agent["principal_id"]
         or response.get("principal_kind") != "workload"
@@ -621,8 +625,8 @@ def _diagnose(ctx: Context, name: str, agent: dict[str, Any], token: str) -> Non
         ctx.save()
         return
     for field, filename in (
-        ("contract_digest", "cairn-memory-openapi-v1.json"),
-        ("mcp_contract_digest", "cairn-memory-mcp-tools-v1.json"),
+        ("contract_digest", "cairn-memory-openapi-v2.json"),
+        ("mcp_contract_digest", "cairn-memory-mcp-tools-v2.json"),
     ):
         expected = hashlib.sha256(
             read_owned(ctx.source / "src" / "cairn" / "contracts" / filename)
@@ -805,6 +809,13 @@ def write_json_config(
         ctx.check_file(path)
         raw = read_owned(path)
         if _json(_document(raw)) != _json(value):
+            retired = raw.replace(b"/memory/v1/diagnose", b"/memory/v2/diagnose")
+            if _json(_document(retired)) == _json(value):
+                raise InstallError(
+                    f"Garden configuration names Cairn's retired /memory/v1/diagnose: "
+                    f"{path}; {CUTOVER}",
+                    "memory_cutover_required",
+                )
             raise InstallError(
                 f"Garden configuration changed; preserve and inspect: {path}"
             )
@@ -826,8 +837,8 @@ def gateway_config(
     garden = _state(ctx)
     options = garden["options"]
     endpoint = cairn_url.rstrip("/")
-    if not endpoint.endswith("/memory/v1/diagnose"):
-        endpoint += "/memory/v1/diagnose"
+    if not endpoint.endswith("/memory/v2/diagnose"):
+        endpoint += "/memory/v2/diagnose"
     return {
         "listen": listen,
         "public_endpoint": options["endpoint"],

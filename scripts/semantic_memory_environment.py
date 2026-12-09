@@ -35,7 +35,27 @@ def provider_environment(
         key = raw.decode("ascii").strip()
     except UnicodeError:
         raise EnvironmentError("test_provider_key_invalid") from None
-    if len(raw) > 4096 or not re.fullmatch(r"[A-Za-z0-9_-]{24,4096}", key):
+    if len(raw) > 4096:
+        raise EnvironmentError("test_provider_key_invalid")
+    return _child_environment(key, inherited)
+
+
+def provider_environment_from_variable(
+    name: str, inherited: Mapping[str, str]
+) -> dict[str, str]:
+    """Read only the named variable; inherit no ambient service config.
+
+    The name is the caller's to record. The value goes nowhere but the
+    returned environment."""
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) is None:
+        raise EnvironmentError("test_provider_key_name_invalid")
+    if name not in inherited:
+        raise EnvironmentError("test_provider_key_unavailable")
+    return _child_environment(inherited[name].strip(), inherited)
+
+
+def _child_environment(key: str, inherited: Mapping[str, str]) -> dict[str, str]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{24,4096}", key):
         raise EnvironmentError("test_provider_key_invalid")
     environment = {
         name: inherited[name]

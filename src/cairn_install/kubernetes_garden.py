@@ -234,7 +234,7 @@ class GardenDeployment:
             key_file="/etc/garden-tls/tls.key",
             daemon_url_file="/var/lib/garden/run/daemon.url",
             listen=f"0.0.0.0:{port}",
-            cairn_url="http://127.0.0.1:8000/memory/v1/diagnose",
+            cairn_url="http://127.0.0.1:8000/memory/v2/diagnose",
         )
         host = {"gateway": cfg}
         content = json.dumps(host, sort_keys=True)

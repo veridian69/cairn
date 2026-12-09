@@ -256,6 +256,16 @@ class SplitTests(unittest.TestCase):
         self.assertLess(
             commands.index("./scripts/fetch-kubectl"), commands.index("make check")
         )
+        # make check fails without the test PostgreSQL image, so the hosted
+        # runner pulls it, by digest, before the gate.
+        self.assertLess(
+            commands.index(
+                "docker --host unix:///var/run/docker.sock pull "
+                "pgvector/pgvector@sha256:"
+                "b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
+            ),
+            commands.index("make check"),
+        )
         for forbidden in (
             "sudo",
             "sysctl",
@@ -301,7 +311,7 @@ class SplitTests(unittest.TestCase):
     def test_makefile_and_default_coverage_remain_intact(self):
         self.assertEqual(
             hashlib.sha256((ROOT / "Makefile").read_bytes()).hexdigest(),
-            "2464e3800b49c0f34471a8e0b16e2abc3a1b9baecf99d5aad540777310598e66",
+            "e50fbcc73233dd000d7a31581e2b3eb4446ef6124cb71bb86384ccf5821a5482",
         )
         import tomllib
 
@@ -309,7 +319,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(
             config["tool"]["pytest"]["ini_options"]["addopts"],
             "--strict-config --strict-markers --cov=cairn --cov=cairn_install "
-            "--cov-branch --cov-report=term-missing",
+            "--cov-branch --cov-report=term-missing -p support.postgres",
         )
         self.assertTrue(config["tool"]["coverage"]["run"]["branch"])
 

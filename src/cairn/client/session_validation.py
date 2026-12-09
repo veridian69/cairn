@@ -29,6 +29,7 @@ from cairn.transports.memory.session_models import SessionSnapshotBody
 # scope and receipt metadata. No session inventory is returned. Failures keep
 # the existing separate 16 KiB cap. Compression is refused before consumption.
 SESSION_WIRE_BYTES = 6 * 73728 + 16384
+_OBSERVATION_FIELDS = frozenset({"body", "valid_from", "valid_to", "observed_at"})
 
 
 def require_preparation_binding(
@@ -123,9 +124,7 @@ def validate_snapshot(
     document = _object(value, frozenset(SessionSnapshotBody.model_fields))
     body = SessionSnapshotBody.model_validate(document)
     for observation in cast(list[object], document["observations"]):
-        _object(
-            observation, frozenset({"body", "valid_from", "valid_to", "observed_at"})
-        )
+        _object(observation, _OBSERVATION_FIELDS)
     sid = session_uuid(body.session_id)
     iid = UUID(cast(str, _uuid(body.instance_id)))
     owner = UUID(cast(str, _uuid(body.principal_id)))

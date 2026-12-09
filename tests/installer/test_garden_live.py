@@ -144,7 +144,7 @@ def test_managed_enrolment_tls_host_restart_and_retained_history(
                                     ctx.root / "garden" / "run" / "daemon.url"
                                 ),
                                 listen=f"127.0.0.1:{garden_port}",
-                                cairn_url=f"http://127.0.0.1:{cairn_port}/memory/v1/diagnose",
+                                cairn_url=f"http://127.0.0.1:{cairn_port}/memory/v2/diagnose",
                             )
                         }
                     ),

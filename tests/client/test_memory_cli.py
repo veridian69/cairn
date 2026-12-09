@@ -59,10 +59,10 @@ async def test_http_policy_stable_keys_and_inert_content(
             0 < getattr(timeout, name) <= 10
             for name in ("connect", "read", "write", "pool")
         )
-        assert transport.keys["/memory/v1/turn-begin"] == [
+        assert transport.keys["/memory/v2/turn-begin"] == [
             "1328e3b2-5eed-5e91-82cd-22bfebde94f6"
         ]
-        assert transport.keys["/memory/v1/turn-prepare"] == [
+        assert transport.keys["/memory/v2/turn-prepare"] == [
             "fbea2b97-25e3-5928-b597-1da51f24db02"
         ]
         assert (
@@ -111,6 +111,23 @@ async def test_additional_strict_boundaries(command: str, body: object) -> None:
         "invalid_input",
         "input_too_large",
     }
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"query": "x"}, True),
+        ({"query": "x", "relevant_only": True}, True),
+        ({"query": "x", "relevant_only": False}, False),
+    ],
+)
+def test_recall_relevant_only_defaults_true(
+    body: dict[str, object], expected: bool
+) -> None:
+    from cairn.client.cli_input import parse
+
+    value = parse("recall", io.BytesIO(json.dumps(body).encode()))
+    assert value.relevant_only is expected
 
 
 @pytest.mark.anyio
@@ -263,8 +280,8 @@ async def test_selected_suggestion_preserves_complete_recorded_evidence_without_
         }
         assert any(item["corrections"] for item in result["result"]["items"])
         assert inventory(instance) == before
-        assert set(transport.paths) == {"/memory/v1/diagnose", "/memory/v1/suggest"}
-        assert transport.keys["/memory/v1/suggest"] == [""]
+        assert set(transport.paths) == {"/memory/v2/diagnose", "/memory/v2/suggest"}
+        assert transport.keys["/memory/v2/suggest"] == [""]
 
 
 def profile(root: Path, instance: Any, token: str, endpoint: str) -> Path:
@@ -697,19 +714,19 @@ async def test_uncertain_sessionless_correction_guides_exact_replay(
             == "resubmit_identical_correction_same_idempotency_key_and_fields"
         )
         assert "private" not in json.dumps(result)
-        assert transport.paths.count("/memory/v1/correct") == 1
+        assert transport.paths.count("/memory/v2/correct") == 1
         before_replay = inventory(instance)
         replay_transport = Boundary(http._transport)
         code, replay = await invoke(path, "correct", body, replay_transport)
         assert code == 0 and replay["result"]["status"] == "replayed", replay
         assert inventory(instance) == before_replay
         assert set(replay_transport.paths) == {
-            "/memory/v1/diagnose",
-            "/memory/v1/correct",
+            "/memory/v2/diagnose",
+            "/memory/v2/correct",
         }
         assert (
-            transport.keys["/memory/v1/correct"]
-            == replay_transport.keys["/memory/v1/correct"]
+            transport.keys["/memory/v2/correct"]
+            == replay_transport.keys["/memory/v2/correct"]
             == [body["idempotency_key"]]
         )
 
@@ -739,7 +756,7 @@ async def test_lost_acknowledgement_retains_stage_and_exact_recovery(
         code, failed = await invoke(path, "remember", value, transport)
         assert code == want and failed["result"]["last_confirmed_stage"] == stage
         assert "private" not in json.dumps(failed)
-        assert transport.paths.count("/memory/v1/" + boundary) == 1
+        assert transport.paths.count("/memory/v2/" + boundary) == 1
         code, state = await invoke(
             path, "status", {"turn_id": value["turn_id"]}, transport
         )
@@ -765,10 +782,10 @@ async def test_lost_acknowledgement_retains_stage_and_exact_recovery(
         code, recovered = await invoke(path, "remember", value, transport)
         assert code == 0 and recovered["result"]["state"] == "committed"
         for op in ("turn-begin", "turn-prepare"):
-            assert len(set(transport.keys["/memory/v1/" + op])) == 1
+            assert len(set(transport.keys["/memory/v2/" + op])) == 1
         assert (
-            transport.keys["/memory/v1/turn-begin"][0]
-            != transport.keys["/memory/v1/turn-prepare"][0]
+            transport.keys["/memory/v2/turn-begin"][0]
+            != transport.keys["/memory/v2/turn-prepare"][0]
         )
         with read_connection(instance.data_path) as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
@@ -799,7 +816,7 @@ async def test_broken_output_keeps_custody_and_never_acknowledges(
         assert code == 4 and result["result"]["last_confirmed_stage"] == want_stage
         assert result["result"]["error"]["code"] == "output_failure"
         assert "private" not in json.dumps(result)
-        assert "/memory/v1/visit-acknowledge" not in transport.paths
+        assert "/memory/v2/visit-acknowledge" not in transport.paths
 
 
 @pytest.mark.anyio
@@ -844,7 +861,7 @@ async def test_instance_refusal_precedes_content_and_missing_session_is_local(
         transport = Boundary(http._transport)
         before = inventory(instance)
         code, _ = await invoke(path, "remember", checkpoint(), transport)
-        assert code == 2 and transport.paths == ["/memory/v1/diagnose"]
+        assert code == 2 and transport.paths == ["/memory/v2/diagnose"]
         assert inventory(instance) == before
         del document["session_id"]
         path.write_text(json.dumps(document))
@@ -954,7 +971,7 @@ async def test_access_proxy_refusal_is_named_and_service_token_is_sent_every_req
             }
             assert code == 2
             assert "PRIVATE" not in json.dumps(result)
-        assert proxy.refused == ["/memory/v1/diagnose"] * 3
+        assert proxy.refused == ["/memory/v2/diagnose"] * 3
         assert not proxy.admitted and inventory(instance) == before
 
         value = json.loads(path.read_text())
@@ -973,7 +990,7 @@ async def test_access_proxy_refusal_is_named_and_service_token_is_sent_every_req
         code, result = await invoke(path, "recall", {"query": "port"}, proxy)
         assert code == 0, result
         assert not proxy.refused
-        assert proxy.admitted.count("/memory/v1/diagnose") == 2
+        assert proxy.admitted.count("/memory/v2/diagnose") == 2
         assert len(set(proxy.admitted)) > 1
 
         (tmp_path / "access-secret").chmod(0o644)
@@ -992,7 +1009,7 @@ class DenyAfterPreflight(httpx.AsyncBaseTransport):
         self.refused: list[str] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/memory/v1/diagnose":
+        if request.url.path == "/memory/v2/diagnose":
             return await self.upstream.handle_async_request(request)
         self.refused.append(request.url.path)
         return httpx.Response(403, content=b"<html>private proxy page</html>")
@@ -1017,7 +1034,7 @@ async def test_proxy_refusal_of_a_read_after_preflight_is_a_confirmed_refusal(
         path = profile(tmp_path, instance, token, str(http.base_url).rstrip("/"))
         proxy = DenyAfterPreflight(http._transport)
         code, result = await invoke(path, command, body, proxy)
-        assert proxy.refused == [f"/memory/v1/{command}"], result
+        assert proxy.refused == [f"/memory/v2/{command}"], result
         assert result["result"]["error"] == {
             "code": "upstream_access_denied",
             "operation": command,

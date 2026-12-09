@@ -350,7 +350,7 @@ func (s *Session) handleRefusal(ctx context.Context, response *http.Response, ou
 	if notification {
 		// A notification has no reply to deliver. Only a genuine JSON-RPC refusal, with a null
 		// id, is dropped; an access proxy's 403 page, a 401 or a 429 stays terminal, so the
-		// session does not look healthy while upstream is refusing it (Val's review).
+		// session does not look healthy while upstream is refusing it.
 		if string(reply.ID) != "null" {
 			return terminal
 		}

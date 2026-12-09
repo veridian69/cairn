@@ -3,6 +3,19 @@ set -euo pipefail
 
 : "${IMAGE:?IMAGE is required}"
 
+# With no argument, the image gate's smoke. With --postgres-round-trip, the
+# opt-in release check instead: the client tools and one PostgreSQL dump and
+# restore, run only where the pinned PostgreSQL image is already loaded.
+postgres_round_trip=false
+case "$#:${1:-}" in
+	0:) ;;
+	1:--postgres-round-trip) postgres_round_trip=true ;;
+	*)
+		printf 'usage: IMAGE=<image> %s [--postgres-round-trip]\n' "$0" >&2
+		exit 2
+		;;
+esac
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 smoke_root="$(mktemp -d)"
@@ -15,6 +28,9 @@ bootstrap_container="cairn-smoke-${container_suffix}-bootstrap"
 bootstrap_conflict_container="cairn-smoke-${container_suffix}-bootstrap-conflict"
 recovery_container="cairn-smoke-${container_suffix}-recovery"
 secret_scan_container="cairn-smoke-${container_suffix}-secret-scan"
+client_tools_container="cairn-smoke-${container_suffix}-client-tools"
+postgres_container="cairn-smoke-${container_suffix}-postgres"
+round_trip_container="cairn-smoke-${container_suffix}-round-trip"
 
 docker_bounded() {
 	local duration="$1"
@@ -32,7 +48,10 @@ cleanup() {
 		"$bootstrap_container" \
 		"$bootstrap_conflict_container" \
 		"$recovery_container" \
-		"$secret_scan_container"
+		"$secret_scan_container" \
+		"$client_tools_container" \
+		"$round_trip_container" \
+		"$postgres_container"
 	do
 		docker_bounded 5s container rm --force "$container" \
 			>/dev/null 2>&1 || true
@@ -64,6 +83,233 @@ require_source_revision() {
 	)"
 	[[ "$revision" =~ ^[0-9a-f]{40}$ ]] ||
 		fail "image has no full Git source revision label"
+}
+
+# The one revision the Dockerfile pins for a package, so the image is checked
+# against its own source rather than against a second copy here.
+pinned_revision() {
+	local package="$1"
+	local pins
+
+	pins="$(
+		grep -oE "${package}=[^[:space:]\\\\]+" "$repo_root/Dockerfile" |
+			cut -d= -f2
+	)"
+	[[ -n "$pins" && "$pins" != *$'\n'* ]] ||
+		fail "the Dockerfile must pin ${package} exactly once"
+	printf '%s\n' "$pins"
+}
+
+# Slice 8's tools, read in one container as the image's own user without a
+# network: the client and libpq5 at their pins; the wrapper package and the
+# Perl it pulled in purged (perl-base stays); no /usr/bin wrapper links; the
+# two absolute binaries the backup and restore code calls reporting
+# PostgreSQL 17 of the pinned revision; and apt's dependency check, which
+# reads only dpkg's status, finding the one deliberate break and no other.
+# dpkg --audit does not report unmet dependencies, and apt-cache unmet also
+# lists every unmet Recommends and Suggests, so neither can show that.
+require_postgresql_client_tools() {
+	local client_revision
+	local libpq_revision
+	local report
+	local expected
+
+	client_revision="$(pinned_revision postgresql-client-17)"
+	libpq_revision="$(pinned_revision libpq5)"
+	[[ "$client_revision" == 17.* ]] ||
+		fail "the Dockerfile pins postgresql-client-17 at ${client_revision}, not a 17 revision"
+
+	# shellcheck disable=SC2016 # the script runs in the image's shell
+	report="$(
+		docker_bounded 30s run \
+			--pull=never \
+			--name "$client_tools_container" \
+			--rm \
+			--user 65532:0 \
+			--read-only \
+			--tmpfs /tmp:rw,noexec,nosuid \
+			--network none \
+			--entrypoint sh \
+			"$IMAGE" \
+			-c '
+				# One read of every record dpkg holds; a failed read fails.
+				if ! inventory="$(dpkg-query -W -f "\${Package} \${db:Status-Status} \${Version}\n" "*")"
+				then
+					echo "dpkg-query could not read the package inventory" >&2
+					exit 1
+				fi
+				# A pinned package reports its record as it stands.
+				for package in postgresql-client-17 libpq5; do
+					records="$(printf "%s\n" "$inventory" | awk -v p="$package" "\$1 == p")" || exit 1
+					echo "${records:-$package absent}"
+				done
+				# A purged package is absent only with no record or a
+				# not-installed one; config-files, unpacked, half-* and any
+				# other state leave files behind, so the record is reported.
+				for package in postgresql-client-common perl libperl5.40 \
+					perl-modules-5.40 libgdbm-compat4t64
+				do
+					records="$(printf "%s\n" "$inventory" |
+						awk -v p="$package" "\$1 == p && \$2 != \"not-installed\"")" || exit 1
+					echo "${records:-$package absent}"
+				done
+				for link in /usr/bin/pg_dump /usr/bin/pg_restore; do
+					if [ -e "$link" ] || [ -L "$link" ]; then
+						echo "$link present"
+					else
+						echo "$link absent"
+					fi
+				done
+				/usr/lib/postgresql/17/bin/pg_dump --version
+				/usr/lib/postgresql/17/bin/pg_restore --version
+				apt-get -o Debug::NoLocking=1 check >/tmp/check 2>/dev/null
+				echo "apt-get check exit $?"
+				sed -n "/^The following packages have unmet dependencies:/,\$p" /tmp/check
+			'
+	)" || fail "the client tools check did not complete as 65532"
+
+	expected="postgresql-client-17 installed ${client_revision}
+libpq5 installed ${libpq_revision}
+postgresql-client-common absent
+perl absent
+libperl5.40 absent
+perl-modules-5.40 absent
+libgdbm-compat4t64 absent
+/usr/bin/pg_dump absent
+/usr/bin/pg_restore absent
+pg_dump (PostgreSQL) ${client_revision%%-*} (Debian ${client_revision})
+pg_restore (PostgreSQL) ${client_revision%%-*} (Debian ${client_revision})
+apt-get check exit 100
+The following packages have unmet dependencies:
+ postgresql-client-17 : Depends: postgresql-client-common (>= 182~) but it is not installable"
+	[[ "$report" == "$expected" ]] ||
+		fail "the client tools differ from the pins and the expected footprint:
+$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$report") || true)"
+}
+
+# The opt-in release check (--postgres-round-trip): a dump and a restore as
+# 65532 through the image's absolute pair, against a disposable server from
+# the pinned PostgreSQL image. The server has no network of its own; the tool
+# containers join its namespace and reach it on loopback alone, so trust
+# authentication exposes nothing. A missing image is refused, never pulled.
+pinned_postgres_image() {
+	local pins
+
+	pins="$(
+		awk 'index($0, "POSTGRES_IMAGE=") == 1 { print substr($0, 16) }' \
+			"$repo_root/deploy/images.lock"
+	)"
+	[[ -n "$pins" && "$pins" != *$'\n'* ]] ||
+		fail "deploy/images.lock must pin POSTGRES_IMAGE exactly once"
+	printf '%s\n' "$pins"
+}
+
+postgres_sql() {
+	local database="$1"
+	local statement="$2"
+
+	docker_bounded 15s exec "$postgres_container" \
+		psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d "$database" \
+		-c "$statement"
+}
+
+require_postgresql_round_trip() {
+	local postgres_image
+	local attempt
+	local source_digest
+	local target_digest
+	local archive="$smoke_root/round-trip.pgdump"
+	local digest_query
+	local remaining
+
+	postgres_image="$(pinned_postgres_image)"
+	docker_bounded 5s image inspect "$postgres_image" >/dev/null 2>&1 ||
+		fail "the pinned PostgreSQL image ${postgres_image} is not loaded here; this check refuses to pull it"
+
+	docker_bounded 30s run \
+		--pull=never \
+		--name "$postgres_container" \
+		--detach \
+		--network none \
+		--tmpfs /var/lib/postgresql/data:rw \
+		--env POSTGRES_HOST_AUTH_METHOD=trust \
+		"$postgres_image" >/dev/null ||
+		fail "the disposable PostgreSQL server did not start"
+	for ((attempt = 1; attempt <= 120; attempt++)); do
+		if docker_bounded 5s exec "$postgres_container" \
+			pg_isready -q -h 127.0.0.1 -U postgres >/dev/null 2>&1
+		then
+			break
+		fi
+		((attempt < 120)) ||
+			fail "the disposable PostgreSQL server did not accept connections"
+		sleep 0.25
+	done
+
+	postgres_sql postgres 'CREATE DATABASE round_trip_source' >/dev/null
+	postgres_sql postgres 'CREATE DATABASE round_trip_target' >/dev/null
+	postgres_sql round_trip_source "
+		CREATE TABLE smoke_rows (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			body text NOT NULL CHECK (length(body) >= 1 AND length(body) <= 200)
+		);
+		INSERT INTO smoke_rows (body)
+		SELECT 'cairn round trip ' || n || ' café ✓'
+		FROM generate_series(1, 500) AS n;" >/dev/null
+
+	printf 'Dumping through /usr/lib/postgresql/17/bin/pg_dump as 65532:0\n'
+	docker_bounded 30s run \
+		--pull=never \
+		--name "$round_trip_container" \
+		--rm \
+		--user 65532:0 \
+		--read-only \
+		--network "container:${postgres_container}" \
+		--entrypoint /usr/lib/postgresql/17/bin/pg_dump \
+		"$IMAGE" \
+		--format=custom --encoding=UTF8 --no-password \
+		--host=127.0.0.1 --username=postgres --dbname=round_trip_source \
+		>"$archive" ||
+		fail "pg_dump as 65532 did not complete"
+	[[ -s "$archive" ]] || fail "pg_dump as 65532 wrote an empty archive"
+
+	printf 'Restoring through /usr/lib/postgresql/17/bin/pg_restore as 65532:0\n'
+	docker_bounded 30s run \
+		--pull=never \
+		--name "$round_trip_container" \
+		--rm \
+		--interactive \
+		--user 65532:0 \
+		--read-only \
+		--network "container:${postgres_container}" \
+		--entrypoint /usr/lib/postgresql/17/bin/pg_restore \
+		"$IMAGE" \
+		--single-transaction --exit-on-error --no-owner --no-acl --no-password \
+		--host=127.0.0.1 --username=postgres --dbname=round_trip_target \
+		<"$archive" ||
+		fail "pg_restore as 65532 did not complete"
+
+	digest_query="SELECT count(*) || ':' || md5(string_agg(id || '|' || body, ',' ORDER BY id))
+		|| ':' || (SELECT last_value FROM smoke_rows_id_seq) FROM smoke_rows"
+	source_digest="$(postgres_sql round_trip_source "$digest_query")"
+	target_digest="$(postgres_sql round_trip_target "$digest_query")"
+	[[ "$source_digest" == 500:* && "$target_digest" == "$source_digest" ]] ||
+		fail "the restored rows (${target_digest}) differ from the source (${source_digest})"
+	postgres_sql round_trip_target \
+		"INSERT INTO smoke_rows (body) VALUES ('after restore') RETURNING id" |
+		grep -qx 501 ||
+		fail "the restored identity sequence did not continue after 500"
+
+	# Removed here, and proven gone, before success is reported: the EXIT
+	# trap still covers earlier exits but cannot fail the run.
+	docker_bounded 15s container rm --force "$postgres_container" >/dev/null ||
+		fail "could not remove the disposable PostgreSQL server ${postgres_container}"
+	remaining="$(
+		docker_bounded 5s container ls --all --quiet \
+			--filter "name=^${postgres_container}\$"
+	)" || fail "could not confirm removal of the disposable PostgreSQL server ${postgres_container}"
+	[[ -z "$remaining" ]] ||
+		fail "the disposable PostgreSQL server ${postgres_container} still exists"
 }
 
 write_config() {
@@ -677,6 +923,15 @@ chmod 0444 \
 	"$credentials_one/smoke-secret"
 
 require_source_revision
+
+printf 'Checking the PostgreSQL 17 client tools as 65532:0\n'
+require_postgresql_client_tools
+
+if [[ "$postgres_round_trip" == true ]]; then
+	require_postgresql_round_trip
+	printf 'PostgreSQL round trip passed for %s\n' "$IMAGE"
+	exit 0
+fi
 
 printf 'Migrating catalogue as 12345:0\n'
 run_catalogue_command \

@@ -11,6 +11,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from cairn.operations.metrics import Metrics
 from cairn.runtime.logging import (
+    QUERY_EMBEDDING_WAITS,
     LogEvent,
     Operation,
     OutcomeCode,
@@ -305,6 +306,16 @@ class FoundationMiddleware:
             await self._app(scope, receive, send)
             return
 
+        # This request's query-vector waits, which ``_record_request`` sums.
+        # Both transports pass here, and the MCP SDK's task and every
+        # ``anyio.to_thread`` worker inherit this context, so both report.
+        waits = QUERY_EMBEDDING_WAITS.set([])
+        try:
+            await self._serve(scope, receive, send)
+        finally:
+            QUERY_EMBEDDING_WAITS.reset(waits)
+
+    async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
         correlation_id = _correlation_id(scope)
         state = scope.setdefault("state", {})
         state["correlation_id"] = correlation_id
@@ -415,6 +426,12 @@ class FoundationMiddleware:
         error: Exception | None = None,
     ) -> None:
         exception_type, stack_location = _safe_exception_details(error)
+        # The sum of the elapsed time around PostgreSQL's query-vector
+        # ``Event.wait()``: present, 0.0 included, whenever the request
+        # reached that wait; absent otherwise (semantic off, SQLite with or
+        # without Graphiti, refused before the index step or by the index
+        # before its wait). The log line only, never the metrics below.
+        waits = QUERY_EMBEDDING_WAITS.get()
         self._logger.emit(
             LogEvent.REQUEST_COMPLETED,
             level=logging.ERROR if error is not None else logging.INFO,
@@ -423,6 +440,7 @@ class FoundationMiddleware:
             transport=transport,
             outcome_code=outcome_code,
             duration_ms=duration_ms,
+            query_embedding_wait_ms=sum(waits) if waits else None,
             exception_type=exception_type,
             stack_location=stack_location,
         )
@@ -575,6 +593,9 @@ async def _send_internal_failure(
     await response(scope, receive, send_with_correlation)
 
 
+_STORE_IMPLEMENTATION = frozenset({"sqlite_store.py"})
+
+
 def _safe_exception_details(
     error: Exception | None,
 ) -> tuple[str | None, str | None]:
@@ -588,9 +609,14 @@ def _safe_exception_details(
         else None
     )
 
-    traceback = error.__traceback__
-    while traceback is not None and traceback.tb_next is not None:
-        traceback = traceback.tb_next
+    # The deepest frame outside the store implementation: a driver error
+    # is re-raised there, and the line worth logging is the caller's.
+    traceback = None
+    walk = error.__traceback__
+    while walk is not None:
+        if Path(walk.tb_frame.f_code.co_filename).name not in _STORE_IMPLEMENTATION:
+            traceback = walk
+        walk = walk.tb_next
     if traceback is None:
         return exception_type, None
 

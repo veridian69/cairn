@@ -1,0 +1,216 @@
+# The catalogue on PostgreSQL: an OVERLAY of compose.yaml, as
+# compose.graphiti.yaml is. One project is one Cairn instance: its `cairn`
+# service and a `postgres` service on the project's private network, the
+# catalogue reached as `postgres:5432` over TLS with a private CA and
+# verify-full against the service name.
+#
+# Every command names the Docker host, both env files, the project and both
+# files explicitly, so that none can select another project by default, and
+# runs with an environment of PATH and HOME alone: an exported variable would
+# otherwise win over both env files for every value interpolated here
+# (images, ports, bind sources), and DOCKER_*/COMPOSE_* variables could
+# redirect the client:
+#
+#     env -i PATH="$PATH" HOME="$HOME" \
+#       docker --host unix:///var/run/docker.sock compose \
+#       --env-file <images.lock> --env-file <instance .env> -p <project> \
+#       -f compose.yaml -f compose.postgres.yaml ...
+#
+# **The image pin lives in deploy/images.lock** (`POSTGRES_IMAGE`), the same
+# digest the PostgreSQL tests pin; a test holds the two equal.
+#
+# **Secrets are files.** The bootstrap superuser's password is a Compose
+# secret (a bind of an existing 0600 file) and the container's configured
+# environment holds only its path. On every start the image's entrypoint and
+# its short-lived children (find, chown, gosu; on the first, initdb, the
+# temporary server and psql) carry the value in their environment until the
+# entrypoint unsets it, before the server starts. The server's TLS key and certificate are
+# read-only binds of files in the operator's 0700 secrets directory, which
+# the command below stages into a tmpfs owned by the postgres user before
+# the server starts, so the key never enters the data volume. The CA's key
+# is mounted nowhere. Cairn reads only the CA certificate and its own
+# password, from the `store-secrets` volume, which is filled before Cairn
+# first starts. This assumes rootful Docker without user-namespace
+# remapping: root in the container reads the operator's 0600 files.
+#
+# **Roles, the database and the catalogue are provisioned separately**,
+# against the running `postgres` service, before Cairn starts.
+
+services:
+  cairn:
+    # The rig's labels on Cairn's container too: every resource of the
+    # project carries the rig's one identity, and nothing that lacks it is
+    # touched by provisioning, export or teardown.
+    labels:
+      invalid.example.cairn.pg-rig: cairn
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+    depends_on:
+      postgres:
+        # Cairn's lifespan opens the catalogue, so a database that is merely
+        # started is not enough.
+        condition: service_healthy
+    volumes:
+      # The CA certificate (0444) and the cairn_app password (0400), both
+      # owned by the image's 65532:0, and nothing else.
+      - type: volume
+        source: store-secrets
+        target: /var/run/secrets/cairn-store
+        read_only: true
+
+  postgres:
+    image: ${POSTGRES_IMAGE:?read it from deploy/images.lock with --env-file}
+    # Loopback only, and the address is not a parameter: for provisioning
+    # from the host, which connects with verify-full to IP:127.0.0.1. Cairn
+    # uses the project network.
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:?the loopback port to publish the database on}:5432"
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      # SCRAM-SHA-256 for every connection and a cluster whose every
+      # database defaults to UTF8 with the C locale.
+      POSTGRES_INITDB_ARGS: >-
+        --auth-host=scram-sha-256 --auth-local=scram-sha-256
+        --encoding=UTF8 --locale=C
+    secrets:
+      - postgres_password
+    # Run by the image's entrypoint as root (it execs any command that is not
+    # `postgres`): stage the server's key and certificate into the tmpfs,
+    # owned by postgres, and fail closed if that is not a tmpfs or any step
+    # fails; then hand over to the pinned entrypoint with the TLS, client
+    # authentication and durability settings the store requires, visible
+    # here rather than in a file of the data volume.
+    command:
+      - sh
+      - -euc
+      - >-
+        test "$$(stat -f -c %T /run/postgresql-tls)" = tmpfs;
+        install -d -o postgres -g postgres -m 0700 /run/postgresql-tls;
+        install -o postgres -g postgres -m 0600
+        /run/rig-tls/server.key /run/postgresql-tls/server.key;
+        install -o postgres -g postgres -m 0644
+        /run/rig-tls/server.crt /run/postgresql-tls/server.crt;
+        exec docker-entrypoint.sh postgres
+        -c ssl=on
+        -c ssl_cert_file=/run/postgresql-tls/server.crt
+        -c ssl_key_file=/run/postgresql-tls/server.key
+        -c ssl_min_protocol_version=TLSv1.2
+        -c hba_file=/etc/postgresql/pg_hba.conf
+        -c fsync=on
+        -c synchronous_commit=on
+        -c full_page_writes=on
+        -c password_encryption=scram-sha-256
+        -c shared_preload_libraries=
+        -c session_preload_libraries=
+        -c local_preload_libraries=
+        -c log_destination=stderr
+        -c log_error_verbosity=terse
+        -c log_min_messages=warning
+        -c log_min_error_statement=panic
+        -c log_statement=none
+        -c log_parameter_max_length=0
+        -c log_parameter_max_length_on_error=0
+        -c log_min_duration_statement=-1
+        -c log_min_duration_sample=-1
+        -c log_statement_sample_rate=0
+        -c log_transaction_sample_rate=0
+        -c debug_print_parse=off
+        -c debug_print_rewritten=off
+        -c debug_print_plan=off
+    # The base file's posture where the image allows it: no capability but
+    # those the root entrypoint needs to stage the key and drop to the
+    # postgres user (and the postmaster then holds none), no privilege
+    # gain through the image's setuid binaries, and a read-only root with
+    # writable tmpfs only where the server writes outside its volume.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/postgresql-tls:rw,noexec,nosuid,nodev,size=1m,mode=0700
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=1m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      # The data directory: a named volume, project-prefixed
+      # (`<project>_pgdata`). PGDATA in the pinned image.
+      - type: volume
+        source: pgdata
+        target: /var/lib/postgresql/data
+      - type: bind
+        source: ${POSTGRES_SECRETS_DIR:?the operator's 0700 secrets directory}/server.key
+        target: /run/rig-tls/server.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POSTGRES_SECRETS_DIR:?the operator's 0700 secrets directory}/server.crt
+        target: /run/rig-tls/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./postgres/pg_hba.conf
+        target: /etc/postgresql/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    # TCP readiness on the container's loopback, not the socket: the
+    # entrypoint's first-run initialisation server listens on its socket
+    # only, so this answers only once the real server is up.
+    healthcheck:
+      test:
+        - CMD
+        - pg_isready
+        - --host=127.0.0.1
+        - --port=5432
+        - --username=postgres
+        - --dbname=postgres
+      start_period: 60s
+      start_interval: 1s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    stop_grace_period: 60s
+    # As cairn in compose.yaml: the instance comes back after a host reboot
+    # or a daemon restart, the database with it.
+    restart: always
+    # What provisioning and teardown verify, beside Compose's own project and
+    # service labels, before they act on the container.
+    labels:
+      invalid.example.cairn.pg-rig: postgres
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+
+secrets:
+  postgres_password:
+    file: ${POSTGRES_SECRETS_DIR:?the operator's 0700 secrets directory}/postgres
+
+# The rig's labels on every volume and on the network, the base file's
+# cairn-data included, with the rig's identity as a value: what every
+# subcommand requires before it reads or changes anything, and what another
+# rig's resources, or another project's of the same names, lack.
+volumes:
+  # No explicit `name:`: Compose prefixes each with the project name.
+  pgdata:
+    labels:
+      invalid.example.cairn.pg-rig: pgdata
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+  store-secrets:
+    labels:
+      invalid.example.cairn.pg-rig: store-secrets
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+  cairn-data:
+    labels:
+      invalid.example.cairn.pg-rig: cairn-data
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+
+networks:
+  default:
+    labels:
+      invalid.example.cairn.pg-rig: default
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}

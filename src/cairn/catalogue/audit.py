@@ -12,8 +12,10 @@ from cairn.catalogue.sqlite import canonical_timestamp as _catalogue_canonical_t
 from cairn.catalogue.sqlite import parse_timestamp as _catalogue_parse_timestamp
 
 AUDIT_SCHEMA = "cairn.audit/v1"
+AUDIT_SCHEMA_V2 = "cairn.audit/v2"
 ZERO_HASH = bytes(32)
 _HASH_DOMAIN = b"cairn.audit/v1\x00"
+_HASH_DOMAIN_V2 = b"cairn.audit/v2\x00"
 
 # The canonical definition of the scope-path depth bound. ``Scope`` is where a
 # scope path is constituted, so this is the bound every other in-process copy
@@ -63,6 +65,7 @@ _EVENT_FIELDS = frozenset(
         "trust_transition",
     }
 )
+_EVENT_FIELDS_V2 = _EVENT_FIELDS | {"parent_mutation_id", "referenced_fact_ids"}
 
 
 class AuditValueError(ValueError):
@@ -194,6 +197,15 @@ class AuditDraft:
     command_digest: bytes | None
     replay_of_mutation_id: UUID | None
     safe_request_fingerprint: bytes | None
+    referenced_fact_ids: tuple[UUID, ...] = ()
+    # The mutation whose commit recorded this one: a superseding ingest, on
+    # each correction it made. The link is inside the hash, so a verifier
+    # can count an ingest's corrections without trusting its stored receipt.
+    parent_mutation_id: UUID | None = None
+
+    @property
+    def version_two(self) -> bool:
+        return bool(self.referenced_fact_ids) or self.parent_mutation_id is not None
 
     def __post_init__(self) -> None:
         if type(self.chain_kind) is not ChainKind:
@@ -206,6 +218,7 @@ class AuditDraft:
             self.evidence_reference,
             self.mutation_id,
             self.replay_of_mutation_id,
+            self.parent_mutation_id,
         ):
             _validate_optional_uuid(value)
         _validate_optional_idempotency_uuid(self.idempotency_key)
@@ -231,8 +244,33 @@ class AuditDraft:
             self.affected_fact_ids,
             self.affected_evidence_ids,
             self.affected_grant_ids,
+            self.referenced_fact_ids,
         ):
             _validate_sorted_uuid_set(values)
+        if self.referenced_fact_ids and (
+            self.chain_kind is not ChainKind.REALM
+            or self.action_kind is not ActionKind.DATA
+            or self.outcome is not Outcome.ALLOW
+            or self.action_code
+            not in {
+                "memory-recall",
+                "memory-recall-page",
+                "memory-history",
+                "memory-suggest",
+            }
+            or not self.affected_fact_ids
+        ):
+            raise AuditValueError("referenced_fact_ids_forbidden")
+        if self.parent_mutation_id is not None and (
+            self.chain_kind is not ChainKind.REALM
+            or self.action_kind is not ActionKind.DATA
+            or self.outcome is not Outcome.ALLOW
+            or self.action_code != "invalidate"
+            or self.mutation_id is None
+            or self.mutation_id == self.parent_mutation_id
+            or self.replay_of_mutation_id is not None
+        ):
+            raise AuditValueError("parent_mutation_id_forbidden")
         if (
             self.classification_transition is not None
             and type(self.classification_transition) is not ClassificationTransition
@@ -290,7 +328,8 @@ def canonical_audit_bytes(event: AuditEvent) -> bytes:
 
 
 def hash_audit_event(event: AuditEvent) -> bytes:
-    return hashlib.sha256(_HASH_DOMAIN + canonical_audit_bytes(event)).digest()
+    domain = _HASH_DOMAIN_V2 if event.draft.version_two else _HASH_DOMAIN
+    return hashlib.sha256(domain + canonical_audit_bytes(event)).digest()
 
 
 def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
@@ -310,8 +349,9 @@ def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise AuditValueError("invalid_event_json") from error
 
-    document = _require_object(raw, _EVENT_FIELDS)
-    if _required_string(document, "schema") != AUDIT_SCHEMA:
+    version_two = isinstance(raw, dict) and raw.get("schema") == AUDIT_SCHEMA_V2
+    document = _require_object(raw, _EVENT_FIELDS_V2 if version_two else _EVENT_FIELDS)
+    if not version_two and _required_string(document, "schema") != AUDIT_SCHEMA:
         raise AuditValueError("invalid_event_schema")
     draft = AuditDraft(
         chain_kind=_chain_kind(document["chain_kind"]),
@@ -342,6 +382,12 @@ def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
         command_digest=_optional_digest(document["command_digest"]),
         replay_of_mutation_id=_optional_uuid(document["replay_of_mutation_id"]),
         safe_request_fingerprint=_optional_digest(document["safe_request_fingerprint"]),
+        referenced_fact_ids=_uuid_array(document["referenced_fact_ids"])
+        if version_two
+        else (),
+        parent_mutation_id=_optional_uuid(document["parent_mutation_id"])
+        if version_two
+        else None,
     )
     sequence = document["sequence"]
     if type(sequence) is not int:
@@ -389,11 +435,21 @@ def _event_document(event: AuditEvent) -> dict[str, JsonValue]:
         "replay_of_mutation_id": _uuid_string(draft.replay_of_mutation_id),
         "requested_scope": _scope_document(draft.requested_scope),
         "safe_request_fingerprint": _digest_hex(draft.safe_request_fingerprint),
-        "schema": AUDIT_SCHEMA,
+        "schema": AUDIT_SCHEMA_V2 if draft.version_two else AUDIT_SCHEMA,
         "sequence": event.sequence,
         "source_scope": _scope_document(draft.source_scope),
         "target_scope": _scope_document(draft.target_scope),
         "trust_transition": _trust_document(draft.trust_transition),
+        # A version-two event carries both of its keys; the one that does
+        # not apply is empty or null. An event with neither is version one.
+        **(
+            {
+                "parent_mutation_id": _uuid_string(draft.parent_mutation_id),
+                "referenced_fact_ids": _uuid_strings(draft.referenced_fact_ids),
+            }
+            if draft.version_two
+            else {}
+        ),
     }
 
 

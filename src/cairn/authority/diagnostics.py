@@ -10,7 +10,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation, PrincipalKind
@@ -35,7 +34,8 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
 )
-from cairn.catalogue.sqlite import parse_timestamp, read_connection
+from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -80,18 +80,18 @@ class DiagnosticSnapshot:
 class CairnDiagnostics:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._transactions = transactions
         self._clock = clock
 
     def diagnose(
         self, actor: Actor, command: Diagnose, *, correlation_id: UUID
     ) -> DiagnosticSnapshot | Rejected:
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = fetch_from(connection)
             now = self._clock()
             identity = instance_id(fetch)

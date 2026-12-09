@@ -22,7 +22,7 @@ def document() -> dict[str, object]:
         "principal_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         "principal_kind": "workload",
         "product_version": "0.1.0",
-        "contract_identity": "cairn.memory/v1",
+        "contract_identity": "cairn.memory/v2",
         "contract_digest": "b" * 64,
         "mcp_contract_digest": "c" * 64,
         "scope": {"realm": "acme", "segments": []},
@@ -106,7 +106,7 @@ async def test_diagnostics_use_memory_surface_and_bind_principal_permissions_to_
     assert result.permissions.retrieve is True
     assert result.permissions.ingest is False
     assert requests[0].method == "POST"
-    assert requests[0].url.path == "/memory/v1/diagnose"
+    assert requests[0].url.path == "/memory/v2/diagnose"
     assert json.loads(requests[0].content) == {
         "scope": {"realm": "acme", "segments": []},
         "classification": "internal",

@@ -339,3 +339,27 @@ func TestEnrolBucketSpendsOnlyForward(t *testing.T) {
 		t.Fatal("one refill admitted two attempts")
 	}
 }
+
+func TestEnrolRefusesALoginCLIRecord(t *testing.T) {
+	f, dir := enrolFixture(t, nil)
+	secret, err := invite.NewSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := invite.SealLogin(secret, "cairn1.login-cli-test", "alice", "cli", principalA, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := invite.Write(dir, record); err == nil {
+		t.Fatal("offline invite store accepted a login CLI record")
+	}
+	// Even if a record is placed there manually, /enrol must never return its token.
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, record.ID+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	requireEnrolError(t, postEnrol(t, f, secretBody(secret), nil), http.StatusNotFound, "not_found")
+}

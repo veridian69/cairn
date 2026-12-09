@@ -1,5 +1,8 @@
 """Private full-coverage clause units and embedding reuse; no provider setup."""
 
+from __future__ import annotations
+
+from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import cast
@@ -97,23 +100,24 @@ def chunk_spans(body: str) -> tuple[UnitSpan, ...]:
 @dataclass(frozen=True, slots=True)
 class EmbeddedLocalFact:
     spans: tuple[UnitSpan, ...]
-    vectors: tuple[list[float], ...]
+    vectors: tuple[list[float] | array[float], ...]
     pooled: list[float]
 
 
 async def embed_local(
     body: str, representation: FactRepresentation
 ) -> EmbeddedLocalFact:
-    if representation.dimension != _RECIPE["dimension"]:
+    if (
+        representation.recipe is None
+        and representation.dimension != _RECIPE["dimension"]
+    ):
         raise FactVectorError("fact_local_unavailable")
     spans, texts = _construct(body)
-    # The unchanged v1 implementation streams bases once, in its original order.
-    # No result is publishable until every local batch has also been admitted.
+    # Stream bases first. No result is publishable until every local batch
+    # has also been admitted. Compact configured slots before retaining them.
     pooled = await representation.embed_text(body)
-    vectors = tuple(
-        [
-            quantize_unit(unit, representation.dimension)
-            async for unit in representation.embed_chunks(texts)
-        ]
-    )
-    return EmbeddedLocalFact(spans, vectors, pooled)
+    vectors: list[list[float] | array[float]] = []
+    async for unit in representation.embed_chunks(texts):
+        stored = quantize_unit(unit, representation.dimension)
+        vectors.append(stored if representation.recipe is None else array("f", stored))
+    return EmbeddedLocalFact(spans, tuple(vectors), pooled)

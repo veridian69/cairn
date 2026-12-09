@@ -10,15 +10,16 @@ import json
 import math
 import struct
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from graphiti_core.driver.driver import GraphDriver
-from graphiti_core.embedder.openai import OpenAIEmbedder
 
 from cairn.projection.adapter import CoverageAudit, ProjectedFactState
-from cairn.projection.models import EMBEDDING_MODEL
+from cairn.projection.embedding import BatchEmbedder, EmbeddingError
+from cairn.projection.models import EMBEDDING_MODEL, EmbeddingRecipe
 
 CHUNK_BYTES = 2048
 BATCH_BYTES = 16384
@@ -46,13 +47,17 @@ def policy_metadata(representation: "FactRepresentation") -> dict[str, Any]:
 
 
 class FactVectorError(Exception):
-    # #281: set by the search that was refused while a projection overlapped
+    # Set by the search that was refused while a projection overlapped
     # it. It selects the log event and nothing else.
     in_flight = False
 
     def __init__(self, code: str = "fact_vector_invalid") -> None:
         self.code = code
         super().__init__(code)
+
+
+class InvalidEmbeddingVector(FactVectorError):
+    """An embedding failed result validation."""
 
 
 def _hash(value: object) -> str:
@@ -63,14 +68,14 @@ def _hash(value: object) -> str:
     ).hexdigest()
 
 
-def utf8_chunks(text: str) -> Iterator[str]:
+def utf8_chunks(text: str, ceiling: int = CHUNK_BYTES) -> Iterator[str]:
     start, size = 0, 0
     for position, character in enumerate(text):
         try:
             length = len(character.encode("utf-8", "strict"))
         except UnicodeError:
             raise FactVectorError() from None
-        if size + length > CHUNK_BYTES:
+        if size + length > ceiling:
             yield text[start:position]
             start, size = position, 0
         size += length
@@ -82,14 +87,14 @@ def utf8_chunks(text: str) -> Iterator[str]:
 
 def _unit(vector: object, dimension: int) -> list[float]:
     if not isinstance(vector, list) or len(vector) != dimension:
-        raise FactVectorError()
+        raise InvalidEmbeddingVector()
     if any(
         type(value) not in (int, float) or not math.isfinite(value) for value in vector
     ):
-        raise FactVectorError()
+        raise InvalidEmbeddingVector()
     norm = math.hypot(*vector)
     if not math.isfinite(norm) or norm == 0:
-        raise FactVectorError()
+        raise InvalidEmbeddingVector()
     return [value / norm for value in vector]
 
 
@@ -103,18 +108,44 @@ def quantize_unit(vector: list[float], dimension: int) -> list[float]:
 
 
 class FactRepresentation:
-    def __init__(self, embedder: OpenAIEmbedder) -> None:
+    def __init__(
+        self,
+        embedder: BatchEmbedder,
+        *,
+        recipe: EmbeddingRecipe | None = None,
+        role: Literal["query", "document"] = "document",
+        batch_limits: tuple[int, int] = (BATCH_TEXTS, BATCH_BYTES),
+    ) -> None:
         self.embedder = embedder
         self.model = str(embedder.config.embedding_model)
         self.dimension = embedder.config.embedding_dim
-        if (
-            self.model != EMBEDDING_MODEL
-            or type(self.dimension) is not int
-            or not 1 <= self.dimension <= 1536
-        ):
+        self.recipe = recipe
+        self.prefix_bytes = 0
+        self.chunk_bytes = CHUNK_BYTES
+        if type(self.dimension) is not int:
             raise FactVectorError("fact_vector_model_unsupported")
+        if recipe is None:
+            valid = self.model == EMBEDDING_MODEL and 1 <= self.dimension <= 1536
+        else:
+            valid = (
+                recipe.route == "compatible"
+                and self.model == recipe.model
+                and self.dimension == recipe.dimension
+            )
+            prefix = recipe.query_prefix if role == "query" else recipe.document_prefix
+            self.prefix_bytes = len(prefix.encode("utf-8"))
+            self.chunk_bytes = recipe.max_input_bytes - self.prefix_bytes
+        if not valid:
+            raise FactVectorError("fact_vector_model_unsupported")
+        self.batch_texts, self.batch_bytes = batch_limits
 
     def metadata(self) -> dict[str, Any]:
+        if self.recipe is not None:
+            configured = {
+                "version": "cairn.fact-vector/v2",
+                "embedding_recipe_sha256": self.recipe.sha256,
+            }
+            return {**configured, "sha256": _hash(configured)}
         recipe = {
             "version": "cairn.fact-vector/v1",
             "model": self.model,
@@ -138,15 +169,19 @@ class FactRepresentation:
             }
         )
 
-    async def embed_text(self, text: str) -> list[float]:
-        return [vector async for _, vector in self.embed_many([text])][0]
+    async def embed_text(
+        self, text: str, *, deadline: float | None = None
+    ) -> list[float]:
+        return [
+            vector async for _, vector in self.embed_many([text], deadline=deadline)
+        ][0]
 
     async def embed_many(
-        self, texts: Sequence[str]
+        self, texts: Sequence[str], *, deadline: float | None = None
     ) -> AsyncIterator[tuple[int, list[float]]]:
         def entries() -> Iterator[tuple[int, str, bool]]:
             for index, text in enumerate(texts):
-                chunks = iter(utf8_chunks(text))
+                chunks = iter(utf8_chunks(text, self.chunk_bytes))
                 current = next(chunks)
                 for following in chunks:
                     yield index, current, False
@@ -155,7 +190,9 @@ class FactRepresentation:
 
         accumulator = [0.0] * self.dimension
         weight = 0
-        async for index, text, final, vector in self._embed_entries(entries()):
+        async for index, text, final, vector in self._embed_entries(
+            entries(), deadline=deadline
+        ):
             size = len(text.encode("utf-8"))
             for axis, value in enumerate(vector):
                 accumulator[axis] += size * value
@@ -176,27 +213,33 @@ class FactRepresentation:
             yield vector
 
     async def _embed_entries(
-        self, entries: Iterator[tuple[int, str, bool]]
+        self, entries: Iterator[tuple[int, str, bool]], *, deadline: float | None = None
     ) -> AsyncIterator[tuple[int, str, bool, list[float]]]:
         def batches() -> Iterator[list[tuple[int, str, bool]]]:
             batch: list[tuple[int, str, bool]] = []
             size = 0
             for entry in entries:
                 length = len(entry[1].encode("utf-8"))
-                if not 1 <= length <= CHUNK_BYTES:
+                if not 1 <= length <= self.chunk_bytes:
                     raise FactVectorError()
-                if batch and (len(batch) == BATCH_TEXTS or size + length > BATCH_BYTES):
+                prefixed_length = length + self.prefix_bytes
+                if batch and (
+                    len(batch) == self.batch_texts
+                    or size + prefixed_length > self.batch_bytes
+                ):
                     yield batch
                     batch, size = [], 0
                 batch.append(entry)
-                size += length
+                size += prefixed_length
             if batch:
                 yield batch
 
         for batch in batches():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise EmbeddingError("embedding_unavailable")
             vectors = await self.embedder.create_batch([text for _, text, _ in batch])
             if not isinstance(vectors, list) or len(vectors) != len(batch):
-                raise FactVectorError()
+                raise InvalidEmbeddingVector()
             # Validate every result before yielding any completed fact in this batch.
             units = [_unit(vector, self.dimension) for vector in vectors]
             for (index, text, final), vector in zip(batch, units, strict=True):
@@ -242,21 +285,24 @@ WITH collect(valid) AS validity
 RETURN all(value IN validity WHERE value) AS coverage_valid, [] AS candidates
 """
 )
-# #204: the same per-episode verdict, one row each, so repair can name the
+# Startup repair: the same per-episode verdict, one row each, so repair can
+# name the
 # facts the gate refuses. Derived from the gate text so the two cannot drift.
 _COVERAGE_ROWS = (
     _COVERAGE_SEARCH.partition("WITH e.uuid AS uuid")[0]
     + "RETURN e.uuid AS uuid, valid\n"
 )
 
-# #318: the gate text restricted to named episodes, for the facts one
+# Partition verdicts: the gate text restricted to named episodes, for the
+# facts one
 # projection wrote. Same predicate, so a fact it passes passes the gate.
 _COVERAGE_NAMED = _COVERAGE_ROWS.replace(
     "MATCH (e:Episodic) WHERE e.group_id = $group_id",
     "MATCH (e:Episodic) WHERE e.uuid IN $uuids AND e.group_id = $group_id",
 )
 assert _COVERAGE_NAMED != _COVERAGE_ROWS
-# #318: scoring for a partition whose coverage is already established (see
+# Partition verdicts: scoring for a partition whose coverage is already
+# established (see
 # ``PartitionVerdicts``). It proves nothing; for a covered partition whose
 # counts agree it selects what ``_COVERAGE_SEARCH`` selects, in that order.
 _TRUSTED_SEARCH = """
@@ -325,7 +371,7 @@ class _Verdict:
 
 
 class PartitionVerdicts:
-    """#318: which partitions have passed their coverage gates since the
+    """Partition verdicts: which partitions have passed their coverage gates since the
     last write, so a read need not walk the partition again to prove it.
 
     A verdict is established by a gated read that passed, and only if no
@@ -499,7 +545,7 @@ class FactVectorIndex:
     async def verify(
         self, driver: GraphDriver, group_id: str, identities: Sequence[str]
     ) -> bool:
-        """#318: the coverage gate's verdict for these episodes alone."""
+        """Partition verdicts: the coverage gate's verdict for these episodes alone."""
         await _ready(driver)
         rows, _, _ = await driver.execute_query(
             _COVERAGE_NAMED,
@@ -513,7 +559,7 @@ class FactVectorIndex:
     async def trusted_search(
         self, driver: GraphDriver, group_id: str, vector: list[float], limit: int
     ) -> list[str]:
-        """#318: candidates without the coverage walk. Only for a partition
+        """Partition verdicts: candidates without the coverage walk. Only for a partition
         whose verdict the caller holds."""
         _unit(vector, self.representation.dimension)
         await _ready(driver)

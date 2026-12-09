@@ -1832,7 +1832,30 @@
         "$defs": {
           "AuditEvent": {
             "additionalProperties": false,
-            "description": "The canonical audit event. Every key is always present; a value that does not apply is null. These are the exact bytes the hash chain covers.",
+            "description": "The canonical audit event. Every key for its schema version is present; a value that does not apply is null. The hash chain covers its canonical bytes.",
+            "else": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "parent_mutation_id"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "referenced_fact_ids"
+                    ]
+                  }
+                ]
+              }
+            },
+            "if": {
+              "properties": {
+                "schema": {
+                  "const": "cairn.audit/v2"
+                }
+              }
+            },
             "properties": {
               "action_code": {
                 "type": "string"
@@ -1981,6 +2004,14 @@
                 ],
                 "type": "string"
               },
+              "parent_mutation_id": {
+                "description": "On a correction recorded by a superseding ingest, that ingest's mutation_id. Null on a memory read.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "previous_hash": {
                 "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
@@ -1999,6 +2030,15 @@
                 "format": "date-time",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{6}Z$",
                 "type": "string"
+              },
+              "referenced_fact_ids": {
+                "description": "Predecessor IDs emitted in supersedes fields and, on a recall, the IDs named in omitted.folded. The IDs of returned fact bodies are in affected_fact_ids. Empty on a correction.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
               },
               "replay_of_mutation_id": {
                 "format": "uuid",
@@ -2050,7 +2090,10 @@
                 ]
               },
               "schema": {
-                "const": "cairn.audit/v1",
+                "enum": [
+                  "cairn.audit/v1",
+                  "cairn.audit/v2"
+                ],
                 "type": "string"
               },
               "sequence": {
@@ -2194,6 +2237,51 @@
               "target_scope",
               "trust_transition"
             ],
+            "then": {
+              "else": {
+                "properties": {
+                  "action_code": {
+                    "const": "invalidate"
+                  },
+                  "action_kind": {
+                    "const": "data"
+                  },
+                  "chain_kind": {
+                    "const": "realm"
+                  },
+                  "mutation_id": {
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "const": "allow"
+                  },
+                  "referenced_fact_ids": {
+                    "maxItems": 0
+                  },
+                  "replay_of_mutation_id": {
+                    "type": "null"
+                  }
+                }
+              },
+              "if": {
+                "properties": {
+                  "parent_mutation_id": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "parent_mutation_id",
+                "referenced_fact_ids"
+              ],
+              "then": {
+                "properties": {
+                  "referenced_fact_ids": {
+                    "minItems": 1
+                  }
+                }
+              }
+            },
             "type": "object"
           }
         },

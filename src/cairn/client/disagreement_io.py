@@ -156,7 +156,7 @@ async def disagree(
     try:
         async with client._http.stream(
             "POST",
-            client._base_url.join("/memory/v1/disagree"),
+            client._base_url.join("/memory/v2/disagree"),
             json=body,
             headers={
                 "Idempotency-Key": str(idempotency_key),

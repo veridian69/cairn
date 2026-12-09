@@ -124,7 +124,7 @@ class MCPConfigTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before + extra)
 
     def test_codex_tool_approvals_inside_the_block_are_tolerated_and_removed(self):
-        # Codex writes "always allow" as a tools table inside the managed block (issue 156).
+        # Codex writes "always allow" as a tools table inside the managed block.
         self.config = self.root / "config.toml"
         before = b'model = "custom"\n'
         self.config.write_bytes(before)

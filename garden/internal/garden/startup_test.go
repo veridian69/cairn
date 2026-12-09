@@ -28,7 +28,7 @@ func TestGatewayDoesNotOpenStateWhenDaemonStopsAfterEnsure(t *testing.T) {
 	if err = os.WriteFile(urlfile, []byte(ns.ClientURL()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Listen: "127.0.0.1:0", DataDir: dir, DaemonURLFile: urlfile, Auth: gardenauth.Config{Endpoint: "http://127.0.0.1:9/memory/v1/diagnose", InstanceID: instance, Scope: gardenauth.Scope{Realm: "test", Segments: []gardenauth.Segment{}}, Classification: "internal"}, Principals: map[string]string{principalA: "alice"}}
+	cfg := Config{Listen: "127.0.0.1:0", DataDir: dir, DaemonURLFile: urlfile, Auth: gardenauth.Config{Endpoint: "http://127.0.0.1:9/memory/v2/diagnose", InstanceID: instance, Scope: gardenauth.Scope{Realm: "test", Segments: []gardenauth.Segment{}}, Classification: "internal"}, Principals: map[string]string{principalA: "alice"}}
 
 	ran := false
 	afterEnsure = func() {

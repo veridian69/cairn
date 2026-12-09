@@ -24,7 +24,7 @@ path, and builds the context keys ``existing_edges``,
 ``edge_invalidation_candidates`` and ``new_edge``.
 
 A contradiction ends a stored fact, so no path here reports one on a single
-judgement (#272). Whatever answered an item, combined call or single call,
+judgement, which sometimes finds unrelated facts contradicted. Whatever answered an item, combined call or single call,
 its ``contradicted_facts`` are kept only where one further call agrees: the
 combined prompt for that item alone, on the medium model. The call is made
 only for an item that declared a contradiction. Duplicates are not confirmed.

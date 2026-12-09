@@ -56,7 +56,7 @@ func fixtureBeforeStart(t *testing.T, before func(*fixture)) *fixture {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": instance, "product_version": "0.1.0", "contract_identity": "cairn.memory/v1", "contract_digest": strings.Repeat("a", 64), "mcp_contract_digest": strings.Repeat("b", 64), "principal_id": id, "principal_kind": "workload", "scope": map[string]any{"realm": "test", "segments": []any{}}, "classification": "internal", "permissions": map[string]bool{"retrieve": true, "ingest": !ro, "promote": false, "invalidate": false}, "evaluated_at": "2026-09-17T00:00:00.000000Z", "permission_basis": "current_grants_only"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": instance, "product_version": "0.1.0", "contract_identity": "cairn.memory/v2", "contract_digest": strings.Repeat("a", 64), "mcp_contract_digest": strings.Repeat("b", 64), "principal_id": id, "principal_kind": "workload", "scope": map[string]any{"realm": "test", "segments": []any{}}, "classification": "internal", "permissions": map[string]bool{"retrieve": true, "ingest": !ro, "promote": false, "invalidate": false}, "evaluated_at": "2026-09-17T00:00:00.000000Z", "permission_basis": "current_grants_only"})
 	}))
 	t.Cleanup(auth.Close)
 	dir := t.TempDir()
@@ -75,7 +75,7 @@ func fixtureBeforeStart(t *testing.T, before func(*fixture)) *fixture {
 	if err = os.WriteFile(urlfile, []byte(ns.ClientURL()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	f.cfg = Config{Listen: "127.0.0.1:0", DataDir: dir, DaemonURLFile: urlfile, Auth: gardenauth.Config{Endpoint: auth.URL + "/memory/v1/diagnose", InstanceID: instance, Scope: gardenauth.Scope{Realm: "test", Segments: []gardenauth.Segment{}}, Classification: "internal"}, Principals: map[string]string{principalA: "alice", principalB: "bob"}}
+	f.cfg = Config{Listen: "127.0.0.1:0", DataDir: dir, DaemonURLFile: urlfile, Auth: gardenauth.Config{Endpoint: auth.URL + "/memory/v2/diagnose", InstanceID: instance, Scope: gardenauth.Scope{Realm: "test", Segments: []gardenauth.Segment{}}, Classification: "internal"}, Principals: map[string]string{principalA: "alice", principalB: "bob"}}
 	if before != nil {
 		before(f)
 	}
@@ -459,7 +459,7 @@ func TestDaemonRestartReconnectsThroughURLFile(t *testing.T) {
 func TestUnavailableCairnFailsClosed(t *testing.T) {
 	f := newFixture(t)
 	a := f.client("alice")
-	f.srv.auth, _ = gardenauth.New(gardenauth.Config{Endpoint: "http://127.0.0.1:1/memory/v1/diagnose", InstanceID: instance, Scope: f.cfg.Auth.Scope, Classification: "internal"})
+	f.srv.auth, _ = gardenauth.New(gardenauth.Config{Endpoint: "http://127.0.0.1:1/memory/v2/diagnose", InstanceID: instance, Scope: f.cfg.Auth.Scope, Classification: "internal"})
 	_, err := a.Read(context.Background(), ReadArgs{})
 	requireCode(t, err, "unavailable")
 }

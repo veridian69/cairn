@@ -108,7 +108,7 @@ async def test_rest_diagnostic_malformed_json_is_audited_after_authentication(
     _, token = instance.add_actor()
     async with serve(instance) as http:
         response = await http.post(
-            "/memory/v1/diagnose",
+            "/memory/v2/diagnose",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
@@ -199,7 +199,7 @@ async def test_rest_malformed_admission_fingerprint_tracks_read_bytes(
             b'{"PRIVATE-BODY-TWO":',
         ):
             response = await http.post(
-                "/memory/v1/diagnose",
+                "/memory/v2/diagnose",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",

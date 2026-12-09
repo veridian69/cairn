@@ -420,6 +420,45 @@ async def test_prepared_recovery_preserves_exact_output_and_actual_fact_ids(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_turn_recall_filters_unless_told_otherwise(
+    tmp_path: Path, memory_support: ModuleType, explicit: bool
+) -> None:
+    instance = memory_support.Instance(tmp_path)
+    _, token = instance.add_actor()
+    seen: list[object] = []
+
+    async def callback(value: TurnInput) -> ModelTurn:
+        return ModelTurn("Noted")
+
+    async def record(request: httpx.Request) -> None:
+        if request.url.path.endswith("/recall"):
+            seen.append(json.loads(request.content)["relevant_only"])
+
+    async with memory_support.serve(instance) as http:
+        http.headers["Authorization"] = f"Bearer {token}"
+        http.event_hooks["request"].append(record)
+        session = DurableMemorySession(
+            bound_client(http, instance.config.instance_id), session_id=uuid4()
+        )
+        await session.open()
+        tid, attempt = uuid4(), uuid4()
+        if explicit:
+            await session.run_turn(
+                "Which port?",
+                callback,
+                turn_id=tid,
+                attempt_id=attempt,
+                relevant_only=False,
+            )
+        else:
+            await session.run_turn(
+                "Which port?", callback, turn_id=tid, attempt_id=attempt
+            )
+    assert seen == [not explicit]
+
+
+@pytest.mark.anyio
 async def test_started_resume_and_begin_replay_never_invoke_callback(
     tmp_path: Path, memory_support: ModuleType
 ) -> None:
@@ -757,7 +796,7 @@ async def test_snapshot_wire_is_bounded_before_decoding(
         async def fake(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/diagnose"):
                 response = await real.post(
-                    "/memory/v1/diagnose",
+                    "/memory/v2/diagnose",
                     json=json.loads(request.content),
                     headers={"Authorization": f"Bearer {token}"},
                 )
@@ -934,4 +973,4 @@ async def test_wrong_instance_handshake_sends_no_preparation_content(
                     idempotency_key=uuid4(),
                 )
             assert refused.value.failure.code == "instance_mismatch"
-            assert sent == ["/memory/v1/diagnose"]
+            assert sent == ["/memory/v2/diagnose"]

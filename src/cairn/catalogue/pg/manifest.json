@@ -1,0 +1,1573 @@
+{
+  "baseline": [
+    {
+      "version": 1,
+      "name": "baseline",
+      "resource": "0001_baseline.sql",
+      "sha256": "d3e5a037e48517d1da1cae8f2035894e8a93cc1d314c097895fcf0432e1191c5"
+    }
+  ],
+  "roles": {
+    "owner": "cairn_owner",
+    "app": "cairn_app",
+    "backup": "cairn_backup"
+  },
+  "definition_digest": "b0842806bd4d2cecefed4a06be7e5707b93ff803240d19a776a2cd2286a47831",
+  "triggers": [
+    {
+      "name": "trg_assertions_no_delete",
+      "table": "assertions",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_assertion",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_assertions_no_truncate",
+      "table": "assertions",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_assertion",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_assertions_no_update",
+      "table": "assertions",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_assertion",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_audit_events_no_delete",
+      "table": "audit_events",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_audit_event",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_audit_events_no_truncate",
+      "table": "audit_events",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_audit_event",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_audit_events_no_update",
+      "table": "audit_events",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_audit_event",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_audit_heads_no_delete",
+      "table": "audit_heads",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_audit_head_identity",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_audit_heads_no_truncate",
+      "table": "audit_heads",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_audit_head_identity",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_catalogue_metadata_no_delete",
+      "table": "catalogue_metadata",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_catalogue_metadata",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_catalogue_metadata_no_truncate",
+      "table": "catalogue_metadata",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_catalogue_metadata",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_catalogue_metadata_no_update",
+      "table": "catalogue_metadata",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_catalogue_metadata",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credential_revocations_no_delete",
+      "table": "credential_revocations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_credential_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credential_revocations_no_truncate",
+      "table": "credential_revocations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_credential_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credential_revocations_no_update",
+      "table": "credential_revocations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_credential_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credentials_no_delete",
+      "table": "credentials",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_credential",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credentials_no_truncate",
+      "table": "credentials",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_credential",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_credentials_no_update",
+      "table": "credentials",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_credential",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_evidence_outbox_identity_frozen",
+      "table": "evidence_outbox",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "evidence_outbox_identity_frozen",
+      "class": "identity_freeze"
+    },
+    {
+      "name": "trg_evidence_records_no_delete",
+      "table": "evidence_records",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_evidence_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_evidence_records_no_truncate",
+      "table": "evidence_records",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_evidence_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_evidence_records_no_update",
+      "table": "evidence_records",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_evidence_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_invalidations_no_delete",
+      "table": "fact_invalidations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_invalidation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_invalidations_no_truncate",
+      "table": "fact_invalidations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_invalidation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_invalidations_no_update",
+      "table": "fact_invalidations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_invalidation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_facts_no_delete",
+      "table": "facts",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_fact",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_facts_no_truncate",
+      "table": "facts",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_facts_no_update",
+      "table": "facts",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grant_revocations_no_delete",
+      "table": "grant_revocations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_grant_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grant_revocations_no_truncate",
+      "table": "grant_revocations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_grant_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grant_revocations_no_update",
+      "table": "grant_revocations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_grant_revocation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grants_no_delete",
+      "table": "grants",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_grant",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grants_no_truncate",
+      "table": "grants",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_grant",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grants_no_update",
+      "table": "grants",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_grant",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_grants_workload_expiry",
+      "table": "grants",
+      "event": "INSERT",
+      "timing": "AFTER",
+      "message": "workload_grant_requires_expiry",
+      "class": "insert_guard"
+    },
+    {
+      "name": "trg_idempotency_records_no_delete",
+      "table": "idempotency_records",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_idempotency_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_idempotency_records_no_truncate",
+      "table": "idempotency_records",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_idempotency_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_idempotency_records_no_update",
+      "table": "idempotency_records",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_idempotency_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_instance_gate_no_delete",
+      "table": "instance_gate",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_instance_gate",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_instance_gate_no_truncate",
+      "table": "instance_gate",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_instance_gate",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_instance_gate_ownership",
+      "table": "instance_gate",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "instance_gate_ownership",
+      "class": "ownership_guard"
+    },
+    {
+      "name": "trg_store_marker_no_update",
+      "table": "store_marker",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_store_marker",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_store_marker_no_delete",
+      "table": "store_marker",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_store_marker",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_store_marker_no_truncate",
+      "table": "store_marker",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_store_marker",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_store_activation_no_update",
+      "table": "store_activation",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_store_activation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_store_activation_no_delete",
+      "table": "store_activation",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_store_activation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_store_activation_no_truncate",
+      "table": "store_activation",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_store_activation",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_attic_payloads_no_update",
+      "table": "attic_payloads",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_attic_payload",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_attic_payloads_no_delete",
+      "table": "attic_payloads",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_attic_payload",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_attic_payloads_no_truncate",
+      "table": "attic_payloads",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_attic_payload",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_descriptors_no_update",
+      "table": "fact_descriptors",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_descriptors_no_delete",
+      "table": "fact_descriptors",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_descriptors_no_truncate",
+      "table": "fact_descriptors",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_derived_descriptors_no_update",
+      "table": "fact_derived_descriptors",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_derived_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_derived_descriptors_no_delete",
+      "table": "fact_derived_descriptors",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_derived_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_fact_derived_descriptors_no_truncate",
+      "table": "fact_derived_descriptors",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_fact_derived_descriptor",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_disagreements_no_delete",
+      "table": "memory_disagreements",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_disagreements_no_truncate",
+      "table": "memory_disagreements",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_disagreements_no_update",
+      "table": "memory_disagreements",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposal_decisions_no_delete",
+      "table": "memory_proposal_decisions",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposal_decisions_no_truncate",
+      "table": "memory_proposal_decisions",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposal_decisions_no_update",
+      "table": "memory_proposal_decisions",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposals_no_delete",
+      "table": "memory_proposals",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposals_no_truncate",
+      "table": "memory_proposals",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_proposals_no_update",
+      "table": "memory_proposals",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_proposal_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_resolutions_no_delete",
+      "table": "memory_resolutions",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_resolutions_no_truncate",
+      "table": "memory_resolutions",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_resolutions_no_update",
+      "table": "memory_resolutions",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_memory_relationship",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_abandon_started",
+      "table": "memory_session_abandonments",
+      "event": "INSERT",
+      "timing": "BEFORE",
+      "message": "session_not_started",
+      "class": "insert_guard"
+    },
+    {
+      "name": "memory_session_abandonments_no_delete",
+      "table": "memory_session_abandonments",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_abandonments_no_truncate",
+      "table": "memory_session_abandonments",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_abandonments_no_update",
+      "table": "memory_session_abandonments",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_acknowledgements_no_delete",
+      "table": "memory_session_acknowledgements",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_acknowledgements_no_truncate",
+      "table": "memory_session_acknowledgements",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_acknowledgements_no_update",
+      "table": "memory_session_acknowledgements",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_commit_claims_no_delete",
+      "table": "memory_session_commit_claims",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_commit_claims_no_truncate",
+      "table": "memory_session_commit_claims",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_commit_claims_no_update",
+      "table": "memory_session_commit_claims",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_operations_no_delete",
+      "table": "memory_session_operations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_operations_no_truncate",
+      "table": "memory_session_operations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_operations_no_update",
+      "table": "memory_session_operations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_preparations_no_delete",
+      "table": "memory_session_preparations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_preparations_no_truncate",
+      "table": "memory_session_preparations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_preparations_no_update",
+      "table": "memory_session_preparations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_prepare_started",
+      "table": "memory_session_preparations",
+      "event": "INSERT",
+      "timing": "BEFORE",
+      "message": "session_not_started",
+      "class": "insert_guard"
+    },
+    {
+      "name": "memory_session_terminal_claim",
+      "table": "memory_session_terminals",
+      "event": "INSERT",
+      "timing": "BEFORE",
+      "message": "session_commit_claim_required",
+      "class": "insert_guard"
+    },
+    {
+      "name": "memory_session_terminals_no_delete",
+      "table": "memory_session_terminals",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_terminals_no_truncate",
+      "table": "memory_session_terminals",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_terminals_no_update",
+      "table": "memory_session_terminals",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_replace_abandoned",
+      "table": "memory_session_turns",
+      "event": "INSERT",
+      "timing": "BEFORE",
+      "message": "session_not_abandoned",
+      "class": "insert_guard"
+    },
+    {
+      "name": "memory_session_turns_no_delete",
+      "table": "memory_session_turns",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_turns_no_truncate",
+      "table": "memory_session_turns",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_turns_no_update",
+      "table": "memory_session_turns",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_visits_no_delete",
+      "table": "memory_session_visits",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_visits_no_truncate",
+      "table": "memory_session_visits",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_session_visits_no_update",
+      "table": "memory_session_visits",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_sessions_no_delete",
+      "table": "memory_sessions",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_sessions_no_truncate",
+      "table": "memory_sessions",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "memory_sessions_no_update",
+      "table": "memory_sessions",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_session_record",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_principals_no_delete",
+      "table": "principals",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_principal",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_principals_no_truncate",
+      "table": "principals",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_principal",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_principals_no_update",
+      "table": "principals",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_principal",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_projection_outbox_identity_frozen",
+      "table": "projection_outbox",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "projection_outbox_identity_frozen",
+      "class": "identity_freeze"
+    },
+    {
+      "name": "trg_realms_no_delete",
+      "table": "realms",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_realm",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_realms_no_truncate",
+      "table": "realms",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_realm",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_realms_no_update",
+      "table": "realms",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_realm",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_schema_migrations_no_delete",
+      "table": "schema_migrations",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_schema_migration",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_schema_migrations_no_truncate",
+      "table": "schema_migrations",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_schema_migration",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_schema_migrations_no_update",
+      "table": "schema_migrations",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_schema_migration",
+      "class": "immutability"
+    }
+  ],
+  "utf8_bytes_columns": [
+    {
+      "table": "fact_invalidations",
+      "column": "reason"
+    },
+    {
+      "table": "facts",
+      "column": "body"
+    },
+    {
+      "table": "memory_disagreements",
+      "column": "reason"
+    },
+    {
+      "table": "memory_proposal_decisions",
+      "column": "reason"
+    },
+    {
+      "table": "memory_proposals",
+      "column": "reason"
+    },
+    {
+      "table": "memory_resolutions",
+      "column": "reason"
+    },
+    {
+      "table": "memory_session_abandonments",
+      "column": "reason"
+    }
+  ],
+  "privileges": {
+    "roles": {
+      "cairn_owner": {
+        "owns_objects": true,
+        "database": [
+          "CONNECT",
+          "CREATE"
+        ],
+        "schemas": {},
+        "tables": {},
+        "sequences": {},
+        "functions": {}
+      },
+      "cairn_app": {
+        "database": [
+          "CONNECT"
+        ],
+        "schemas": {
+          "cairn": [
+            "USAGE"
+          ],
+          "cairn_index": [
+            "USAGE"
+          ]
+        },
+        "tables": {
+          "cairn.assertions": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.attic_payloads": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.audit_events": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.audit_heads": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ],
+            "columns": {
+              "UPDATE": [
+                "last_hash",
+                "last_sequence"
+              ]
+            }
+          },
+          "cairn.audit_scope_index": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.catalogue_metadata": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.credential_revocations": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.credentials": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.evidence_outbox": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ],
+            "columns": {
+              "UPDATE": [
+                "attempts",
+                "last_attempt_at",
+                "last_failure_code"
+              ]
+            }
+          },
+          "cairn.evidence_records": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.fact_derived_descriptors": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.fact_descriptors": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.fact_invalidations": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.facts": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.grant_revocations": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.grants": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.idempotency_records": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.instance_gate": {
+            "privileges": [
+              "SELECT"
+            ],
+            "columns": {
+              "UPDATE": [
+                "epoch",
+                "run_id"
+              ]
+            },
+            "reasons": {
+              "SELECT": "the write gate: write() and begin() read the gate row (slice 3, PR C)",
+              "UPDATE": "SELECT ... FOR UPDATE needs UPDATE on at least one column, and a publication of ownership (pg_lease) advances epoch and run_id under that lock; the grant is limited to those two columns"
+            }
+          },
+          "cairn.memory_disagreements": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_proposal_decisions": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_proposals": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_resolutions": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_abandonments": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_acknowledgements": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_commit_claims": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_operations": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_preparations": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_terminals": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_turns": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_visits": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.memory_sessions": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.principals": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.projection_embedding_cache": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ],
+            "columns": {
+              "UPDATE": [
+                "created_at",
+                "payload"
+              ]
+            }
+          },
+          "cairn.projection_extraction_cache": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.projection_outbox": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ],
+            "columns": {
+              "UPDATE": [
+                "attempts",
+                "last_attempt_at",
+                "last_failure_code"
+              ]
+            }
+          },
+          "cairn.realms": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn.schema_migrations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.store_activation": {
+            "privileges": [
+              "SELECT"
+            ],
+            "reasons": {
+              "SELECT": "start-up preflight checks for the activation receipt before publication"
+            }
+          },
+          "cairn.store_marker": {
+            "privileges": [
+              "SELECT"
+            ],
+            "reasons": {
+              "SELECT": "the store reads the marker before it admits a write (slice 3, PR C)"
+            }
+          },
+          "cairn_index.attic_search": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn_index.embedding_drift": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn_index.embedding_reference": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_chunk": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_question": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_state": {
+            "privileges": [
+              "DELETE",
+              "INSERT",
+              "SELECT"
+            ]
+          }
+        },
+        "sequences": {},
+        "functions": {
+          "cairn.json_valid(bytea)": {
+            "privileges": [
+              "EXECUTE"
+            ],
+            "reasons": {
+              "EXECUTE": "the CHECK constraints call it as the role whose statement is checked, which needs EXECUTE (observed on the pinned server); it calls json_valid(text) as the same role"
+            }
+          },
+          "cairn.json_valid(text)": {
+            "privileges": [
+              "EXECUTE"
+            ],
+            "reasons": {
+              "EXECUTE": "the CHECK constraints call it as the role whose statement is checked, which needs EXECUTE (observed on the pinned server)"
+            }
+          },
+          "cairn.octets(bytea)": {
+            "privileges": [
+              "EXECUTE"
+            ],
+            "reasons": {
+              "EXECUTE": "StoreConnection.octets on a bytea column: the verifier's reads call it as the reading role"
+            }
+          },
+          "cairn.octets(text)": {
+            "privileges": [
+              "EXECUTE"
+            ],
+            "reasons": {
+              "EXECUTE": "StoreConnection.octets on a text column: the verifier's reads call it as the reading role"
+            }
+          }
+        }
+      },
+      "cairn_backup": {
+        "database": [
+          "CONNECT"
+        ],
+        "schemas": {
+          "cairn": [
+            "USAGE"
+          ],
+          "cairn_index": [
+            "USAGE"
+          ]
+        },
+        "tables": {
+          "cairn.assertions": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.attic_payloads": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.audit_events": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.audit_heads": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.audit_scope_index": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.catalogue_metadata": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.credential_revocations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.credentials": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.evidence_outbox": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.evidence_records": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.fact_derived_descriptors": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.fact_descriptors": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.fact_invalidations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.facts": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.grant_revocations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.grants": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.idempotency_records": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.instance_gate": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_disagreements": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_proposal_decisions": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_proposals": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_resolutions": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_abandonments": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_acknowledgements": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_commit_claims": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_operations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_preparations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_terminals": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_turns": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_session_visits": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.memory_sessions": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.principals": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.projection_embedding_cache": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.projection_extraction_cache": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.projection_outbox": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.realms": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.schema_migrations": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.store_activation": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.store_marker": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.attic_search": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.embedding_drift": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.embedding_reference": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_chunk": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_question": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn_index.fact_state": {
+            "privileges": [
+              "SELECT"
+            ]
+          }
+        },
+        "sequences": {
+          "cairn.attic_payloads_id_seq": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.projection_outbox_sequence_seq": {
+            "privileges": [
+              "SELECT"
+            ]
+          }
+        },
+        "functions": {}
+      },
+      "PUBLIC": {
+        "database": [],
+        "schemas": {},
+        "tables": {},
+        "sequences": {},
+        "functions": {}
+      }
+    },
+    "forbidden": {
+      "roles": [
+        "cairn_app",
+        "PUBLIC"
+      ],
+      "database": [
+        "TEMPORARY"
+      ],
+      "schemas": [
+        "CREATE"
+      ],
+      "tables": [
+        "REFERENCES",
+        "TRIGGER",
+        "TRUNCATE"
+      ],
+      "parameters": {
+        "session_replication_role": [
+          "SET"
+        ]
+      }
+    }
+  }
+}

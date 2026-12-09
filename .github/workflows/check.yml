@@ -83,6 +83,10 @@ jobs:
       - run: uv build --wheel
       # make check verifies pinned renders and client-only Compose config too.
       - run: ./scripts/fetch-kubectl
+      # make check fails, rather than skips, without the test PostgreSQL image
+      # (tests/support/postgres.py pins the same reference), through the
+      # socket the plugin uses.
+      - run: docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
       - name: Run repository check with existing coverage reporting
         env:
           PYTEST_ADDOPTS: "-m 'not host_isolation'"

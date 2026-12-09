@@ -317,7 +317,7 @@ def test_coverage_audit_merges_the_unit_gate_only_where_graded_recall_applies(
 def test_unverified_index_refuses_nonblank_advice_before_any_work(
     controlled: Any,
 ) -> None:
-    """#204 (P1): until the startup audit verifies the graph, an absent fact
+    """Until the startup audit verifies the graph, an absent fact
     passes both gates, so nonblank advice fails closed before embedding or
     graph work begins."""
     index, events, _ = controlled

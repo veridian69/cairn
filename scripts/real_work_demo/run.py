@@ -146,7 +146,7 @@ def _garden(
             "listen": f"127.0.0.1:{port}",
             "data_dir": str(data / "data"),
             "daemon_url_file": str(data / "daemon.url"),
-            "auth": {"endpoint": endpoint + "/memory/v1/diagnose", "instance_id": instance_id,
+            "auth": {"endpoint": endpoint + "/memory/v2/diagnose", "instance_id": instance_id,
                      "scope": DEMO_SCOPE, "classification": "internal"},
             "principals": {str(made[n].principal): n for n in GARDEN_ACTORS},
         },

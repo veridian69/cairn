@@ -205,7 +205,7 @@ _ENTROPY_RULE = f"{POLICY_VERSION}/contextual-entropy"
 @pytest.mark.parametrize(
     "text",
     [
-        "The credential path is cairn-credential-spike-wsl",
+        "The credential path is cairn-credential-probe-vps",
         "The secret screen refused the fact under contextual-entropy today.",
         "token rotation runs from the relay-credential-alpha-host unit",
         "password resets go through the self-service-portal-helper flow",
@@ -275,7 +275,7 @@ def test_a_labelled_word_passphrase_still_fires(text: str) -> None:
         "--password-raw winter-meadow-copper-lantern",
         # A long flag is judged on its whole word, not a window-sized slice.
         "--" + "a-" * 32 + "password winter-meadow-copper-lantern",
-        # A wrapped flag is still a flag (#125).
+        # A wrapped flag is still a flag.
         "Use `--password-raw winter-meadow-copper-lantern`",
         '"--password-raw winter-meadow-copper-lantern"',
         "'--password-raw winter-meadow-copper-lantern'",
@@ -335,7 +335,7 @@ def test_anything_but_prose_in_the_gap_labels(text: str) -> None:
     "text",
     [
         "token rotation (see relay-credential-alpha-host) is done",
-        "the credential path is now cairn-credential-spike-wsl",
+        "the credential path is now cairn-credential-probe-vps",
         # Arrows are prose; ``>`` labels only as a tag.
         "token -> relay-credential-alpha-host",
         "token > relay-credential-alpha-host",
@@ -404,7 +404,7 @@ def test_word_shape_is_judged_after_uuid_excision() -> None:
     )
 
 
-# === Amendment, 14 October 2026: digit after a prefix keyword (#114) =========
+# === Amendment, 14 October 2026: digit after a prefix keyword ================
 
 
 @pytest.mark.parametrize(
@@ -417,7 +417,7 @@ def test_word_shape_is_judged_after_uuid_excision() -> None:
         "token2/build/runner/service",
         # Keyword inside a longer run is not the run's own prefix.
         "build-token2-runner-service-helper",
-        # Accepted residual (#114): a digit unlabels a real word passphrase too.
+        # Accepted residual: a digit unlabels a real word passphrase too.
         "password1-winter-meadow-copper-lantern",
         "api-key1-winter-meadow-copper-lantern",
         "access_key1-winter-meadow-copper-lantern",
@@ -455,7 +455,7 @@ def test_a_joiner_after_a_prefix_keyword_still_labels(text: str) -> None:
         "The state file is .token-saver/backlog-STATE.md",
         "token runner at .token-saver/p4-run/cf-adapter.sh",
         "secret rules live in src/cairn/screening/Policy_V1.py",
-        "credential stored in ~/.config/cairn/credential-spike-wsl.json",
+        "credential stored in ~/.config/cairn/credential-probe-vps.json",
         "the token helper lives in docs/operations/P4-Window-Cutover",
         # Accepted residual (Operator, 14 October 2026): the extension is the exemption.
         "credential: winter-meadow-copper-lantern.txt",
@@ -684,6 +684,7 @@ def test_the_screening_package_imports_nothing_that_could_make_it_impure() -> No
     modules = sorted(package.glob("*.py"))
     assert [module.name for module in modules] == [
         "__init__.py",
+        "keyword.py",
         "policy.py",
         "upstream.py",
     ]

@@ -254,10 +254,9 @@ def test_the_index_service_keeps_the_component_s_posture() -> None:
     # TLS mode that generates its own certificates.
     assert falkordb["environment"]["BROWSER"] == "0"
     assert falkordb["environment"]["TLS"] == "0"
-    # P-82 gate-5 live evidence (25 August 2026): the retained graph's
-    # relationship full-text read reproducibly exceeded the pinned image's
-    # 1,000 ms timeout, while the exact replay completed in 1,207.9 ms under
-    # a temporary 5,000 ms bound. Keep that measured bound mirrored in the
+    # A large graph's relationship full-text read can exceed the pinned
+    # image's 1,000 ms timeout, so the configured cap is 5,000 ms, still
+    # bounded. Keep that cap mirrored in the
     # Kustomize component beside the declared queue and result-set controls.
     assert falkordb["environment"]["FALKORDB_ARGS"] == (
         "MAX_QUEUED_QUERIES 200 TIMEOUT 5000 RESULTSET_SIZE 10000"
@@ -350,9 +349,12 @@ def test_long_running_services_always_restart() -> None:
     # A provider's hard reset must bring every service back without an
     # operator, including one stopped before the reset.
     _assert_restart_posture(
-        _project("compose.yaml", "compose.graphiti.yaml", "compose.edge.yaml")[
-            "services"
-        ],
+        _project(
+            "compose.yaml",
+            "compose.graphiti.yaml",
+            "compose.edge.yaml",
+            "compose.postgres.yaml",
+        )["services"],
         "deploy/compose",
     )
 

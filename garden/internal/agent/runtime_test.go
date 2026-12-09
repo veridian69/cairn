@@ -195,8 +195,8 @@ func TestStructuredAccountantControlKeepsReplyContentReadable(t *testing.T) {
 		"control": {
 			"accountant": {
 				"proposer": "val",
-				"idea": "Temporarily reduce Roy's working hours",
-				"assumptions": ["Roy's employer permits it"],
+				"idea": "Temporarily reduce Alex Example's working hours",
+				"assumptions": ["Alex Example's employer permits it"],
 				"evidence": "Directly removes work days; pension impact is not yet known",
 				"probability": "medium",
 				"capital_required_chf": 12000,
@@ -228,7 +228,7 @@ func TestStructuredAccountantControlKeepsReplyContentReadable(t *testing.T) {
 	if out.Reply.Accountant == nil {
 		t.Fatal("accountant record was not attached to the reply")
 	}
-	if out.Reply.Accountant.Idea != "Temporarily reduce Roy's working hours" {
+	if out.Reply.Accountant.Idea != "Temporarily reduce Alex Example's working hours" {
 		t.Fatalf("accountant idea = %q", out.Reply.Accountant.Idea)
 	}
 	if out.Reply.Accountant.CapitalRequiredCHF == nil ||

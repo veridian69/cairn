@@ -228,7 +228,7 @@ async def test_expired_oauth_error_is_classified_without_raw_output() -> None:
 @pytest.mark.anyio
 async def test_host_that_exits_before_reading_its_prompt_is_still_classified() -> None:
     # A prompt far larger than the pipe buffer makes drain() meet the closed pipe every time,
-    # instead of only under load (issue 152).
+    # instead of only under load.
     with pytest.raises(host.HostFailure, match="^host_authentication_failed$"):
         await host.capture(
             [

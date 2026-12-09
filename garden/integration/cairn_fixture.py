@@ -107,7 +107,7 @@ def main() -> None:
                 published: dict[str, object] = {
                     "endpoint": (
                         f"{'https' if cert else 'http'}://127.0.0.1:{listener.getsockname()[1]}"
-                        "/memory/v1/diagnose"
+                        "/memory/v2/diagnose"
                     ),
                     "instance_id": str(instance.config.instance_id),
                     "scope": SCOPE,

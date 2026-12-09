@@ -115,7 +115,7 @@ async def request_session(
     try:
         async with client._http.stream(
             "POST",
-            client._base_url.join(f"/memory/v1/{operation}"),
+            client._base_url.join(f"/memory/v2/{operation}"),
             json=body,
             headers=headers,
             follow_redirects=False,

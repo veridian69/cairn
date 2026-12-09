@@ -2,15 +2,20 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
+from support import tamper
+from support.catalogue_fixture import Catalogue
 
 from cairn.authority.credentials import GrantOperation, PrincipalKind
 from cairn.authority.custody import FactDraft, SourceType
@@ -32,8 +37,8 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import CATALOGUE_FILENAME
+from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -44,12 +49,21 @@ from cairn.catalogue.verification import (
     _GRANT_OPERATIONS,
     VerificationError,
     VerificationReport,
-    _rebuild_scope_index,
     verify_catalogue,
 )
-from cairn.evidence.attic import SqliteAttic
+from cairn.evidence.adapter import AtticAdapter, PayloadStored
+from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
 from cairn.evidence.delivery import deliver_evidence_outbox
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
+from cairn.evidence.pg_attic import PostgresAttic
+from cairn.legacy_sqlite import SourceError, custody, open_schema13
+from cairn.operations import move
+from cairn.runtime.config import (
+    AtticConfig,
+    CairnConfig,
+    HttpConfig,
+    PathConfig,
+    StoreConfig,
+)
 from cairn.screening import SecretScreen
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -164,22 +178,108 @@ def _decode_result(value: bytes) -> tuple[str, MutationReceipt]:
     )
 
 
-def _seed_catalogue(data_path: Path) -> None:
-    config = _config(data_path)
-    migrate_catalogue(config, lambda: NOW)
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    connection.execute(
-        "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",
-        ("local", "2026-08-05T12:00:00.000000Z"),
+# The tests' own statements, which a PostgreSQL store accepts through the
+# fixture's extended registry. The seeds' other statements are src's own
+# texts and are registered already. The files that share these seeds add
+# their own to these.
+TEST_SHAPES = ("INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",)
+SITE = "tests/catalogue/test_verification.py"
+
+_REALM_INSERT = "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)"
+_REALM_HEAD_INSERT = (
+    "INSERT INTO audit_heads "
+    "(chain_kind, chain_identity, last_sequence, last_hash) "
+    "VALUES ('realm', ?, 0, ?)"
+)
+_PRINCIPAL_INSERT = (
+    "INSERT INTO principals (principal_id, kind, label, created_at) VALUES (?, ?, ?, ?)"
+)
+_CREDENTIAL_INSERT = (
+    "INSERT INTO credentials "
+    "(credential_id, principal_id, verifier, created_at, expires_at) "
+    "VALUES (?, ?, ?, ?, ?)"
+)
+_GRANT_ROW_INSERT = (
+    "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
+    "operations, read_clearance, write_classifications, "
+    "delegable_operations, issued_by, expires_at, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_CREDENTIAL_REVOCATION_INSERT = (
+    "INSERT INTO credential_revocations "
+    "(credential_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)"
+)
+_GRANT_REVOCATION_INSERT = (
+    "INSERT INTO grant_revocations "
+    "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)"
+)
+
+
+def seed_realm(tx: StoreWriteConnection, realm: str = "local") -> None:
+    """A realm and its empty audit head, through a store connection."""
+    tx.execute(_REALM_INSERT, (realm, "2026-08-05T12:00:00.000000Z"))
+    tx.execute(_REALM_HEAD_INSERT, (realm, bytes(32)))
+
+
+def insert_principal(
+    tx: StoreWriteConnection, principal_id: UUID, kind: str, label: str, at: str
+) -> None:
+    tx.execute(_PRINCIPAL_INSERT, (str(principal_id), kind, label, at))
+
+
+def insert_credential(
+    tx: StoreWriteConnection,
+    credential_id: UUID,
+    principal_id: UUID,
+    verifier: bytes,
+    created_at: str,
+    expires_at: str | None = None,
+) -> None:
+    tx.execute(
+        _CREDENTIAL_INSERT,
+        (str(credential_id), str(principal_id), verifier, created_at, expires_at),
     )
-    connection.execute(
-        "INSERT INTO audit_heads "
-        "(chain_kind, chain_identity, last_sequence, last_hash) "
-        "VALUES ('realm', 'local', 0, ?)",
-        (bytes(32),),
+
+
+def insert_grant(
+    tx: StoreWriteConnection,
+    grant_id: UUID,
+    principal_id: UUID,
+    *,
+    scope_segments: str,
+    operations: str,
+    read_clearance: str,
+    write_classifications: str,
+    created_at: str,
+    delegable_operations: str | None = None,
+    issued_by: UUID | None = None,
+    expires_at: str | None = None,
+    realm: str = "local",
+) -> None:
+    """One grant row, every value bound, through a store connection."""
+    tx.execute(
+        _GRANT_ROW_INSERT,
+        (
+            str(grant_id),
+            str(principal_id),
+            realm,
+            scope_segments,
+            operations,
+            read_clearance,
+            write_classifications,
+            delegable_operations,
+            None if issued_by is None else str(issued_by),
+            expires_at,
+            created_at,
+        ),
     )
-    connection.commit()
-    connection.close()
+
+
+def _seed_catalogue(catalogue: Catalogue, name: str) -> None:
+    catalogue.create(name, INSTANCE_ID, NOW)
+    with catalogue.store(name).write() as tx:
+        seed_realm(tx)
+        tx.commit()
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -191,7 +291,7 @@ def _seed_catalogue(data_path: Path) -> None:
     )
     times = _values([NOW + timedelta(seconds=index) for index in range(1, 5)])
     store = CatalogueTransactions(
-        data_path,
+        catalogue.store(name),
         writer_gate=threading.Lock(),
         clock=lambda: next(times),
         uuid_factory=lambda: next(ids),
@@ -234,131 +334,114 @@ def _set_json(values: list[str]) -> str:
     )
 
 
-def _row(template: str, baseline: dict[str, object], **changes: object) -> str:
+@dataclass(frozen=True)
+class _Read:
+    """A parameter read inside the tamper block itself, from the row it
+    names, and passed through ``then`` before it is written back."""
+
+    sql: str
+    then: Callable[[Any], Any] = lambda value: value
+
+
+# One statement of a tamper block: portable SQL and its parameters, any of
+# which may be a ``_Read``.
+type Step = tuple[str, tuple[object, ...]]
+# The steps of a case, or each backend's own where the SQL must differ.
+type Steps = tuple[Step, ...] | dict[str, tuple[Step, ...]]
+
+
+def _row(table: str, baseline: dict[str, object], **changes: object) -> Step:
     """One INSERT differing from a proven-clean baseline in named columns
-    only. Used by the authority and custody tamper cases alike, so it sits
-    above both."""
-    return template.format(**{**baseline, **changes})
+    only, every value a parameter. Used by the authority and custody tamper
+    cases alike, so it sits above both."""
+    values = {**baseline, **changes}
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    return (
+        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+        tuple(values.values()),
+    )
 
 
-def _seed_authority_catalogue(data_path: Path) -> None:
+def _seed_authority_catalogue(catalogue: Catalogue, name: str) -> None:
     """A realm with a manager (grant-manage + delegable data grant), a
     delegated grant, a workload with a live grant, and one revocation of
-    each kind — all mutually consistent."""
-    config = _config(data_path)
-    migrate_catalogue(config, lambda: NOW)
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    connection.execute(
-        "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",
-        ("local", "2026-08-05T12:00:00.000000Z"),
-    )
-    connection.execute(
-        "INSERT INTO audit_heads "
-        "(chain_kind, chain_identity, last_sequence, last_hash) "
-        "VALUES ('realm', 'local', 0, ?)",
-        (bytes(32),),
-    )
-    connection.execute(
-        "INSERT INTO principals (principal_id, kind, label, created_at) "
-        "VALUES (?, 'human', 'manager', ?)",
-        (str(_MANAGER_ID), "2026-08-05T12:00:00.000000Z"),
-    )
-    connection.execute(
-        "INSERT INTO principals (principal_id, kind, label, created_at) "
-        "VALUES (?, 'workload', 'worker', ?)",
-        (str(_WORKLOAD_ID), "2026-08-05T12:00:00.000000Z"),
-    )
-    connection.execute(
-        "INSERT INTO credentials "
-        "(credential_id, principal_id, verifier, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, NULL)",
-        (
-            str(_MANAGER_CREDENTIAL_ID),
-            str(_MANAGER_ID),
+    each kind — all mutually consistent. The caller extends the registry
+    with ``TEST_SHAPES`` (or its own superset) first."""
+    catalogue.create(name, INSTANCE_ID, NOW)
+    created = "2026-08-05T12:00:00.000000Z"
+    with catalogue.store(name).write() as tx:
+        seed_realm(tx)
+        insert_principal(tx, _MANAGER_ID, "human", "manager", created)
+        insert_principal(tx, _WORKLOAD_ID, "workload", "worker", created)
+        insert_credential(
+            tx,
+            _MANAGER_CREDENTIAL_ID,
+            _MANAGER_ID,
             hashlib.sha256(b"manager").digest(),
-            "2026-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO credentials "
-        "(credential_id, principal_id, verifier, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (
-            str(_WORKLOAD_CREDENTIAL_ID),
-            str(_WORKLOAD_ID),
+            created,
+        )
+        insert_credential(
+            tx,
+            _WORKLOAD_CREDENTIAL_ID,
+            _WORKLOAD_ID,
             hashlib.sha256(b"worker").digest(),
-            "2026-08-05T12:00:00.000000Z",
+            created,
             "2027-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-        "operations, read_clearance, write_classifications, "
-        "delegable_operations, issued_by, expires_at, created_at) "
-        "VALUES (?, ?, 'local', ?, ?, 'restricted', ?, ?, NULL, NULL, ?)",
-        (
-            str(_MANAGER_GRANT_ID),
-            str(_MANAGER_ID),
-            _segments_json([]),
-            _set_json(["grant-manage"]),
-            _set_json(["public", "internal", "restricted"]),
-            _set_json(["retrieve", "audit-read"]),
-            "2026-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-        "operations, read_clearance, write_classifications, "
-        "delegable_operations, issued_by, expires_at, created_at) "
-        "VALUES (?, ?, 'local', ?, ?, 'internal', ?, NULL, ?, NULL, ?)",
-        (
-            str(_DELEGATED_GRANT_ID),
-            str(_MANAGER_ID),
-            _segments_json([{"id": "acme-repo", "kind": "repository"}]),
-            _set_json(["retrieve"]),
-            _set_json(["public"]),
-            str(_MANAGER_ID),
-            "2026-08-05T12:00:01.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-        "operations, read_clearance, write_classifications, "
-        "delegable_operations, issued_by, expires_at, created_at) "
-        "VALUES (?, ?, 'local', ?, ?, 'public', ?, NULL, ?, ?, ?)",
-        (
-            str(_WORKLOAD_GRANT_ID),
-            str(_WORKLOAD_ID),
-            _segments_json([]),
-            _set_json(["retrieve"]),
-            _set_json(["public"]),
-            str(_MANAGER_ID),
-            "2027-08-05T12:00:00.000000Z",
-            "2026-08-05T12:00:02.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO credential_revocations "
-        "(credential_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
-        (
-            str(_WORKLOAD_CREDENTIAL_ID),
-            "2026-08-05T12:00:03.000000Z",
-            str(_MANAGER_ID),
-            "rotated",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO grant_revocations "
-        "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
-        (
-            str(_DELEGATED_GRANT_ID),
-            "2026-08-05T12:00:04.000000Z",
-            str(_MANAGER_ID),
-            "superseded",
-        ),
-    )
-    connection.commit()
-    connection.close()
+        )
+        insert_grant(
+            tx,
+            _MANAGER_GRANT_ID,
+            _MANAGER_ID,
+            scope_segments=_segments_json([]),
+            operations=_set_json(["grant-manage"]),
+            read_clearance="restricted",
+            write_classifications=_set_json(["public", "internal", "restricted"]),
+            delegable_operations=_set_json(["retrieve", "audit-read"]),
+            created_at=created,
+        )
+        insert_grant(
+            tx,
+            _DELEGATED_GRANT_ID,
+            _MANAGER_ID,
+            scope_segments=_segments_json([{"id": "acme-repo", "kind": "repository"}]),
+            operations=_set_json(["retrieve"]),
+            read_clearance="internal",
+            write_classifications=_set_json(["public"]),
+            issued_by=_MANAGER_ID,
+            created_at="2026-08-05T12:00:01.000000Z",
+        )
+        insert_grant(
+            tx,
+            _WORKLOAD_GRANT_ID,
+            _WORKLOAD_ID,
+            scope_segments=_segments_json([]),
+            operations=_set_json(["retrieve"]),
+            read_clearance="public",
+            write_classifications=_set_json(["public"]),
+            issued_by=_MANAGER_ID,
+            expires_at="2027-08-05T12:00:00.000000Z",
+            created_at="2026-08-05T12:00:02.000000Z",
+        )
+        tx.execute(
+            _CREDENTIAL_REVOCATION_INSERT,
+            (
+                str(_WORKLOAD_CREDENTIAL_ID),
+                "2026-08-05T12:00:03.000000Z",
+                str(_MANAGER_ID),
+                "rotated",
+            ),
+        )
+        tx.execute(
+            _GRANT_REVOCATION_INSERT,
+            (
+                str(_DELEGATED_GRANT_ID),
+                "2026-08-05T12:00:04.000000Z",
+                str(_MANAGER_ID),
+                "superseded",
+            ),
+        )
+        tx.commit()
 
 
 def _uuid_seq(start: int) -> Callable[[], UUID]:
@@ -370,7 +453,9 @@ def _uuid_seq(start: int) -> Callable[[], UUID]:
     return factory
 
 
-def _custody_authority(data_path: Path, seed: int, now: datetime) -> CairnAuthority:
+def _custody_authority(
+    store: CatalogueStore, seed: int, now: datetime
+) -> CairnAuthority:
     """One authority per mutation, each with its own identity sequences.
 
     Sharing a ``uuid_factory`` across two mutations is not an option: a second
@@ -379,9 +464,9 @@ def _custody_authority(data_path: Path, seed: int, now: datetime) -> CairnAuthor
     ``_verify_audit`` checks.
     """
     return CairnAuthority(
-        data_path,
+        store,
         CatalogueTransactions(
-            data_path,
+            store,
             writer_gate=threading.Lock(),
             clock=lambda: now,
             uuid_factory=_uuid_seq(seed),
@@ -393,7 +478,9 @@ def _custody_authority(data_path: Path, seed: int, now: datetime) -> CairnAuthor
     )
 
 
-def _seed_custody_catalogue(data_path: Path) -> None:
+def _seed_custody_catalogue(
+    catalogue: Catalogue, name: str, *, payload: bytes | None = _EVIDENCE_PAYLOAD
+) -> None:
     """One full custody lifecycle written through ``CairnAuthority``: an
     ingest carrying an exact-evidence payload, a promotion taking inline
     external evidence, and an invalidation of the source superseded by the
@@ -403,49 +490,26 @@ def _seed_custody_catalogue(data_path: Path) -> None:
     little if the fixture and the verifier are two readings of the schema
     rather than the writer and the verifier disagreeing where they should.
     """
-    config = _config(data_path)
-    migrate_catalogue(config, lambda: NOW)
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    connection.execute(
-        "INSERT INTO realms(realm_id, created_at) VALUES ('local', ?)",
-        ("2026-08-05T12:00:00.000000Z",),
-    )
-    connection.execute(
-        "INSERT INTO audit_heads "
-        "(chain_kind, chain_identity, last_sequence, last_hash) "
-        "VALUES ('realm', 'local', 0, ?)",
-        (bytes(32),),
-    )
-    connection.execute(
-        "INSERT INTO principals (principal_id, kind, label, created_at) "
-        "VALUES (?, ?, 'agent', ?)",
-        (
-            str(_CUSTODY_AGENT_ID),
-            PrincipalKind.WORKLOAD.value,
-            "2026-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO credentials "
-        "(credential_id, principal_id, verifier, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, NULL)",
-        (
-            str(_CUSTODY_CREDENTIAL_ID),
-            str(_CUSTODY_AGENT_ID),
+    catalogue.create(name, INSTANCE_ID, NOW)
+    created = "2026-08-05T12:00:00.000000Z"
+    with catalogue.store(name).write() as tx:
+        seed_realm(tx)
+        insert_principal(
+            tx, _CUSTODY_AGENT_ID, PrincipalKind.WORKLOAD.value, "agent", created
+        )
+        insert_credential(
+            tx,
+            _CUSTODY_CREDENTIAL_ID,
+            _CUSTODY_AGENT_ID,
             hashlib.sha256(b"agent").digest(),
-            "2026-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.execute(
-        "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-        "operations, read_clearance, write_classifications, "
-        "delegable_operations, issued_by, expires_at, created_at) "
-        "VALUES (?, ?, 'local', ?, ?, 'restricted', ?, NULL, NULL, ?, ?)",
-        (
-            str(_CUSTODY_GRANT_ID),
-            str(_CUSTODY_AGENT_ID),
-            _segments_json([{"id": "job-1", "kind": "job"}]),
-            _set_json(
+            created,
+        )
+        insert_grant(
+            tx,
+            _CUSTODY_GRANT_ID,
+            _CUSTODY_AGENT_ID,
+            scope_segments=_segments_json([{"id": "job-1", "kind": "job"}]),
+            operations=_set_json(
                 [
                     GrantOperation.INGEST.value,
                     GrantOperation.INVALIDATE.value,
@@ -453,16 +517,18 @@ def _seed_custody_catalogue(data_path: Path) -> None:
                     GrantOperation.RETRIEVE.value,
                 ]
             ),
-            _set_json([classification.value for classification in Classification]),
-            "2027-08-05T12:00:00.000000Z",
-            "2026-08-05T12:00:00.000000Z",
-        ),
-    )
-    connection.commit()
-    connection.close()
+            read_clearance="restricted",
+            write_classifications=_set_json(
+                [classification.value for classification in Classification]
+            ),
+            expires_at="2027-08-05T12:00:00.000000Z",
+            created_at=created,
+        )
+        tx.commit()
 
+    store = catalogue.store(name)
     actor = Actor(principal_id=_CUSTODY_AGENT_ID, credential_id=_CUSTODY_CREDENTIAL_ID)
-    ingested = _custody_authority(data_path, 0x30000000, NOW).ingest(
+    ingested = _custody_authority(store, 0x30000000, NOW).ingest(
         actor,
         IngestAssertion(
             scope=_CUSTODY_SCOPE,
@@ -473,7 +539,7 @@ def _seed_custody_catalogue(data_path: Path) -> None:
             ),
             requested_trust=TrustClass.CANDIDATE,
             metadata='{"run":"1"}',
-            evidence_payload=_EVIDENCE_PAYLOAD,
+            evidence_payload=payload,
         ),
         idempotency_key=UUID("70000000-0000-4000-8000-000000000001"),
         correlation_id=UUID("88888888-8888-4888-8888-888888888888"),
@@ -487,11 +553,11 @@ def _seed_custody_catalogue(data_path: Path) -> None:
     ) == (
         _ASSERTION_ID,
         _SOURCE_FACT_ID,
-        _EXACT_EVIDENCE_ID,
+        _EXACT_EVIDENCE_ID if payload is not None else None,
     )
 
     promoted = _custody_authority(
-        data_path, 0x40000000, NOW + timedelta(seconds=1)
+        store, 0x40000000, NOW + timedelta(seconds=1)
     ).promote(
         actor,
         PromoteFacts(
@@ -515,7 +581,7 @@ def _seed_custody_catalogue(data_path: Path) -> None:
     )
 
     invalidated = _custody_authority(
-        data_path, 0x50000000, NOW + timedelta(seconds=2)
+        store, 0x50000000, NOW + timedelta(seconds=2)
     ).invalidate(
         actor,
         InvalidateFacts(
@@ -529,87 +595,87 @@ def _seed_custody_catalogue(data_path: Path) -> None:
     assert isinstance(invalidated, Committed)
 
 
-def _copy_catalogue(source: Path, target: Path) -> CairnConfig:
-    target.mkdir()
-    source_connection = sqlite3.connect(source / CATALOGUE_FILENAME)
-    target_connection = sqlite3.connect(target / CATALOGUE_FILENAME)
-    source_connection.backup(target_connection)
-    target_connection.close()
-    source_connection.close()
-    os.chmod(target / CATALOGUE_FILENAME, 0o660)
-    return _config(target)
-
-
-@pytest.fixture
-def copied_catalogue(tmp_path: Path) -> Callable[[str], CairnConfig]:
-    source = tmp_path / "source"
-    source.mkdir()
-    _seed_catalogue(source)
+def _copier(
+    catalogue: Catalogue, source: str, seed: Callable[[Catalogue, str], None]
+) -> Callable[[str], CairnConfig]:
+    """Copies of one populated catalogue, seeded once, by name. The copy's
+    config is what the SQLite tamper cases write through; the cases that
+    run on both backends verify by the copy's name (``_verify``)."""
+    catalogue.extend(TEST_SHAPES, SITE)
+    seed(catalogue, source)
 
     def copy(name: str) -> CairnConfig:
-        return _copy_catalogue(source, tmp_path / name)
+        catalogue.copy(source, name)
+        return catalogue.config(name, INSTANCE_ID)
 
     return copy
 
 
-@pytest.fixture
-def copied_authority_catalogue(tmp_path: Path) -> Callable[[str], CairnConfig]:
-    source = tmp_path / "authority-source"
-    source.mkdir()
-    _seed_authority_catalogue(source)
-
-    def copy(name: str) -> CairnConfig:
-        return _copy_catalogue(source, tmp_path / name)
-
-    return copy
+def _verify(catalogue: Catalogue, config: CairnConfig) -> VerificationReport:
+    return catalogue.verify(config.paths.data.name, INSTANCE_ID)
 
 
 @pytest.fixture
-def copied_custody_catalogue(tmp_path: Path) -> Callable[[str], CairnConfig]:
-    source = tmp_path / "custody-source"
-    source.mkdir()
-    _seed_custody_catalogue(source)
-
-    def copy(name: str) -> CairnConfig:
-        return _copy_catalogue(source, tmp_path / name)
-
-    return copy
+def copied_catalogue(catalogue: Catalogue) -> Callable[[str], CairnConfig]:
+    return _copier(catalogue, "source", _seed_catalogue)
 
 
-def _write(config: CairnConfig, *statements: str, ignore_checks: bool = False) -> None:
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    if ignore_checks:
-        connection.execute("PRAGMA ignore_check_constraints = 1")
-    restore: list[str] = []
-    replacement_triggers = {
-        statement.split()[2]
-        for statement in statements
-        if statement.startswith("CREATE TRIGGER ")
-    }
-    for statement in statements:
-        if statement.startswith("DROP TRIGGER "):
-            trigger = statement.removeprefix("DROP TRIGGER ")
-            row = connection.execute(
-                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?",
-                (trigger,),
-            ).fetchone()
-            assert row is not None
-            if trigger not in replacement_triggers:
-                restore.append(row[0])
-        connection.execute(statement)
-    for statement in restore:
-        connection.execute(statement)
-    connection.commit()
-    connection.close()
+@pytest.fixture
+def copied_authority_catalogue(catalogue: Catalogue) -> Callable[[str], CairnConfig]:
+    return _copier(catalogue, "authority-source", _seed_authority_catalogue)
 
 
-def _write_with_foreign_keys_off(config: CairnConfig, *statements: str) -> None:
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    connection.execute("PRAGMA foreign_keys = OFF")
-    for statement in statements:
-        connection.execute(statement)
-    connection.commit()
-    connection.close()
+@pytest.fixture
+def copied_custody_catalogue(catalogue: Catalogue) -> Callable[[str], CairnConfig]:
+    return _copier(catalogue, "custody-source", _seed_custody_catalogue)
+
+
+def _tamper(
+    catalogue: Catalogue,
+    config: CairnConfig,
+    mode: tamper.Mode,
+    steps: Steps,
+    *,
+    check: tuple[str, str] | None = None,
+) -> None:
+    """One tamper block on the copy ``config`` names. ``check`` is the
+    (table, constraint) an ``unchecked`` block defeats."""
+    table, constraint = check if check is not None else (None, None)
+    if isinstance(steps, dict):
+        steps = steps[catalogue.backend]
+    with catalogue.tamper(
+        config.paths.data.name, mode, table=table, constraint=constraint
+    ) as connection:
+        for sql, parameters in steps:
+            bound = []
+            for value in parameters:
+                if isinstance(value, _Read):
+                    row = connection.execute(value.sql).fetchone()
+                    assert row is not None, value.sql
+                    value = value.then(row[0])
+                bound.append(value)
+            connection.execute(sql, tuple(bound))
+
+
+def _ordinary_or_unchecked(
+    catalogue: Catalogue,
+    config: CairnConfig,
+    steps: Steps,
+    check: tuple[str, str] | None,
+) -> None:
+    _tamper(
+        catalogue,
+        config,
+        "unchecked" if check is not None else "ordinary",
+        steps,
+        check=check,
+    )
+
+
+def _assert_code(catalogue: Catalogue, config: CairnConfig, code: str) -> None:
+    with pytest.raises(VerificationError) as caught:
+        _verify(catalogue, config)
+    assert caught.value.code == code
 
 
 def _assert_failure(config: CairnConfig, code: str) -> None:
@@ -618,12 +684,12 @@ def _assert_failure(config: CairnConfig, code: str) -> None:
     assert caught.value.code == code
 
 
-def test_intact_catalogue_verifies_without_repair(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
+def test_intact_catalogue_verifies_without_repair(catalogue: Catalogue) -> None:
+    catalogue.extend(TEST_SHAPES, SITE)
+    catalogue.create("c", INSTANCE_ID, NOW)
 
-    assert verify_catalogue(config) == VerificationReport(
-        schema_version=13,
+    assert catalogue.verify("c", INSTANCE_ID) == VerificationReport(
+        schema_version=catalogue.schema_version,
         instance_id=INSTANCE_ID,
         realm_count=0,
         event_count=0,
@@ -641,10 +707,11 @@ def test_intact_catalogue_verifies_without_repair(tmp_path: Path) -> None:
 
 
 def test_populated_catalogue_reports_verified_inventory(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
-    assert verify_catalogue(copied_catalogue("intact")) == VerificationReport(
-        schema_version=13,
+    assert _verify(catalogue, copied_catalogue("intact")) == VerificationReport(
+        schema_version=catalogue.schema_version,
         instance_id=INSTANCE_ID,
         realm_count=1,
         event_count=4,
@@ -661,285 +728,468 @@ def test_populated_catalogue_reports_verified_inventory(
     )
 
 
+_FIRST_EVENT = "WHERE chain_kind = 'instance' AND sequence = 1"
+_SECOND_EVENT = "WHERE chain_kind = 'instance' AND sequence = 2"
+_REALM_EVENT = "WHERE chain_kind = 'realm' AND sequence = 1"
+
+
 @pytest.mark.parametrize(
-    ("name", "statements", "code"),
+    ("name", "mode", "steps", "code"),
     [
         (
             "event-mutation",
+            "data",
             (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "UPDATE audit_events SET action_code = 'altered' "
-                "WHERE chain_kind = 'instance' AND sequence = 1",
+                (
+                    "UPDATE audit_events SET action_code = 'altered' " + _FIRST_EVENT,
+                    (),
+                ),
             ),
             "audit_projection_invalid",
         ),
         (
             "event-deletion",
-            (
-                "DROP TRIGGER trg_audit_events_no_delete",
-                "DELETE FROM audit_events WHERE chain_kind = 'instance' "
-                "AND sequence = 2",
-            ),
+            "data",
+            (("DELETE FROM audit_events " + _SECOND_EVENT, ()),),
             "audit_chain_invalid",
         ),
         (
             "event-insertion",
+            "ordinary",
             (
-                "INSERT INTO audit_events SELECT chain_kind, chain_identity, 99, "
-                "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', recorded_at, "
-                "previous_hash, event_hash, action_kind, action_code, outcome, "
-                "reason_code, canonical_event FROM audit_events "
-                "WHERE chain_kind = 'realm' AND sequence = 1",
+                (
+                    "INSERT INTO audit_events (chain_kind, chain_identity, "
+                    "sequence, event_id, recorded_at, previous_hash, event_hash, "
+                    "action_kind, action_code, outcome, reason_code, "
+                    "canonical_event) SELECT chain_kind, chain_identity, 99, "
+                    "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', recorded_at, "
+                    "previous_hash, event_hash, action_kind, action_code, outcome, "
+                    "reason_code, canonical_event FROM audit_events " + _REALM_EVENT,
+                    (),
+                ),
             ),
             "audit_event_invalid",
         ),
         (
             "sequence-change",
+            "data",
             (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "UPDATE audit_events SET sequence = 9 "
-                "WHERE chain_kind = 'instance' AND sequence = 2",
+                (
+                    "UPDATE audit_events SET sequence = 9 " + _SECOND_EVENT,
+                    (),
+                ),
             ),
             "audit_projection_invalid",
         ),
         (
             "previous-hash-change",
+            "data",
             (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "UPDATE audit_events SET previous_hash = zeroblob(32) "
-                "WHERE chain_kind = 'instance' AND sequence = 2",
+                (
+                    "UPDATE audit_events SET previous_hash = ? " + _SECOND_EVENT,
+                    (bytes(32),),
+                ),
             ),
             "audit_projection_invalid",
         ),
         (
             "reordering",
+            "data",
             (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "UPDATE audit_events SET canonical_event = "
-                "(SELECT canonical_event FROM audit_events "
-                "WHERE chain_kind = 'instance' AND sequence = 1) "
-                "WHERE chain_kind = 'instance' AND sequence = 2",
+                (
+                    "UPDATE audit_events SET canonical_event = ? " + _SECOND_EVENT,
+                    (
+                        _Read(
+                            "SELECT canonical_event FROM audit_events " + _FIRST_EVENT
+                        ),
+                    ),
+                ),
             ),
             "audit_event_invalid",
         ),
         (
             "stale-head",
-            ("UPDATE audit_heads SET last_sequence = 1 WHERE chain_kind = 'instance'",),
+            "ordinary",
+            (
+                (
+                    "UPDATE audit_heads SET last_sequence = 1 "
+                    "WHERE chain_kind = 'instance'",
+                    (),
+                ),
+            ),
             "audit_head_invalid",
         ),
         (
             "fabricated-head",
+            "ordinary",
             (
-                "UPDATE audit_heads SET last_hash = x'22222222222222222222"
-                "22222222222222222222222222222222222222222222' "
-                "WHERE chain_kind = 'realm'",
+                (
+                    "UPDATE audit_heads SET last_hash = ? WHERE chain_kind = 'realm'",
+                    (bytes([0x22]) * 32,),
+                ),
             ),
             "audit_head_invalid",
         ),
         (
             "canonical-byte-change",
+            "data",
             (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "UPDATE audit_events SET canonical_event = "
-                "CAST(canonical_event || x'20' AS BLOB) "
-                "WHERE chain_kind = 'realm'",
+                (
+                    "UPDATE audit_events SET canonical_event = ? " + _REALM_EVENT,
+                    (
+                        _Read(
+                            "SELECT canonical_event FROM audit_events " + _REALM_EVENT,
+                            lambda value: bytes(value) + b" ",
+                        ),
+                    ),
+                ),
             ),
             "audit_event_invalid",
         ),
         (
             "scope-index-drift",
+            "ordinary",
             (
-                "DELETE FROM audit_scope_index WHERE chain_kind = 'realm' "
-                "AND role = 'source'",
+                (
+                    "DELETE FROM audit_scope_index WHERE chain_kind = 'realm' "
+                    "AND role = 'source'",
+                    (),
+                ),
             ),
             "scope_index_invalid",
         ),
         (
             "metadata",
+            "data",
             (
-                "DROP TRIGGER trg_catalogue_metadata_no_update",
-                "UPDATE catalogue_metadata SET instance_id = "
-                "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'",
+                (
+                    "UPDATE catalogue_metadata SET instance_id = ?",
+                    ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",),
+                ),
             ),
             "instance_mismatch",
         ),
         (
             "migration",
-            (
-                "DROP TRIGGER trg_schema_migrations_no_update",
-                "UPDATE schema_migrations SET sql_sha256 = zeroblob(32)",
-            ),
+            "data",
+            (("UPDATE schema_migrations SET sql_sha256 = ?", (bytes(32),)),),
             "migration_history_invalid",
         ),
         (
             "idempotency-result",
-            (
-                "DROP TRIGGER trg_idempotency_records_no_update",
-                "UPDATE idempotency_records SET result_bytes = x'7b7d'",
-            ),
+            "data",
+            (("UPDATE idempotency_records SET result_bytes = ?", (b"{}",)),),
             "idempotency_invalid",
         ),
         (
             "schema-drift",
-            ("DROP INDEX ix_audit_events_recorded_at",),
+            "schema",
+            {
+                "sqlite": (("DROP INDEX ix_audit_events_recorded_at", ()),),
+                "postgres": (("DROP INDEX cairn.ix_audit_events_recorded_at", ()),),
+            },
             "catalogue_schema_invalid",
         ),
     ],
 )
 def test_tampering_is_detected_without_repair(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
+    mode: tamper.Mode,
+    steps: Steps,
     code: str,
 ) -> None:
     config = copied_catalogue(name)
-    _write(config, *statements)
+    _tamper(catalogue, config, mode, steps)
 
-    _assert_failure(config, code)
+    _assert_code(catalogue, config, code)
 
 
 @pytest.mark.parametrize(
-    ("name", "statements"),
+    ("name", "steps"),
     [
         (
             "same-name-index-drift",
-            (
-                "DROP INDEX ix_audit_events_recorded_at",
-                "CREATE INDEX ix_audit_events_recorded_at ON audit_events(action_code)",
-            ),
+            {
+                "sqlite": (
+                    ("DROP INDEX ix_audit_events_recorded_at", ()),
+                    (
+                        "CREATE INDEX ix_audit_events_recorded_at "
+                        "ON audit_events(action_code)",
+                        (),
+                    ),
+                ),
+                "postgres": (
+                    ("DROP INDEX cairn.ix_audit_events_recorded_at", ()),
+                    (
+                        "CREATE INDEX ix_audit_events_recorded_at "
+                        "ON cairn.audit_events (action_code)",
+                        (),
+                    ),
+                ),
+            },
         ),
         (
+            # The trigger keeps its name and stops refusing anything: on
+            # SQLite its body does nothing, on PostgreSQL it never fires.
             "same-name-trigger-drift",
-            (
-                "DROP TRIGGER trg_audit_events_no_update",
-                "CREATE TRIGGER trg_audit_events_no_update "
-                "BEFORE UPDATE ON audit_events BEGIN SELECT 1; END",
-            ),
+            {
+                "sqlite": (
+                    ("DROP TRIGGER trg_audit_events_no_update", ()),
+                    (
+                        "CREATE TRIGGER trg_audit_events_no_update "
+                        "BEFORE UPDATE ON audit_events BEGIN SELECT 1; END",
+                        (),
+                    ),
+                ),
+                "postgres": (
+                    (
+                        "DROP TRIGGER trg_audit_events_no_update ON cairn.audit_events",
+                        (),
+                    ),
+                    (
+                        "CREATE TRIGGER trg_audit_events_no_update "
+                        "BEFORE UPDATE ON cairn.audit_events FOR EACH ROW "
+                        "WHEN (false) EXECUTE FUNCTION "
+                        "cairn.refuse('immutable_audit_event')",
+                        (),
+                    ),
+                ),
+            },
         ),
     ],
 )
 def test_same_name_schema_definition_tampering_is_detected(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
+    steps: Steps,
 ) -> None:
     config = copied_catalogue(name)
-    _write(config, *statements)
+    _tamper(catalogue, config, "schema", steps)
 
-    _assert_failure(config, "catalogue_schema_invalid")
+    _assert_code(catalogue, config, "catalogue_schema_invalid")
 
 
 def test_event_failures_precede_projection_failures_globally(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_catalogue("verification-order")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "INSERT INTO audit_scope_index "
-        "(chain_kind, chain_identity, sequence, role, ordinal) "
-        f"VALUES ('instance', '{INSTANCE_ID}', 1, 'source', -1)",
-        "DROP TRIGGER trg_audit_events_no_update",
-        "UPDATE audit_events SET canonical_event = "
-        "CAST(canonical_event || x'20' AS BLOB) "
-        "WHERE chain_kind = 'realm'",
+        "ordinary",
+        (
+            (
+                "INSERT INTO audit_scope_index "
+                "(chain_kind, chain_identity, sequence, role, ordinal) "
+                "VALUES ('instance', ?, 1, 'source', -1)",
+                (str(INSTANCE_ID),),
+            ),
+        ),
+    )
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            (
+                "UPDATE audit_events SET canonical_event = ? " + _REALM_EVENT,
+                (
+                    _Read(
+                        "SELECT canonical_event FROM audit_events " + _REALM_EVENT,
+                        lambda value: bytes(value) + b" ",
+                    ),
+                ),
+            ),
+        ),
     )
 
-    _assert_failure(config, "audit_event_invalid")
+    _assert_code(catalogue, config, "audit_event_invalid")
+
+
+# PostgreSQL has no file header. Its application_id is the one row of
+# store_marker, and its user_version the newest schema_migrations version:
+# rows, which only a write past their triggers (and, for the marker, its
+# CHECK) can change.
+_MARKER_SEVEN = (
+    ("data", (("DELETE FROM store_marker", ()),), None),
+    (
+        "unchecked",
+        (("INSERT INTO store_marker (singleton, marker) VALUES (1, ?)", (7,)),),
+        ("store_marker", "ck_store_marker_marker"),
+    ),
+)
+_VERSION_FOURTEEN = (
+    ("data", (("UPDATE schema_migrations SET version = ?", (14,)),), None),
+)
 
 
 @pytest.mark.parametrize(
-    ("pragma", "value", "code"),
+    ("name", "pragma", "blocks", "code"),
     [
-        ("application_id", 7, "application_id_mismatch"),
-        ("user_version", 14, "schema_version_mismatch"),
+        (
+            "application_id",
+            "PRAGMA application_id = 7",
+            _MARKER_SEVEN,
+            "application_id_mismatch",
+        ),
+        (
+            "user_version",
+            "PRAGMA user_version = 14",
+            _VERSION_FOURTEEN,
+            "schema_version_mismatch",
+        ),
     ],
 )
 def test_header_tampering_is_detected(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
+    name: str,
     pragma: str,
-    value: int,
+    blocks: tuple[tuple[tamper.Mode, tuple[Step, ...], tuple[str, str] | None], ...],
     code: str,
 ) -> None:
-    config = copied_catalogue(pragma)
-    _write(config, f"PRAGMA {pragma} = {value}")
+    config = copied_catalogue(name)
+    if catalogue.backend == "sqlite":
+        _tamper(catalogue, config, "schema", ((pragma, ()),))
+    else:
+        for mode, steps, check in blocks:
+            _tamper(catalogue, config, mode, steps, check=check)
 
-    _assert_failure(config, code)
+    _assert_code(catalogue, config, code)
 
 
 def test_foreign_key_corruption_is_detected_first(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_catalogue("foreign-key")
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    connection.execute("PRAGMA foreign_keys = OFF")
-    connection.execute(
-        "INSERT INTO audit_scope_index "
-        "(chain_kind, chain_identity, sequence, role, ordinal) "
-        "VALUES ('realm', 'local', 88, 'source', -1)"
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            (
+                "INSERT INTO audit_scope_index "
+                "(chain_kind, chain_identity, sequence, role, ordinal) "
+                "VALUES ('realm', 'local', 88, 'source', -1)",
+                (),
+            ),
+        ),
     )
-    connection.commit()
-    connection.close()
 
-    _assert_failure(config, "foreign_key_failed")
+    _assert_code(catalogue, config, "foreign_key_failed")
 
 
 def test_instance_mismatch_is_distinct_and_safe(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_catalogue("instance")
-    wrong = config.model_copy(
-        update={"instance_id": UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")}
-    )
+    wrong = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 
-    _assert_failure(wrong, "instance_mismatch")
+    with pytest.raises(VerificationError) as caught:
+        catalogue.verify(config.paths.data.name, wrong)
+    assert caught.value.code == "instance_mismatch"
 
 
 def test_scope_index_rebuild_requires_an_intact_authoritative_chain(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_catalogue("rebuild")
-    _write(
+    name = config.paths.data.name
+    _tamper(
+        catalogue,
         config,
-        "DELETE FROM audit_scope_index WHERE chain_kind = 'realm' AND role = 'source'",
+        "ordinary",
+        (
+            (
+                "DELETE FROM audit_scope_index "
+                "WHERE chain_kind = 'realm' AND role = 'source'",
+                (),
+            ),
+        ),
     )
 
-    _assert_failure(config, "scope_index_invalid")
-    _rebuild_scope_index(config)
-    assert verify_catalogue(config).event_count == 4
+    _assert_code(catalogue, config, "scope_index_invalid")
+    catalogue.rebuild_scope_index(name, INSTANCE_ID)
+    assert _verify(catalogue, config).event_count == 4
 
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "DROP TRIGGER trg_audit_events_no_update",
-        "UPDATE audit_events SET event_hash = zeroblob(32) WHERE chain_kind = 'realm'",
-        "DELETE FROM audit_scope_index WHERE chain_kind = 'realm'",
+        "data",
+        (
+            (
+                "UPDATE audit_events SET event_hash = ? WHERE chain_kind = 'realm'",
+                (bytes(32),),
+            ),
+        ),
     )
-    with pytest.raises(VerificationError):
-        _rebuild_scope_index(config)
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (("DELETE FROM audit_scope_index WHERE chain_kind = 'realm'", ()),),
+    )
+    with pytest.raises(VerificationError) as caught:
+        catalogue.rebuild_scope_index(name, INSTANCE_ID)
+    assert caught.value.code == "audit_projection_invalid"
+
+
+def test_scope_index_rebuild_repairs_a_deleted_index(
+    catalogue: Catalogue,
+    copied_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """The repair half of the test above, which needs no tampering: an
+    index emptied by an ordinary write is reported, rebuilt and verifies.
+    The refusal of a damaged chain stays above, for PR E."""
+    config = copied_catalogue("rebuild-repair")
+    name = config.paths.data.name
+    with catalogue.store(name).write() as tx:
+        tx.execute("DELETE FROM audit_scope_index")
+        tx.commit()
+
+    with pytest.raises(VerificationError) as caught:
+        _verify(catalogue, config)
+    assert caught.value.code == "scope_index_invalid"
+    assert catalogue.rebuild_scope_index(name, INSTANCE_ID).event_count == 4
+    assert _verify(catalogue, config).event_count == 4
 
 
 def test_result_digest_tamper_is_detected_even_for_canonical_json(
+    catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_catalogue("result-digest")
     replacement = b'{"mutation_receipt":{},"value":"altered"}'
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "DROP TRIGGER trg_idempotency_records_no_update",
-        "UPDATE idempotency_records SET "
-        f"result_bytes = x'{replacement.hex()}', "
-        f"result_digest = x'{hashlib.sha256(replacement).hexdigest()}'",
+        "data",
+        (
+            (
+                "UPDATE idempotency_records SET result_bytes = ?, result_digest = ?",
+                (replacement, hashlib.sha256(replacement).digest()),
+            ),
+        ),
     )
 
-    _assert_failure(config, "idempotency_invalid")
+    _assert_code(catalogue, config, "idempotency_invalid")
 
 
 def test_intact_authority_catalogue_reports_verified_inventory(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
-    assert verify_catalogue(
-        copied_authority_catalogue("authority-intact")
+    assert _verify(
+        catalogue, copied_authority_catalogue("authority-intact")
     ) == VerificationReport(
-        schema_version=13,
+        schema_version=catalogue.schema_version,
         instance_id=INSTANCE_ID,
         realm_count=1,
         event_count=0,
@@ -956,22 +1206,61 @@ def test_intact_authority_catalogue_reports_verified_inventory(
     )
 
 
+# --- authority rows -------------------------------------------------------
+
+_AUTHORITY_LATER = "2026-08-05T12:00:05.000000Z"
+
+_INTACT_CREDENTIAL: dict[str, object] = {
+    "credential_id": str(_TAMPER_ID),
+    "principal_id": str(_MANAGER_ID),
+    "verifier": bytes(32),
+    "created_at": _AUTHORITY_LATER,
+    "expires_at": None,
+}
+
+_INTACT_GRANT: dict[str, object] = {
+    "grant_id": str(_TAMPER_ID),
+    "principal_id": str(_MANAGER_ID),
+    "realm_id": "local",
+    "scope_segments": "[]",
+    "operations": '["retrieve"]',
+    "read_clearance": "public",
+    "write_classifications": '["public"]',
+    "delegable_operations": None,
+    "issued_by": None,
+    "expires_at": None,
+    "created_at": _AUTHORITY_LATER,
+}
+
+
+def _revocation(table: str, key: str, target: UUID, at: str, reason: str) -> Step:
+    return _row(
+        table,
+        {
+            key: str(target),
+            "revoked_at": at,
+            "revoked_by": str(_MANAGER_ID),
+            "reason_code": reason,
+        },
+    )
+
+
 @pytest.mark.parametrize("length", [31, 33])
 def test_authority_verifier_length_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     length: int,
 ) -> None:
     config = copied_authority_catalogue(f"verifier-length-{length}")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "INSERT INTO credentials (credential_id, principal_id, verifier, "
-        "created_at, expires_at) VALUES "
-        f"('{_TAMPER_ID}', '{_MANAGER_ID}', zeroblob({length}), "
-        "'2026-08-05T12:00:05.000000Z', NULL)",
-        ignore_checks=True,
+        "unchecked",
+        (_row("credentials", _INTACT_CREDENTIAL, verifier=bytes(length)),),
+        check=("credentials", "ck_credentials_verifier"),
     )
 
-    _assert_failure(config, "authority_verifier_invalid")
+    _assert_code(catalogue, config, "authority_verifier_invalid")
 
 
 @pytest.mark.parametrize(
@@ -979,125 +1268,113 @@ def test_authority_verifier_length_is_detected(
     [
         (
             "orphan-credential-principal",
-            "INSERT INTO credentials (credential_id, principal_id, verifier, "
-            "created_at, expires_at) VALUES "
-            f"('{_TAMPER_ID}', '{_NONEXISTENT_ID}', zeroblob(32), "
-            "'2026-08-05T12:00:05.000000Z', NULL)",
+            _row("credentials", _INTACT_CREDENTIAL, principal_id=str(_NONEXISTENT_ID)),
         ),
         (
             "orphan-grant-principal",
-            "INSERT INTO grants (grant_id, principal_id, realm_id, "
-            "scope_segments, operations, read_clearance, "
-            "write_classifications, delegable_operations, issued_by, "
-            "expires_at, created_at) VALUES "
-            f"('{_TAMPER_ID}', '{_NONEXISTENT_ID}', 'local', '[]', "
-            "'[\"retrieve\"]', 'public', '[\"public\"]', NULL, NULL, "
-            "NULL, '2026-08-05T12:00:05.000000Z')",
+            _row("grants", _INTACT_GRANT, principal_id=str(_NONEXISTENT_ID)),
         ),
         (
             "orphan-grant-realm",
-            "INSERT INTO grants (grant_id, principal_id, realm_id, "
-            "scope_segments, operations, read_clearance, "
-            "write_classifications, delegable_operations, issued_by, "
-            "expires_at, created_at) VALUES "
-            f"('{_TAMPER_ID}', '{_MANAGER_ID}', 'nonexistent-realm', '[]', "
-            "'[\"retrieve\"]', 'public', '[\"public\"]', NULL, NULL, "
-            "NULL, '2026-08-05T12:00:05.000000Z')",
+            _row("grants", _INTACT_GRANT, realm_id="nonexistent-realm"),
         ),
         (
             "orphan-credential-revocation",
-            "INSERT INTO credential_revocations "
-            "(credential_id, revoked_at, revoked_by, reason_code) VALUES "
-            f"('{_NONEXISTENT_ID}', '2026-08-05T12:00:05.000000Z', "
-            f"'{_MANAGER_ID}', 'rotated')",
+            _revocation(
+                "credential_revocations",
+                "credential_id",
+                _NONEXISTENT_ID,
+                _AUTHORITY_LATER,
+                "rotated",
+            ),
         ),
         (
             "orphan-grant-revocation",
-            "INSERT INTO grant_revocations "
-            "(grant_id, revoked_at, revoked_by, reason_code) VALUES "
-            f"('{_NONEXISTENT_ID}', '2026-08-05T12:00:05.000000Z', "
-            f"'{_MANAGER_ID}', 'superseded')",
+            _revocation(
+                "grant_revocations",
+                "grant_id",
+                _NONEXISTENT_ID,
+                _AUTHORITY_LATER,
+                "superseded",
+            ),
         ),
     ],
 )
 def test_authority_orphan_rows_are_caught_by_the_foreign_key_phase(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
+    statement: Step,
 ) -> None:
     config = copied_authority_catalogue(name)
-    _write_with_foreign_keys_off(config, statement)
+    _tamper(catalogue, config, "data", (statement,))
 
-    _assert_failure(config, "foreign_key_failed")
-
-
-_GRANT_INSERT = (
-    "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-    "operations, read_clearance, write_classifications, "
-    "delegable_operations, issued_by, expires_at, created_at) VALUES "
-    "('{grant_id}', '{principal_id}', 'local', '{scope_segments}', "
-    "'{operations}', '{read_clearance}', '{write_classifications}', "
-    "{delegable_operations}, NULL, NULL, '{created_at}')"
-)
+    _assert_code(catalogue, config, "foreign_key_failed")
 
 
 @pytest.mark.parametrize(
-    ("name", "operations", "delegable_operations"),
+    ("name", "operations", "delegable_operations", "constraint"),
     [
-        ("present-without-grant-manage", '["retrieve"]', "'[\"retrieve\"]'"),
-        ("missing-when-grant-manage-present", '["grant-manage"]', "NULL"),
+        (
+            "present-without-grant-manage",
+            '["retrieve"]',
+            '["retrieve"]',
+            "ck_grants_delegable_operations_presence",
+        ),
+        (
+            "missing-when-grant-manage-present",
+            '["grant-manage"]',
+            None,
+            "ck_grants_delegable_operations_presence",
+        ),
         (
             "contains-grant-manage",
             '["grant-manage"]',
-            "'[\"grant-manage\"]'",
+            '["grant-manage"]',
+            "ck_grants_delegable_operations_no_grant_manage",
         ),
     ],
 )
 def test_authority_delegable_operations_inconsistency_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
     operations: str,
-    delegable_operations: str,
+    delegable_operations: str | None,
+    constraint: str,
 ) -> None:
     config = copied_authority_catalogue(name)
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_MANAGER_ID,
-            scope_segments="[]",
-            operations=operations,
-            read_clearance="public",
-            write_classifications='["public"]',
-            delegable_operations=delegable_operations,
-            created_at="2026-08-05T12:00:05.000000Z",
+        "unchecked",
+        (
+            _row(
+                "grants",
+                _INTACT_GRANT,
+                operations=operations,
+                delegable_operations=delegable_operations,
+            ),
         ),
-        ignore_checks=True,
+        check=("grants", constraint),
     )
 
-    _assert_failure(config, "authority_delegable_inconsistent")
+    _assert_code(catalogue, config, "authority_delegable_inconsistent")
 
 
 def test_authority_workload_grant_without_expiry_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_authority_catalogue("workload-expiry-missing")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "DROP TRIGGER trg_grants_workload_expiry",
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_WORKLOAD_ID,
-            scope_segments="[]",
-            operations='["retrieve"]',
-            read_clearance="public",
-            write_classifications='["public"]',
-            delegable_operations="NULL",
-            created_at="2026-08-05T12:00:05.000000Z",
-        ),
+        "data",
+        (_row("grants", _INTACT_GRANT, principal_id=str(_WORKLOAD_ID)),),
     )
 
-    _assert_failure(config, "authority_workload_expiry_missing")
+    _assert_code(catalogue, config, "authority_workload_expiry_missing")
 
 
 @pytest.mark.parametrize(
@@ -1136,6 +1413,7 @@ def test_authority_workload_grant_without_expiry_is_detected(
     ],
 )
 def test_authority_non_canonical_json_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
     scope_segments: str,
@@ -1143,101 +1421,102 @@ def test_authority_non_canonical_json_is_detected(
     write_classifications: str,
 ) -> None:
     config = copied_authority_catalogue(name)
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_MANAGER_ID,
-            scope_segments=scope_segments,
-            operations=operations,
-            read_clearance="public",
-            write_classifications=write_classifications,
-            delegable_operations="NULL",
-            created_at="2026-08-05T12:00:05.000000Z",
+        "ordinary",
+        (
+            _row(
+                "grants",
+                _INTACT_GRANT,
+                scope_segments=scope_segments,
+                operations=operations,
+                write_classifications=write_classifications,
+            ),
         ),
     )
 
-    _assert_failure(config, "authority_json_not_canonical")
+    _assert_code(catalogue, config, "authority_json_not_canonical")
 
 
 def test_authority_delegable_operations_non_canonical_json_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_authority_catalogue("delegable-non-canonical")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_MANAGER_ID,
-            scope_segments="[]",
-            operations='["grant-manage"]',
-            read_clearance="public",
-            write_classifications='["public"]',
-            delegable_operations='\'["retrieve","audit-read"]\'',
-            created_at="2026-08-05T12:00:05.000000Z",
+        "ordinary",
+        (
+            _row(
+                "grants",
+                _INTACT_GRANT,
+                operations='["grant-manage"]',
+                delegable_operations='["retrieve","audit-read"]',
+            ),
         ),
     )
 
-    _assert_failure(config, "authority_json_not_canonical")
+    _assert_code(catalogue, config, "authority_json_not_canonical")
 
 
 def test_authority_invalid_principal_label_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_authority_catalogue("invalid-label")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        "INSERT INTO principals (principal_id, kind, label, created_at) "
-        f"VALUES ('{_TAMPER_ID}', 'human', 'Bad_Label', "
-        "'2026-08-05T12:00:05.000000Z')",
-        ignore_checks=True,
+        "unchecked",
+        (
+            _row(
+                "principals",
+                {
+                    "principal_id": str(_TAMPER_ID),
+                    "kind": "human",
+                    "label": "Bad_Label",
+                    "created_at": _AUTHORITY_LATER,
+                },
+            ),
+        ),
+        check=("principals", "ck_principals_label"),
     )
 
-    _assert_failure(config, "authority_value_invalid")
+    _assert_code(catalogue, config, "authority_value_invalid")
 
 
 def test_authority_invalid_timestamp_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_authority_catalogue("invalid-timestamp")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_MANAGER_ID,
-            scope_segments="[]",
-            operations='["retrieve"]',
-            read_clearance="public",
-            write_classifications='["public"]',
-            delegable_operations="NULL",
-            created_at="2026-08-05 12:00:05.000000Z",
-        ),
-        ignore_checks=True,
+        "unchecked",
+        (_row("grants", _INTACT_GRANT, created_at="2026-08-05 12:00:05.000000Z"),),
+        check=("grants", "ck_grants_created_at"),
     )
 
-    _assert_failure(config, "authority_value_invalid")
+    _assert_code(catalogue, config, "authority_value_invalid")
 
 
 def test_authority_invalid_clearance_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_authority_catalogue("invalid-clearance")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _GRANT_INSERT.format(
-            grant_id=_TAMPER_ID,
-            principal_id=_MANAGER_ID,
-            scope_segments="[]",
-            operations='["retrieve"]',
-            read_clearance="top-secret",
-            write_classifications='["public"]',
-            delegable_operations="NULL",
-            created_at="2026-08-05T12:00:05.000000Z",
-        ),
-        ignore_checks=True,
+        "unchecked",
+        (_row("grants", _INTACT_GRANT, read_clearance="top-secret"),),
+        check=("grants", "ck_grants_read_clearance"),
     )
 
-    _assert_failure(config, "authority_value_invalid")
+    _assert_code(catalogue, config, "authority_value_invalid")
 
 
 @pytest.mark.parametrize(
@@ -1245,29 +1524,36 @@ def test_authority_invalid_clearance_is_detected(
     [
         (
             "credential-revocation-before-created",
-            "INSERT INTO credential_revocations "
-            "(credential_id, revoked_at, revoked_by, reason_code) VALUES "
-            f"('{_MANAGER_CREDENTIAL_ID}', '2025-01-01T00:00:00.000000Z', "
-            f"'{_MANAGER_ID}', 'rotated')",
+            _revocation(
+                "credential_revocations",
+                "credential_id",
+                _MANAGER_CREDENTIAL_ID,
+                "2025-01-01T00:00:00.000000Z",
+                "rotated",
+            ),
         ),
         (
             "grant-revocation-before-created",
-            "INSERT INTO grant_revocations "
-            "(grant_id, revoked_at, revoked_by, reason_code) VALUES "
-            f"('{_MANAGER_GRANT_ID}', '2025-01-01T00:00:00.000000Z', "
-            f"'{_MANAGER_ID}', 'superseded')",
+            _revocation(
+                "grant_revocations",
+                "grant_id",
+                _MANAGER_GRANT_ID,
+                "2025-01-01T00:00:00.000000Z",
+                "superseded",
+            ),
         ),
     ],
 )
 def test_authority_revocation_before_target_created_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
+    statement: Step,
 ) -> None:
     config = copied_authority_catalogue(name)
-    _write(config, statement)
+    _tamper(catalogue, config, "ordinary", (statement,))
 
-    _assert_failure(config, "authority_revocation_inconsistent")
+    _assert_code(catalogue, config, "authority_revocation_inconsistent")
 
 
 def test_restated_grant_operations_match_the_live_enum() -> None:
@@ -1294,51 +1580,45 @@ def test_restated_classifications_match_the_live_enum() -> None:
 
 _MALFORMED_CREDENTIAL_ID = "--------------4----9----------------"
 
-_TAMPER_CREDENTIAL = (
-    "INSERT INTO credentials "
-    "(credential_id, principal_id, verifier, created_at, expires_at) VALUES "
-    "('{credential_id}', '{principal_id}', zeroblob(32), '{created_at}', NULL)"
-)
-_INTACT_CREDENTIAL: dict[str, object] = {
-    "credential_id": _TAMPER_ID,
-    "principal_id": _MANAGER_ID,
-    "created_at": "2026-08-05T12:00:05.000000Z",
-}
-
 # The principals row the principal_id case needs: credentials.principal_id
 # carries a foreign key, so without a real parent the foreign-key phase would
 # fail first and mask the check under test. Note that _verify_principals
 # deliberately does not validate this row's own identity — see its sibling
 # docstring — which is exactly why the credentials phase has to.
-_MALFORMED_CREDENTIAL_PRINCIPAL = (
-    "INSERT INTO principals (principal_id, kind, label, created_at) VALUES "
-    "('--------------4----8----------------', 'human', 'adrift', "
-    "'2026-08-05T12:00:05.000000Z')"
+_MALFORMED_CREDENTIAL_PRINCIPAL = _row(
+    "principals",
+    {
+        "principal_id": "--------------4----8----------------",
+        "kind": "human",
+        "label": "adrift",
+        "created_at": _AUTHORITY_LATER,
+    },
 )
 
 
 @pytest.mark.parametrize(
     ("name", "statements"),
     [
-        ("credential", (_row(_TAMPER_CREDENTIAL, _INTACT_CREDENTIAL),)),
+        ("credential", (_row("credentials", _INTACT_CREDENTIAL),)),
         (
             "credential-with-malformed-principal",
             (
                 _MALFORMED_CREDENTIAL_PRINCIPAL,
-                _row(_TAMPER_CREDENTIAL, _INTACT_CREDENTIAL),
+                _row("credentials", _INTACT_CREDENTIAL),
             ),
         ),
     ],
 )
 def test_authority_credential_baselines_verify_cleanly(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
+    statements: tuple[Step, ...],
 ) -> None:
     config = copied_authority_catalogue(f"credential-baseline-{name}")
-    _write(config, *statements)
+    _tamper(catalogue, config, "ordinary", statements)
 
-    verify_catalogue(config)
+    _verify(catalogue, config)
 
 
 @pytest.mark.parametrize(
@@ -1350,7 +1630,7 @@ def test_authority_credential_baselines_verify_cleanly(
             "credential-id-unparseable",
             (
                 _row(
-                    _TAMPER_CREDENTIAL,
+                    "credentials",
                     _INTACT_CREDENTIAL,
                     credential_id=_MALFORMED_CREDENTIAL_ID,
                 ),
@@ -1363,27 +1643,24 @@ def test_authority_credential_baselines_verify_cleanly(
             "principal-id-unparseable",
             (
                 _MALFORMED_CREDENTIAL_PRINCIPAL,
-                _row(
-                    _TAMPER_CREDENTIAL,
-                    _INTACT_CREDENTIAL,
-                    principal_id=_MALFORMED_UUID,
-                ),
+                _row("credentials", _INTACT_CREDENTIAL, principal_id=_MALFORMED_UUID),
             ),
         ),
     ],
 )
 def test_authority_credential_value_tampering_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
+    statements: tuple[Step, ...],
 ) -> None:
     """The same argument as the grant cases below, one table over: an
     operator whose every authenticated request fails with
     ``credential_uuid_malformed`` must not be told the catalogue is clean."""
     config = copied_authority_catalogue(f"credential-{name}")
-    _write(config, *statements)
+    _tamper(catalogue, config, "ordinary", statements)
 
-    _assert_failure(config, "authority_value_invalid")
+    _assert_code(catalogue, config, "authority_value_invalid")
 
 
 # --- grant rows the schema admits and no command can read --------------------
@@ -1393,38 +1670,20 @@ def test_authority_credential_value_tampering_is_detected(
 # test_authority_grant_baselines_verify_cleanly — a case whose row would have
 # failed for a second reason proves nothing about the check it names.
 
-_AUTHORITY_LATER = "2026-08-05T12:00:05.000000Z"
-
-_TAMPER_GRANT = (
-    "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
-    "operations, read_clearance, write_classifications, delegable_operations, "
-    "issued_by, expires_at, created_at) VALUES ('{grant_id}', "
-    "'{principal_id}', 'local', {scope_segments}, {operations}, "
-    "'{read_clearance}', {write_classifications}, {delegable_operations}, "
-    "{issued_by}, {expires_at}, '{created_at}')"
-)
-_INTACT_GRANT: dict[str, object] = {
-    "grant_id": _TAMPER_ID,
-    "principal_id": _MANAGER_ID,
-    "scope_segments": "'[]'",
-    "operations": "'[\"retrieve\"]'",
-    "read_clearance": "public",
-    "write_classifications": "'[\"public\"]'",
-    "delegable_operations": "NULL",
-    "issued_by": "NULL",
-    "expires_at": "NULL",
-    "created_at": _AUTHORITY_LATER,
-}
-
 # A principal whose identity passes migration 0002's shape-only CHECK and
 # still cannot be parsed. The two cases pointing a grant column at it need a
 # real principals row, since principal_id and issued_by both carry a foreign
 # key — without one the foreign-key phase would fail first and mask the check
 # under test. Deliberately 'human': a workload principal holding a grant with
 # no expires_at trips authority_workload_expiry_missing instead.
-_MALFORMED_GRANT_PRINCIPAL = (
-    "INSERT INTO principals (principal_id, kind, label, created_at) VALUES "
-    f"('{_MALFORMED_UUID}', 'human', 'drifted', '{_AUTHORITY_LATER}')"
+_MALFORMED_GRANT_PRINCIPAL = _row(
+    "principals",
+    {
+        "principal_id": _MALFORMED_UUID,
+        "kind": "human",
+        "label": "drifted",
+        "created_at": _AUTHORITY_LATER,
+    },
 )
 
 _SEVENTEEN_SEGMENTS = _segments_json(
@@ -1435,29 +1694,30 @@ _SEVENTEEN_SEGMENTS = _segments_json(
 @pytest.mark.parametrize(
     ("name", "statements"),
     [
-        ("grant", (_row(_TAMPER_GRANT, _INTACT_GRANT),)),
+        ("grant", (_row("grants", _INTACT_GRANT),)),
         (
             "grant-with-malformed-principal",
-            (_MALFORMED_GRANT_PRINCIPAL, _row(_TAMPER_GRANT, _INTACT_GRANT)),
+            (_MALFORMED_GRANT_PRINCIPAL, _row("grants", _INTACT_GRANT)),
         ),
     ],
 )
 def test_authority_grant_baselines_verify_cleanly(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
+    statements: tuple[Step, ...],
 ) -> None:
     """The baseline grant row, and the malformed-principal row two cases
     need, must both pass verification untouched — otherwise every case built
     on them would keep failing after its check was deleted."""
     config = copied_authority_catalogue(f"authority-baseline-{name}")
-    _write(config, *statements)
+    _tamper(catalogue, config, "ordinary", statements)
 
-    verify_catalogue(config)
+    _verify(catalogue, config)
 
 
 @pytest.mark.parametrize(
-    ("name", "statements", "ignore_checks"),
+    ("name", "statements", "check"),
     [
         # The three UUID columns. ck_grants_grant_id and its siblings bound
         # length and character class without pinning the dashes to the
@@ -1465,53 +1725,37 @@ def test_authority_grant_baselines_verify_cleanly(
         # raises on them — no bypass needed.
         (
             "grant-id-unparseable",
-            (_row(_TAMPER_GRANT, _INTACT_GRANT, grant_id=_MALFORMED_UUID),),
-            False,
+            (_row("grants", _INTACT_GRANT, grant_id=_MALFORMED_UUID),),
+            None,
         ),
         (
             "principal-id-unparseable",
             (
                 _MALFORMED_GRANT_PRINCIPAL,
-                _row(_TAMPER_GRANT, _INTACT_GRANT, principal_id=_MALFORMED_UUID),
+                _row("grants", _INTACT_GRANT, principal_id=_MALFORMED_UUID),
             ),
-            False,
+            None,
         ),
         (
             "issued-by-unparseable",
             (
                 _MALFORMED_GRANT_PRINCIPAL,
-                _row(
-                    _TAMPER_GRANT,
-                    _INTACT_GRANT,
-                    issued_by=f"'{_MALFORMED_UUID}'",
-                ),
+                _row("grants", _INTACT_GRANT, issued_by=_MALFORMED_UUID),
             ),
-            False,
+            None,
         ),
         # The three enum-valued JSON columns. Their CHECKs assert valid JSON
         # and array type and nothing about the elements, so a spelling
         # outside the closed set is a row every constraint admits.
         (
             "operation-outside-the-closed-set",
-            (
-                _row(
-                    _TAMPER_GRANT,
-                    _INTACT_GRANT,
-                    operations="'[\"not-a-real-op\"]'",
-                ),
-            ),
-            False,
+            (_row("grants", _INTACT_GRANT, operations='["not-a-real-op"]'),),
+            None,
         ),
         (
             "write-classification-outside-the-closed-set",
-            (
-                _row(
-                    _TAMPER_GRANT,
-                    _INTACT_GRANT,
-                    write_classifications="'[\"top-secret\"]'",
-                ),
-            ),
-            False,
+            (_row("grants", _INTACT_GRANT, write_classifications='["top-secret"]'),),
+            None,
         ),
         (
             # operations must name grant-manage for a non-null
@@ -1521,32 +1765,26 @@ def test_authority_grant_baselines_verify_cleanly(
             "delegable-operation-outside-the-closed-set",
             (
                 _row(
-                    _TAMPER_GRANT,
+                    "grants",
                     _INTACT_GRANT,
-                    operations="'[\"grant-manage\"]'",
-                    delegable_operations="'[\"not-a-real-op\"]'",
+                    operations='["grant-manage"]',
+                    delegable_operations='["not-a-real-op"]',
                 ),
             ),
-            False,
+            None,
         ),
         # scope_segments. ck_grants_scope_segments pins array shape and
         # length; the elements are unconstrained, so both of these are stored
         # without complaint and refused only when a grant is read.
         (
             "scope-segments-not-objects",
-            (_row(_TAMPER_GRANT, _INTACT_GRANT, scope_segments="'[1,2,3]'"),),
-            False,
+            (_row("grants", _INTACT_GRANT, scope_segments="[1,2,3]"),),
+            None,
         ),
         (
             "scope-segment-fields-not-strings",
-            (
-                _row(
-                    _TAMPER_GRANT,
-                    _INTACT_GRANT,
-                    scope_segments='\'[{"id":1,"kind":7}]\'',
-                ),
-            ),
-            False,
+            (_row("grants", _INTACT_GRANT, scope_segments='[{"id":1,"kind":7}]'),),
+            None,
         ),
         # The one case the schema does refuse, kept because the bound is
         # re-derived here rather than trusted: a catalogue restored from a
@@ -1554,39 +1792,35 @@ def test_authority_grant_baselines_verify_cleanly(
         # otherwise well-formed segments, so the length is the sole fault.
         (
             "scope-segments-over-the-bound",
-            (
-                _row(
-                    _TAMPER_GRANT,
-                    _INTACT_GRANT,
-                    scope_segments=f"'{_SEVENTEEN_SEGMENTS}'",
-                ),
-            ),
-            True,
+            (_row("grants", _INTACT_GRANT, scope_segments=_SEVENTEEN_SEGMENTS),),
+            ("grants", "ck_grants_scope_segments"),
         ),
     ],
 )
 def test_authority_grant_value_tampering_is_detected(
+    catalogue: Catalogue,
     copied_authority_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
-    ignore_checks: bool,
+    statements: tuple[Step, ...],
+    check: tuple[str, str] | None,
 ) -> None:
     """An operator whose catalogue holds one of these rows sees every
     authorising command fail with ``invalid_request``. Before this, ``cairn
     verify`` told them the catalogue was clean."""
     config = copied_authority_catalogue(name)
-    _write(config, *statements, ignore_checks=ignore_checks)
+    _ordinary_or_unchecked(catalogue, config, statements, check)
 
-    _assert_failure(config, "authority_value_invalid")
+    _assert_code(catalogue, config, "authority_value_invalid")
 
 
 def test_intact_custody_catalogue_reports_verified_inventory(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
-    assert verify_catalogue(
-        copied_custody_catalogue("custody-intact")
+    assert _verify(
+        catalogue, copied_custody_catalogue("custody-intact")
     ) == VerificationReport(
-        schema_version=13,
+        schema_version=catalogue.schema_version,
         instance_id=INSTANCE_ID,
         realm_count=1,
         event_count=3,
@@ -1608,6 +1842,7 @@ def _extra_id(index: int) -> UUID:
 
 
 def test_every_custody_count_reports_its_own_table(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     """Six counts, six distinct values, so no pair can be swapped unseen.
@@ -1620,39 +1855,55 @@ def test_every_custody_count_reports_its_own_table(
     config = copied_custody_catalogue("custody-distinct-counts")
     extra_evidence = [
         _row(
-            _TAMPER_EVIDENCE,
+            "evidence_records",
             _INTACT_EVIDENCE,
-            evidence_id=_extra_id(index),
-            external_uri=f"'https://example.test/evidence/{index}'",
+            evidence_id=str(_extra_id(index)),
+            external_uri=f"https://example.test/evidence/{index}",
         )
         for index in range(2)
     ]
+    # Each extra entry for an exact record of its own: two entries for one
+    # evidence identity are a duplicate on PostgreSQL (slice 5).
+    extra_exact_evidence = [
+        _row(
+            "evidence_records",
+            _INTACT_EXACT_EVIDENCE,
+            evidence_id=str(_extra_id(30 + index)),
+        )
+        for index in range(4)
+    ]
     extra_evidence_outbox = [
         _row(
-            _TAMPER_EVIDENCE_OUTBOX,
+            "evidence_outbox",
             _INTACT_EVIDENCE_OUTBOX,
-            work_id=_extra_id(10 + index),
+            work_id=str(_extra_id(10 + index)),
+            evidence_id=str(_extra_id(30 + index)),
         )
         for index in range(4)
     ]
     extra_projection_outbox = [
         _row(
-            _TAMPER_PROJECTION_OUTBOX,
+            "projection_outbox",
             _INTACT_PROJECTION_OUTBOX,
-            work_id=_extra_id(20 + index),
+            work_id=str(_extra_id(20 + index)),
         )
         for index in range(3)
     ]
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _row(_TAMPER_ASSERTION, _INTACT_ASSERTION),
-        _row(_TAMPER_FACT, _INTACT_FACT),
-        *extra_evidence,
-        *extra_evidence_outbox,
-        *extra_projection_outbox,
+        "ordinary",
+        (
+            _row("assertions", _INTACT_ASSERTION),
+            _row("facts", _INTACT_FACT),
+            *extra_evidence,
+            *extra_exact_evidence,
+            *extra_evidence_outbox,
+            *extra_projection_outbox,
+        ),
     )
 
-    report = verify_catalogue(config)
+    report = _verify(catalogue, config)
 
     assert (
         report.assertion_count,
@@ -1661,31 +1912,561 @@ def test_every_custody_count_reports_its_own_table(
         report.evidence_count,
         report.evidence_outbox_depth,
         report.projection_outbox_depth,
-    ) == (2, 3, 1, 4, 5, 6)
+    ) == (2, 3, 1, 8, 5, 6)
 
 
 def test_evidence_outbox_depth_drops_after_a_delivery_run(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
+    tmp_path: Path,
 ) -> None:
     config = copied_custody_catalogue("custody-delivered")
-    report = deliver_evidence_outbox(
-        CatalogueTransactions(
-            config.paths.data,
-            writer_gate=threading.Lock(),
-            clock=lambda: NOW,
-            uuid_factory=lambda: _TAMPER_ID,
-        ),
-        SqliteAttic(config.paths.data),
+    transactions = CatalogueTransactions(
+        catalogue.store(config.paths.data.name),
+        writer_gate=threading.Lock(),
         clock=lambda: NOW,
+        uuid_factory=lambda: _TAMPER_ID,
     )
+    # The Attic is the catalogue's own tables on PostgreSQL (delivered in
+    # one transaction) and its own SQLite file beside a SQLite catalogue.
+    attic: AtticAdapter
+    if catalogue.backend == "postgres":
+        attic = PostgresAttic(transactions)
+    else:
+        (tmp_path / "attic").mkdir()
+        attic = SqliteAttic(tmp_path / "attic")
+    report = deliver_evidence_outbox(transactions, attic, clock=lambda: NOW)
 
     assert (report.delivered, report.failed, report.remaining) == (1, 0, 0)
-    verified = verify_catalogue(config)
+    verified = _verify(catalogue, config)
     assert verified.evidence_outbox_depth == 0
     # Delivery drains payloads; it must not touch the durable record or the
     # content-free projection queue.
     assert verified.evidence_count == 2
     assert verified.projection_outbox_depth == 3
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("missing", "custody_payload_missing"),
+        ("absent-file", "custody_payload_missing"),
+        ("different-digest", "custody_payload_invalid"),
+        ("different-length", "custody_payload_invalid"),
+        ("changed-bytes", "custody_payload_invalid"),
+        ("changed-digest", "custody_payload_invalid"),
+        ("external", "custody_payload_unexpected"),
+        ("orphan", "custody_payload_invalid"),
+        ("invalid-file", "attic_integrity_failed"),
+        ("integrity-check", "attic_integrity_failed"),
+        ("renamed-column", "attic_schema_invalid"),
+        ("non-integer-primary-key", "attic_schema_invalid"),
+        ("disabled", "custody_attic_disabled"),
+    ],
+)
+def test_move_source_custody_refuses_damaged_or_disabled_attic(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+    code: str,
+) -> None:
+    config = copied_custody_catalogue("move-delivered")
+    data = config.paths.data
+    transactions = CatalogueTransactions(
+        catalogue.store(data.name),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW,
+        uuid_factory=lambda: _TAMPER_ID,
+    )
+    attic = SqliteAttic(data)
+    delivery = deliver_evidence_outbox(transactions, attic, clock=lambda: NOW)
+    assert (delivery.delivered, delivery.failed, delivery.remaining) == (1, 0, 0)
+
+    attic_path = data / ATTIC_FILENAME
+    if case == "invalid-file":
+        attic_path.write_bytes(b"invalid Attic file canary")
+    elif case == "absent-file":
+        attic_path.unlink()
+        attic_path.with_name(f"{ATTIC_FILENAME}-wal").unlink(missing_ok=True)
+    elif case in ("external", "orphan"):
+        evidence_id = _EXTERNAL_EVIDENCE_ID if case == "external" else _NONEXISTENT_ID
+        assert attic.store(evidence_id, _EVIDENCE_PAYLOAD) == PayloadStored()
+    elif case == "integrity-check":
+        with closing(sqlite3.connect(attic_path)) as connection, connection:
+            connection.execute("CREATE TABLE probe (value INTEGER)")
+            (page,) = connection.execute(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'probe'"
+            ).fetchone()
+            (page_size,) = connection.execute("PRAGMA page_size").fetchone()
+        # Damage a leaf page that the custody queries would never visit.
+        with attic_path.open("r+b") as file:
+            file.seek((page - 1) * page_size)
+            file.write(b"\x00")
+    elif case != "disabled":
+        with closing(sqlite3.connect(attic_path)) as connection, connection:
+            if case == "missing":
+                connection.execute("DELETE FROM payloads")
+            elif case == "different-digest":
+                changed = b"0" * len(_EVIDENCE_PAYLOAD)
+                connection.execute(
+                    "UPDATE payloads SET payload = ?, digest = ?",
+                    (changed, hashlib.sha256(changed).digest()),
+                )
+            elif case == "different-length":
+                connection.execute(
+                    "UPDATE payloads SET payload = ?", (_EVIDENCE_PAYLOAD + b"!",)
+                )
+                monkeypatch.setattr(
+                    custody,
+                    "sha256",
+                    lambda _: pytest.fail("hashed wrong-length payload"),
+                )
+            elif case == "changed-bytes":
+                connection.execute(
+                    "UPDATE payloads SET payload = ?", (b"0" * len(_EVIDENCE_PAYLOAD),)
+                )
+            elif case == "changed-digest":
+                connection.execute("UPDATE payloads SET digest = zeroblob(32)")
+            elif case == "renamed-column":
+                connection.execute("ALTER TABLE payloads RENAME COLUMN id TO old_id")
+            else:
+                connection.execute("ALTER TABLE payloads RENAME TO old_payloads")
+                connection.execute(
+                    "CREATE TABLE payloads (id INT PRIMARY KEY, "
+                    "evidence_id TEXT NOT NULL UNIQUE, payload BLOB NOT NULL, "
+                    "digest BLOB NOT NULL) STRICT"
+                )
+                connection.execute("INSERT INTO payloads SELECT * FROM old_payloads")
+
+    if case == "invalid-file":
+        with pytest.raises(SourceError, match=f"^{code}$") as refused:
+            with open_schema13(data):
+                pytest.fail("yielded a reader with an invalid Attic file")
+    else:
+        with open_schema13(data) as source:
+            assert source.verify(INSTANCE_ID).evidence_outbox_depth == 0
+            if case == "disabled":
+                custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+            with pytest.raises(SourceError, match=f"^{code}$") as refused:
+                custody.verify_source_custody(
+                    source, INSTANCE_ID, attic_enabled=case != "disabled"
+                )
+    assert refused.value.__cause__ is None
+    assert refused.value.__context__ is None
+    _move_refuses_source(
+        data, tmp_path, monkeypatch, code, attic_enabled=case != "disabled"
+    )
+
+
+def _move_refuses_source(
+    data: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    *,
+    attic_enabled: bool = True,
+) -> None:
+    config = _config(data).model_copy(
+        update={
+            "attic": AtticConfig(enabled=attic_enabled),
+            "store": StoreConfig(
+                host="127.0.0.1",
+                port=5432,
+                database="unused",
+                user="cairn_app",
+                password_file=tmp_path / "unread-password",
+                sslmode="disable",
+            ),
+        }
+    )
+    entered: list[bool] = []
+
+    def no_target(*args: object) -> None:
+        entered.append(True)
+        pytest.fail("the move reached target login")
+
+    monkeypatch.setattr(move, "_logins", no_target)
+    with pytest.raises(move.MoveError, match=f"^{code}$") as refused:
+        move.move_store(
+            config,
+            source_dir=data,
+            bundle=None,
+            owner_password_file=tmp_path / "owner",
+            receipt_dir=tmp_path / "move-receipts",
+            show_receipt=lambda _: None,
+        )
+    assert entered == []
+    assert refused.value.__cause__ is refused.value.__context__ is None
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_rejects_an_oversized_digest_before_comparing_it(
+    catalogue: Catalogue,
+) -> None:
+    name = "move-oversized-digest"
+    payload = b"x"
+    _seed_custody_catalogue(catalogue, name, payload=payload)
+    data = catalogue.config(name, INSTANCE_ID).paths.data
+    assert SqliteAttic(data).store(_EXACT_EVIDENCE_ID, payload) == PayloadStored()
+    with closing(sqlite3.connect(data / ATTIC_FILENAME)) as connection, connection:
+        connection.execute("UPDATE payloads SET digest = zeroblob(?)", (2 * 1024**2,))
+    with open_schema13(data) as source:
+        source._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2)
+        with pytest.raises(SourceError, match="^custody_payload_invalid$"):
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("stage", ["attachment", "integrity"])
+@pytest.mark.parametrize(
+    "result_code", [sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_SHMSIZE]
+)
+def test_move_source_custody_reports_attic_scratch_capacity_failure(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+    result_code: int,
+) -> None:
+    data = copied_custody_catalogue("move-scratch-capacity").paths.data
+    assert (
+        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
+        == PayloadStored()
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    connect = sqlite3.connect
+
+    class ScratchConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if (
+                stage == "attachment"
+                and sql.startswith("ATTACH DATABASE")
+                or stage == "integrity"
+                and sql == "PRAGMA move_attic.integrity_check"
+            ):
+                error = sqlite3.OperationalError("scratch error canary")
+                error.sqlite_errorcode = result_code
+                raise error
+            return super().execute(sql, parameters)
+
+    def connect_scratch(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        return connect(*args, **kwargs, factory=ScratchConnection)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_scratch)
+    with pytest.raises(SourceError, match="^source_scratch_write_failed$") as refused:
+        with open_schema13(data, scratch_parent=scratch) as source:
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+    assert refused.value.__cause__ is None
+    assert refused.value.__context__ is None
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_refuses_duplicate_outbox_entries(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = copied_custody_catalogue("move-duplicate")
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (
+            (
+                "INSERT INTO evidence_outbox "
+                "SELECT ?, kind, evidence_id, mutation_id, payload, created_at, "
+                "attempts, last_attempt_at, last_failure_code FROM evidence_outbox",
+                (str(_TAMPER_ID),),
+            ),
+        ),
+    )
+    with open_schema13(config.paths.data) as source:
+        assert source.verify(INSTANCE_ID).evidence_outbox_depth == 2
+        with pytest.raises(SourceError, match="^custody_outbox_duplicate$"):
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+    _move_refuses_source(
+        config.paths.data, tmp_path, monkeypatch, "custody_outbox_duplicate"
+    )
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_checks_overlapping_copies_byte_for_byte(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    data = copied_custody_catalogue("move-overlap").paths.data
+    attic = SqliteAttic(data)
+    assert attic.store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD) == PayloadStored()
+    changed = b"0" * len(_EVIDENCE_PAYLOAD)
+    with closing(sqlite3.connect(data / ATTIC_FILENAME)) as connection, connection:
+        connection.execute("UPDATE payloads SET payload = ?", (changed,))
+    # Isolate the byte comparison by making the different Attic bytes pass
+    # the earlier digest check. The catalogue verifier still uses real SHA-256.
+    monkeypatch.setattr(custody, "sha256", lambda _: hashlib.sha256(_EVIDENCE_PAYLOAD))
+    with (
+        open_schema13(data) as source,
+        pytest.raises(SourceError, match="^custody_copies_disagree$"),
+    ):
+        custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+    _move_refuses_source(data, tmp_path, monkeypatch, "custody_copies_disagree")
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_accepts_an_absent_attic_without_internal_records(
+    catalogue: Catalogue,
+) -> None:
+    _seed_custody_catalogue(catalogue, "move-external", payload=None)
+    data = catalogue.config("move-external", INSTANCE_ID).paths.data
+    assert not (data / ATTIC_FILENAME).exists()
+    assert not (data / f"{ATTIC_FILENAME}-wal").exists()
+    with open_schema13(data) as source:
+        report = custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=False)
+    assert report.evidence_count == 1
+    assert report.evidence_outbox_depth == 0
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_requires_enabled_attic_for_pending_evidence(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = copied_custody_catalogue("move-pending").paths.data
+    assert not (data / ATTIC_FILENAME).exists()
+    with open_schema13(data) as source:
+        assert (
+            custody.verify_source_custody(
+                source, INSTANCE_ID, attic_enabled=True
+            ).evidence_outbox_depth
+            == 1
+        )
+        with pytest.raises(SourceError, match="^custody_attic_disabled$"):
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=False)
+    _move_refuses_source(
+        data, tmp_path, monkeypatch, "custody_attic_disabled", attic_enabled=False
+    )
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("has_main", [True, False], ids=["overlap", "unpaired"])
+def test_move_source_custody_checks_the_attic_wal(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    tmp_path: Path,
+    has_main: bool,
+) -> None:
+    data = copied_custody_catalogue("move-wal").paths.data
+    live = tmp_path / "live-attic"
+    live.mkdir()
+    attic = SqliteAttic(live)
+    assert attic.store(_EXACT_EVIDENCE_ID, b"old payload") == PayloadStored()
+    with closing(sqlite3.connect(live / ATTIC_FILENAME)) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with connection:
+            connection.execute(
+                "UPDATE payloads SET payload = ?, digest = ?",
+                (_EVIDENCE_PAYLOAD, hashlib.sha256(_EVIDENCE_PAYLOAD).digest()),
+            )
+        for name in (ATTIC_FILENAME, f"{ATTIC_FILENAME}-wal"):
+            shutil.copy2(live / name, data / name)
+
+    assert (data / f"{ATTIC_FILENAME}-wal").stat().st_size > 0
+    if not has_main:
+        (data / ATTIC_FILENAME).unlink()
+        with pytest.raises(SourceError, match="^attic_file_invalid$") as refused:
+            with open_schema13(data) as source:
+                custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+        assert refused.value.__cause__ is None
+        assert refused.value.__context__ is None
+        return
+
+    def contents() -> dict[str, tuple[bytes, int]]:
+        return {
+            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in data.iterdir()
+        }
+
+    before = contents()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with open_schema13(data, scratch_parent=scratch) as source:
+        (copy,) = scratch.iterdir()
+        assert copy.stat().st_mode & 0o777 == 0o700
+        assert source._connection.execute("PRAGMA temp_store").fetchone() == (2,)
+        assert (
+            custody.verify_source_custody(
+                source, INSTANCE_ID, attic_enabled=True
+            ).evidence_outbox_depth
+            == 1
+        )
+        source._connection.execute("PRAGMA query_only = OFF")
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            source._connection.execute("DELETE FROM move_attic.payloads")
+        assert contents() == before
+    assert list(scratch.iterdir()) == []
+    assert contents() == before
+
+
+@pytest.mark.sqlite_only
+def test_move_source_custody_keeps_sqlite_sorts_out_of_the_source(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = copied_custody_catalogue("move-temp-store")
+    data = config.paths.data
+    assert (
+        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
+        == PayloadStored()
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    connect = sqlite3.connect
+    sort = (
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048) "
+        "SELECT count(*) FROM (SELECT printf('%4096d', i) AS value FROM n ORDER BY value)"
+    )
+    catalogue_temp_stores: list[int] = []
+    scratch_temp_stores: list[int] = []
+    reference_temp_stores: list[int] = []
+    force_sort = False
+    interrupt_verifier = False
+
+    class SortConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if sql == "PRAGMA integrity_check" and not force_sort:
+                catalogue_temp_stores.append(
+                    super().execute("PRAGMA temp_store").fetchone()[0]
+                )
+            if force_sort and sql.startswith(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema"
+            ):
+                scratch_temp_stores.append(
+                    super().execute("PRAGMA temp_store").fetchone()[0]
+                )
+                super().execute("PRAGMA cache_size = 8")
+                # Force spill at the real schema sort with this small fixture.
+                assert super().execute(sort).fetchone() == (2048,)
+            cursor = super().execute(sql, parameters)
+            if interrupt_verifier and sql == "PRAGMA temp_store = MEMORY":
+                raise KeyboardInterrupt
+            return cursor
+
+    class ReferenceConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if sql.startswith("SELECT type, name, tbl_name, sql FROM sqlite_schema"):
+                reference_temp_stores.append(
+                    super().execute("PRAGMA temp_store").fetchone()[0]
+                )
+            return super().execute(sql, parameters)
+
+    def connect_for_sort(
+        database: str | Path, *args: Any, **kwargs: Any
+    ) -> sqlite3.Connection:
+        if database == ":memory:":
+            # Reference builds keep SQLite's default; only their setting is read.
+            return cast(
+                "sqlite3.Connection",
+                connect(database, *args, **kwargs, factory=ReferenceConnection),
+            )
+        connection = connect(database, *args, **kwargs, factory=SortConnection)
+        if force_sort:
+            connection.execute("PRAGMA temp_store = FILE")
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect_for_sort)
+    assert verify_catalogue(config).evidence_outbox_depth == 1
+    assert catalogue_temp_stores == [0]
+    assert reference_temp_stores == [0]
+
+    # SQLite may cache TMPDIR, so point its temporary files into the source
+    # explicitly. The directory mtime catches files SQLite immediately unlinks.
+    directory = str(data).replace("'", "''")
+    old_time = 1_000_000_000
+    with closing(connect(":memory:")) as control:
+        control.execute(f"PRAGMA temp_store_directory = '{directory}'")
+        try:
+            monkeypatch.setenv("TMPDIR", str(data))
+            control.execute("PRAGMA temp_store = FILE")
+            control.execute("PRAGMA cache_size = 8")
+            os.utime(data, (old_time, old_time))
+            before_probe = data.stat().st_mtime_ns
+            assert control.execute(sort).fetchone() == (2048,)
+            assert data.stat().st_mtime_ns != before_probe
+
+            force_sort = True
+            os.utime(data, (old_time, old_time))
+            before = sorted(data.iterdir()), data.stat().st_mtime_ns
+            with open_schema13(data, scratch_parent=scratch) as source:
+                report = custody.verify_source_custody(
+                    source, INSTANCE_ID, attic_enabled=True
+                )
+            assert report.evidence_outbox_depth == 1
+            assert (sorted(data.iterdir()), data.stat().st_mtime_ns) == before
+            assert list(scratch.iterdir()) == []
+            assert scratch_temp_stores == [2, 2]
+        finally:
+            control.execute("PRAGMA temp_store_directory = ''")
+
+    force_sort = False
+    assert verify_catalogue(config).evidence_outbox_depth == 1
+    assert catalogue_temp_stores == [0, 0]
+
+    with pytest.raises(KeyboardInterrupt):
+        with open_schema13(data, scratch_parent=scratch) as source:
+            # Interrupt at the scratch verifier's entry, after it sets its pragma.
+            interrupt_verifier = True
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+    interrupt_verifier = False
+    assert list(scratch.iterdir()) == []
+    reference_temp_stores.clear()
+    assert verify_catalogue(config).evidence_outbox_depth == 1
+    assert catalogue_temp_stores == [0, 0, 0]
+    assert reference_temp_stores == [0]
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_move_source_custody_drops_payload_diagnostics_on_hash_failure(
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: type[BaseException],
+) -> None:
+    data = copied_custody_catalogue("move-hash-failure").paths.data
+    assert (
+        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
+        == PayloadStored()
+    )
+    canary = _EVIDENCE_PAYLOAD.decode()
+
+    def fail_hash(payload: bytes) -> None:
+        assert payload == _EVIDENCE_PAYLOAD
+        raise failure(canary)
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(custody, "sha256", fail_hash)
+    with pytest.raises(
+        KeyboardInterrupt if failure is KeyboardInterrupt else SourceError
+    ) as refused:
+        with open_schema13(data, scratch_parent=scratch) as source:
+            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
+    assert refused.value.__cause__ is None
+    assert refused.value.__context__ is None
+    assert refused.value.args == (
+        () if failure is KeyboardInterrupt else ("source_read_failed",)
+    )
+    for frame in refused.traceback:
+        if frame.frame.f_globals.get("__name__", "").startswith("cairn."):
+            assert all(canary not in repr(value) for value in frame.locals.values())
+    assert list(scratch.iterdir()) == []
 
 
 # --- custody tamper kit ------------------------------------------------------
@@ -1696,144 +2477,131 @@ def test_evidence_outbox_depth_drops_after_a_delivery_run(
 # case's single fault the sole reason its verification fails — a check proven
 # by a fixture that would have failed anyway proves nothing.
 
-_SEGMENTS = '\'[{"id":"job-1","kind":"job"}]\''
+_SEGMENTS = '[{"id":"job-1","kind":"job"}]'
 _LATER = "2026-08-05T12:00:05.000000Z"
 
-_TAMPER_ASSERTION = (
-    "INSERT INTO assertions (assertion_id, realm_id, scope_segments, "
-    "classification, source_type, principal_id, observed_at, metadata, "
-    "recorded_at) VALUES ('{assertion_id}', '{realm_id}', {scope_segments}, "
-    "'{classification}', '{source_type}', '{principal_id}', {observed_at}, "
-    "{metadata}, '{recorded_at}')"
-)
 _INTACT_ASSERTION: dict[str, object] = {
-    "assertion_id": _TAMPER_ID,
+    "assertion_id": str(_TAMPER_ID),
     "realm_id": "local",
     "scope_segments": _SEGMENTS,
     "classification": "internal",
     "source_type": "agent-claim",
-    "principal_id": _CUSTODY_AGENT_ID,
-    "observed_at": "NULL",
-    "metadata": "NULL",
+    "principal_id": str(_CUSTODY_AGENT_ID),
+    "observed_at": None,
+    "metadata": None,
     "recorded_at": _LATER,
 }
 
-_TAMPER_FACT = (
-    "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
-    "classification, assertion_id, derived_from, promoted_by, evidence_id, "
-    "valid_from, valid_to, recorded_at) VALUES ('{fact_id}', '{realm_id}', "
-    "{scope_segments}, {body}, '{trust}', '{classification}', {assertion_id}, "
-    "{derived_from}, {promoted_by}, {evidence_id}, {valid_from}, {valid_to}, "
-    "'{recorded_at}')"
-)
 _INTACT_FACT: dict[str, object] = {
-    "fact_id": _TAMPER_ID,
+    "fact_id": str(_TAMPER_ID),
     "realm_id": "local",
     "scope_segments": _SEGMENTS,
-    "body": "'a stored body'",
+    "body": tamper.utf8("a stored body"),
     "trust": "candidate",
     "classification": "internal",
-    "assertion_id": f"'{_ASSERTION_ID}'",
-    "derived_from": "NULL",
-    "promoted_by": "NULL",
-    "evidence_id": "NULL",
-    "valid_from": "NULL",
-    "valid_to": "NULL",
+    "assertion_id": str(_ASSERTION_ID),
+    "derived_from": None,
+    "promoted_by": None,
+    "evidence_id": None,
+    "valid_from": None,
+    "valid_to": None,
     "recorded_at": _LATER,
 }
 
 _INTACT_PROMOTED_FACT: dict[str, object] = {
     **_INTACT_FACT,
     "trust": "validated",
-    "assertion_id": "NULL",
-    "derived_from": f"'{_SOURCE_FACT_ID}'",
-    "promoted_by": f"'{_CUSTODY_AGENT_ID}'",
-    "evidence_id": f"'{_EXACT_EVIDENCE_ID}'",
+    "assertion_id": None,
+    "derived_from": str(_SOURCE_FACT_ID),
+    "promoted_by": str(_CUSTODY_AGENT_ID),
+    "evidence_id": str(_EXACT_EVIDENCE_ID),
 }
 
-_TAMPER_EVIDENCE = (
-    "INSERT INTO evidence_records (evidence_id, realm_id, scope_segments, "
-    "classification, payload_digest, assertion_id, payload_length, "
-    "external_uri, recorded_at) VALUES ('{evidence_id}', '{realm_id}', "
-    "{scope_segments}, '{classification}', {payload_digest}, {assertion_id}, "
-    "{payload_length}, {external_uri}, '{recorded_at}')"
-)
 _INTACT_EVIDENCE: dict[str, object] = {
-    "evidence_id": _TAMPER_ID,
+    "evidence_id": str(_TAMPER_ID),
     "realm_id": "local",
     "scope_segments": _SEGMENTS,
     "classification": "internal",
-    "payload_digest": "zeroblob(32)",
-    "assertion_id": "NULL",
-    "payload_length": "NULL",
-    "external_uri": "'https://example.test/evidence/extra'",
+    "payload_digest": bytes(32),
+    "assertion_id": None,
+    "payload_length": None,
+    "external_uri": "https://example.test/evidence/extra",
     "recorded_at": _LATER,
 }
 
 _INTACT_EXACT_EVIDENCE: dict[str, object] = {
     **_INTACT_EVIDENCE,
-    "assertion_id": f"'{_ASSERTION_ID}'",
-    "payload_length": str(len(_EVIDENCE_PAYLOAD)),
-    "external_uri": "NULL",
+    "assertion_id": str(_ASSERTION_ID),
+    "payload_digest": hashlib.sha256(_EVIDENCE_PAYLOAD).digest(),
+    "payload_length": len(_EVIDENCE_PAYLOAD),
+    "external_uri": None,
 }
 
 # An outbox row that agrees with the exact-custody evidence record in every
 # way the verifier checks, so a case need only disturb the one field it is
 # about.
-_TAMPER_EVIDENCE_OUTBOX = (
-    "INSERT INTO evidence_outbox (work_id, kind, evidence_id, mutation_id, "
-    "payload, created_at, attempts) VALUES ('{work_id}', '{kind}', "
-    "'{evidence_id}', {mutation_id}, {payload}, '{created_at}', {attempts})"
-)
 _INTACT_EVIDENCE_OUTBOX: dict[str, object] = {
-    "work_id": _TAMPER_ID,
+    "work_id": str(_TAMPER_ID),
     "kind": "store-payload",
-    "evidence_id": _EXACT_EVIDENCE_ID,
-    "mutation_id": "(SELECT mutation_id FROM projection_outbox "
-    "WHERE kind = 'fact-ingested')",
-    "payload": f"x'{_EVIDENCE_PAYLOAD.hex()}'",
+    "evidence_id": str(_EXACT_EVIDENCE_ID),
+    "mutation_id": _Read(
+        "SELECT mutation_id FROM projection_outbox WHERE kind = 'fact-ingested'"
+    ),
+    "payload": _EVIDENCE_PAYLOAD,
     "created_at": _LATER,
-    "attempts": "0",
+    "attempts": 0,
 }
 
-_TAMPER_PROJECTION_OUTBOX = (
-    "INSERT INTO projection_outbox (work_id, kind, fact_id, mutation_id, "
-    "created_at, attempts) VALUES ('{work_id}', '{kind}', '{fact_id}', "
-    "{mutation_id}, '{created_at}', {attempts})"
-)
 _INTACT_PROJECTION_OUTBOX: dict[str, object] = {
-    "work_id": _TAMPER_ID,
+    "work_id": str(_TAMPER_ID),
     "kind": "fact-ingested",
-    "fact_id": _SOURCE_FACT_ID,
-    "mutation_id": "(SELECT mutation_id FROM projection_outbox "
-    "WHERE kind = 'fact-promoted')",
+    "fact_id": str(_SOURCE_FACT_ID),
+    "mutation_id": _Read(
+        "SELECT mutation_id FROM projection_outbox WHERE kind = 'fact-promoted'"
+    ),
     "created_at": _LATER,
-    "attempts": "0",
+    "attempts": 0,
 }
 
-_TAMPER_INVALIDATION = (
-    "INSERT INTO fact_invalidations (fact_id, invalidated_at, principal_id, "
-    "superseded_by, reason) VALUES ('{fact_id}', '{invalidated_at}', "
-    "'{principal_id}', {superseded_by}, {reason})"
-)
 _INTACT_INVALIDATION: dict[str, object] = {
-    "fact_id": _PROMOTED_FACT_ID,
+    "fact_id": str(_PROMOTED_FACT_ID),
     "invalidated_at": _LATER,
-    "principal_id": _CUSTODY_AGENT_ID,
-    "superseded_by": "NULL",
-    "reason": "'no longer believed'",
+    "principal_id": str(_CUSTODY_AGENT_ID),
+    "superseded_by": None,
+    "reason": tamper.utf8("no longer believed"),
 }
 
 # A principal whose identity passes migration 0002's shape CHECK and still
 # cannot be parsed — needed by any case pointing a custody column at it,
 # since those columns carry a foreign key to a real principals row.
-_MALFORMED_PRINCIPAL = (
-    "INSERT INTO principals (principal_id, kind, label, created_at) VALUES "
-    f"('{_MALFORMED_UUID}', 'workload', 'drifted', '{_LATER}')"
+_MALFORMED_PRINCIPAL = _row(
+    "principals",
+    {
+        "principal_id": _MALFORMED_UUID,
+        "kind": "workload",
+        "label": "drifted",
+        "created_at": _LATER,
+    },
 )
 
 
-def _add_other_realm(config: CairnConfig) -> None:
+def _undecodable_text(
+    table: str, baseline: dict[str, object], column: str, octets: bytes
+) -> Step:
+    """SQLite only: the row with ``column`` a TEXT value holding ``octets``,
+    which need not be UTF-8. A PostgreSQL text column cannot hold them."""
+    values = {**baseline, column: octets}
+    columns = ", ".join(values)
+    placeholders = ", ".join(
+        "CAST(? AS TEXT)" if name == column else "?" for name in values
+    )
+    return (
+        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+        tuple(values.values()),
+    )
+
+
+def _add_other_realm(catalogue: Catalogue, config: CairnConfig) -> None:
     """A second realm holding one assertion and one fact, both internally
     consistent — the counterparty every cross-realm reference case needs.
 
@@ -1841,48 +2609,82 @@ def _add_other_realm(config: CairnConfig) -> None:
     one chain per realm, and without it that phase would fail first and hide
     whichever custody check the case is actually about.
     """
-    _write(
+    _tamper(
+        catalogue,
         config,
-        f"INSERT INTO realms (realm_id, created_at) VALUES ('other', '{_LATER}')",
-        "INSERT INTO audit_heads "
-        "(chain_kind, chain_identity, last_sequence, last_hash) "
-        "VALUES ('realm', 'other', 0, zeroblob(32))",
-        _row(
-            _TAMPER_ASSERTION,
-            _INTACT_ASSERTION,
-            assertion_id=_OTHER_ASSERTION_ID,
-            realm_id="other",
-        ),
-        _row(
-            _TAMPER_FACT,
-            _INTACT_FACT,
-            fact_id=_OTHER_FACT_ID,
-            realm_id="other",
-            assertion_id=f"'{_OTHER_ASSERTION_ID}'",
+        "ordinary",
+        (
+            (
+                "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
+                ("other", _LATER),
+            ),
+            (
+                "INSERT INTO audit_heads "
+                "(chain_kind, chain_identity, last_sequence, last_hash) "
+                "VALUES ('realm', 'other', 0, ?)",
+                (bytes(32),),
+            ),
+            _row(
+                "assertions",
+                _INTACT_ASSERTION,
+                assertion_id=str(_OTHER_ASSERTION_ID),
+                realm_id="other",
+            ),
+            _row(
+                "facts",
+                _INTACT_FACT,
+                fact_id=str(_OTHER_FACT_ID),
+                realm_id="other",
+                assertion_id=str(_OTHER_ASSERTION_ID),
+            ),
         ),
     )
 
 
 @pytest.mark.parametrize(
-    ("name", "statement"),
+    ("name", "statements"),
     [
-        ("assertion", _row(_TAMPER_ASSERTION, _INTACT_ASSERTION)),
-        ("fact", _row(_TAMPER_FACT, _INTACT_FACT)),
-        ("promoted-fact", _row(_TAMPER_FACT, _INTACT_PROMOTED_FACT)),
-        ("evidence", _row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE)),
-        ("exact-evidence", _row(_TAMPER_EVIDENCE, _INTACT_EXACT_EVIDENCE)),
-        ("evidence-outbox", _row(_TAMPER_EVIDENCE_OUTBOX, _INTACT_EVIDENCE_OUTBOX)),
+        ("assertion", (_row("assertions", _INTACT_ASSERTION),)),
+        ("fact", (_row("facts", _INTACT_FACT),)),
+        ("promoted-fact", (_row("facts", _INTACT_PROMOTED_FACT),)),
+        ("evidence", (_row("evidence_records", _INTACT_EVIDENCE),)),
+        # An exact record keeps a copy of its payload (on PostgreSQL its
+        # custody is verified, slice 5): here its one outbox entry.
+        (
+            "exact-evidence",
+            (
+                _row("evidence_records", _INTACT_EXACT_EVIDENCE),
+                _row(
+                    "evidence_outbox",
+                    _INTACT_EVIDENCE_OUTBOX,
+                    work_id=str(_SECOND_TAMPER_ID),
+                    evidence_id=str(_TAMPER_ID),
+                ),
+            ),
+        ),
+        # In the place of the fixture's own entry: a second entry for one
+        # evidence identity is a duplicate on PostgreSQL. The cases built on
+        # this row add it beside the fixture's entry, where the outbox
+        # phase, which comes first, still reports their one fault.
+        (
+            "evidence-outbox",
+            (
+                ("DELETE FROM evidence_outbox", ()),
+                _row("evidence_outbox", _INTACT_EVIDENCE_OUTBOX),
+            ),
+        ),
         (
             "projection-outbox",
-            _row(_TAMPER_PROJECTION_OUTBOX, _INTACT_PROJECTION_OUTBOX),
+            (_row("projection_outbox", _INTACT_PROJECTION_OUTBOX),),
         ),
-        ("invalidation", _row(_TAMPER_INVALIDATION, _INTACT_INVALIDATION)),
+        ("invalidation", (_row("fact_invalidations", _INTACT_INVALIDATION),)),
     ],
 )
 def test_custody_tamper_baselines_verify_cleanly(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
+    statements: tuple[Step, ...],
 ) -> None:
     """Each baseline row must pass verification untouched.
 
@@ -1891,213 +2693,169 @@ def test_custody_tamper_baselines_verify_cleanly(
     exactly how three authority checks shipped unproven in Task 10.
     """
     config = copied_custody_catalogue(f"custody-baseline-{name}")
-    _write(config, statement)
+    _tamper(catalogue, config, "ordinary", statements)
 
-    verify_catalogue(config)
+    _verify(catalogue, config)
 
 
 def test_other_realm_counterparty_verifies_cleanly(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     config = copied_custody_catalogue("custody-other-realm")
-    _add_other_realm(config)
+    _add_other_realm(catalogue, config)
 
-    assert verify_catalogue(config).fact_count == 3
+    assert _verify(catalogue, config).fact_count == 3
+
+
+_NO_INSTANT = "9999-99-99T99:99:99.999999Z"
 
 
 @pytest.mark.parametrize(
-    ("name", "statements", "ignore_checks"),
+    ("name", "statements", "check"),
     [
         # Needs no bypass at all: the canonical-UUID CHECK is shape-only, so
         # SQLite stores this happily and UUID() raises on it.
         (
             "assertion-identity-unparseable",
-            (_row(_TAMPER_ASSERTION, _INTACT_ASSERTION, assertion_id=_MALFORMED_UUID),),
-            False,
+            (_row("assertions", _INTACT_ASSERTION, assertion_id=_MALFORMED_UUID),),
+            None,
         ),
         (
             "assertion-principal-unparseable",
             (
                 _MALFORMED_PRINCIPAL,
-                _row(
-                    _TAMPER_ASSERTION, _INTACT_ASSERTION, principal_id=_MALFORMED_UUID
-                ),
+                _row("assertions", _INTACT_ASSERTION, principal_id=_MALFORMED_UUID),
             ),
-            False,
+            None,
         ),
         (
             "fact-identity-unparseable",
-            (_row(_TAMPER_FACT, _INTACT_FACT, fact_id=_MALFORMED_UUID),),
-            False,
+            (_row("facts", _INTACT_FACT, fact_id=_MALFORMED_UUID),),
+            None,
         ),
         (
             "fact-promoted-by-unparseable",
             (
                 _MALFORMED_PRINCIPAL,
-                _row(
-                    _TAMPER_FACT,
-                    _INTACT_PROMOTED_FACT,
-                    promoted_by=f"'{_MALFORMED_UUID}'",
-                ),
+                _row("facts", _INTACT_PROMOTED_FACT, promoted_by=_MALFORMED_UUID),
             ),
-            False,
+            None,
         ),
         (
             "evidence-identity-unparseable",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, evidence_id=_MALFORMED_UUID),),
-            False,
+            (_row("evidence_records", _INTACT_EVIDENCE, evidence_id=_MALFORMED_UUID),),
+            None,
         ),
         (
             "evidence-outbox-work-id-unparseable",
             (
                 _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
+                    "evidence_outbox",
                     _INTACT_EVIDENCE_OUTBOX,
                     work_id=_MALFORMED_UUID,
                 ),
             ),
-            False,
+            None,
         ),
         (
             "projection-outbox-work-id-unparseable",
             (
                 _row(
-                    _TAMPER_PROJECTION_OUTBOX,
+                    "projection_outbox",
                     _INTACT_PROJECTION_OUTBOX,
                     work_id=_MALFORMED_UUID,
                 ),
             ),
-            False,
+            None,
         ),
         (
             "invalidation-principal-unparseable",
             (
                 _MALFORMED_PRINCIPAL,
                 _row(
-                    _TAMPER_INVALIDATION,
+                    "fact_invalidations",
                     _INTACT_INVALIDATION,
                     principal_id=_MALFORMED_UUID,
                 ),
             ),
-            False,
+            None,
         ),
         # Timestamps: the CHECK pins 27 characters and a separator layout, but
         # its negative class admits a separator where a digit belongs, so a
         # value naming no real instant passes it.
         (
             "assertion-recorded-at-names-no-instant",
-            (
-                _row(
-                    _TAMPER_ASSERTION,
-                    _INTACT_ASSERTION,
-                    recorded_at="9999-99-99T99:99:99.999999Z",
-                ),
-            ),
-            False,
+            (_row("assertions", _INTACT_ASSERTION, recorded_at=_NO_INSTANT),),
+            None,
         ),
         (
             "assertion-observed-at-names-no-instant",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    observed_at="'----------T--:--:--.------Z'",
+                    observed_at="----------T--:--:--.------Z",
                 ),
             ),
-            False,
+            None,
         ),
         (
             "fact-valid-from-names-no-instant",
-            (
-                _row(
-                    _TAMPER_FACT,
-                    _INTACT_FACT,
-                    valid_from="'9999-99-99T99:99:99.999999Z'",
-                ),
-            ),
-            False,
+            (_row("facts", _INTACT_FACT, valid_from=_NO_INSTANT),),
+            None,
         ),
         (
             "fact-valid-to-names-no-instant",
-            (
-                _row(
-                    _TAMPER_FACT,
-                    _INTACT_FACT,
-                    valid_to="'9999-99-99T99:99:99.999999Z'",
-                ),
-            ),
-            False,
+            (_row("facts", _INTACT_FACT, valid_to=_NO_INSTANT),),
+            None,
         ),
         (
             "fact-recorded-at-names-no-instant",
-            (
-                _row(
-                    _TAMPER_FACT,
-                    _INTACT_FACT,
-                    recorded_at="9999-99-99T99:99:99.999999Z",
-                ),
-            ),
-            False,
+            (_row("facts", _INTACT_FACT, recorded_at=_NO_INSTANT),),
+            None,
         ),
         (
             "evidence-recorded-at-names-no-instant",
-            (
-                _row(
-                    _TAMPER_EVIDENCE,
-                    _INTACT_EVIDENCE,
-                    recorded_at="9999-99-99T99:99:99.999999Z",
-                ),
-            ),
-            False,
+            (_row("evidence_records", _INTACT_EVIDENCE, recorded_at=_NO_INSTANT),),
+            None,
         ),
         (
             "evidence-outbox-created-at-names-no-instant",
-            (
-                _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
-                    _INTACT_EVIDENCE_OUTBOX,
-                    created_at="9999-99-99T99:99:99.999999Z",
-                ),
-            ),
-            False,
+            (_row("evidence_outbox", _INTACT_EVIDENCE_OUTBOX, created_at=_NO_INSTANT),),
+            None,
         ),
         (
             "projection-outbox-created-at-names-no-instant",
             (
                 _row(
-                    _TAMPER_PROJECTION_OUTBOX,
+                    "projection_outbox",
                     _INTACT_PROJECTION_OUTBOX,
-                    created_at="9999-99-99T99:99:99.999999Z",
+                    created_at=_NO_INSTANT,
                 ),
             ),
-            False,
+            None,
         ),
         (
             "evidence-outbox-last-attempt-at-names-no-instant",
-            (
-                "UPDATE evidence_outbox SET last_attempt_at = "
-                "'9999-99-99T99:99:99.999999Z'",
-            ),
-            False,
+            (("UPDATE evidence_outbox SET last_attempt_at = ?", (_NO_INSTANT,)),),
+            None,
         ),
         (
             "projection-outbox-last-attempt-at-names-no-instant",
-            (
-                "UPDATE projection_outbox SET last_attempt_at = "
-                "'9999-99-99T99:99:99.999999Z'",
-            ),
-            False,
+            (("UPDATE projection_outbox SET last_attempt_at = ?", (_NO_INSTANT,)),),
+            None,
         ),
         (
             "invalidation-invalidated-at-names-no-instant",
             (
                 _row(
-                    _TAMPER_INVALIDATION,
+                    "fact_invalidations",
                     _INTACT_INVALIDATION,
-                    invalidated_at="9999-99-99T99:99:99.999999Z",
+                    invalidated_at=_NO_INSTANT,
                 ),
             ),
-            False,
+            None,
         ),
         # A canonical JSON array is not yet a scope path: these two are
         # perfectly canonical bytes carrying no segment at all, which the
@@ -2105,19 +2863,19 @@ def test_other_realm_counterparty_verifies_cleanly(
         # and name this phase as the authority on.
         (
             "scope-segments-not-segment-documents",
-            (_row(_TAMPER_ASSERTION, _INTACT_ASSERTION, scope_segments="'[1,2,3]'"),),
-            False,
+            (_row("assertions", _INTACT_ASSERTION, scope_segments="[1,2,3]"),),
+            None,
         ),
         (
             "scope-segments-segment-fields-not-strings",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    scope_segments='\'[{"id":1,"kind":"job"}]\'',
+                    scope_segments='[{"id":1,"kind":"job"}]',
                 ),
             ),
-            False,
+            None,
         ),
         # The exact value reconciliation.py's _stored_segments names as the
         # row "the schema accepts" while deferring the authoritative verdict
@@ -2127,12 +2885,12 @@ def test_other_realm_counterparty_verifies_cleanly(
             "scope-segments-the-value-reconciliation-defers-on",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    scope_segments='\'[{"id":1,"kind":7}]\'',
+                    scope_segments='[{"id":1,"kind":7}]',
                 ),
             ),
-            False,
+            None,
         ),
         # The key-set clause needs cases of its own. Both of these carry
         # canonical bytes and the right element type, so neither the
@@ -2144,23 +2902,23 @@ def test_other_realm_counterparty_verifies_cleanly(
             "scope-segments-segment-with-an-extra-key",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    scope_segments='\'[{"id":"job-1","kind":"job","note":"x"}]\'',
+                    scope_segments='[{"id":"job-1","kind":"job","note":"x"}]',
                 ),
             ),
-            False,
+            None,
         ),
         (
             "scope-segments-segment-missing-its-id",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    scope_segments='\'[{"kind":"job"}]\'',
+                    scope_segments='[{"kind":"job"}]',
                 ),
             ),
-            False,
+            None,
         ),
         # Canonical JSON that is not an array at all, and an array longer than
         # the 16-segment bound. Both CHECKs are total, so both need the
@@ -2174,25 +2932,23 @@ def test_other_realm_counterparty_verifies_cleanly(
         # verifier degrades to a generic failure.
         (
             "scope-segments-not-an-array",
-            (_row(_TAMPER_ASSERTION, _INTACT_ASSERTION, scope_segments="'5'"),),
-            True,
+            (_row("assertions", _INTACT_ASSERTION, scope_segments="5"),),
+            ("assertions", "ck_assertions_scope_segments"),
         ),
         (
             "scope-segments-above-the-sixteen-segment-bound",
             (
                 _row(
-                    _TAMPER_ASSERTION,
+                    "assertions",
                     _INTACT_ASSERTION,
-                    scope_segments="'"
-                    + json.dumps(
+                    scope_segments=json.dumps(
                         [{"id": f"job-{index}", "kind": "job"} for index in range(17)],
                         sort_keys=True,
                         separators=(",", ":"),
-                    )
-                    + "'",
+                    ),
                 ),
             ),
-            True,
+            ("assertions", "ck_assertions_scope_segments"),
         ),
         # Octet bounds, not character bounds. Each of these is within the
         # bound when counted in characters and over it when counted in UTF-8
@@ -2200,19 +2956,19 @@ def test_other_realm_counterparty_verifies_cleanly(
         # length(CAST(col AS BLOB)) from length(col).
         (
             "fact-body-above-bound-in-octets-not-characters",
-            (_row(_TAMPER_FACT, _INTACT_FACT, body="'" + "あ" * 30000 + "'"),),
-            True,
+            (_row("facts", _INTACT_FACT, body=tamper.utf8("あ" * 30000)),),
+            ("facts", "ck_facts_body"),
         ),
         (
             "invalidation-reason-above-bound-in-octets-not-characters",
             (
                 _row(
-                    _TAMPER_INVALIDATION,
+                    "fact_invalidations",
                     _INTACT_INVALIDATION,
-                    reason="'" + "あ" * 2000 + "'",
+                    reason=tamper.utf8("あ" * 2000),
                 ),
             ),
-            True,
+            ("fact_invalidations", "ck_fact_invalidations_reason"),
         ),
         # Each custody table carrying a scope path needs its own case: the
         # phases call the same guard, but a deletion mutant kills one call
@@ -2221,142 +2977,165 @@ def test_other_realm_counterparty_verifies_cleanly(
         # covered.
         (
             "fact-scope-segments-not-segment-documents",
-            (_row(_TAMPER_FACT, _INTACT_FACT, scope_segments="'[1,2,3]'"),),
-            False,
+            (_row("facts", _INTACT_FACT, scope_segments="[1,2,3]"),),
+            None,
         ),
         (
             "evidence-scope-segments-not-segment-documents",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, scope_segments="'[1,2,3]'"),),
-            False,
+            (_row("evidence_records", _INTACT_EVIDENCE, scope_segments="[1,2,3]"),),
+            None,
         ),
         # Enum columns. Each CHECK is a full IN-list and does constrain
         # meaning, so these are reachable only with checks lifted — a
         # catalogue restored from a pre-STRICT schema is the case they cover.
         (
             "assertion-classification-unknown",
-            (_row(_TAMPER_ASSERTION, _INTACT_ASSERTION, classification="top-secret"),),
-            True,
+            (_row("assertions", _INTACT_ASSERTION, classification="top-secret"),),
+            ("assertions", "ck_assertions_classification"),
         ),
         (
             "assertion-source-type-unknown",
-            (_row(_TAMPER_ASSERTION, _INTACT_ASSERTION, source_type="rumour"),),
-            True,
+            (_row("assertions", _INTACT_ASSERTION, source_type="rumour"),),
+            ("assertions", "ck_assertions_source_type"),
         ),
         (
             "fact-trust-unknown",
-            (_row(_TAMPER_FACT, _INTACT_FACT, trust="gospel"),),
-            True,
+            (_row("facts", _INTACT_FACT, trust="gospel"),),
+            ("facts", "ck_facts_trust"),
         ),
         (
             "fact-classification-unknown",
-            (_row(_TAMPER_FACT, _INTACT_FACT, classification="top-secret"),),
-            True,
+            (_row("facts", _INTACT_FACT, classification="top-secret"),),
+            ("facts", "ck_facts_classification"),
         ),
         (
             "evidence-classification-unknown",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, classification="top-secret"),),
-            True,
+            (_row("evidence_records", _INTACT_EVIDENCE, classification="top-secret"),),
+            ("evidence_records", "ck_evidence_records_classification"),
         ),
         (
             "evidence-outbox-kind-unknown",
-            (
-                _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
-                    _INTACT_EVIDENCE_OUTBOX,
-                    kind="delete-payload",
-                ),
-            ),
-            True,
+            (_row("evidence_outbox", _INTACT_EVIDENCE_OUTBOX, kind="delete-payload"),),
+            ("evidence_outbox", "ck_evidence_outbox_kind"),
         ),
         (
             "projection-outbox-kind-unknown",
             (
                 _row(
-                    _TAMPER_PROJECTION_OUTBOX,
+                    "projection_outbox",
                     _INTACT_PROJECTION_OUTBOX,
                     kind="fact-forgotten",
                 ),
             ),
-            True,
+            ("projection_outbox", "ck_projection_outbox_kind"),
         ),
         # Bounds. Every one is a real octet bound in the schema, so these too
         # need the checks lifted to reach the verifier.
         (
             "evidence-digest-thirty-one-octets",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, payload_digest="zeroblob(31)"),),
-            True,
+            (_row("evidence_records", _INTACT_EVIDENCE, payload_digest=bytes(31)),),
+            ("evidence_records", "ck_evidence_records_payload_digest"),
         ),
         (
             "evidence-payload-length-below-bound",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EXACT_EVIDENCE, payload_length="0"),),
-            True,
+            (_row("evidence_records", _INTACT_EXACT_EVIDENCE, payload_length=0),),
+            ("evidence_records", "ck_evidence_records_payload_length"),
         ),
         (
             "evidence-payload-length-above-bound",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EXACT_EVIDENCE, payload_length="1048577"),),
-            True,
+            (_row("evidence_records", _INTACT_EXACT_EVIDENCE, payload_length=1048577),),
+            ("evidence_records", "ck_evidence_records_payload_length"),
         ),
         (
             "evidence-external-uri-below-bound",
-            (_row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, external_uri="''"),),
-            True,
+            (_row("evidence_records", _INTACT_EVIDENCE, external_uri=""),),
+            ("evidence_records", "ck_evidence_records_external_uri"),
         ),
         (
             "evidence-external-uri-above-bound",
             (
                 _row(
-                    _TAMPER_EVIDENCE,
+                    "evidence_records",
                     _INTACT_EVIDENCE,
-                    external_uri="'https://example.test/" + "a" * 2030 + "'",
+                    external_uri="https://example.test/" + "a" * 2030,
                 ),
             ),
-            True,
+            ("evidence_records", "ck_evidence_records_external_uri"),
         ),
         (
             "fact-body-below-bound",
-            (_row(_TAMPER_FACT, _INTACT_FACT, body="''"),),
-            True,
+            (_row("facts", _INTACT_FACT, body=tamper.utf8("")),),
+            ("facts", "ck_facts_body"),
         ),
         (
             "invalidation-reason-below-bound",
-            (_row(_TAMPER_INVALIDATION, _INTACT_INVALIDATION, reason="''"),),
-            True,
+            (_row("fact_invalidations", _INTACT_INVALIDATION, reason=tamper.utf8("")),),
+            ("fact_invalidations", "ck_fact_invalidations_reason"),
         ),
     ],
 )
 def test_custody_value_tampering_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
-    ignore_checks: bool,
+    statements: tuple[Step, ...],
+    check: tuple[str, str] | None,
 ) -> None:
     config = copied_custody_catalogue(f"custody-value-{name}")
-    _write(config, *statements, ignore_checks=ignore_checks)
+    _ordinary_or_unchecked(catalogue, config, statements, check)
 
-    _assert_failure(config, "custody_value_invalid")
+    _assert_code(catalogue, config, "custody_value_invalid")
 
 
 @pytest.mark.parametrize(
-    ("name", "statement", "ignore_checks"),
+    ("name", "statement", "check"),
     [
         (
             "scope-segments-unsorted-keys",
             _row(
-                _TAMPER_ASSERTION,
+                "assertions",
                 _INTACT_ASSERTION,
-                scope_segments='\'[{"kind":"job","id":"job-1"}]\'',
+                scope_segments='[{"kind":"job","id":"job-1"}]',
             ),
-            False,
+            None,
         ),
         (
             "scope-segments-spaced",
             _row(
-                _TAMPER_ASSERTION,
+                "assertions",
                 _INTACT_ASSERTION,
-                scope_segments='\'[{"id": "job-1", "kind": "job"}]\'',
+                scope_segments='[{"id": "job-1", "kind": "job"}]',
             ),
-            True,
+            ("assertions", "ck_assertions_scope_segments"),
         ),
+        (
+            "metadata-unsorted-keys",
+            _row("assertions", _INTACT_ASSERTION, metadata='{"b":1,"a":2}'),
+            None,
+        ),
+        (
+            "metadata-spaced",
+            _row("assertions", _INTACT_ASSERTION, metadata='{"a": 1}'),
+            None,
+        ),
+    ],
+)
+def test_custody_non_canonical_json_is_detected(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    statement: Step,
+    check: tuple[str, str] | None,
+) -> None:
+    config = copied_custody_catalogue(f"custody-json-{name}")
+    _ordinary_or_unchecked(catalogue, config, (statement,), check)
+
+    _assert_code(catalogue, config, "custody_json_not_canonical")
+
+
+@pytest.mark.parametrize(
+    ("name", "column", "octets"),
+    [
         # The strongest case in this kit, and the only one needing no bypass
         # and no malformed shape: json_valid() returns 1 for an invalid UTF-8
         # byte inside a JSON string literal, so the column holds octets the
@@ -2365,48 +3144,36 @@ def test_custody_value_tampering_is_detected(
         # here.
         (
             "scope-segments-undecodable-octets",
-            _row(
-                _TAMPER_ASSERTION,
-                _INTACT_ASSERTION,
-                scope_segments="'[{\"id\":\"' || CAST(x'ff' AS TEXT) "
-                '|| \'","kind":"job"}]\'',
-            ),
-            False,
+            "scope_segments",
+            b'[{"id":"\xff","kind":"job"}]',
         ),
-        (
-            "metadata-unsorted-keys",
-            _row(_TAMPER_ASSERTION, _INTACT_ASSERTION, metadata='\'{"b":1,"a":2}\''),
-            False,
-        ),
-        (
-            "metadata-spaced",
-            _row(_TAMPER_ASSERTION, _INTACT_ASSERTION, metadata="'{\"a\": 1}'"),
-            False,
-        ),
-        (
-            "metadata-undecodable-octets",
-            _row(
-                _TAMPER_ASSERTION,
-                _INTACT_ASSERTION,
-                metadata="'{\"k\":\"' || CAST(x'ff' AS TEXT) || '\"}'",
-            ),
-            False,
-        ),
+        ("metadata-undecodable-octets", "metadata", b'{"k":"\xff"}'),
     ],
 )
-def test_custody_non_canonical_json_is_detected(
+@pytest.mark.sqlite_only
+def test_custody_non_canonical_json_of_undecodable_octets_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
-    ignore_checks: bool,
+    column: str,
+    octets: bytes,
 ) -> None:
+    """The undecodable cases of the test above. Both columns are text on
+    PostgreSQL, which holds no invalid UTF-8."""
     config = copied_custody_catalogue(f"custody-json-{name}")
-    _write(config, statement, ignore_checks=ignore_checks)
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (_undecodable_text("assertions", _INTACT_ASSERTION, column, octets),),
+    )
 
-    _assert_failure(config, "custody_json_not_canonical")
+    _assert_code(catalogue, config, "custody_json_not_canonical")
 
 
+@pytest.mark.sqlite_only
 def test_undecodable_octets_do_not_mask_another_problem(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     """A row of undecodable octets must not stop the verifier finding the rest.
@@ -2425,22 +3192,28 @@ def test_undecodable_octets_do_not_mask_another_problem(
     at the fetch, which this phase's own guard converts to
     ``custody_value_invalid`` — so an earlier fault carrying *that* code would
     let the test pass whether the masking was fixed or not.
+
+    SQLite only: ``assertions.scope_segments`` is text on PostgreSQL, which
+    holds no invalid UTF-8.
     """
     config = copied_custody_catalogue("custody-undecodable-does-not-mask")
-    _write(
+    _tamper(
+        catalogue,
         config,
-        _row(
-            _TAMPER_ASSERTION,
-            _INTACT_ASSERTION,
-            assertion_id=_SECOND_TAMPER_ID,
-            metadata='\'{"b":1,"a":2}\'',
-        ),
-        _row(
-            _TAMPER_ASSERTION,
-            _INTACT_ASSERTION,
-            assertion_id=_TAMPER_ID,
-            scope_segments="'[{\"id\":\"' || CAST(x'ff' AS TEXT) "
-            '|| \'","kind":"job"}]\'',
+        "ordinary",
+        (
+            _row(
+                "assertions",
+                _INTACT_ASSERTION,
+                assertion_id=str(_SECOND_TAMPER_ID),
+                metadata='{"b":1,"a":2}',
+            ),
+            _undecodable_text(
+                "assertions",
+                _INTACT_ASSERTION,
+                "scope_segments",
+                b'[{"id":"\xff","kind":"job"}]',
+            ),
         ),
     )
 
@@ -2465,10 +3238,11 @@ def test_undecodable_octets_do_not_mask_another_problem(
     finally:
         connection.close()
 
-    _assert_failure(config, "custody_json_not_canonical")
+    _assert_code(catalogue, config, "custody_json_not_canonical")
 
 
 def test_an_unreadable_body_does_not_stop_a_later_phase(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     """A fact body of undecodable octets is not an error, and must not stop
@@ -2485,18 +3259,29 @@ def test_an_unreadable_body_does_not_stop_a_later_phase(
     for the whole table, and the cross-realm reference below is never reached.
     """
     config = copied_custody_catalogue("custody-unreadable-body")
-    _add_other_realm(config)
-    _write(
+    _add_other_realm(catalogue, config)
+    # The body is TEXT on SQLite, written as these octets by a cast, and
+    # bytea on PostgreSQL, which takes them as they are.
+    body: Step = (
+        _undecodable_text("facts", _INTACT_FACT, "body", b"\xff")
+        if catalogue.backend == "sqlite"
+        else _row("facts", _INTACT_FACT, body=b"\xff")
+    )
+    _tamper(
+        catalogue,
         config,
-        _row(_TAMPER_FACT, _INTACT_FACT, body="CAST(x'ff' AS TEXT)"),
-        _row(
-            _TAMPER_INVALIDATION,
-            _INTACT_INVALIDATION,
-            superseded_by=f"'{_OTHER_FACT_ID}'",
+        "ordinary",
+        (
+            body,
+            _row(
+                "fact_invalidations",
+                _INTACT_INVALIDATION,
+                superseded_by=str(_OTHER_FACT_ID),
+            ),
         ),
     )
 
-    _assert_failure(config, "custody_reference_invalid")
+    _assert_code(catalogue, config, "custody_reference_invalid")
 
 
 @pytest.mark.parametrize(
@@ -2505,24 +3290,31 @@ def test_an_unreadable_body_does_not_stop_a_later_phase(
         (
             "both-forms",
             {
-                "derived_from": f"'{_SOURCE_FACT_ID}'",
-                "promoted_by": f"'{_CUSTODY_AGENT_ID}'",
-                "evidence_id": f"'{_EXACT_EVIDENCE_ID}'",
+                "derived_from": str(_SOURCE_FACT_ID),
+                "promoted_by": str(_CUSTODY_AGENT_ID),
+                "evidence_id": str(_EXACT_EVIDENCE_ID),
             },
         ),
-        ("neither-form", {"assertion_id": "NULL"}),
-        ("promoted-without-evidence", {**_INTACT_PROMOTED_FACT, "evidence_id": "NULL"}),
+        ("neither-form", {"assertion_id": None}),
+        ("promoted-without-evidence", {**_INTACT_PROMOTED_FACT, "evidence_id": None}),
     ],
 )
 def test_custody_fact_provenance_form_tampering_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
     changes: dict[str, object],
 ) -> None:
     config = copied_custody_catalogue(f"custody-provenance-{name}")
-    _write(config, _row(_TAMPER_FACT, _INTACT_FACT, **changes), ignore_checks=True)
+    _tamper(
+        catalogue,
+        config,
+        "unchecked",
+        (_row("facts", _INTACT_FACT, **changes),),
+        check=("facts", "ck_facts_provenance_form"),
+    )
 
-    _assert_failure(config, "custody_provenance_invalid")
+    _assert_code(catalogue, config, "custody_provenance_invalid")
 
 
 @pytest.mark.parametrize(
@@ -2531,75 +3323,81 @@ def test_custody_fact_provenance_form_tampering_is_detected(
         (
             "both-forms",
             {
-                "assertion_id": f"'{_ASSERTION_ID}'",
-                "payload_length": str(len(_EVIDENCE_PAYLOAD)),
+                "assertion_id": str(_ASSERTION_ID),
+                "payload_length": len(_EVIDENCE_PAYLOAD),
             },
         ),
-        ("neither-form", {"external_uri": "NULL"}),
+        ("neither-form", {"external_uri": None}),
         (
             "exact-without-payload-length",
-            {"assertion_id": f"'{_ASSERTION_ID}'", "external_uri": "NULL"},
+            {"assertion_id": str(_ASSERTION_ID), "external_uri": None},
         ),
     ],
 )
 def test_custody_evidence_custody_form_tampering_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
     changes: dict[str, object],
 ) -> None:
     config = copied_custody_catalogue(f"custody-form-{name}")
-    _write(
-        config, _row(_TAMPER_EVIDENCE, _INTACT_EVIDENCE, **changes), ignore_checks=True
+    _tamper(
+        catalogue,
+        config,
+        "unchecked",
+        (_row("evidence_records", _INTACT_EVIDENCE, **changes),),
+        check=("evidence_records", "ck_evidence_records_custody_form"),
     )
 
-    _assert_failure(config, "custody_custody_form_invalid")
+    _assert_code(catalogue, config, "custody_custody_form_invalid")
 
 
 @pytest.mark.parametrize(
-    ("name", "statement", "ignore_checks"),
+    ("name", "statement", "check"),
     [
         (
             "validity-window-inverted",
             _row(
-                _TAMPER_FACT,
+                "facts",
                 _INTACT_FACT,
-                valid_from="'2026-08-05T13:00:00.000000Z'",
-                valid_to="'2026-08-05T12:00:00.000000Z'",
+                valid_from="2026-08-05T13:00:00.000000Z",
+                valid_to="2026-08-05T12:00:00.000000Z",
             ),
-            True,
+            ("facts", "ck_facts_validity_order"),
         ),
         (
             "validity-window-empty",
             _row(
-                _TAMPER_FACT,
+                "facts",
                 _INTACT_FACT,
-                valid_from="'2026-08-05T12:00:00.000000Z'",
-                valid_to="'2026-08-05T12:00:00.000000Z'",
+                valid_from="2026-08-05T12:00:00.000000Z",
+                valid_to="2026-08-05T12:00:00.000000Z",
             ),
-            True,
+            ("facts", "ck_facts_validity_order"),
         ),
         # No CHECK can compare two tables, so this one needs no bypass.
         (
             "invalidated-before-the-fact-was-recorded",
             _row(
-                _TAMPER_INVALIDATION,
+                "fact_invalidations",
                 _INTACT_INVALIDATION,
                 invalidated_at="2026-08-05T12:00:00.000000Z",
             ),
-            False,
+            None,
         ),
     ],
 )
 def test_custody_temporal_tampering_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
-    ignore_checks: bool,
+    statement: Step,
+    check: tuple[str, str] | None,
 ) -> None:
     config = copied_custody_catalogue(f"custody-temporal-{name}")
-    _write(config, statement, ignore_checks=ignore_checks)
+    _ordinary_or_unchecked(catalogue, config, (statement,), check)
 
-    _assert_failure(config, "custody_temporal_invalid")
+    _assert_code(catalogue, config, "custody_temporal_invalid")
 
 
 @pytest.mark.parametrize(
@@ -2608,71 +3406,62 @@ def test_custody_temporal_tampering_is_detected(
         (
             "invalidation-superseded-by-another-realm",
             _row(
-                _TAMPER_INVALIDATION,
+                "fact_invalidations",
                 _INTACT_INVALIDATION,
-                superseded_by=f"'{_OTHER_FACT_ID}'",
+                superseded_by=str(_OTHER_FACT_ID),
             ),
         ),
         (
             "fact-asserted-in-another-realm",
-            _row(_TAMPER_FACT, _INTACT_FACT, assertion_id=f"'{_OTHER_ASSERTION_ID}'"),
+            _row("facts", _INTACT_FACT, assertion_id=str(_OTHER_ASSERTION_ID)),
         ),
         (
             "fact-derived-from-another-realm",
-            _row(
-                _TAMPER_FACT,
-                _INTACT_PROMOTED_FACT,
-                derived_from=f"'{_OTHER_FACT_ID}'",
-            ),
+            _row("facts", _INTACT_PROMOTED_FACT, derived_from=str(_OTHER_FACT_ID)),
         ),
         (
             "fact-evidenced-from-another-realm",
             _row(
-                _TAMPER_FACT,
+                "facts",
                 _INTACT_PROMOTED_FACT,
                 realm_id="other",
                 scope_segments=_SEGMENTS,
-                derived_from=f"'{_OTHER_FACT_ID}'",
+                derived_from=str(_OTHER_FACT_ID),
             ),
         ),
         (
             "evidence-asserted-in-another-realm",
             _row(
-                _TAMPER_EVIDENCE,
+                "evidence_records",
                 _INTACT_EXACT_EVIDENCE,
-                assertion_id=f"'{_OTHER_ASSERTION_ID}'",
+                assertion_id=str(_OTHER_ASSERTION_ID),
             ),
         ),
     ],
 )
 def test_custody_cross_realm_references_are_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
+    statement: Step,
 ) -> None:
     """Every one of these is foreign-key clean: the row it names exists, and
     only its realm is wrong. No CHECK and no foreign key can express that,
     and scope isolation is the one invariant that cannot afford the gap."""
     config = copied_custody_catalogue(f"custody-reference-{name}")
-    _add_other_realm(config)
-    _write(config, statement)
+    _add_other_realm(catalogue, config)
+    _tamper(catalogue, config, "ordinary", (statement,))
 
-    _assert_failure(config, "custody_reference_invalid")
+    _assert_code(catalogue, config, "custody_reference_invalid")
 
 
 @pytest.mark.parametrize(
-    ("name", "statements", "ignore_checks"),
+    ("name", "statements", "check"),
     [
         (
             "payload-disagreeing-with-its-record",
-            (
-                _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
-                    _INTACT_EVIDENCE_OUTBOX,
-                    payload="x'00'",
-                ),
-            ),
-            False,
+            (_row("evidence_outbox", _INTACT_EVIDENCE_OUTBOX, payload=b"\x00"),),
+            None,
         ),
         # A same-length substitution, which is the whole point of holding a
         # digest: the length clause cannot tell these bytes from the real
@@ -2681,12 +3470,12 @@ def test_custody_cross_realm_references_are_detected(
             "payload-of-the-right-length-but-the-wrong-bytes",
             (
                 _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
+                    "evidence_outbox",
                     _INTACT_EVIDENCE_OUTBOX,
-                    payload=f"x'{b'THE BUILD LOG'.hex()}'",
+                    payload=b"THE BUILD LOG",
                 ),
             ),
-            False,
+            None,
         ),
         # Digest agrees — the fixture attests the same payload for both
         # records — so the external record's absent payload_length is the sole
@@ -2695,57 +3484,58 @@ def test_custody_cross_realm_references_are_detected(
             "payload-queued-against-an-external-custody-record",
             (
                 _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
+                    "evidence_outbox",
                     _INTACT_EVIDENCE_OUTBOX,
-                    evidence_id=_EXTERNAL_EVIDENCE_ID,
+                    evidence_id=str(_EXTERNAL_EVIDENCE_ID),
                 ),
             ),
-            False,
+            None,
         ),
         (
             "evidence-mutation-absent-from-the-audit-chain",
             (
                 _row(
-                    _TAMPER_EVIDENCE_OUTBOX,
+                    "evidence_outbox",
                     _INTACT_EVIDENCE_OUTBOX,
-                    mutation_id=f"'{_NONEXISTENT_ID}'",
+                    mutation_id=str(_NONEXISTENT_ID),
                 ),
             ),
-            False,
+            None,
         ),
         (
             "projection-mutation-absent-from-the-audit-chain",
             (
                 _row(
-                    _TAMPER_PROJECTION_OUTBOX,
+                    "projection_outbox",
                     _INTACT_PROJECTION_OUTBOX,
-                    mutation_id=f"'{_NONEXISTENT_ID}'",
+                    mutation_id=str(_NONEXISTENT_ID),
                 ),
             ),
-            False,
+            None,
         ),
         (
             "evidence-attempts-negative",
-            ("UPDATE evidence_outbox SET attempts = -1",),
-            True,
+            (("UPDATE evidence_outbox SET attempts = -1", ()),),
+            ("evidence_outbox", "ck_evidence_outbox_attempts"),
         ),
         (
             "projection-attempts-negative",
-            ("UPDATE projection_outbox SET attempts = -1",),
-            True,
+            (("UPDATE projection_outbox SET attempts = -1", ()),),
+            ("projection_outbox", "ck_projection_outbox_attempts"),
         ),
     ],
 )
 def test_custody_outbox_tampering_is_detected(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statements: tuple[str, ...],
-    ignore_checks: bool,
+    statements: tuple[Step, ...],
+    check: tuple[str, str] | None,
 ) -> None:
     config = copied_custody_catalogue(f"custody-outbox-{name}")
-    _write(config, *statements, ignore_checks=ignore_checks)
+    _ordinary_or_unchecked(catalogue, config, statements, check)
 
-    _assert_failure(config, "custody_outbox_invalid")
+    _assert_code(catalogue, config, "custody_outbox_invalid")
 
 
 @pytest.mark.parametrize(
@@ -2753,38 +3543,43 @@ def test_custody_outbox_tampering_is_detected(
     [
         (
             "invalidation-for-a-missing-fact",
-            _row(_TAMPER_INVALIDATION, _INTACT_INVALIDATION, fact_id=_NONEXISTENT_ID),
+            _row(
+                "fact_invalidations",
+                _INTACT_INVALIDATION,
+                fact_id=str(_NONEXISTENT_ID),
+            ),
         ),
         (
             "invalidation-superseded-by-a-missing-fact",
             _row(
-                _TAMPER_INVALIDATION,
+                "fact_invalidations",
                 _INTACT_INVALIDATION,
-                superseded_by=f"'{_NONEXISTENT_ID}'",
+                superseded_by=str(_NONEXISTENT_ID),
             ),
         ),
         (
             "orphan-evidence-outbox-row",
             _row(
-                _TAMPER_EVIDENCE_OUTBOX,
+                "evidence_outbox",
                 _INTACT_EVIDENCE_OUTBOX,
-                evidence_id=_NONEXISTENT_ID,
+                evidence_id=str(_NONEXISTENT_ID),
             ),
         ),
         (
             "orphan-projection-outbox-row",
             _row(
-                _TAMPER_PROJECTION_OUTBOX,
+                "projection_outbox",
                 _INTACT_PROJECTION_OUTBOX,
-                fact_id=_NONEXISTENT_ID,
+                fact_id=str(_NONEXISTENT_ID),
             ),
         ),
     ],
 )
 def test_custody_orphan_rows_are_caught_by_the_foreign_key_phase(
+    catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
     name: str,
-    statement: str,
+    statement: Step,
 ) -> None:
     """A dangling custody reference is the foreign-key phase's to report, not
     the custody phase's.
@@ -2796,6 +3591,30 @@ def test_custody_orphan_rows_are_caught_by_the_foreign_key_phase(
     omission.
     """
     config = copied_custody_catalogue(f"custody-orphan-{name}")
-    _write_with_foreign_keys_off(config, statement)
+    _tamper(catalogue, config, "data", (statement,))
 
-    _assert_failure(config, "foreign_key_failed")
+    _assert_code(catalogue, config, "foreign_key_failed")
+
+
+@pytest.mark.sqlite_only
+def test_a_failure_building_the_reference_schema_is_a_closed_code(
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reference schema is built in an in-memory database. If the
+    driver cannot open one, verification still answers with a closed
+    code, as it did before the SQLite half moved to its own module."""
+    from cairn.catalogue import sqlite_verifier
+
+    catalogue.extend(TEST_SHAPES, SITE)
+    catalogue.create("c", INSTANCE_ID, NOW)
+    config = catalogue.config("c", INSTANCE_ID)
+
+    class _Unopenable:
+        Error = sqlite3.Error
+
+        @staticmethod
+        def connect(*args: object, **kwargs: object) -> None:
+            raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite_verifier, "sqlite3", _Unopenable)
+    _assert_failure(config, "catalogue_invalid")

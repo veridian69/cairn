@@ -413,7 +413,11 @@ def test_legacy_options_render_the_same_host_json_as_main(
             }
         }
         rendered = (root / "host.json").read_text()
-        assert rendered == json.dumps(expected, indent=2, sort_keys=True) + "\n"
+        # The one authorised change from main: the memory v2 diagnose path.
+        v1, v2 = "/memory/v1/diagnose", "/memory/v2/diagnose"
+        assert rendered.count(v2) == 1 and v1 not in rendered
+        historical = rendered.replace(v2, v1)
+        assert historical == json.dumps(expected, indent=2, sort_keys=True) + "\n"
 
 
 def test_stream_retention_is_top_level_only_when_supplied(
@@ -595,21 +599,34 @@ def test_large_garden_binary_attaches_and_detaches(
 def test_attach_probes_the_configured_listen_address(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Attach hands the configured address and port to the listener check
+    and lets its refusal through. The check is a stub: a real bind here
+    would depend on ports that other processes can take at any moment, and
+    the check's own binds are tested in test_garden.py."""
     UserManager(tmp_path, monkeypatch)
-    with socket.socket() as occupied:
-        occupied.bind(("127.0.0.2", 0))
-        port = occupied.getsockname()[1]
-        with full_context(
-            tmp_path, garden_options(port=port, listen_address="127.0.0.2")
-        ) as ctx:
-            with pytest.raises(InstallError, match="Garden listener port"):
-                GardenBackend(ctx).garden_attach()
-        other = tmp_path / "other"
-        other.mkdir()
-        with full_context(
-            other, garden_options(port=port, listen_address="127.0.0.1")
-        ) as ctx:
+    probes: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def check(*args: object, **kwargs: object) -> None:
+        probes.append((args, kwargs))
+        if kwargs.get("address") == "127.0.0.2":
+            raise InstallError("Garden listener port 8443 is unavailable: stub")
+
+    monkeypatch.setattr(garden, "require_listener_available", check)
+    with full_context(
+        tmp_path, garden_options(port=8443, listen_address="127.0.0.2")
+    ) as ctx:
+        with pytest.raises(InstallError, match="Garden listener port"):
             GardenBackend(ctx).garden_attach()
+    other = tmp_path / "other"
+    other.mkdir()
+    with full_context(
+        other, garden_options(port=8443, listen_address="127.0.0.1")
+    ) as ctx:
+        GardenBackend(ctx).garden_attach()
+    assert probes == [
+        ((8443,), {"wildcard": True, "address": "127.0.0.2"}),
+        ((8443,), {"wildcard": True, "address": "127.0.0.1"}),
+    ]
 
 
 GARDEN_UNIT = "cairn-install-demo-garden.service"

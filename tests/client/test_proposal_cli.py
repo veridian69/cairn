@@ -354,7 +354,7 @@ async def test_profile_instance_mismatch_never_sends_proposal(
         before = inventory(instance)
         code, failed = await invoke(path, command, body, transport)
         assert code == 2, failed
-        assert transport.paths == ["/memory/v1/diagnose"]
+        assert transport.paths == ["/memory/v2/diagnose"]
         assert inventory(instance) == before
 
 
@@ -406,7 +406,7 @@ async def test_legal_large_page_fails_output_without_partial_write_or_mutation(
             "operation": "output",
             "code": "output_failure",
         }
-        assert seen == ["/memory/v1/diagnose"] * 2 + ["/memory/v1/proposal-list"]
+        assert seen == ["/memory/v2/diagnose"] * 2 + ["/memory/v2/proposal-list"]
         assert inventory(instance) == before
 
 
@@ -588,8 +588,8 @@ async def test_output_failure_preserves_committed_stage_without_followup(
             "error": {"code": "output_failure", "operation": "output"},
             "last_confirmed_stage": "committed",
         }
-        assert transport.paths[-1] == "/memory/v1/" + command
-        assert transport.paths.count("/memory/v1/" + command) == 1
+        assert transport.paths[-1] == "/memory/v2/" + command
+        assert transport.paths.count("/memory/v2/" + command) == 1
         assert len(inventory(instance)["facts"]) == before + (
             command == "proposal-accept"
         )
@@ -680,13 +680,13 @@ async def test_lost_mutation_requires_identical_named_replay(
             "recovery": f"resubmit_identical_{command}_same_idempotency_key_and_fields",
         }
         assert "private" not in json.dumps(failed)
-        assert transport.paths.count("/memory/v1/" + command) == 1
+        assert transport.paths.count("/memory/v2/" + command) == 1
         replay_transport = Boundary(http._transport)
         code, replay = await invoke(path, command, body, replay_transport)
         assert code == 0, replay
         assert replay["result"]["outcome"] == "replayed"
-        assert transport.keys["/memory/v1/" + command] == [body["idempotency_key"]]
-        assert replay_transport.keys["/memory/v1/" + command] == [
+        assert transport.keys["/memory/v2/" + command] == [body["idempotency_key"]]
+        assert replay_transport.keys["/memory/v2/" + command] == [
             body["idempotency_key"]
         ]
         assert len(inventory(instance)["facts"]) == before + (

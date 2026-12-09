@@ -263,6 +263,26 @@ func TestJoinFreshHomeInstallsHarnessIdentity(t *testing.T) {
 	joinAbsent(t, rig.home, "identities/joiner.sealed")
 }
 
+func TestJoinInstallsGenericMCPIdentityAsAToken(t *testing.T) {
+	rig := newJoinRig(t, http.StatusOK, joinReply(t, "joiner", "mcp"))
+	rig.code.Name, rig.code.Harness = "joiner", "mcp"
+	result, err := Join(context.Background(), rig.home, rig.code)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if result.Harness != "mcp" || result.Sealed || !result.DefaultSet {
+		t.Fatalf("result: %+v", result)
+	}
+	home, err := LoadHome(rig.home)
+	if err != nil || home.Config.Defaults["mcp"] != "joiner" {
+		t.Fatalf("mcp default not written: %v, %v", home.Config.Defaults, err)
+	}
+	if got := mode(t, home.TokenFile("joiner")); got != 0600 {
+		t.Fatalf("token mode %o", got)
+	}
+	joinAbsent(t, rig.home, "identities/joiner.sealed")
+}
+
 func TestJoinRefusesWrongCADigestBeforePosting(t *testing.T) {
 	rig := newJoinRig(t, http.StatusOK, joinReply(t, "joiner", "opencode"))
 	_, otherDER, _ := joinCA(t)

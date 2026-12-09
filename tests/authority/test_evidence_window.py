@@ -1,7 +1,12 @@
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
+from support.store_scopes import Scopes, TrackedStore
+from test_evidence_read import delivering, tracked
 from test_retrieval import (
     _CORRELATION_ID,
     _DATA_GRANT_ID,
@@ -29,6 +34,7 @@ from cairn.authority.evidence_window import (
 from cairn.authority.literal_locator import TooManyTerms
 from cairn.authority.memory_page_types import PageBudgetTooSmall, PageRejected
 from cairn.catalogue.audit import Outcome
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import FailureCode, Rejected
 
 _ID = UUID(int=7, version=4)
@@ -295,7 +301,9 @@ def _assert_denied(tmp_path: Path, reason: str) -> None:
     assert event.draft.requested_scope == _SCOPE
 
 
-def test_query_window_reads_verified_payload_and_audits(tmp_path: Path) -> None:
+def test_query_window_reads_verified_payload_and_audits(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
     result = _call(tmp_path, EvidenceWindow(_SCOPE, evidence, query="TEST"), attic)
@@ -313,7 +321,9 @@ def test_query_window_reads_verified_payload_and_audits(tmp_path: Path) -> None:
     assert event.draft.affected_evidence_ids == (evidence,)
 
 
-def test_query_without_a_match_is_a_metadata_only_result(tmp_path: Path) -> None:
+def test_query_without_a_match_is_a_metadata_only_result(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     result = _call(tmp_path, EvidenceWindow(_SCOPE, evidence, query="absent"))
     assert isinstance(result, EvidenceWindowResult)
@@ -321,7 +331,9 @@ def test_query_without_a_match_is_a_metadata_only_result(tmp_path: Path) -> None
     assert _last_realm_event(tmp_path).draft.reason_code == "evidence_window_completed"
 
 
-def test_offset_window_starts_at_the_byte_offset(tmp_path: Path) -> None:
+def test_offset_window_starts_at_the_byte_offset(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     result = _call(tmp_path, EvidenceWindow(_SCOPE, evidence, start=14))
     assert isinstance(result, EvidenceWindowResult)
@@ -333,7 +345,9 @@ def test_offset_window_starts_at_the_byte_offset(tmp_path: Path) -> None:
     assert default.start_byte == 0 and default.text == _EVIDENCE_PAYLOAD.decode()
 
 
-def test_offset_beyond_the_payload_is_refused_after_the_read(tmp_path: Path) -> None:
+def test_offset_beyond_the_payload_is_refused_after_the_read(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
     start = len(_EVIDENCE_PAYLOAD) + 1
@@ -344,7 +358,9 @@ def test_offset_beyond_the_payload_is_refused_after_the_read(tmp_path: Path) -> 
     _assert_denied(tmp_path, "invalid_offset")
 
 
-def test_corrupt_payload_is_refused_before_any_window(tmp_path: Path) -> None:
+def test_corrupt_payload_is_refused_before_any_window(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     result = _call(
         tmp_path,
@@ -356,7 +372,9 @@ def test_corrupt_payload_is_refused_before_any_window(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_secret_query_is_refused_before_attic(tmp_path: Path, enabled: bool) -> None:
+def test_secret_query_is_refused_before_attic(
+    catalogue: Catalogue, tmp_path: Path, enabled: bool
+) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
     query = "-----BEGIN RSA PRIVATE KEY-----"
@@ -379,7 +397,7 @@ def test_secret_query_is_refused_before_attic(tmp_path: Path, enabled: bool) -> 
 )
 @pytest.mark.parametrize("enabled", [True, False])
 def test_invalid_query_is_refused_before_attic(
-    tmp_path: Path, query: str, enabled: bool
+    catalogue: Catalogue, tmp_path: Path, query: str, enabled: bool
 ) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
@@ -391,14 +409,16 @@ def test_invalid_query_is_refused_before_attic(
     _assert_denied(tmp_path, "invalid_query")
 
 
-def test_query_limits_are_inclusive(tmp_path: Path) -> None:
+def test_query_limits_are_inclusive(catalogue: Catalogue, tmp_path: Path) -> None:
     evidence = _seeded(tmp_path)
     for query in ("x" * 8192, " ".join(f"t{i}" for i in range(32)) + " T0"):
         result = _call(tmp_path, EvidenceWindow(_SCOPE, evidence, query=query))
         assert isinstance(result, EvidenceWindowResult)
 
 
-def test_query_and_start_together_are_invalid(tmp_path: Path) -> None:
+def test_query_and_start_together_are_invalid(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
     command = EvidenceWindow(_SCOPE, evidence, query="x", start=0)
@@ -419,7 +439,7 @@ def test_query_and_start_together_are_invalid(tmp_path: Path) -> None:
     ],
 )
 def test_out_of_range_parameters_are_refused_before_attic(
-    tmp_path: Path, budget: int, start: int | None, reason: str
+    catalogue: Catalogue, tmp_path: Path, budget: int, start: int | None, reason: str
 ) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
@@ -431,7 +451,9 @@ def test_out_of_range_parameters_are_refused_before_attic(
     _assert_denied(tmp_path, reason)
 
 
-def test_disabled_evidence_is_refused_without_attic(tmp_path: Path) -> None:
+def test_disabled_evidence_is_refused_without_attic(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
     command = EvidenceWindow(_SCOPE, evidence, query="deterministic")
@@ -441,7 +463,9 @@ def test_disabled_evidence_is_refused_without_attic(tmp_path: Path) -> None:
     _assert_denied(tmp_path, "evidence_disabled")
 
 
-def test_budget_too_small_uses_page_rejection(tmp_path: Path) -> None:
+def test_budget_too_small_uses_page_rejection(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     evidence = _seeded(tmp_path)
     expected = query_window(
         _EVIDENCE_PAYLOAD.decode(),
@@ -464,7 +488,7 @@ def test_budget_too_small_uses_page_rejection(tmp_path: Path) -> None:
     assert isinstance(_call(tmp_path, fits), EvidenceWindowResult)
 
 
-def test_unknown_evidence_is_not_found(tmp_path: Path) -> None:
+def test_unknown_evidence_is_not_found(catalogue: Catalogue, tmp_path: Path) -> None:
     _seeded(tmp_path)
     attic = _ScriptedAttic()
     unknown = _call(tmp_path, EvidenceWindow(_SCOPE, uuid4(), query="x"), attic)
@@ -476,7 +500,7 @@ def test_unknown_evidence_is_not_found(tmp_path: Path) -> None:
 
 
 def test_locator_term_refusal_is_an_invalid_query(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Admission applies the locator's term rule; this guards the two drifting."""
     evidence = _seeded(tmp_path)
@@ -489,3 +513,39 @@ def test_locator_term_refusal_is_an_invalid_query(
     assert isinstance(result, Rejected)
     assert result.failure.code is FailureCode.INVALID_REQUEST
     _assert_denied(tmp_path, "invalid_query")
+
+
+def test_an_evidence_window_reads_through_the_same_boundary(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Evidence-window shares read-evidence's boundary (design note 2,
+    decision 9): a refusal decided in the admitting read is audited with
+    no read open, and a window is cut from bytes the second fetch found
+    after delivery committed between the absent fetch and the lookup."""
+    evidence = _seeded(tmp_path)
+    scopes = Scopes()
+    store = cast(CatalogueStore, TrackedStore(catalogue_store(tmp_path), scopes))
+    attic = delivering(catalogue, tmp_path, store, scopes)
+    authority = tracked(tmp_path, scopes, attic)
+    secret = EvidenceWindow(_SCOPE, evidence, query="-----BEGIN RSA PRIVATE KEY-----")
+    refused = authority.evidence_window(
+        _agent_actor(), secret, correlation_id=_CORRELATION_ID
+    )
+    assert isinstance(refused, Rejected)
+    assert refused.failure.code is FailureCode.SECRET_REJECTED
+    assert attic.fetched == [] and scopes.at_write == [0]
+    _assert_denied(tmp_path, "memory_secret_rejected")
+    result = authority.evidence_window(
+        _agent_actor(),
+        EvidenceWindow(_SCOPE, evidence, query="TEST"),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(result, EvidenceWindowResult)
+    assert result.text == _EVIDENCE_PAYLOAD.decode() and result.match_found
+    assert attic.fetched == [evidence, evidence]
+    assert scopes.at_fetch == [0, 0] and scopes.at_write == [0, 0]
+    assert scopes.most == 1
+    event = _last_realm_event(tmp_path)
+    assert event.draft.outcome is Outcome.ALLOW
+    assert event.draft.reason_code == "evidence_window_completed"
+    assert event.draft.grant_id == _DATA_GRANT_ID

@@ -196,6 +196,20 @@ func TestAddIdentityRefusesInvalidNamesAndHarnesses(t *testing.T) {
 	}
 }
 
+func TestAddIdentityAcceptsTheGenericMCPDefault(t *testing.T) {
+	dir := privateHome(t)
+	writeHome(t, dir, homeWithoutDefaults)
+	src := sourceToken(t, identityFixtureToken+"\n", 0600)
+	result, err := AddIdentity(dir, "new1", src, "mcp")
+	if err != nil || !result.DefaultSet {
+		t.Fatalf("mcp default refused: %+v, %v", result, err)
+	}
+	home, err := LoadHome(dir)
+	if err != nil || home.Config.Defaults["mcp"] != "new1" {
+		t.Fatalf("mcp default not set: %v, %v", home.Config.Defaults, err)
+	}
+}
+
 func TestAddIdentityNeedsGardenJSONFirst(t *testing.T) {
 	dir := privateHome(t)
 	src := sourceToken(t, identityFixtureToken, 0600)

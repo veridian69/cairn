@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import json
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
@@ -17,6 +18,7 @@ from test_arrival_briefing import memory_support as memory_support
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.client import DurableObservation, MemoryClient, RememberFailure
 from cairn.client.conversation_sources import HostSource, create_source_bundle
+from cairn.client.memory import REMEMBER_SUCCESS_LIMIT
 from cairn.client.profiles import MemoryProfile
 from cairn.client.turn_receipts import ReceiptJournal
 
@@ -457,6 +459,9 @@ async def test_verified_write_and_replacement_survive_restart_and_replay(
         assert changed["correction_receipt"]["status"] == "committed"
         replay = await adapter(http, instance, principal).call("replace", args)
         assert replay["status"] == "verified"
+        # The replay reads the new fact back after the correction committed,
+        # so it now also names the fact it superseded.
+        assert replay["mapping"].pop("supersedes") == [old_id]
         assert replay["mapping"] == changed["mapping"]
         assert replay["remember_receipt"]["status"] == "replayed"
         assert replay["correction_receipt"]["status"] == "replayed"
@@ -491,7 +496,7 @@ async def test_pinned_principal_mismatch_sends_no_content(
         )
         assert result["status"] == "unconfirmed"
         assert result["error"]["code"] == "principal_mismatch"
-        assert calls == ["/memory/v1/diagnose"]
+        assert calls == ["/memory/v2/diagnose"]
 
 
 @pytest.mark.anyio
@@ -871,7 +876,7 @@ async def test_instance_mismatch_rejects_content_and_model_cannot_override_conte
         assert calls == []
         result = await service.call("remember", args)
         assert result["error"]["code"] == "connection_refused"
-        assert calls == ["/memory/v1/diagnose"]
+        assert calls == ["/memory/v2/diagnose"]
 
 
 @pytest.mark.anyio
@@ -903,14 +908,36 @@ async def test_evidence_bearing_client_rejects_missing_or_invalid_evidence_recei
             )
 
 
+class _Endless(httpx.AsyncByteStream):
+    """A body that never ends: ``prefix``, then spaces in 4 KiB chunks,
+    counting what the client pulled, so a test can tell a capped read from
+    one that read on."""
+
+    CHUNK = 4096
+
+    def __init__(self, prefix: bytes, ceiling: int) -> None:
+        self.prefix = prefix
+        self.ceiling = ceiling
+        self.sent = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.sent += len(self.prefix)
+        yield self.prefix
+        while self.sent < 8 * self.ceiling:
+            self.sent += self.CHUNK
+            yield b" " * self.CHUNK
+
+
 @pytest.mark.anyio
 async def test_remember_receipt_is_bounded_before_decoding() -> None:
     from test_memory_client import _remember_body
 
+    # Past the success bound (the largest legal receipt), not 16 KiB; the
+    # read must stop at the bound, not after reading on.
+    body = _Endless(json.dumps(_remember_body()).encode(), REMEMBER_SUCCESS_LIMIT)
+
     def respond(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, content=json.dumps(_remember_body()).encode() + b" " * 20000
-        )
+        return httpx.Response(200, stream=body)
 
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1", transport=httpx.MockTransport(respond)
@@ -918,10 +945,12 @@ async def test_remember_receipt_is_bounded_before_decoding() -> None:
         client = MemoryClient(
             http, scope=Scope("cairn", ()), classification=Classification.INTERNAL
         )
-        with pytest.raises(RememberFailure):
+        with pytest.raises(RememberFailure) as caught:
             await client.remember(
                 (DurableObservation("A fact."),), idempotency_key=uuid4()
             )
+    assert caught.value.failure.code == "invalid_response"
+    assert body.sent <= REMEMBER_SUCCESS_LIMIT + _Endless.CHUNK
 
 
 @pytest.mark.anyio

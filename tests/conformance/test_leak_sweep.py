@@ -24,8 +24,6 @@ rule catches is still driven through the payload slot and must still be
 refused there.
 """
 
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -37,9 +35,10 @@ from conftest import (
     positives,
     serve,
 )
+from support import catalogue_scan
+from support.catalogue_fixture import Catalogue
 from transport import Body, OperationOutcome, TransportClient
 
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.screening import SecretScreen
 from cairn.screening.policy import STATISTICAL_RULES
 
@@ -316,13 +315,17 @@ def _tokens(content: str) -> list[str]:
     return [max(content.splitlines() or [content], key=len)]
 
 
-@pytest.mark.anyio
-async def test_every_corpus_positive_leaves_no_trace_anywhere(
-    tmp_path: Path,
+async def _sweep(
+    instance: Instance,
     transport: str,
     capsys: pytest.CaptureFixture[str],
+    *,
+    payload: bool,
 ) -> None:
-    instance = Instance(tmp_path, "LEAK-SWEEP", attic=True)
+    """The sweep, over every slot, or over every slot but the exact
+    evidence payload when the instance has no Attic: there the payload is
+    refused as ``evidence_disabled`` before the screen reads it, so a swept
+    payload would prove the wrong refusal."""
     principal_id = instance.add_principal(label="sweep-actor")
     token = instance.add_credential(principal_id)
     instance.add_grant(
@@ -351,24 +354,30 @@ async def test_every_corpus_positive_leaves_no_trace_anywhere(
         assert isinstance(seeded_ids, list)
         live_fact_id = str(seeded_ids[0])
         payload_slot_skips = 0
+        swept = 0
         for entry in entries:
             for slot in SLOTS:
-                if slot == ("ingest", "evidence_payload") and not _pattern_refused(
-                    entry["content"]
-                ):
-                    # I-97: a statistical-only positive now commits through
-                    # this one slot; its admission is pinned in
-                    # ``test_screen_matrix.py``, not swept here.
-                    payload_slot_skips += 1
-                    continue
+                if slot == ("ingest", "evidence_payload"):
+                    if not payload:
+                        continue
+                    if not _pattern_refused(entry["content"]):
+                        # I-97: a statistical-only positive now commits
+                        # through this one slot; its admission is pinned in
+                        # ``test_screen_matrix.py``, not swept here.
+                        payload_slot_skips += 1
+                        continue
                 operation, body = build_request(slot, entry["content"], live_fact_id)
                 outcome = await call(client, operation, body, token)
+                swept += 1
                 if outcome.succeeded:
                     committed.append((entry["rule"], f"{slot[0]}:{slot[1]}"))
-        assert payload_slot_skips, "the I-97 carve-out must actually be exercised"
-        assert payload_slot_skips < len(entries), (
-            "some positive must still reach the payload slot"
-        )
+        if payload:
+            assert payload_slot_skips, "the I-97 carve-out must actually be exercised"
+            assert payload_slot_skips < len(entries), (
+                "some positive must still reach the payload slot"
+            )
+        else:
+            assert swept == len(entries) * (len(SLOTS) - 1)
         metrics_response = await running.http.get("/metrics")
 
     assert not committed, f"corpus positives were accepted at {sorted(set(committed))}"
@@ -377,19 +386,17 @@ async def test_every_corpus_positive_leaves_no_trace_anywhere(
     assert instance.count("facts") == 1
     assert instance.count("fact_invalidations") == 0
 
-    catalogue_blob = instance.catalogue_bytes()
+    # The catalogue: every value of every committed row on either backend
+    # and, where the catalogue is a SQLite file, its bytes as well. The
+    # Attic's file, where there is one.
+    stored = catalogue_scan.scan(instance.data_path)
+    sqlite = instance.catalogue.backend == "sqlite"
+    catalogue_blob = instance.catalogue_bytes() if sqlite else b""
     attic_path = instance.data_path / ATTIC_FILENAME
     attic_blob = attic_path.read_bytes() if attic_path.exists() else b""
-    with (
-        closing(sqlite3.connect(instance.data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        outbox_rows = connection.execute(
-            "SELECT COUNT(*) FROM evidence_outbox"
-        ).fetchone()[0]
-        projection_rows = connection.execute(
-            "SELECT COUNT(*) FROM projection_outbox"
-        ).fetchone()[0]
+    assert payload or not attic_path.exists()
+    outbox_rows = instance.count("evidence_outbox")
+    projection_rows = instance.count("projection_outbox")
     captured = capsys.readouterr()
     metrics_text = metrics_response.text
 
@@ -399,6 +406,8 @@ async def test_every_corpus_positive_leaves_no_trace_anywhere(
         assert searched, f"nothing searchable for {entry['rule']}"
         for token_text in searched:
             token_bytes = token_text.encode("utf-8")
+            if stored.find(token_bytes):
+                leaks.append((entry["rule"], "catalogue-rows"))
             for sink, blob in (
                 ("catalogue", catalogue_blob),
                 ("attic", attic_blob),
@@ -417,3 +426,32 @@ async def test_every_corpus_positive_leaves_no_trace_anywhere(
     # tables hold nothing carrying swept content.
     assert outbox_rows == 0
     assert projection_rows <= 1
+
+
+@pytest.mark.anyio
+async def test_every_corpus_positive_leaves_no_trace_anywhere(
+    tmp_path: Path,
+    transport: str,
+    capsys: pytest.CaptureFixture[str],
+    catalogue: Catalogue,
+) -> None:
+    """Every slot, the exact evidence payload included, with the Attic on:
+    SQLite's file, or on PostgreSQL its table, which the logical scan reads
+    with the rest of the catalogue. Either holds no payload."""
+    instance = Instance(tmp_path, "LEAK-SWEEP", catalogue=catalogue, attic=True)
+    await _sweep(instance, transport, capsys, payload=True)
+    assert instance.attic_rows() == 0
+
+
+@pytest.mark.anyio
+async def test_every_corpus_positive_leaves_no_trace_without_the_attic(
+    tmp_path: Path,
+    transport: str,
+    capsys: pytest.CaptureFixture[str],
+    catalogue: Catalogue,
+) -> None:
+    """The same sweep over every slot the screen reads on an instance with
+    no Attic, on both backends: the catalogue's rows, the logs and the
+    metrics hold no swept content."""
+    instance = Instance(tmp_path, "LEAK-SWEEP-ROWS", catalogue=catalogue)
+    await _sweep(instance, transport, capsys, payload=False)

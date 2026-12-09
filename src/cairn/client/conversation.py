@@ -24,6 +24,7 @@ from pydantic import (
 )
 
 from cairn.authority.evidence_window import MAX_START_BYTE
+from cairn.authority.memory_page_types import QUESTION_MESSAGE, QUESTION_REMEDY
 from cairn.client.conversation_sources import SourceBundle, SourceError
 from cairn.client.durable_session import DurableMemorySession
 from cairn.client.errors import MemoryOperationFailure, RecallFailure
@@ -32,6 +33,7 @@ from cairn.client.profiles import MemoryProfile
 from cairn.client.rendering import render_result
 from cairn.client.turn_receipts import ReceiptJournal, ReceiptJournalError
 from cairn.client.types import ConnectionStatus, DurableObservation
+from cairn.transports.memory.models import AS_GIVEN_DESCRIPTION
 
 HISTORY_BUDGET = 131072
 READ_BUDGET = 16384
@@ -100,6 +102,8 @@ class RecallInput(Input):
     query: str | None = Field(default=None, min_length=1, max_length=8192)
     order: Literal["relevance", "newest", "oldest"] | None = None
     cursor: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
+    # The model's own choice, passed through unchanged; never set for it.
+    as_given: bool = Field(default=False, description=AS_GIVEN_DESCRIPTION)
 
     @model_validator(mode="after")
     def query_or_cursor(self) -> RecallInput:
@@ -397,7 +401,11 @@ class ConversationAdapter:
             if (
                 isinstance(value, RecallInput)
                 and value.cursor is not None
-                and (value.query is not None or value.order is not None)
+                and (
+                    value.query is not None
+                    or value.order is not None
+                    or "as_given" in value.model_fields_set
+                )
             ):
                 raise WorkflowFailure("cursor_requires_no_query")
             result["stage"] = "check"
@@ -426,7 +434,9 @@ class ConversationAdapter:
                     ):
                         raise WorkflowFailure("ordering_unsupported")
                     assert value.query is not None
-                    legacy = await self.client.recall(value.query, budget=READ_BUDGET)
+                    legacy = await self.client.recall(
+                        value.query, budget=READ_BUDGET, as_given=value.as_given
+                    )
                     return {
                         "status": "ok",
                         "result": plain(legacy),
@@ -450,7 +460,10 @@ class ConversationAdapter:
                     order = value.order or "relevance"
                     try:
                         packet = await self.client.recall_page(
-                            value.query, order=order, budget=READ_BUDGET
+                            value.query,
+                            order=order,
+                            budget=READ_BUDGET,
+                            as_given=value.as_given,
                         )
                     except RecallFailure as exc:
                         minimum = _minimum_budget(exc)
@@ -458,7 +471,10 @@ class ConversationAdapter:
                             raise
                         # Retry exactly once at the server's stated minimum.
                         packet = await self.client.recall_page(
-                            value.query, order=order, budget=minimum
+                            value.query,
+                            order=order,
+                            budget=minimum,
+                            as_given=value.as_given,
                         )
                 return {
                     "status": "ok",
@@ -537,7 +553,19 @@ class ConversationAdapter:
             if result["stage"] == "input":
                 result["status"] = "rejected"
         except MemoryOperationFailure as exc:
-            result["error"] = {"code": exc.failure.code, "operation": exc.operation}
+            error: dict[str, object] = {
+                "code": exc.failure.code,
+                "operation": exc.operation,
+            }
+            if dict(exc.failure.detail or ()).get("reason") == "question_shaped_query":
+                # Fixed text from this package, never the query: the model can
+                # reword the query or resend it with as_given true.
+                error["message"] = QUESTION_MESSAGE
+                error["detail"] = {
+                    "reason": "question_shaped_query",
+                    "remedy": QUESTION_REMEDY,
+                }
+            result["error"] = error
         except Exception:
             result["error"] = {"code": "internal_error"}
         if (

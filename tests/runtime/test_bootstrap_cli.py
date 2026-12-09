@@ -29,6 +29,7 @@ from cairn.catalogue.sqlite import (
     CURRENT_SCHEMA_VERSION,
     CatalogueStorageError,
 )
+from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
@@ -102,13 +103,13 @@ def _bootstrap(config: CairnConfig, *, realm_id: str = _REALM) -> BootstrapResul
     )
 
 
-def _lose_after_commit(connection: sqlite3.Connection) -> None:
+def _lose_after_commit(connection: StoreWriteConnection) -> None:
     connection.commit()
     raise CommitAmbiguity
 
 
 def _ambiguous_transactions(
-    data_path: Path,
+    data_path: CatalogueStore,
     clock: Callable[[], datetime],
     uuid_factory: Callable[[], UUID],
 ) -> CatalogueTransactions:
@@ -359,12 +360,12 @@ def test_bootstrap_token_secret_never_touches_stored_bytes(
     # observe this window at all.
     commit_snapshot: list[bytes] = []
 
-    def commit_and_capture(connection: sqlite3.Connection) -> None:
+    def commit_and_capture(connection: StoreWriteConnection) -> None:
         connection.commit()
         commit_snapshot.append(_catalogue_bytes(config.paths.data))
 
     def capturing_transactions(
-        data_path: Path,
+        data_path: CatalogueStore,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
     ) -> CatalogueTransactions:

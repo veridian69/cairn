@@ -7,7 +7,7 @@ upstream. STDIO mode starts one process per client and does not use the local
 bearer token.
 
 The tunnel routes `/memory/` straight to Cairn under a service-token Access
-policy, so relay upstreams use `/memory/v1/mcp`. `/mcp` and `/chatgpt/mcp` go
+policy, so relay upstreams use `/memory/v2/mcp`. `/mcp` and `/chatgpt/mcp` go
 to the browser-only edge, which rejects service tokens.
 
 See the [relay README](../../cairn-mcp/README.md) for build and command details
@@ -69,7 +69,7 @@ variables, so use the absolute binary path returned by `realpath`.
 ```toml
 [mcp_servers.cairn]
 command = "/absolute/path/to/cairn-mcp"
-args = ["stdio", "--upstream-url", "https://cairn.example/memory/v1/mcp"]
+args = ["stdio", "--upstream-url", "https://cairn.example/memory/v2/mcp"]
 ```
 
 STDIO reads the credential files directly and exits when its client's stdin
@@ -89,7 +89,7 @@ OpenCode takes the same launch as a `local` command array in
         "/absolute/path/to/cairn-mcp",
         "stdio",
         "--upstream-url",
-        "https://cairn.example/memory/v1/mcp"
+        "https://cairn.example/memory/v2/mcp"
       ],
       "enabled": true
     }
@@ -109,7 +109,7 @@ systemd user drop-in so it does not rely on a built-in default:
 ```ini
 [Service]
 ExecStart=
-ExecStart=%h/.local/share/bin/cairn-mcp serve --upstream-url https://cairn.example/memory/v1/mcp
+ExecStart=%h/.local/share/bin/cairn-mcp serve --upstream-url https://cairn.example/memory/v2/mcp
 ```
 
 Then reload the user manager and start the unit:
@@ -136,7 +136,7 @@ environment variable.
 
 ```sh
 "$HOME/.local/share/bin/cairn-mcp" check \
-  --upstream-url https://cairn.example/memory/v1/mcp
+  --upstream-url https://cairn.example/memory/v2/mcp
 systemctl --user status cairn-mcp.service --no-pager
 curl -fsS http://127.0.0.1:8765/healthz
 ```
@@ -174,7 +174,7 @@ journalctl --user -u cairn-mcp.service --since "15 minutes ago" --no-pager
 ss -ltn '( sport = :8765 )'
 curl -fsS http://127.0.0.1:8765/healthz
 "$HOME/.local/share/bin/cairn-mcp" check \
-  --upstream-url https://cairn.example/memory/v1/mcp
+  --upstream-url https://cairn.example/memory/v2/mcp
 ```
 
 | Symptom | Action |
