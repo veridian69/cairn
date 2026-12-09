@@ -213,7 +213,7 @@ func (h *Codex) read() {
 		if head.Method != "" {
 			// Never grant a permission or answer a host request on an agent's behalf. Replying with
 			// an error is an answer too: Codex took it as a refusal and failed the human's own tool
-			// calls in the attended thread (issue 156). Host requests are left for the human's
+			// calls in the attended thread. Host requests are left for the human's
 			// client to answer.
 			if len(head.ID) > 0 {
 				continue

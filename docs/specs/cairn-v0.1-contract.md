@@ -29,7 +29,6 @@ or an ancestor within derived read clearance. It returns exact UTF-8 payload,
 SHA-256, byte length and `text/plain; charset=utf-8`, after verifying catalogue
 metadata. Source inspection is independent of semantic indexing and associated
 fact trust or invalidation; it does not assert factual validity.
-See `docs/m0/cairn-productisation-gap-analysis.md`.
 
 ### 6.2 Scope model
 
@@ -75,12 +74,40 @@ Rules:
   payloads (`evidence_digest`), so a holder can confirm a guessed body or
   payload by hashing it; short or predictable content is practical to confirm.
   Grant `audit-read` only to principals already trusted to read the content at
-  that prefix. (Accepted by Operator on 8 November 2026, #239; keyed digests for new
+  that prefix. (Accepted by Operator on 8 November 2026; keyed digests for new
   events remain the remedy should `audit-read` be delegated more widely.)
+  An allowed memory read whose event records referenced fact IDs uses
+  `cairn.audit/v2`. `affected_fact_ids` records the IDs of returned fact bodies
+  and `referenced_fact_ids` the predecessor IDs emitted to the caller in
+  `supersedes` and, for `recall`, the IDs named in `omitted.folded`, with each
+  set sorted and deduplicated.
+  Audit-read applies the event's scope-prefix rule to both fields. A reader
+  authorised for the requested child scope receives the canonical event,
+  including IDs of ancestor facts whose bodies or predecessor IDs the
+  underlying read disclosed.
+  The two sets can overlap when both disclosures occur. The event hash uses
+  the `cairn.audit/v2` domain followed by a zero byte and the canonical event.
+  A read whose event records no referenced fact IDs uses `cairn.audit/v1`.
+  A correction recorded by a superseding `remember` also uses
+  `cairn.audit/v2`: its `parent_mutation_id` is the `mutation_id` of that
+  ingest's event. Catalogue verification counts these linked events on the
+  hash chain and requires the ingest's stored receipt to account for every
+  one, so a receipt that omits a correction, or the whole list, fails. A
+  version-two event carries both keys: a read has a null `parent_mutation_id`
+  and a correction has an empty `referenced_fact_ids`. A correction made by
+  its own request stays `cairn.audit/v1`.
 - Workload grants require `expires_at`; human grants may omit it but remain
   revocable. Grant expiry is checked on every request and fails closed.
   Credential expiry may be earlier but never extends the grant. Expired and
   revoked grants remain in audit history.
+- A credential revocation takes effect from the next authentication. A request
+  already authenticated when the revocation commits may run to completion,
+  with every read and write it makes (one request can write several facts,
+  and a session commit writes in more than one transaction); no later request
+  with that credential is admitted. A grant's revocation is different: every
+  write re-reads its realm's grants inside its own transaction, so a revoked
+  grant stops any write that has not yet committed. (Operator's ruling of
+  29 November 2026.)
 - Grant administration is the separate `grant-manage` capability. It may be
   assigned explicitly to a human or workload; no principal type or role
   implies it.
@@ -179,7 +206,10 @@ verified check / human, evidence reference, and extractor lineage where
 applicable); **trust class** (candidate | validated | failed-approach);
 **bitemporal fields** (valid-from/valid-to as statements about the world,
 recorded-at as immutable ingest time); and an optional invalidation link (what
-superseded it, and why).
+superseded it, and why). A fact may also have **descriptors**: a subject,
+questions it answers and identifiers it names, supplied by its writer or,
+later, derived by an authorised pass. Descriptors and derived descriptors are
+search keys with their lineage, not claims, and never alter the body.
 
 ### 6.4 API surface (v0.1, versioned)
 
@@ -199,6 +229,305 @@ Promotion authorisation requires `retrieve` covering the source fact's exact
 scope, including permission to read its trust class, and `promote` covering
 the target scope. No `promote` grant on the source is required. A broad target
 grant does not permit scanning descendant sources.
+
+Invalidation authorisation requires `invalidate` covering each named fact's
+stored scope. The memory surface's `correct` admits one narrower rule for a
+principal without it: the principal may supersede facts it ingested itself,
+already recorded at the request's evaluation time and still `candidate`, when its live `ingest` grant covers their scope
+and permits writing their classification, and `superseded_by` names a live
+fact, not one of those named and already recorded, that it also ingested at
+exactly that scope in a classification the same grant permits writing. Withdrawal without a replacement,
+validated, failed-approach and promoted facts, and facts another principal
+ingested, still require `invalidate`. The allow event names the `ingest` grant
+with reason `own_facts_superseded`. The contract `invalidate` operation is
+unchanged.
+
+The memory surface's `remember` may supersede in the same call. Each item of
+`facts` may carry `supersedes`, the identities (at most 100 in the call, none
+named twice) of facts the new fact replaces, and optionally
+`supersede_reason`, which is otherwise a fixed reason. In one transaction the
+facts are stored and each named fact is invalidated with `superseded_by` set to
+the new fact, by the same rules that `correct` with
+`scope` equal to the remember's scope applies: retrieve clearance at that scope
+over the named facts and the new fact's classification, the named facts at
+exactly that scope, `invalidate` over it or the own-supersession rule above,
+and one invalidation per fact. Any refusal stores nothing. An unknown fact
+and one the caller may not correct remain indistinguishable. After REST or MCP wire
+admission, per-item correction shape failures use the same instance-chain
+`invalidate` denial, reason and safe fingerprint as scoped `correct`. The
+instance chain also records compound-only shape failures as `invalidate`
+denials. Across items, a repeated target uses `duplicate_identity` and a
+total of more than 100 targets uses `batch_too_large`. Both fingerprint the
+combined target IDs in request order. A reason without targets uses
+`invalid_supersedes` without a fingerprint. Each superseding fact adds an
+`invalidate` allow event after the ingest's allow event, with a separate
+mutation identity and server-generated idempotency key, naming the ingest
+in `parent_mutation_id`. Each invalidate
+mutation owns its receipt and `fact-invalidated` projection work. All commit
+in the same transaction. Correct and superseding remember bind correction
+standing at admission and revalidate the admitted grant under the writer
+lock before any idempotency decision. Before returning a matching stored
+remember receipt, the server also checks the original replacement and
+predecessor identities under that lock.
+
+Superseding `remember` and scoped `correct` require the same standing over
+the predecessors, and a child correction is recorded and replayed as
+`correct` records and replays its own. They are not interchangeable request
+for request, and this contract does not promise the same public outcome from
+both. A successful replay and a
+digest conflict are audited under the operation whose key was presented
+(`ingest` for `remember`, `invalidate` for `correct`).
+
+Known differences:
+
+- `remember` is also an ingest. It checks its own `ingest` standing at
+  admission and again under the writer lock, replays included; `correct`
+  makes no such check when the caller holds an `invalidate` grant. With a
+  steady clock, if only the `ingest` grant is revoked after admission, a
+  `remember` retry is denied with `ingest_grant_not_held` while the same
+  scoped `correct` retry by a caller with `invalidate` standing replays.
+- They check in a different order. Scoped `correct` checks the saved
+  replacement fact at admission and again under the lock. `remember` checks,
+  at admission and under the lock and before any idempotency decision, that
+  the predecessors are visible and that the pending new fact's scope and
+  classification fall within retrieve clearance. It checks the saved
+  replacement only when the request matches a stored receipt. Once standing
+  passes, a digest conflict is reported before that last check, even when the
+  saved replacement was already in the future at admission. So if the clock
+  was wound back before admission, a `remember` retry with a changed reason
+  returns `idempotency_conflict`, while scoped `correct` is refused at
+  admission.
+- A retry that changes only the draft's classification is a changed request.
+  If a `remember` committed a restricted replacement and is retried under the
+  same key with the draft classified internal, and retrieve clearance falls
+  to internal under the writer lock while the clock is steady, `ingest`
+  standing is intact, the admitted correction grant still authorises the
+  retry and the predecessors stay visible, the retry returns
+  `idempotency_conflict` on the realm chain. The matching scoped `correct`
+  retry returns `authorisation_denied`, recorded as
+  `scoped_correction_denied` on the instance chain. A `remember` retry that
+  keeps the restricted classification is denied as `correct` is.
+- Live grants alone do not keep a predecessor visible when the clock is wound
+  back. If the rewind also crosses a predecessor's recording time, `remember`
+  can be denied before any conflict is reported.
+
+Three further differences are accepted behaviour. In each, the clock steps
+across the stored replacement's recording time between admission and the
+writer lock, and the caller holds every grant at admission.
+
+- If `ingest`, retrieve and correction standing stay intact and the
+  predecessors are visible at both checks, and the stored replacement becomes
+  future at the lock, a changed-body retry of a committed `remember` returns
+  `idempotency_conflict`. Scoped `correct` and the same `remember` with an
+  absent key return `authorisation_denied`.
+- Under the same conditions, if the stored replacement is future at
+  admission and visible at the lock, a matching `remember` retry returns its
+  receipt. Scoped `correct` refuses at admission.
+- If the replacement becomes future at the lock and the admitted
+  `invalidate` grant is lost in the same window, while `ingest` and retrieve
+  standing survive, the predecessors stay visible and retrieve clearance
+  covers the pending replacement, both return `authorisation_denied`. Scoped
+  `correct` records `scoped_correction_denied` on the instance chain.
+  `remember` records `invalidate_grant_not_held` on the realm chain. If
+  retrieve standing is lost as well, both denials can instead be recorded on
+  the instance chain.
+
+The result then carries `supersessions`, pairing each such new fact with the
+facts it superseded; it is absent otherwise, so a remember without
+`supersedes` is unchanged, as is the contract `ingest` operation. A disclosed
+memory fact (in `recall`, `recall-page`, `history` and `suggest`) carries
+`supersedes`, at most 16 identities, sorted, of facts the caller may see that
+were invalidated with it as their replacement; absent when there are none, and
+counted in the response budget like every other field.
+The reverse index on `(superseded_by, fact_id)` exists only on PostgreSQL.
+SQLite scans the small predecessor table and stays at schema 13, the version
+accepted by the SQLite-to-PostgreSQL store move.
+
+On a PostgreSQL store, each item of the memory surface's `remember` `facts`
+may also carry descriptors: `subject` (1 to 160 UTF-8 bytes), `questions` (at
+most 5, each 8 to 200 bytes, distinct after casefolding) and `identifiers` (at
+most 16, each 1 to 128 bytes, no control characters). The canonical JSON of a
+fact's descriptors is at most 2,048 bytes. Absent, null and an empty list mean
+none. Descriptors are stored with the fact in the same transaction, never
+change, and are written by the fact's own writer. Their shape is command
+shape: after REST or MCP wire admission and after the `supersedes` shape
+checks, so a request that breaks both is refused for its `supersedes`, a
+descriptor shape failure, a value of the wrong type included, is refused
+before standing with `invalid_request`
+and an instance-chain `ingest` denial with reason `invalid_descriptors` and
+no fingerprint. Every descriptor string is then screened as fact bodies are,
+under the writer lock, with field paths `facts[i].subject`,
+`facts[i].questions[j]` and `facts[i].identifiers[j]`; a finding is
+`secret_rejected` and stores nothing. A SQLite store, which stays at schema 13
+and has no table for them, refuses well-formed descriptors after `ingest`
+standing is proven with `invalid_request` and a realm-chain `ingest` denial
+with reason `not_supported_on_sqlite`. The idempotency digest covers
+descriptors only when some fact carries them, so a remember without them
+keeps its digest. On PostgreSQL every newly committed `remember` result,
+a plain one included, carries `advice`: for each new fact saved without
+`questions`, its `fact_id` with the closed code `descriptors_absent`, and
+`[]` when every new fact has questions. It is absent on SQLite and on the
+contract `ingest` operation, which is unchanged. A replay returns the result
+as stored, so a result stored before `advice` existed replays without it.
+The stored result of a `remember` with descriptors also records, per
+described fact, the SHA-256 of its stored descriptor bytes; it is not part
+of the public result. The verifier takes such a record only from an
+assertion result whose original audit event is a successful realm `ingest`
+naming exactly that result's assertion and facts, and refuses any such
+record on SQLite. It requires every `fact_descriptors` row to be at its
+fact's own `recorded_at` and to match a record exactly, every record to
+have its row, and `fact_descriptors` row content to obey the bounds above;
+it requires `fact_derived_descriptors` to be empty until its writer exists.
+So a row is bound to the ingest whose hash-chained event names its fact.
+The digest itself lives in the stored result, which is not hash-chained:
+a writer able to rewrite a fact's row and its own ingest's
+stored result consistently is not detected. `history` lists, in `descriptors`, the
+descriptors of each disclosed fact that has any, with their author
+(`principal_id`, the fact's assertion principal) and `recorded_at`, after
+every other record and within the byte budget; absent when there are none.
+Descriptors never appear in a `recall`, `recall-page` or `suggest` hit. The
+tables `fact_descriptors` and `fact_derived_descriptors` exist only on
+PostgreSQL; the store move creates them empty and a backup carries them.
+
+The memory surface's `recall` accepts two optional request fields;
+either may be absent, and an explicit null is refused as `invalid_request`.
+`max_hit_bytes`, 256 to 65,536, caps one hit's body in UTF-8 bytes. A hit
+whose body is longer comes in the excerpt form: `excerpt` (`text`, `start`,
+`end`) and `body_bytes`, the body's length in UTF-8 bytes, in place of `body`.
+Every other hit comes in the body form, exactly as before. The two forms are
+closed and exclusive: a hit carries `body`, or `excerpt` with `body_bytes`,
+never both and never neither. `text` is the body's bytes from `start` to
+`end`, at most `max_hit_bytes` of them, and never splits a UTF-8 sequence. It
+is chosen in two steps:
+
+1. Among windows of whole whitespace-separated words that fit the cap, the one
+   holding the most distinct content tokens of the query, the earliest on a
+   tie. Content tokens follow the lexical-age rule (`cairn.authority.lexical`):
+   common words such as "the" are dropped and endings are folded. A fact can
+   be eligible without a content token of the query (see the ranking policy
+   below). When no
+   window holds a content token of the query, the earliest
+   window that fits is chosen, which need not start at the body's first
+   word: a word longer than the cap belongs to no window.
+2. Only when no word of the body fits the cap: the body's first word, cut at
+   the last character boundary within the cap, so the excerpt ends inside
+   that word. A body of whitespace only yields its opening bytes, cut the
+   same way, so the excerpt is whitespace.
+
+A request without `max_hit_bytes` receives every hit with its whole body,
+exactly as before. Ranking does not depend on `max_hit_bytes`. The byte
+budget counts each hit as returned,
+excerpt and all, and a hit that does not fit is still skipped while
+lower-ranked hits that fit are returned. An excerpt changes a hit's size by
+the JSON-encoded body bytes it leaves out against the fields it adds
+(`excerpt` with its offsets, and `body_bytes`), so a cap can increase or
+decrease how many hits fit.
+
+To read an excerpted fact whole, call `history` with its `fact_id`. `history`
+charges each fact's whole canonical record against its own budget: the body,
+JSON-escaped, plus its identifiers, scope, timestamps and attribution, so a
+fact costs more than its `body_bytes`. Choose a budget comfortably above
+`body_bytes`; if the fact is missing from the result, retry with a larger
+budget. At the default of 16,384 bytes a fact whose record is longer is
+omitted.
+
+Every `recall` response carries `omitted`, counted over eligible facts: those
+in scope that the caller may read and that pass `trust_filters` and
+`relevant_only`. With `relevant_only` false, facts that do not match the query
+are eligible too, whatever their age. `not_returned` counts eligible facts not
+returned; `budget_skipped`, how many of those did not fit the budget (when it
+is above zero, `budget_exhausted` is true; `budget_exhausted` can also be true
+with it at zero when a hit was returned and its relationship context was cut);
+and `skipped_higher_ranked` is true when one of them ranked above a returned
+hit. `folded` lists the identities of at most 16 eligible facts folded as near
+duplicates into a higher-ranked hit that this response returns, in ranking
+order, and the audit event records them as referenced facts: among the first 64
+ranked facts, a fact whose asserting principal is that of a fact kept above
+it, where each assertion is itself visible to the caller, and which shares at
+least nine tenths of the two facts' combined distinct content tokens and
+whose body holds the same negation and modal words as the kept fact's (not,
+no, nor, never, none, nothing, nobody, nowhere, neither, without, except, yes,
+can, could, will, would, shall, should, may, might, must, with n't read as not
+and cannot as can not), so a statement never folds into its negation; two
+facts without content tokens fold only when their bodies are identical. Promoted facts are never folded. Every folded fact is counted in `not_returned`, named or not. `subject_capped` counts eligible facts placed
+after the tenth hit because three hits above them already share their
+subject; they are still returned when the budget allows and are not counted
+in `not_returned`. It is always 0 from this server. The counts cover only facts the caller may read. A predecessor shown in
+`history` intent (below) is disclosed but is not an eligible fact: no counter
+includes it, and one that does not fit the budget is not shown and sets
+`budget_exhausted`. A server older than `folded` and `subject_capped` sends
+`omitted` without them.
+
+`intent`, one of `current`, `history` or `lookup`, says how to read the query;
+an invalid value is refused as `invalid_request`. Without it, the query is read by
+fixed rules: a query that holds an identifier and at most six distinct
+content tokens, as `cairn.authority.lexical.tokens` computes them, reads as
+`lookup`;
+otherwise one in which `previous`, `earlier`, `before` or `originally` is a
+whole word, or `used to` or `changed from` are two adjacent whole words, reads
+as `history`; otherwise as `current`. Identifiers are taken from the query
+and from each fact's body by fixed patterns: dotted numbers (a leading `v`
+ignored), runs of 7 to 40 hexadecimal characters holding a digit and a
+letter, `#n`, `PR n`, `pull request n` and `issue n` (leading zeros
+ignored), ISO dates that exist in the calendar, and words joined by `.`, `-`,
+`_`, `/`, `:` or `@` that hold a letter (a character for which Python's
+`str.isalpha` is true), compared casefolded.
+
+- `current`: the ranking described below, nothing more.
+- `lookup`: when the query holds an identifier, the facts in the identifier
+  list (up to 256, see below) form a first tier ranked before every other
+  fact; their scores are at least 0.5 and every other hit's at most 0.5.
+  Without an identifier in the query, `lookup` ranks as `current`.
+- `history`: as `current`, and each of the first three hits of the ranking,
+  taken before the byte budget, is followed by facts it directly superseded
+  that pass `trust_filters`: the newest 16 by recorded time, then identity,
+  among the 128 lowest-identity facts it directly superseded that are visible
+  to the caller under the rule `history` applies to a superseded fact. Each is
+  shown once, after its successor, carrying `superseded_by`, the identity of
+  that hit, and that hit's `relevance_score`. A predecessor is shown only when
+  its successor is returned and the predecessor fits the budget.
+  `superseded_by` appears on no other hit.
+
+Recall's ranking policy is named in `policy`, in the `fused/v1` family:
+reciprocal rank fusion (k 60, equal weights) of up to three lists, each
+computed over the facts in scope that the caller may read and that pass
+`trust_filters`, and each keeping ranks up to 256 (facts sharing a rank are
+kept together): identifiers,
+active when the query has one; body words, active when the query has a
+content token (BM25 over the caller's facts when semantic evidence is
+present, otherwise a count of shared content tokens); and body vectors,
+active when semantic evidence is present. Ties go to the newer fact, then
+the lower identity. The string names the lists active for the request (a
+list can be active and hold no hit) and the identifier tier when it
+applies. With `relevant_only` true, a fact is eligible only if
+it shares an identifier with the query, is a graded fact or member of the
+semantic evidence (on PostgreSQL, only if it holds one of the body-vector
+list's 256 places), or shares a word with the query: any raw word when a grading semantic
+source answered, otherwise a content token. The filter is therefore broad:
+the ranking and the byte budget decide what a caller sees. `relevance_score` is the displayed
+score in [0, 1], and it does not rise down the hits of a `recall` response.
+
+`recall-page` takes no `intent` and reads the query by the fixed rules
+above. It folds nothing and shows no predecessors. The request and response
+shapes of `history` and `suggest` are unchanged. `suggest`'s retrieval
+candidates are ranked as `recall` ranks them, so which of those it returns
+can differ from earlier servers.
+
+`recall-page` returns whole fact records and never skips a fact record to fit
+its byte budget; its own default for `relevant_only` is true. Each page checks again
+that each fact it lists is still readable by the caller.
+A record larger than its budget is refused with `page_budget_too_small` and
+its `minimum_budget`. It freezes at most 4,096 eligible facts:
+`selection_complete` false means more were eligible, and those beyond the
+first 4,096 cannot be paged. Rewording the query does not reduce eligibility
+when `relevant_only` is false, since every fact in scope is then eligible.
+To narrow it, repeat the first page's request at the same scope without the
+cursor and change one thing only: set `relevant_only` true if it was false;
+or, to narrow by trust, drop at least one of the trust classes already
+allowed while keeping at least one. Keep `trust_filters` as it was otherwise:
+omitting it, or sending an empty list, allows every class. When a page
+reports `facts_remaining` true without a `next_cursor`, no continuation
+cursor is available: repeat the first page's request without the cursor.
 
 Declassification is not a v0.1 operation. It requires a separately designed
 and audited capability before it may be introduced.

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -396,6 +397,110 @@ def test_parser_rejects_non_closed_event_fields(change: str) -> None:
 
     with pytest.raises(AuditValueError):
         parse_canonical_audit_bytes(encoded)
+
+
+def test_reference_audit_events_have_a_closed_version_and_separate_hash_domain() -> (
+    None
+):
+    previous = _chained_realm_denial()
+    body, predecessor = previous.draft.affected_fact_ids
+    event = replace(
+        previous,
+        draft=replace(
+            previous.draft,
+            action_kind=ActionKind.DATA,
+            action_code="memory-history",
+            outcome=Outcome.ALLOW,
+            reason_code="memory_read_completed",
+            affected_fact_ids=(body,),
+            referenced_fact_ids=(predecessor,),
+        ),
+    )
+    canonical = canonical_audit_bytes(event)
+    document = json.loads(canonical)
+    assert document["schema"] == "cairn.audit/v2"
+    assert document["affected_fact_ids"] == [str(body)]
+    assert document["referenced_fact_ids"] == [str(predecessor)]
+    assert document["parent_mutation_id"] is None
+    assert parse_canonical_audit_bytes(canonical) == event
+    assert (
+        hash_audit_event(event)
+        == hashlib.sha256(b"cairn.audit/v2\x00" + canonical).digest()
+    )
+    with pytest.raises(AuditValueError, match="referenced_fact_ids_forbidden"):
+        replace(event.draft, outcome=Outcome.DENY)
+    for malformed in (
+        {**document, "schema": "cairn.audit/v1"},
+        {**document, "referenced_fact_ids": []},
+        {**document, "referenced_fact_ids": [str(predecessor), str(predecessor)]},
+    ):
+        with pytest.raises(AuditValueError):
+            parse_canonical_audit_bytes(
+                json.dumps(malformed, sort_keys=True, separators=(",", ":")).encode()
+            )
+
+
+def test_a_child_correction_names_its_parent_inside_the_version_two_hash() -> None:
+    previous = _chained_realm_denial()
+    parent = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    own = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    draft = replace(
+        previous.draft,
+        action_kind=ActionKind.DATA,
+        action_code="invalidate",
+        outcome=Outcome.ALLOW,
+        reason_code="facts_invalidated",
+        mutation_id=own,
+        replay_of_mutation_id=None,
+        parent_mutation_id=parent,
+    )
+    event = replace(previous, draft=draft)
+    canonical = canonical_audit_bytes(event)
+    document = json.loads(canonical)
+    assert document["schema"] == "cairn.audit/v2"
+    assert document["parent_mutation_id"] == str(parent)
+    assert document["referenced_fact_ids"] == []
+    assert parse_canonical_audit_bytes(canonical) == event
+    assert (
+        hash_audit_event(event)
+        == hashlib.sha256(b"cairn.audit/v2\x00" + canonical).digest()
+    )
+    # Without the link the same event is version one, under the other domain.
+    plain = replace(event, draft=replace(draft, parent_mutation_id=None))
+    assert json.loads(canonical_audit_bytes(plain))["schema"] == "cairn.audit/v1"
+    assert hash_audit_event(plain) != hash_audit_event(event)
+    # Each draft is valid but for the one rule it breaks, so each guard is
+    # the only thing that can refuse it.
+    instance = {
+        "chain_kind": ChainKind.INSTANCE,
+        "chain_identity": "99999999-9999-4999-8999-999999999999",
+        "source_scope": None,
+        "requested_scope": None,
+        "target_scope": None,
+    }
+    unlinked = replace(draft, parent_mutation_id=None)
+    for forbidden in (
+        {"outcome": Outcome.DENY},
+        {"action_code": "ingest"},
+        {"action_kind": ActionKind.ADMINISTRATION},
+        {"mutation_id": None},
+        {"mutation_id": parent},
+        {"replay_of_mutation_id": own},
+        instance,
+    ):
+        replace(unlinked, **forbidden)
+        with pytest.raises(AuditValueError, match="parent_mutation_id_forbidden"):
+            replace(draft, **forbidden)
+    for malformed in (
+        {**document, "schema": "cairn.audit/v1"},
+        {**document, "parent_mutation_id": None},
+        {**document, "parent_mutation_id": str(parent).upper()},
+        {key: value for key, value in document.items() if key != "referenced_fact_ids"},
+    ):
+        with pytest.raises(AuditValueError):
+            parse_canonical_audit_bytes(
+                json.dumps(malformed, sort_keys=True, separators=(",", ":")).encode()
+            )
 
 
 @pytest.mark.parametrize(

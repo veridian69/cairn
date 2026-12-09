@@ -10,7 +10,6 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import datetime
-from pathlib import Path
 from typing import cast
 from uuid import RFC_4122, UUID
 
@@ -56,7 +55,8 @@ from cairn.authority.session_types import (
     SessionSnapshot,
 )
 from cairn.catalogue.audit import ActionKind, AuditValueError, Classification, Outcome
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp, read_connection
+from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp
+from cairn.catalogue.store import CatalogueStore, Utf8Text
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CompoundTransaction,
@@ -88,14 +88,14 @@ _ACTIONS = {
 class CairnSessions:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
         screen: SecretScreen,
         authority: CairnAuthority,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._transactions = transactions
         self._clock = clock
         self._uuid_factory = uuid_factory
@@ -572,7 +572,7 @@ class CairnSessions:
                     (
                         sid,
                         str(command.turn_id),
-                        command.reason,
+                        Utf8Text(command.reason),
                         str(receipt.mutation_id),
                     ),
                 )
@@ -630,7 +630,7 @@ class CairnSessions:
         action = _ACTIONS[type(command)]
         now = self._clock()
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
                 authorising, classification = self._access(
                     fetch, actor, command, now, correlation_id

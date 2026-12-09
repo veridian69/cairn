@@ -1,6 +1,5 @@
 """Memory denials become realm attributable only after live retrieve standing."""
 
-import sqlite3
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -8,7 +7,11 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
+from support.catalogue_fixture import Catalogue
+from support.catalogue_scan import failing_at
+from support.store import catalogue_store
 from test_memory import _memory, _seed
+from test_mutations import _tampered
 from test_retrieval import (
     _CORRELATION_ID,
     _NOW,
@@ -30,7 +33,8 @@ from cairn.catalogue.audit import (
     Scope,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite import _open_write_connection
+from cairn.catalogue.sqlite_store import SqliteConstraintViolation
+from cairn.catalogue.store import StoreConstraintViolation
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -40,6 +44,7 @@ from cairn.catalogue.transactions import (
 from cairn.screening import SecretScreen
 
 _SECRET = "-----BEGIN RSA PRIVATE KEY-----"
+_OUTCOME = "ck_audit_events_outcome"
 
 
 @pytest.mark.parametrize(
@@ -63,7 +68,7 @@ _SECRET = "-----BEGIN RSA PRIVATE KEY-----"
     ],
 )
 def test_post_standing_denial_enters_realm_chain(
-    tmp_path: Path, case: str, reason: str, code: FailureCode
+    catalogue: Catalogue, tmp_path: Path, case: str, reason: str, code: FailureCode
 ) -> None:
     _seed(tmp_path)
     (left, right), evidence = _ingest_with_evidence(
@@ -150,7 +155,7 @@ def test_post_standing_denial_enters_realm_chain(
 
 @pytest.mark.parametrize("scope", [_SCOPE, Scope("unknown", ())])
 def test_without_standing_denial_stays_on_instance_chain(
-    tmp_path: Path, scope: Scope
+    catalogue: Catalogue, tmp_path: Path, scope: Scope
 ) -> None:
     _seed_catalogue(tmp_path)
     result = _memory(tmp_path).recall(
@@ -170,7 +175,7 @@ def test_without_standing_denial_stays_on_instance_chain(
 
 @pytest.mark.parametrize("keep_retrieve", [False, True])
 def test_writer_lock_rechecks_standing_for_denial_routing(
-    tmp_path: Path, keep_retrieve: bool
+    catalogue: Catalogue, tmp_path: Path, keep_retrieve: bool
 ) -> None:
     _seed(tmp_path)
     (left, right), _ = _ingest_with_evidence(
@@ -186,9 +191,9 @@ def test_writer_lock_rechecks_standing_for_denial_routing(
     later = _NOW + timedelta(days=365)
     times = iter((_NOW, later))
     service = memory.CairnMemory(
-        tmp_path,
+        catalogue_store(tmp_path),
         CatalogueTransactions(
-            tmp_path,
+            catalogue_store(tmp_path),
             writer_gate=threading.Lock(),
             clock=lambda: later,
             uuid_factory=uuid4,
@@ -218,19 +223,46 @@ def test_writer_lock_rechecks_standing_for_denial_routing(
     )
 
 
-def test_denial_audit_failure_propagates_without_a_response(tmp_path: Path) -> None:
+# The audit append, the product's (CatalogueTransactions._append): its
+# tenth bound parameter is outcome.
+_AUDIT = (
+    "INSERT INTO audit_events (chain_kind, chain_identity, sequence, event_id, "
+    "recorded_at, previous_hash, event_hash, action_kind, action_code, outcome, "
+    "reason_code, canonical_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def test_denial_audit_failure_propagates_without_a_response(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The recall denial's audit insert fails: the audit write rolls back
+    and the backend's exception propagates before any response is built.
+    On SQLite the insert is refused by a trigger, written through the
+    fixture's schema tamper, and the exception is the driver's
+    (``SqliteConstraintViolation``, an ``IntegrityError``) with the
+    trigger's message; on PostgreSQL a trigger would change the definition
+    digest, so the fault is injected at the store's send (``failing_at``,
+    decision 6): the registered insert with ``outcome`` invalid, refused by
+    its CHECK, and the exception is ``StoreConstraintViolation`` named by
+    it, with no commit in the failed audit transaction."""
     _seed(tmp_path)
     before = _rows(tmp_path, "SELECT * FROM audit_events")
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute(
-            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events "
-            "BEGIN SELECT RAISE(ABORT, 'synthetic audit failure'); END"
-        )
-        connection.commit()
-    with pytest.raises(sqlite3.IntegrityError, match="synthetic audit failure"):
-        _memory(tmp_path).recall(
-            _agent_actor(),
-            memory.Recall(_SCOPE, "memory", 0),
-            correlation_id=uuid4(),
-        )
+    recall = memory.Recall(_SCOPE, "memory", 0)
+    if catalogue.backend == "sqlite":
+        with _tampered(catalogue, tmp_path, "schema") as connection:
+            connection.execute(
+                "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic audit failure'); END"
+            )
+        with pytest.raises(SqliteConstraintViolation, match="synthetic audit failure"):
+            _memory(tmp_path).recall(_agent_actor(), recall, correlation_id=uuid4())
+    else:
+        with failing_at(tmp_path, _AUDIT, 10, b"invalid", _OUTCOME) as fault:
+            with pytest.raises(StoreConstraintViolation) as raised:
+                _memory(tmp_path).recall(_agent_actor(), recall, correlation_id=uuid4())
+        assert type(raised.value) is StoreConstraintViolation
+        assert raised.value.name == _OUTCOME
+        after = [text for text, _ in fault.after()]
+        assert after[0] == "ROLLBACK"
+        assert "COMMIT" not in after
     assert _rows(tmp_path, "SELECT * FROM audit_events") == before

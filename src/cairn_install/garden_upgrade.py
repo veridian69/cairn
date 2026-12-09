@@ -14,6 +14,7 @@ import stat
 import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import garden, workflow
@@ -31,6 +32,11 @@ _PHASES = (
     "verified",
     "complete",
 )
+# gardenauth embeds diagnose_path.txt: the one Cairn path a release accepts.
+_DIAGNOSE_FILE = re.compile(rb"(/memory/v[0-9]+/diagnose)\n")
+# Releases before that file compared this literal in gardenauth/auth.go.
+_V1_CHECK = b'u.Path != "/memory/v1/diagnose"'
+_ANY_DIAGNOSE = re.compile(rb"/memory/v[0-9]+/diagnose")
 
 
 def _version(value: str) -> tuple[int, ...]:
@@ -130,6 +136,92 @@ def _current_artefact(ctx: Context) -> dict[str, str]:
     ):
         raise InstallError("Owned Garden image receipt is missing or invalid")
     return {"image": image, "id": identifier}
+
+
+def _required_diagnose(source: Path) -> str:
+    """Return the Cairn diagnose path the Garden release at source accepts."""
+    root = source / "garden" / "internal" / "gardenauth"
+    try:
+        value = (root / "diagnose_path.txt").read_bytes()
+    except FileNotFoundError:
+        value = None
+    except OSError as error:
+        raise InstallError(f"Cannot read {root / 'diagnose_path.txt'}") from error
+    if value is not None:
+        match = _DIAGNOSE_FILE.fullmatch(value)
+        if match is None:
+            raise InstallError(f"Malformed {root / 'diagnose_path.txt'}")
+        return match.group(1).decode()
+    # No file: only the pre-file v1 shape is accepted, with the literal v1
+    # comparison and no other diagnose path anywhere in auth.go.
+    try:
+        auth = (root / "auth.go").read_bytes()
+    except OSError:
+        auth = b""
+    paths = set(_ANY_DIAGNOSE.findall(auth))
+    if auth.count(_V1_CHECK) == 1 and paths == {b"/memory/v1/diagnose"}:
+        return "/memory/v1/diagnose"
+    raise InstallError(f"Cannot determine the Cairn endpoint Garden requires in {root}")
+
+
+def _configured_diagnose(ctx: Context) -> str:
+    """Return the diagnose path in the owned configuration an upgrade keeps."""
+    if ctx.mode == "garden-server":
+        from . import sudo
+
+        key = "/etc/garden/garden.json"
+        path = sudo.stage_root(ctx) / key.lstrip("/")
+        expected = ctx.state["server"]["installed"].get(key)
+        # The live file too, as validate_ownership does: a hand edit between
+        # attempts must not pass on the staged copy alone.
+        if expected is None or sudo.digest(ctx, key) != expected:
+            raise InstallError(f"Installed Garden configuration changed: {key}")
+    else:
+        path = ctx.root / "garden" / "host.json"
+        expected = ctx.state["owned_files"].get(str(path))
+    raw = read_owned(path)
+    if expected is None or hashlib.sha256(raw).hexdigest() != expected:
+        raise InstallError(
+            f"Owned Garden configuration is unrecorded or changed: {path}"
+        )
+    document = garden._document(raw)
+    gateway = document if ctx.mode == "garden-server" else document.get("gateway")
+    auth = gateway.get("auth") if isinstance(gateway, dict) else None
+    endpoint = auth.get("endpoint") if isinstance(auth, dict) else None
+    if not isinstance(endpoint, str):
+        raise InstallError(f"Garden configuration has no Cairn endpoint: {path}")
+    return urlsplit(endpoint).path
+
+
+def _require_memory_surface(
+    ctx: Context, source: Path, journal: dict[str, Any] | None
+) -> None:
+    """Refuse, before any adapter work, a release that cannot run as configured.
+
+    garden-upgrade keeps Garden's configuration and never changes Cairn, so a
+    release requiring another diagnose path would not start, or would call a
+    path the installation's Cairn does not serve. A pending journal (from an
+    installer without this check) is refused at every phase; rollback is not.
+    """
+    configured, required = _configured_diagnose(ctx), _required_diagnose(source)
+    if configured == required:
+        return
+    if journal is None:
+        state = "Garden was not stopped"
+    else:
+        back = f"garden-upgrade --name {ctx.name} --rollback"
+        if journal.get("new_started"):
+            back += " --restore-data"
+        state = (
+            f"an unfinished upgrade is at phase {journal['phase']}; "
+            f"run {back} to return to the configured release"
+        )
+    raise InstallError(
+        f"The new Garden release requires Cairn's {required}, but this Garden "
+        f"is configured for {configured}; garden-upgrade keeps that "
+        f"configuration and does not change Cairn. {state}; {garden.CUTOVER}",
+        "memory_cutover_required",
+    )
 
 
 def _source(ctx: Context, adapter: workflow.Adapter) -> dict[str, Any]:
@@ -620,6 +712,8 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
                 raise InstallError(
                     "Garden downgrade is refused; use --rollback for the retained release"
                 )
+        if not args.rollback:
+            _require_memory_surface(ctx, source, journal if pending else None)
         announcements = [
             "Garden will stop for a cold copy and release change; Cairn stays running."
         ]

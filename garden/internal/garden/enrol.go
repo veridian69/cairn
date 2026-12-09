@@ -42,13 +42,17 @@ type enrolBucket struct {
 // allow spends a token at now, refilling at enrolRefillPerMinute up to enrolBurst. A clock that
 // moves backwards refills nothing.
 func (b *enrolBucket) allow(now time.Time) bool {
+	return b.allowRate(now, enrolBurst, enrolRefillPerMinute)
+}
+
+func (b *enrolBucket) allowRate(now time.Time, burst, refillPerMinute float64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.at.IsZero() {
-		b.tokens, b.at = enrolBurst, now
+		b.tokens, b.at = burst, now
 	}
 	if elapsed := now.Sub(b.at); elapsed > 0 {
-		b.tokens = min(float64(enrolBurst), b.tokens+elapsed.Minutes()*enrolRefillPerMinute)
+		b.tokens = min(burst, b.tokens+elapsed.Minutes()*refillPerMinute)
 		b.at = now
 	}
 	if b.tokens < 1 {
@@ -61,26 +65,8 @@ func (b *enrolBucket) allow(now time.Time) bool {
 // enrol redeems an invite for the identity it names. It is reached only when invites_dir is set.
 // Responses never carry a secret or token in an error, and nothing here is logged.
 func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.PublicEndpoint != "" && !matchesPublicAuthority(s.cfg.PublicEndpoint, r.Host) {
-		enrolError(w, http.StatusForbidden, "forbidden", "invalid Host header")
-		return
-	}
-	if len(r.Header.Values("Origin")) != 0 {
-		enrolError(w, http.StatusForbidden, "forbidden", "origin forbidden")
-		return
-	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		enrolError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
-		return
-	}
-	if !isJSONContentType(r.Header.Values("Content-Type")) {
-		enrolError(w, http.StatusBadRequest, "invalid_request", "Content-Type must be application/json")
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, enrolBodyBytes+1))
-	if err != nil || len(data) > enrolBodyBytes {
-		enrolError(w, http.StatusBadRequest, "invalid_request", "request body must be at most 4 KiB")
+	data, ok := s.enrolmentBody(w, r)
+	if !ok {
 		return
 	}
 	secret, ok := decodeEnrolSecret(data)
@@ -100,7 +86,7 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 	}
 	// Read without claiming: a join that arrives before the operator's reload must stay redeemable.
 	record, err := readInvite(s.cfg.InvitesDir, invite.ID(secret))
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errInvalidInvite) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errInvalidInvite) || record.Payload == invite.PayloadLoginCLI {
 		enrolError(w, http.StatusNotFound, "not_found", "no such unredeemed Garden invite")
 		return
 	}
@@ -120,6 +106,10 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		enrolError(w, http.StatusServiceUnavailable, "unavailable", "Garden invites are unavailable")
+		return
+	}
+	if claimed.Payload == invite.PayloadLoginCLI {
+		enrolError(w, http.StatusNotFound, "not_found", "no such unredeemed Garden invite")
 		return
 	}
 	token, err := claimed.Open(secret, s.now())
@@ -144,6 +134,33 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 		response.Token = token
 	}
 	writeEnrolJSON(w, http.StatusOK, response)
+}
+
+// enrolmentBody applies the shared request guards before either protocol does any store work.
+func (s *Server) enrolmentBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if s.cfg.PublicEndpoint != "" && !matchesPublicAuthority(s.cfg.PublicEndpoint, r.Host) {
+		enrolError(w, http.StatusForbidden, "forbidden", "invalid Host header")
+		return nil, false
+	}
+	if len(r.Header.Values("Origin")) != 0 {
+		enrolError(w, http.StatusForbidden, "forbidden", "origin forbidden")
+		return nil, false
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		enrolError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
+		return nil, false
+	}
+	if !isJSONContentType(r.Header.Values("Content-Type")) {
+		enrolError(w, http.StatusBadRequest, "invalid_request", "Content-Type must be application/json")
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, enrolBodyBytes+1))
+	if err != nil || len(data) > enrolBodyBytes {
+		enrolError(w, http.StatusBadRequest, "invalid_request", "request body must be at most 4 KiB")
+		return nil, false
+	}
+	return data, true
 }
 
 // decodeEnrolSecret applies invite.EnrolRequest's strict decode: no case aliases or duplicate

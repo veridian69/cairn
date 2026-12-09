@@ -25,18 +25,18 @@ from cairn.client import claude_lifecycle as lifecycle
 from cairn.client.host_installation import InstallationError
 
 READS = {
-    "/memory/v1/diagnose",
-    "/memory/v1/recall",
-    "/memory/v1/history",
-    "/memory/v1/session-read",
+    "/memory/v2/diagnose",
+    "/memory/v2/recall",
+    "/memory/v2/history",
+    "/memory/v2/session-read",
 }
 SESSION = {
-    "/memory/v1/session-open",
-    "/memory/v1/visit-issue",
-    "/memory/v1/visit-acknowledge",
-    "/memory/v1/turn-begin",
-    "/memory/v1/turn-prepare",
-    "/memory/v1/turn-commit",
+    "/memory/v2/session-open",
+    "/memory/v2/visit-issue",
+    "/memory/v2/visit-acknowledge",
+    "/memory/v2/turn-begin",
+    "/memory/v2/turn-prepare",
+    "/memory/v2/turn-commit",
 }
 UUID_PATTERN = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -173,10 +173,10 @@ async def test_session_start_untrusted_briefing_then_acknowledgement(
         assert "Current work: port migration." in text
         assert len(text) <= lifecycle.CONTEXT_LIMIT
         assert "systemMessage" not in result
-        assert transport.paths.index("/memory/v1/visit-issue") < transport.paths.index(
-            "/memory/v1/visit-acknowledge"
+        assert transport.paths.index("/memory/v2/visit-issue") < transport.paths.index(
+            "/memory/v2/visit-acknowledge"
         )
-        assert "/memory/v1/turn-begin" not in transport.paths
+        assert "/memory/v2/turn-begin" not in transport.paths
         assert_no_authority(transport)
         assert not marker.exists()
         code, status = await invoke(path, "status", {}, http._transport)
@@ -225,7 +225,7 @@ async def test_expected_instance_refusal_precedes_content(
         ):
             transport = Boundary(http._transport)
             result = await deliver(path, name, payload, transport)
-            assert transport.paths == ["/memory/v1/diagnose"], name
+            assert transport.paths == ["/memory/v2/diagnose"], name
             assert "7000" not in json.dumps(result)
             assert "degraded" in result["systemMessage"] or (
                 "did not save" in result["systemMessage"]
@@ -247,11 +247,11 @@ async def test_stop_saves_only_selected_lines_and_duplicates_reconcile(
         ids = saved_ids(first)
         assert len(ids) == 2
         assert_no_authority(transport)
-        begin_keys = transport.keys["/memory/v1/turn-begin"]
+        begin_keys = transport.keys["/memory/v2/turn-begin"]
         duplicate = Boundary(http._transport)
         second = await deliver(path, "stop", payload, duplicate)
         assert second == first
-        assert duplicate.keys["/memory/v1/turn-begin"] == begin_keys
+        assert duplicate.keys["/memory/v2/turn-begin"] == begin_keys
         active = event("stop", last_assistant_message=BLOCK, stop_hook_active=True)
         assert await deliver(path, "stop", active, http._transport) == first
         state = inventory(instance)
@@ -383,7 +383,7 @@ async def test_interrupted_mutation_reconciled_with_original_identities(
         retry = Boundary(http._transport)
         recovered = await deliver(path, "stop", payload, retry)
         assert UUID_PATTERN.findall(recovered["systemMessage"])[-2:] == identities
-        assert retry.keys["/memory/v1/turn-begin"] == lost.keys["/memory/v1/turn-begin"]
+        assert retry.keys["/memory/v2/turn-begin"] == lost.keys["/memory/v2/turn-begin"]
         assert len(saved_ids(recovered)) == 2
         with read_connection(instance.data_path) as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 2

@@ -29,7 +29,6 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import batched
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
@@ -41,8 +40,8 @@ from cairn.catalogue.audit import (
 )
 from cairn.catalogue.sqlite import (
     parse_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.projection.adapter import (
     FactProjected,
@@ -70,7 +69,7 @@ class RebuildReport:
 
 
 def rebuild_index(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     index: IndexAdapter,
     *,
@@ -128,7 +127,7 @@ def rebuild_index(
     partition set, so a caller feeding many partitions at a large
     ``chunk_size`` should be aware.
     """
-    superseded = _enqueue_rebuild_work(data_path, transactions, uuid_factory)
+    superseded, _ = _enqueue_rebuild_work(store, transactions, uuid_factory)
     index.clear(None)
     projected = 0
     failed = 0
@@ -188,7 +187,7 @@ def rebuild_index(
             return (1, 0)
         return (0, 1)
 
-    for state in _stored_facts(data_path, batch_size):
+    for state in _stored_facts(store, batch_size):
         if state is None:
             unreadable += 1
             continue
@@ -219,7 +218,7 @@ def rebuild_index(
 
 
 def _stored_facts(
-    data_path: Path, batch_size: int
+    store: CatalogueStore, batch_size: int
 ) -> Iterator[ProjectedFactState | None]:
     """Every fact, oldest first, with its invalidation state.
 
@@ -231,7 +230,7 @@ def _stored_facts(
     """
     after: tuple[str, str] | None = None
     while True:
-        with read_connection(data_path) as connection:
+        with store.read() as connection:
             if after is None:
                 rows = connection.execute(
                     "SELECT f.fact_id, f.realm_id, f.scope_segments, f.body, "
@@ -320,13 +319,30 @@ def _stored_segments(value: str) -> tuple[ScopeSegment, ...]:
     return tuple(segments)
 
 
+def stage_rebuild(
+    store: CatalogueStore,
+    transactions: CatalogueTransactions,
+    index: IndexAdapter,
+    *,
+    uuid_factory: Callable[[], UUID],
+) -> tuple[int, int]:
+    """``rebuild_index``'s enqueue and clear, and nothing projected (plan
+    slice 6, decision 11, PostgreSQL): the serving instance's delivery
+    worker drains the rows, embedding every fact again. Returns the rows
+    superseded and the rows queued."""
+    staged = _enqueue_rebuild_work(store, transactions, uuid_factory)
+    index.clear(None)
+    return staged
+
+
 def _enqueue_rebuild_work(
-    data_path: Path,
+    store: CatalogueStore,
     transactions: CatalogueTransactions,
     uuid_factory: Callable[[], UUID],
-) -> int:
+) -> tuple[int, int]:
     """One ``fact-rebuild`` row per catalogue fact, replacing whatever the
-    outbox held, in a single transaction.
+    outbox held, in a single transaction. Returns the rows replaced and the
+    rows written.
 
     Superseding rather than adding is required, not tidiness. A fact left
     holding both a custody row and a rebuild row would keep the custody row
@@ -342,7 +358,7 @@ def _enqueue_rebuild_work(
     declare. The index has owed each fact since it was recorded, and that
     is what the column then says.
     """
-    with read_connection(data_path) as connection:
+    with store.read() as connection:
         facts = connection.execute(
             "SELECT fact_id, recorded_at FROM facts ORDER BY recorded_at, fact_id"
         ).fetchall()
@@ -359,7 +375,7 @@ def _enqueue_rebuild_work(
             )
         return cast(int, rows[0][0])
 
-    return transactions.execute_compound(work)
+    return transactions.execute_compound(work), len(facts)
 
 
 def _discharge_bulk(

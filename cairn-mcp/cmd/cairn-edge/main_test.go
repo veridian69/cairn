@@ -27,7 +27,7 @@ func writeEdgeConfig(t *testing.T, dir string, upstream string) string {
 }
 
 func TestCheckValidConfiguration(t *testing.T) {
-	path := writeEdgeConfig(t, t.TempDir(), "http://127.0.0.1:1/memory/v1/mcp")
+	path := writeEdgeConfig(t, t.TempDir(), "http://127.0.0.1:1/memory/v2/mcp")
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"check", "--config", path}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr.String())
@@ -39,7 +39,7 @@ func TestCheckValidConfiguration(t *testing.T) {
 
 func TestCheckMissingCredentialIsBland(t *testing.T) {
 	dir := t.TempDir()
-	path := writeEdgeConfig(t, dir, "http://127.0.0.1:1/memory/v1/mcp")
+	path := writeEdgeConfig(t, dir, "http://127.0.0.1:1/memory/v2/mcp")
 	if err := os.Remove(filepath.Join(dir, "claude-ai")); err != nil {
 		t.Fatal(err)
 	}

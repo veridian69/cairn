@@ -27,12 +27,6 @@ import (
 	"github.com/veridian69/cairn/garden/internal/invite"
 )
 
-// Join redeems an invite at its gateway and installs the identity it returns in the Garden home.
-// The gateway is trusted only through the CA the invite pins: its certificate chain must contain
-// that CA, and its leaf must verify for the endpoint host against that CA alone. The home is
-// checked before the invite is spent, and the identity is written only after every check against
-// the response has passed.
-
 const (
 	joinCAFile  = "tls/internal-ca.pem"
 	joinTimeout = 30 * time.Second
@@ -58,6 +52,32 @@ type JoinResult struct {
 // still hold when the identity is written. A refusal after redemption spends the invite and writes
 // nothing.
 func Join(ctx context.Context, dir string, code invite.Code) (JoinResult, error) {
+	return withJoinHome(dir, code.Endpoint, unusedInvite, func(root *os.Root, result JoinResult, existing *Home) (JoinResult, error) {
+		// The code names the identity, so a name already here is refused before the invite is spent.
+		// The gateway's answer must then agree with the code.
+		if code.Name != "" {
+			token, sealed, err := identityFiles(root, code.Name)
+			if err != nil {
+				return result, err
+			}
+			if token || sealed {
+				return result, fmt.Errorf("identity %s is already in this home; the invite was not used", code.Name)
+			}
+		}
+		enrolled, pinned, err := redeemInvite(ctx, code, func(der []byte) error {
+			return unusedInvite(joinCheckCA(root, existing != nil, der))
+		})
+		if err != nil {
+			return result, err
+		}
+		if code.Name != "" && (enrolled.Name != code.Name || enrolled.Harness != code.Harness) {
+			return result, spent(errors.New("the gateway's identity does not match the invite code"))
+		}
+		return installJoinedIdentity(root, result, existing, code.Endpoint, enrolled, pinned, spent)
+	})
+}
+
+func withJoinHome(dir, endpoint string, preflightError func(error) error, work func(*os.Root, JoinResult, *Home) (JoinResult, error)) (JoinResult, error) {
 	result := JoinResult{}
 	dst, err := filepath.Abs(dir)
 	if err != nil {
@@ -75,68 +95,49 @@ func Join(ctx context.Context, dir string, code invite.Code) (JoinResult, error)
 	}
 	defer unlock()
 
-	existing, err := joinPreflight(root, dst, code.Endpoint)
+	existing, err := joinPreflight(root, dst, endpoint)
 	if err != nil {
-		return result, err
+		return result, preflightError(err)
 	}
-	// The code names the identity, so a name already here is refused before the invite is spent.
-	// The gateway's answer must then agree with the code.
-	if code.Name != "" {
-		token, sealed, err := identityFiles(root, code.Name)
-		if err != nil {
-			return result, err
-		}
-		if token || sealed {
-			return result, fmt.Errorf("identity %s is already in this home; the invite was not used", code.Name)
-		}
-	}
-	enrolled, pinned, err := redeemInvite(ctx, code, func(der []byte) error {
-		return joinCheckCA(root, existing != nil, der)
-	})
-	if err != nil {
-		return result, err
-	}
+	return work(root, result, existing)
+}
 
-	// Everything the response decides is checked before the first write.
-	resp := enrolled
+// installJoinedIdentity validates and installs an enrolment response under the home lock.
+func installJoinedIdentity(root *os.Root, result JoinResult, existing *Home, endpoint string, resp invite.EnrolResponse, pinned []byte, refuse func(error) error) (JoinResult, error) {
+	dst := result.Home
 	if !participantName.MatchString(resp.Name) {
-		return result, spent(errInvalidIdentity)
+		return result, refuse(errInvalidIdentity)
 	}
 	if !invite.ValidHarness(resp.Harness) {
-		return result, spent(errors.New("the gateway returned an unknown harness"))
+		return result, refuse(errors.New("the gateway returned an unknown harness"))
 	}
-	if (code.Name != "" && resp.Name != code.Name) || (code.Name != "" && resp.Harness != code.Harness) {
-		return result, spent(errors.New("the gateway's identity does not match the invite code"))
-	}
-	// A human (cli) identity arrives already sealed under its passphrase, chosen by the operator
-	// at invite time, so the plain token never leaves the gateway host; any other identity
-	// arrives as a token. Anything else is refused.
+	// The installer takes a passphrase-sealed identity for cli and a token for other harnesses.
 	if resp.Harness == "cli" {
 		if resp.Token != "" || identityseal.Check([]byte(resp.SealedIdentity)) != nil {
-			return result, spent(errors.New("the gateway did not return a sealed human identity"))
+			return result, refuse(errors.New("the gateway did not return a sealed human identity"))
 		}
 	} else if resp.SealedIdentity != "" || !validToken(resp.Token) {
-		return result, spent(errors.New("the gateway returned an invalid credential"))
+		return result, refuse(errors.New("the gateway returned an invalid credential"))
 	}
-	binding := Profile{GardenEndpoint: code.Endpoint, GardenTLSCAFile: joinCAFile, InstanceID: resp.InstanceID, Scope: resp.Scope, Classification: resp.Classification}
+	binding := Profile{GardenEndpoint: endpoint, GardenTLSCAFile: joinCAFile, InstanceID: resp.InstanceID, Scope: resp.Scope, Classification: resp.Classification}
 	if err := validateBinding(binding); err != nil {
-		return result, spent(fmt.Errorf("the gateway returned an invalid binding: %v", err))
+		return result, refuse(fmt.Errorf("the gateway returned an invalid binding: %v", err))
 	}
 	if existing != nil && (existing.Config.InstanceID != resp.InstanceID || !reflect.DeepEqual(existing.Config.Scope, resp.Scope) || existing.Config.Classification != resp.Classification) {
-		return result, spent(errors.New("this home is bound to a different instance, scope or classification than the invite"))
+		return result, refuse(errors.New("this home is bound to a different instance, scope or classification than the gateway"))
 	}
 	token, sealed, err := identityFiles(root, resp.Name)
 	if err != nil {
-		return result, spent(err)
+		return result, refuse(err)
 	}
 	if token || sealed {
-		return result, spent(fmt.Errorf("identity %s is already in this home", resp.Name))
+		return result, refuse(fmt.Errorf("identity %s is already in this home", resp.Name))
 	}
 	var defaultData []byte
 	if existing != nil && resp.Harness != "" {
 		defaultData, err = defaultsUpdate(root, resp.Harness, resp.Name)
 		if err != nil {
-			return result, spent(err)
+			return result, refuse(err)
 		}
 	}
 
@@ -152,7 +153,7 @@ func Join(ctx context.Context, dir string, code invite.Code) (JoinResult, error)
 	// created is removed, and a replaced garden.json restored, if a later step refuses.
 	_, caPresent, err := rootReadFile(root, joinCAFile, 64*1024, false)
 	if err != nil {
-		return result, spent(err)
+		return result, refuse(err)
 	}
 	var created []string
 	var original []byte
@@ -164,7 +165,7 @@ func Join(ctx context.Context, dir string, code invite.Code) (JoinResult, error)
 		for i := len(created) - 1; i >= 0; i-- {
 			_ = root.Remove(created[i])
 		}
-		return result, spent(err)
+		return result, refuse(err)
 	}
 	if !caPresent {
 		if err := rootPrivateDir(root, "tls"); err != nil {
@@ -187,7 +188,7 @@ func Join(ctx context.Context, dir string, code invite.Code) (JoinResult, error)
 
 	switch {
 	case existing == nil:
-		config := HomeConfig{GardenEndpoint: code.Endpoint, GardenTLSCAFile: joinCAFile, InstanceID: resp.InstanceID, Scope: resp.Scope, Classification: resp.Classification}
+		config := HomeConfig{GardenEndpoint: endpoint, GardenTLSCAFile: joinCAFile, InstanceID: resp.InstanceID, Scope: resp.Scope, Classification: resp.Classification}
 		if resp.Harness != "" {
 			config.Defaults = map[string]string{resp.Harness: resp.Name}
 		}
@@ -261,10 +262,10 @@ func joinPreflight(root *os.Root, dst, endpoint string) (*Home, error) {
 		return nil, fmt.Errorf("the home's garden.json is not usable (%v); fix it, or join a new home", err)
 	}
 	if home.Config.GardenEndpoint != endpoint {
-		return nil, fmt.Errorf("this home is bound to %s, not the invite's endpoint; the invite was not used", home.Config.GardenEndpoint)
+		return nil, fmt.Errorf("this home is bound to %s, which differs from the requested endpoint", home.Config.GardenEndpoint)
 	}
 	if home.Config.GardenTLSCAFile != filepath.Join(dst, joinCAFile) {
-		return nil, fmt.Errorf("this home's garden.json does not pin %s; the invite was not used", joinCAFile)
+		return nil, fmt.Errorf("this home's garden.json does not pin %s", joinCAFile)
 	}
 	return &home, nil
 }
@@ -278,12 +279,12 @@ func joinCheckCA(root *os.Root, required bool, pinned []byte) error {
 	}
 	if !exists {
 		if required {
-			return fmt.Errorf("garden.json names %s, which is missing; the invite was not used", joinCAFile)
+			return fmt.Errorf("garden.json names %s, which is missing", joinCAFile)
 		}
 		return nil
 	}
 	if !sameCertificate(current, pinned) {
-		return fmt.Errorf("%s is a different certificate from the gateway's CA; the invite was not used", joinCAFile)
+		return fmt.Errorf("%s is a different certificate from the gateway's CA", joinCAFile)
 	}
 	return nil
 }
@@ -326,6 +327,13 @@ func rootCreatePublic(root *os.Root, rel string, data []byte) error {
 	return nil
 }
 
+func unusedInvite(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w; the invite was not used", err)
+}
+
 // spent marks a refusal after redemption. The invite is gone and nothing was written.
 func spent(err error) error {
 	return fmt.Errorf("%w; the invite was used and nothing was written, so ask the operator for a new one", err)
@@ -350,6 +358,8 @@ func redeemInvite(ctx context.Context, code invite.Code, check func(caDER []byte
 		ca, err := verifyPinnedChain(state.PeerCertificates, code.CASHA256, host)
 		if err == nil {
 			err = check(ca.Raw)
+		} else {
+			err = unusedInvite(err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -360,28 +370,8 @@ func redeemInvite(ctx context.Context, code invite.Code, check func(caDER []byte
 		pinned = ca.Raw
 		return nil
 	}
-	client := &http.Client{
-		Timeout: joinTimeout,
-		Transport: &http.Transport{
-			DialContext:         joinDialContext,
-			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, InsecureSkipVerify: true, VerifyConnection: verify},
-			TLSHandshakeTimeout: joinTimeout,
-			DisableKeepAlives:   true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-
-	body, err := json.Marshal(invite.EnrolRequest{Secret: base64.RawURLEncoding.EncodeToString(code.Secret)})
-	if err != nil {
-		return invite.EnrolResponse{}, nil, errors.New("cannot encode the invite request")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, code.EnrolURL(), bytes.NewReader(body))
-	if err != nil {
-		return invite.EnrolResponse{}, nil, errors.New("cannot build the invite request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	reply, err := client.Do(req)
+	client := newEnrolmentHTTPClient(host, verify)
+	reply, err := postEnrolment(ctx, client, code.EnrolURL(), invite.EnrolRequest{Secret: base64.RawURLEncoding.EncodeToString(code.Secret)})
 	if err != nil {
 		mu.Lock()
 		vErr := verifyErr
@@ -406,18 +396,9 @@ func redeemInvite(ctx context.Context, code invite.Code, check func(caDER []byte
 	default:
 		return invite.EnrolResponse{}, nil, fmt.Errorf("the gateway refused the invite (HTTP %d)", reply.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(reply.Body, joinMaxBody+1))
-	if err != nil || len(data) > joinMaxBody {
-		return invite.EnrolResponse{}, nil, errors.New("the gateway's reply is unreadable or too large")
-	}
 	var out invite.EnrolResponse
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&out) != nil {
-		return invite.EnrolResponse{}, nil, errors.New("the gateway's reply is not a valid join response")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return invite.EnrolResponse{}, nil, errors.New("the gateway's reply is not a valid join response")
+	if err := decodeEnrolmentReply(reply.Body, &out); err != nil {
+		return invite.EnrolResponse{}, nil, fmt.Errorf("the gateway's reply is not a valid join response: %w", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -425,6 +406,50 @@ func redeemInvite(ctx context.Context, code invite.Code, check func(caDER []byte
 		return invite.EnrolResponse{}, nil, errors.New("the gateway's certificate was not verified")
 	}
 	return out, pinned, nil
+}
+
+func newEnrolmentHTTPClient(host string, verify func(tls.ConnectionState) error) *http.Client {
+	return &http.Client{
+		Timeout: joinTimeout,
+		Transport: &http.Transport{
+			DialContext:         joinDialContext,
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, InsecureSkipVerify: true, VerifyConnection: verify},
+			TLSHandshakeTimeout: joinTimeout,
+			DisableKeepAlives:   true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+}
+
+func postEnrolment(ctx context.Context, client *http.Client, endpoint string, payload any) (*http.Response, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, errors.New("cannot encode enrolment request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("cannot build enrolment request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	return client.Do(req)
+}
+
+func decodeEnrolmentReply(body io.Reader, out any) error {
+	data, err := io.ReadAll(io.LimitReader(body, joinMaxBody+1))
+	if err != nil || len(data) > joinMaxBody {
+		return errors.New("the gateway's reply is unreadable or too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(out) != nil {
+		return errors.New("the gateway's reply is not valid JSON for this operation")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("the gateway's reply contains trailing JSON")
+	}
+	return nil
 }
 
 // verifyPinnedChain returns the presented CA whose SHA-256 over its DER is digest. The leaf, the
@@ -442,7 +467,7 @@ func verifyPinnedChain(certs []*x509.Certificate, digest, host string) (*x509.Ce
 		}
 	}
 	if ca == nil {
-		return nil, errors.New("the gateway's certificate chain does not include the CA the invite names; the invite was not used")
+		return nil, errors.New("the gateway's certificate chain does not include the CA matching the pin")
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
@@ -451,7 +476,7 @@ func verifyPinnedChain(certs []*x509.Certificate, digest, host string) (*x509.Ce
 		intermediates.AddCert(cert)
 	}
 	if _, err := certs[0].Verify(x509.VerifyOptions{DNSName: host, Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
-		return nil, fmt.Errorf("the gateway's certificate does not verify for %s against the invite's CA; the invite was not used", host)
+		return nil, fmt.Errorf("the gateway's certificate does not verify for %s against the pinned CA", host)
 	}
 	return ca, nil
 }

@@ -15,12 +15,15 @@ From a trusted checkout:
 ```sh
 uv sync --locked
 ./scripts/fetch-kubectl
+docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
 make check
 ```
 
 `make check` is the complete local repository gate. It checks formatting,
 linting, typing, tests, generated contracts, deployment renders, licence and
-dependency policy. Some host and live deployment acceptance remains manual and
+dependency policy. Its PostgreSQL tests need a running local Docker daemon
+and the image pulled above; without either, `make check` fails rather than
+skipping them. Some host and live deployment acceptance remains manual and
 environment-specific.
 
 GitHub pull-request checks run the lightweight policy and wheel checks, build

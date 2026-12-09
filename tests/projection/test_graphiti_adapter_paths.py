@@ -1,7 +1,7 @@
 """The real Graphiti adapter's projection and search paths, deterministically.
 
 These are the paths `ad17203` changed after the live smoke found the
-adapter unable to project or recall a single fact, and which Val's review
+adapter unable to project or recall a single fact, and which a review
 of 10 August 2026 found wholly untested — `_project` and `_search` were at
 0% while the module reported 33%. Only Redis/FalkorDB compatibility
 inherently needs a live database; everything here is reachable with fake

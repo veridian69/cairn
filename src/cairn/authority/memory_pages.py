@@ -1,14 +1,18 @@
 """Ordered, continuable memory recall over the existing memory authority.
 
-Selection reuses legacy candidate ranking; pages admit a monotone whole-record
-prefix (never skip-to-fit), then bounded relationship context. Every page
-re-checks grants, clearance, validity and trust before disclosure.
+Selection reuses recall's candidate gathering and its ``fused/v1`` ranking
+(cairn.authority.recall_pipeline) without folding: the relevance order is the
+fused order, and the chronological orders sort the same eligible set. Pages
+admit a monotone whole-record prefix (never skip-to-fit), then bounded
+relationship context. Every page re-checks grants, clearance, validity and
+trust before disclosure.
 """
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import islice
 from uuid import UUID
 
 from cairn.authority.gate import Actor, Fetch, fetch_from, instance_id, realm_draft
@@ -17,9 +21,8 @@ from cairn.authority.memory import (
     CairnMemory,
     _flag_context,
     _json,
-    _policy,
-    _score,
     _size,
+    _superseded,
 )
 from cairn.authority.memory_codec import memory_value
 from cairn.authority.memory_order import order_ids
@@ -57,7 +60,8 @@ from cairn.authority.retrieval import (
 )
 from cairn.authority.source_time import project_sources
 from cairn.catalogue.audit import ActionKind, Outcome, Scope, TrustClass
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.sqlite import CatalogueStorageError
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import (
     FailureCode,
     MutationRejection,
@@ -68,6 +72,29 @@ from cairn.catalogue.transactions import (
 
 ACTION = "memory-recall-page"
 _CHUNK = 128
+
+
+def _page_candidates(
+    fetch: Fetch,
+    snapshot_ids: tuple[UUID, ...],
+    start: int,
+    scope: Scope,
+    ceiling: int,
+    now: datetime,
+    trust_filters: frozenset[TrustClass],
+) -> Iterator[tuple[int, RetrievedFact]]:
+    for position in range(start, len(snapshot_ids), _CHUNK):
+        chunk = snapshot_ids[position : position + _CHUNK]
+        loaded, _ = _load_candidates(fetch, chunk)
+        current = {f.fact_id: f for f in loaded}
+        for offset, identity in enumerate(chunk):
+            fact = current.get(identity)
+            if (
+                fact is not None
+                and _admitted(fact, scope, ceiling, _ALL_TRUST, now)
+                and (not trust_filters or fact.trust in trust_filters)
+            ):
+                yield position + offset, fact
 
 
 class _Detailed(Exception):
@@ -154,58 +181,82 @@ class CairnMemoryPages:
         selected: dict[UUID, RetrievedFact] = {}
         consumed, exhausted = 0, False
         next_position: int | None = None
-        position = start
-        while position < len(snapshot_ids) and next_position is None:
-            chunk = snapshot_ids[position : position + _CHUNK]
-            loaded, _ = _load_candidates(fetch, chunk)
-            current = {f.fact_id: f for f in loaded}
-            for offset, identity in enumerate(chunk):
-                fact = current.get(identity)
-                if (
-                    fact is None
-                    or not _admitted(fact, scope, ceiling, _ALL_TRUST, now)
-                    or (trust_filters and fact.trust not in trust_filters)
-                ):
-                    continue
-                if len(hits) == limit:
-                    next_position = position + offset
-                    break
-                projection = project_sources(
-                    fetch, {identity: fact}, scope, ceiling, now
-                )[identity]
-                if (
-                    expected_available is not None
-                    and basis is TimeBasis.SOURCE
-                    and expected_available[position + offset]
-                    != (projection.observed_at is not None)
-                ):
-                    raise _ProjectionChanged
-                paged = PagedMemoryFact(
-                    memory._fact(
-                        fetch,
-                        fact,
-                        scope,
-                        ceiling,
-                        now,
-                        relevance_score=scores[position + offset],
-                    ),
-                    projection.observed_at,
-                    projection.status,
-                    basis,
-                    projection.evidence_id,
+        candidates = _page_candidates(
+            fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
+        )
+        prepared = None
+        if memory._store.dialect == "postgres":
+            # The next eligible fact can end the page at its record limit.
+            # Only the preceding facts need attribution for byte admission.
+            try:
+                window = list(islice(candidates, limit + 1))
+                prepared = memory._prepare_provenance(
+                    fetch, (fact for _, fact in window[:limit]), scope, ceiling, now
                 )
-                # Both flags are still false, their longer JSON form: this
-                # reserves their maximum cost before admission.
-                size = len(memory_value_bytes(paged))
-                if consumed + size > budget:
-                    if not hits:
-                        return PageBudgetTooSmall(size)
-                    exhausted, next_position = True, position + offset
-                    break
-                hits.append(paged)
-                selected[identity] = fact
-                consumed += size
-            position += len(chunk)
+            except (ValueError, CatalogueStorageError, StoreError) as error:
+                if isinstance(error, StoreError) and error.args != (
+                    "store_value_unreadable",
+                ):
+                    raise
+                # Restart lazily in this snapshot. The byte cut may come
+                # before the unreadable chunk or assertion.
+                candidates = _page_candidates(
+                    fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
+                )
+            else:
+                candidates = iter(window)
+        superseded: dict[UUID, tuple[UUID, ...]] = {}
+        predecessor_batch_end = start
+        for position, fact in candidates:
+            if len(hits) == limit:
+                next_position = position
+                break
+            identity = fact.fact_id
+            projection = project_sources(fetch, {identity: fact}, scope, ceiling, now)[
+                identity
+            ]
+            if (
+                expected_available is not None
+                and basis is TimeBasis.SOURCE
+                and expected_available[position] != (projection.observed_at is not None)
+            ):
+                raise _ProjectionChanged
+            if position >= predecessor_batch_end:
+                predecessor_batch_end = position + _CHUNK
+                superseded = _superseded(
+                    fetch,
+                    snapshot_ids[position:predecessor_batch_end],
+                    scope,
+                    ceiling,
+                    now,
+                )
+            paged = PagedMemoryFact(
+                memory._fact(
+                    fetch,
+                    fact,
+                    scope,
+                    ceiling,
+                    now,
+                    relevance_score=scores[position],
+                    prepared=prepared,
+                    supersedes=superseded.get(identity, ()),
+                ),
+                projection.observed_at,
+                projection.status,
+                basis,
+                projection.evidence_id,
+            )
+            # Both flags are still false, their longer JSON form: this
+            # reserves their maximum cost before admission.
+            size = len(memory_value_bytes(paged))
+            if consumed + size > budget:
+                if not hits:
+                    return PageBudgetTooSmall(size)
+                exhausted, next_position = True, position
+                break
+            hits.append(paged)
+            selected[identity] = fact
+            consumed += size
         links, resolutions, context_limited = memory._links(
             fetch, selected, scope, ceiling, now, limit=MAX_HISTORY_RECORDS
         )
@@ -258,12 +309,12 @@ class CairnMemoryPages:
         memory, cid = self._memory, correlation_id
         now = memory._clock()
         try:
-            with read_connection(memory._data_path) as connection:
-                connection.execute("BEGIN")  # R9: one coherent view, always
+            # R9 as amended for PostgreSQL slice 6 (design note 3): read A
+            # admits, the index is asked with no read open, and read D is the
+            # one coherent view that discloses. Only values cross from A to D.
+            with memory._store.read() as connection:
                 fetch = fetch_from(connection)
-                grants, ceiling = memory._access(
-                    fetch, actor, command.scope, now, cid, ACTION
-                )
+                memory._access(fetch, actor, command.scope, now, cid, ACTION)
                 memory._budget(
                     fetch, actor, command.budget, cid, ACTION, scope=command.scope
                 )
@@ -302,6 +353,20 @@ class CairnMemoryPages:
                 memory._screen_text(
                     fetch, actor, command.query, cid, ACTION, scope=command.scope
                 )
+            on_invalid = memory._semantic_failure(cid)
+            semantic = memory._semantic(command.query, command.scope, on_invalid)
+            for connection, disclosed, held in memory._disclosures(
+                semantic,
+                lambda fetch: memory._access(
+                    fetch, actor, command.scope, now, cid, ACTION
+                ),
+            ):
+                semantic = disclosed
+                fetch = fetch_from(connection)
+                grants, ceiling = memory._access(
+                    fetch, actor, command.scope, now, cid, ACTION
+                )
+                held.authority = (grants, ceiling)
                 found = memory._candidates(
                     fetch,
                     command.scope,
@@ -309,38 +374,24 @@ class CairnMemoryPages:
                     ceiling,
                     now,
                     command.trust_filters,
+                    semantic,
+                    on_invalid=on_invalid,
+                    relevant_only=command.relevant_only,
+                    # A page has no omitted counters to name a folded fact,
+                    # and a listing must show every eligible fact: no folding.
+                    fold=False,
                 )
-                # The relevance key reproduces legacy recall's exact comparison.
-                key: Callable[[UUID], tuple[object, ...]]
-                if found.graded:
-                    scores = {
-                        i: found.ranks[i].units / 1_000_000 for i in found.allowed
-                    }
-                    relevant = {i: found.ranks[i].relevant for i in found.allowed}
-
-                    def key(i: UUID) -> tuple[object, ...]:
-                        return found.ranks[i].key
-
-                else:
-                    scores = {
-                        i: _score(
-                            found.admitted[i],
-                            now,
-                            command.query,
-                            i in found.semantic_ids,
-                        )
-                        for i in found.allowed
-                    }
-                    relevant = {i: scores[i] > 0.25 for i in found.allowed}
-
-                    def key(i: UUID) -> tuple[object, ...]:
-                        return (-scores[i], str(i))
-
-                eligible = {
-                    i: found.admitted[i]
-                    for i in found.allowed
-                    if not command.relevant_only or relevant[i]
+                # The relevance key is recall's fused order: the eligible set
+                # is the fused hits, each with its displayed score.
+                scores = {hit.fact_id: hit.relevance_score for hit in found.ranked.hits}
+                place = {
+                    hit.fact_id: index for index, hit in enumerate(found.ranked.hits)
                 }
+
+                def key(i: UUID) -> tuple[object, ...]:
+                    return (place[i],)  # noqa: B023 used in this pass
+
+                eligible = {i: found.admitted[i] for i in place}
                 basis = (
                     None
                     if command.order is Order.RELEVANCE
@@ -388,17 +439,13 @@ class CairnMemoryPages:
                     command.relevant_only,
                     command.trust_filters,
                     hashlib.sha256(command.query.encode()).digest(),
-                    _policy(
-                        found.graded,
-                        command.relevant_only,
-                        found.semantic_degraded,
-                        memory._semantic_evidence is not None,
-                    ),
+                    found.ranked.policy,
                     found.semantic_degraded,
                     ceiling,
                     selection_complete,
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
+            assert not isinstance(page, PageBudgetTooSmall)  # raised in the loop
             # R4: a snapshot exists only when there is somewhere to continue to.
             snapshot: Snapshot | None = None
             token: str | None = None
@@ -423,7 +470,7 @@ class CairnMemoryPages:
                     authorising.grant_id,
                     cid,
                     ACTION,
-                    tuple(h.memory.fact.fact_id for h in page.hits),
+                    (h.memory for h in page.hits),
                 )
             except BaseException:
                 if snapshot is not None:
@@ -442,8 +489,7 @@ class CairnMemoryPages:
         memory, cid = self._memory, correlation_id
         now = memory._clock()
         try:
-            with read_connection(memory._data_path) as connection:
-                connection.execute("BEGIN")  # R9: one coherent view, always
+            with memory._store.read() as connection:  # R9: one coherent view
                 fetch = fetch_from(connection)
                 grants, ceiling = memory._access(
                     fetch, actor, command.scope, now, cid, ACTION
@@ -510,7 +556,7 @@ class CairnMemoryPages:
                 authorising.grant_id,
                 cid,
                 ACTION,
-                tuple(h.memory.fact.fact_id for h in page.hits),
+                (h.memory for h in page.hits),
             )
             return self._result(page, binding, now, snapshot, token)
         except _Detailed as detailed:

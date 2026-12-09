@@ -58,9 +58,10 @@ failure.
 
 That bounded mutation unavailability is deliberate: it buys one declared
 audit instant across the bundle. Removing the barrier would produce members
-from different instants and an audit boundary which never existed. Recorded
-barriers were 8.937 ms in the disposable kind run and 16.197 ms in the
-Compose production run; they do not predict a grown production catalogue.
+from different instants and an audit boundary which never existed. The
+barrier is held while the catalogue and the Attic are copied to the output,
+so it lasts longer as either grows and as writes to the output slow; a test
+run does not predict a grown production instance.
 Monitor each backup's emitted `barrier_ms` and mutation retry rate.
 
 ## Backup

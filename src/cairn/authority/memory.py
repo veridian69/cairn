@@ -1,14 +1,20 @@
 """Attributed shared memory with current-authority history and immutable opinions.
 
-Legacy ranking: distinct Unicode word overlap, a 0.5 semantic membership bonus,
-and a recency bonus in (0, 0.25]. Optional graded evidence instead uses integer
-lexical/semantic units, then recency and UUID ties (lexical-graded/v2). A graded
-request pins a catalogue read view before grants and body checks; it does not
-promise current-at-response authority or a cross-store transaction. There is no age cutoff,
-usage reinforcement or mutation on recall. Catalogue candidates remain available
-when an optional semantic index is absent, behind, or returns opaque UUID order.
-Opt-in relevant_only recall excludes recency-only matches before budget admission;
-lexical cues and semantic membership remain eligible regardless of age.
+Recall, recall pages and suggest rank through cairn.authority.recall_pipeline
+(``fused/v1``): identifier, body-word and, when a semantic source answers,
+body-vector lists fused by reciprocal rank, ties newest then UUID. ``_score`` (content-token
+overlap, a 0.5 semantic bonus, recency in (0, 0.25]) now only fills the
+relevance score of facts that ``history`` discloses. A graded request pins a
+catalogue read view before grants and body checks; it does not promise
+current-at-response authority or a cross-store transaction. There is no age
+cutoff, usage reinforcement or mutation on recall. Catalogue candidates remain
+available when an optional semantic index is absent, behind, or returns opaque
+UUID order. By default (relevant_only) a fact is eligible, whatever its age,
+when it shares an identifier with the query, qualifies as a semantic member,
+or shares a word: a raw word when a grading source answered, otherwise a
+content token. PostgreSQL requires a place in the bounded vector list for
+semantic membership. Legacy evidence can confer membership beyond that depth.
+Recall pages freeze the resulting ranking for continuations.
 Budgets count the sum of canonical JSON bytes of disclosed records (not envelope
 punctuation). Facts are admitted before bounded relationship context; exact
 per-fact flags disclose visible disagreements and omissions without vetoing facts.
@@ -16,16 +22,16 @@ per-fact flags disclose visible disagreements and omissions without vetoing fact
 
 import hashlib
 import json
-import re
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
 from typing import cast
 from uuid import UUID
 
-from cairn.authority import semantic_ranking
+from cairn.authority import lexical, recall_pipeline, semantic_ranking
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
 from cairn.authority.custody import (
     CustodyValueError,
@@ -48,21 +54,24 @@ from cairn.authority.grants import GrantRecord, find_authorising_grant, is_scope
 from cairn.authority.housekeeping_types import Suggest, SuggestionResult
 from cairn.authority.memory_codec import memory_value
 from cairn.authority.memory_types import (
-    GRADED_POLICY,
-    GRADED_RELEVANT_POLICY,
+    MAX_FACT_SUPERSEDES,
     MAX_HISTORY_RECORDS,
-    POLICY,
-    RELEVANT_POLICY,
-    SEMANTIC_UNAVAILABLE,
+    MAX_HIT_BYTES,
+    MAX_OMITTED_FOLDED,
+    MIN_HIT_BYTES,
+    RECALL_INTENTS,
     Disagree,
     History,
     MemoryCorrection,
+    MemoryDescriptors,
     MemoryDisagreement,
+    MemoryExcerpt,
     MemoryFact,
     MemoryFactRecord,
     MemoryHistory,
     MemoryResolution,
     Recall,
+    RecallOmitted,
     RecallResult,
     RelationshipRecorded,
     Resolve,
@@ -73,6 +82,7 @@ from cairn.authority.mutations import (
     _stored_scope,
 )
 from cairn.authority.retrieval import (
+    _SELECT_CHUNK,
     MAX_BUDGET_BYTES,
     MAX_QUERY_BYTES,
     RetrievedFact,
@@ -89,7 +99,17 @@ from cairn.catalogue.audit import (
     Scope,
     TrustClass,
 )
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp, read_connection
+from cairn.catalogue.sqlite import (
+    CatalogueStorageError,
+    canonical_timestamp,
+    parse_timestamp,
+)
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreConnection,
+    StoreError,
+    Utf8Text,
+)
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -103,8 +123,15 @@ from cairn.catalogue.transactions import (
     _MutationTransaction,
 )
 from cairn.projection.adapter import IndexAdapter
+from cairn.projection.models import EmbeddingRecipe
 from cairn.projection.partition import canonical_segments_json
-from cairn.projection.semantic_evidence import SemanticEvidence, SemanticEvidenceSource
+from cairn.projection.semantic_evidence import (
+    INVALID_EVIDENCE_CODE,
+    SemanticEvidence,
+    SemanticEvidenceSource,
+    StagedEvidenceSource,
+)
+from cairn.runtime.logging import LogEvent, SafeLogger
 from cairn.screening import SecretScreen, first_finding
 
 __all__ = [
@@ -123,6 +150,12 @@ __all__ = [
     "Resolve",
 ]
 _ALL_TRUST = frozenset(TrustClass)
+_SEMANTIC_LIMIT = 256
+_AssertionRow = tuple[str, str, str, str, str, str]
+_PreparedOrigin = tuple[FactProvenance | None, _AssertionRow | None]
+_PreparedProvenance = dict[
+    UUID, _PreparedOrigin | ValueError | CatalogueStorageError | StoreError
+]
 
 
 def _default(value: object) -> object:
@@ -149,16 +182,48 @@ def _json(value: object) -> bytes:
 
 
 def _size(
-    value: MemoryFact | MemoryCorrection | MemoryDisagreement | MemoryResolution,
+    value: MemoryFact
+    | MemoryCorrection
+    | MemoryDisagreement
+    | MemoryResolution
+    | MemoryDescriptors,
 ) -> int:
     return len(_json(memory_value(value)))
 
 
+def _min_excerpt_size(hit: MemoryFact, body_bytes: int) -> int:
+    """A lower bound on the disclosed size of ``hit`` as any excerpt: empty
+    text and one-digit offsets are the least an excerpt can cost."""
+    return _size(replace(hit, excerpt=MemoryExcerpt("", 0, 0), body_bytes=body_bytes))
+
+
+def _cut(
+    hit: MemoryFact, query: str, limit: int | None, room: int
+) -> MemoryFact | None:
+    """``hit`` with its body replaced by the best window when the caller set
+    max_hit_bytes and the body is longer; otherwise ``hit`` unchanged. None
+    when the excerpt could not fit ``room`` bytes whatever window it held, so
+    no window is searched for a hit the budget skips anyway."""
+    if limit is None:
+        return hit
+    encoded = hit.fact.body.encode("utf-8")
+    if len(encoded) <= limit:
+        return hit
+    if _min_excerpt_size(hit, len(encoded)) > room:
+        return None
+    start, end = lexical.best_window(hit.fact.body, query, limit)
+    return replace(
+        hit,
+        excerpt=MemoryExcerpt(encoded[start:end].decode("utf-8"), start, end),
+        body_bytes=len(encoded),
+    )
+
+
 def _score(fact: RetrievedFact, now: datetime, query: str, semantic: bool) -> float:
     age_days = max(0.0, (now - fact.recorded_at).total_seconds() / 86400)
-    words = set(re.findall(r"\w+", fact.body.casefold()))
-    cues = set(re.findall(r"\w+", query.casefold()))
-    return len(words & cues) + (0.5 if semantic else 0.0) + 0.25 / (1 + age_days / 30)
+    shared = lexical.overlap(fact.body, query)
+    bonus = 0.5 if semantic else 0.0
+    return shared + bonus + 0.25 / (1 + age_days / 30)
 
 
 def _visible(
@@ -196,6 +261,49 @@ def _evidence(
     )
 
 
+def _fact_origin(
+    fetch: Fetch, fact: RetrievedFact, scope: Scope, ceiling: int, now: datetime
+) -> tuple[FactProvenance | None, str | None]:
+    source = fact
+    seen: set[UUID] = set()
+    while isinstance(source.provenance, PromotedProvenance):
+        link = source.provenance
+        if source.fact_id in seen or len(seen) >= MAX_HISTORY_RECORDS:
+            break
+        seen.add(source.fact_id)
+        loaded, _ = _load_candidates(fetch, (link.derived_from,))
+        if (
+            not loaded
+            or not _can_read(loaded[0], scope, ceiling, now)
+            or _evidence(fetch, link.evidence_id, scope, ceiling, now) is None
+        ):
+            return None, None
+        source = loaded[0]
+    assertion_id = (
+        str(source.provenance.assertion_id)
+        if isinstance(source.provenance, IngestedProvenance)
+        else None
+    )
+    return fact.provenance, assertion_id
+
+
+def _load_assertion_rows(
+    fetch: Fetch, assertion_ids: Iterable[str]
+) -> dict[str, _AssertionRow]:
+    ids = tuple(dict.fromkeys(assertion_ids))
+    found: dict[str, _AssertionRow] = {}
+    for start in range(0, len(ids), _SELECT_CHUNK):
+        chunk = ids[start : start + _SELECT_CHUNK]
+        slots = ",".join("?" for _ in chunk)
+        for row in fetch(
+            "SELECT assertion_id, principal_id, source_type, realm_id, scope_segments, "
+            f"classification, recorded_at FROM assertions WHERE assertion_id IN ({slots})",
+            chunk,
+        ):
+            found[cast(str, row[0])] = cast(_AssertionRow, row[1:])
+    return found
+
+
 def _history_pairs(
     fetch: Fetch, identity: UUID, scope: Scope, ceiling: int, now: datetime
 ) -> tuple[tuple[object, ...], ...]:
@@ -226,7 +334,9 @@ def _history_pairs(
         "UNION "
         f"SELECT d.left_fact_id, d.right_fact_id FROM memory_disagreements d JOIN facts a ON a.fact_id = d.left_fact_id JOIN facts b ON b.fact_id = d.right_fact_id "
         f"WHERE (d.left_fact_id = ? OR d.right_fact_id = ?) AND {visible('d')} AND {visible('a')} AND {visible('b')} "
-        "ORDER BY 1, 2 LIMIT ?",
+        # The second column is NULL for an invalidation with no successor.
+        # NULLS FIRST states what SQLite does unasked.
+        "ORDER BY 1, 2 NULLS FIRST LIMIT ?",
         (
             str(identity),
             str(identity),
@@ -241,6 +351,99 @@ def _history_pairs(
             MAX_HISTORY_RECORDS + 1,
         ),
     )
+
+
+def _fact_descriptors(
+    connection: StoreConnection, fact_id: UUID
+) -> MemoryDescriptors | None:
+    """A fact's descriptors with their author (PostgreSQL only: the SQLite
+    backend refuses descriptors and has no table for them). A direct
+    statement, so that the registry can declare its site."""
+    rows = connection.execute(
+        "SELECT d.descriptor, d.recorded_at, a.principal_id FROM fact_descriptors d "
+        "JOIN facts f ON f.fact_id = d.fact_id "
+        "JOIN assertions a ON a.assertion_id = f.assertion_id "
+        "WHERE d.fact_id = ?",
+        (str(fact_id),),
+    ).fetchall()
+    if not rows:
+        return None
+    raw, recorded_at, principal_id = rows[0]
+    document = cast(dict[str, object], json.loads(bytes(cast(bytes, raw))))
+    return MemoryDescriptors(
+        fact_id,
+        UUID(cast(str, principal_id)),
+        cast("str | None", document.get("subject")),
+        tuple(cast(list[str], document.get("questions", []))),
+        tuple(cast(list[str], document.get("identifiers", []))),
+        parse_timestamp(cast(str, recorded_at)),
+    )
+
+
+def _superseded(
+    fetch: Fetch,
+    identities: Iterable[UUID],
+    scope: Scope,
+    ceiling: int,
+    now: datetime,
+    *,
+    cap: int = MAX_FACT_SUPERSEDES,
+) -> dict[UUID, tuple[UUID, ...]]:
+    """For each fact, the facts invalidated with it as their replacement, at
+    or before ``now``, that the caller may see by history's rule; sorted, at
+    most ``cap`` each (the lowest ids), never the fact itself. In the
+    caller's disclosure snapshot, one read per chunk. A hidden predecessor is
+    simply not listed."""
+    ids = tuple(dict.fromkeys(str(identity) for identity in identities))
+    ancestry = tuple(
+        canonical_segments_json(scope.segments[:n])
+        for n in range(len(scope.segments) + 1)
+    )
+    levels = tuple(
+        level.value for level in Classification if CLEARANCE_ORDER[level] <= ceiling
+    )
+    timestamp = canonical_timestamp(now)
+    visibility = (
+        "a.realm_id = ? "
+        f"AND a.scope_segments IN ({','.join('?' for _ in ancestry)}) "
+        f"AND a.classification IN ({','.join('?' for _ in levels)}) "
+        "AND a.recorded_at <= ?"
+    )
+    visible_values = (scope.realm, *ancestry, *levels, timestamp)
+    found: dict[UUID, list[UUID]] = {}
+    for start in range(0, len(ids), _SELECT_CHUNK):
+        chunk = ids[start : start + _SELECT_CHUNK]
+        rows = fetch(
+            "SELECT r.fact_id, i.fact_id FROM facts r "
+            "JOIN fact_invalidations i ON i.superseded_by = r.fact_id "
+            "JOIN facts a ON a.fact_id = i.fact_id "
+            f"WHERE r.fact_id IN ({','.join('?' for _ in chunk)}) "
+            f"AND i.fact_id <> r.fact_id AND i.invalidated_at <= ? AND {visibility} "
+            # The same visibility rule selects the inclusive upper bound on
+            # the reverse index. If there are fewer visible IDs, every ID
+            # that passes the outer filter fits under the maximum UUID.
+            "AND i.fact_id <= COALESCE(("
+            "SELECT p.fact_id FROM fact_invalidations p "
+            "JOIN facts a ON a.fact_id = p.fact_id "
+            "WHERE p.superseded_by = r.fact_id AND p.fact_id <> r.fact_id "
+            f"AND p.invalidated_at <= ? AND {visibility} "
+            "ORDER BY p.fact_id LIMIT ? OFFSET ?), ?) ORDER BY 1, 2",
+            (
+                *chunk,
+                timestamp,
+                *visible_values,
+                timestamp,
+                *visible_values,
+                1,
+                cap - 1,
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            ),
+        )
+        for replacement, predecessor in rows:
+            found.setdefault(UUID(cast(str, replacement)), []).append(
+                UUID(cast(str, predecessor))
+            )
+    return {identity: tuple(listed) for identity, listed in found.items()}
 
 
 def _flag_context(
@@ -278,13 +481,15 @@ def _flag_context(
     resolution_ids = tuple(
         str(resolution.relationship_id) for resolution in resolutions
     )
+    # An empty list leaves its clause true. A comparison, not a bare 1,
+    # because PostgreSQL does not take an integer for a boolean.
     missing_link = (
-        "1"
+        "1 = 1"
         if not link_ids
         else "d.relationship_id NOT IN (" + ",".join("?" for _ in link_ids) + ")"
     )
     missing_resolution = (
-        "1"
+        "1 = 1"
         if not resolution_ids
         else "r.relationship_id NOT IN (" + ",".join("?" for _ in resolution_ids) + ")"
     )
@@ -332,31 +537,88 @@ def _flag_context(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _Semantic:
+    """What the index step hands the disclosure read: values only, never a
+    connection, grant, ceiling or fact row (PostgreSQL slice 6, design note
+    3, decision 2). ``ids`` are the prospective semantic members: the evidence's
+    candidates when it validated, else the legacy index's answer.
+
+    A staged source hands over ``prepared``, its checked
+    request and query vector, instead of advice; the disclosure read adds
+    ``scored``, its rows in that read's snapshot, and ``_candidates`` cuts
+    them over the facts it admitted."""
+
+    advice: SemanticEvidence | None
+    ids: frozenset[UUID]
+    degraded: bool
+    prepared: object | None = None
+    scored: object | None = None
+
+
+@dataclass(slots=True)
+class _Held:
+    """The authority (grants and ceiling) a disclosure read's body used,
+    for ``_disclosures`` to re-check after it."""
+
+    authority: object = None
+
+
 @dataclass(slots=True)
 class _Candidates:
+    """``ranked`` is the one fused ranking of the allowed set: its hits
+    are the eligible facts in order, folded duplicates left out."""
+
     admitted: dict[UUID, RetrievedFact]
     allowed: set[UUID]
     catalogue_ids: tuple[UUID, ...]
     semantic_ids: set[UUID]
-    ranks: dict[UUID, semantic_ranking.Rank]
-    graded: bool
+    ranked: recall_pipeline.Ranked
     semantic_degraded: bool
+    # History intent only: the predecessors placed among the hits, loaded in
+    # this same read and shown by history's rule; not eligible facts.
+    predecessors: dict[UUID, RetrievedFact]
 
 
-def _policy(
-    graded: bool, relevant_only: bool, degraded: bool, semantic_configured: bool
-) -> str:
-    """The actual relevance policy, including the marked lexical fallback."""
-    if graded:
-        return GRADED_RELEVANT_POLICY if relevant_only else GRADED_POLICY
-    policy = RELEVANT_POLICY if relevant_only else POLICY
-    return policy + SEMANTIC_UNAVAILABLE if semantic_configured and degraded else policy
+def _writers(
+    fetch: Fetch,
+    facts: Iterable[RetrievedFact],
+    scope: Scope,
+    ceiling: int,
+    now: datetime,
+) -> dict[UUID, UUID]:
+    """The asserting principal of each ingested fact, where the caller may
+    see the assertion by the rule ``_fact`` discloses it under; folding
+    reads nothing the caller could not. A promoted fact has none here."""
+    assertion_of = {
+        fact.fact_id: str(fact.provenance.assertion_id)
+        for fact in facts
+        if isinstance(fact.provenance, IngestedProvenance)
+    }
+    rows = _load_assertion_rows(fetch, assertion_of.values())
+    found: dict[UUID, UUID] = {}
+    for fact_id, assertion_id in assertion_of.items():
+        row = rows.get(assertion_id)
+        if row is None:
+            continue
+        owner, _, realm, segments, classification, recorded = row
+        if (
+            _visible(
+                _stored_scope(realm, segments),
+                Classification(classification),
+                scope,
+                ceiling,
+            )
+            and parse_timestamp(recorded) <= now
+        ):
+            found[fact_id] = UUID(owner)
+    return found
 
 
 class CairnMemory:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
@@ -364,14 +626,18 @@ class CairnMemory:
         index: IndexAdapter | None = None,
         *,
         semantic_evidence: SemanticEvidenceSource | None = None,
+        embedding_recipe: EmbeddingRecipe | None = None,
+        logger: SafeLogger | None = None,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
         self._transactions = transactions
         self._clock = clock
         self._uuid_factory = uuid_factory
         self._screen = screen
         self._index = index
         self._semantic_evidence = semantic_evidence
+        self._embedding_recipe = embedding_recipe
+        self._logger = logger
 
     def _refuse(
         self,
@@ -502,6 +768,40 @@ class CairnMemory:
                 scope=scope,
             )
 
+    def _prepare_provenance(
+        self,
+        fetch: Fetch,
+        facts: Iterable[RetrievedFact],
+        scope: Scope,
+        ceiling: int,
+        now: datetime,
+    ) -> _PreparedProvenance | None:
+        """Prepare attribution within the caller's disclosure snapshot."""
+        if self._store.dialect != "postgres":
+            return None
+        origins: dict[UUID, tuple[FactProvenance | None, str | None]] = {}
+        prepared: _PreparedProvenance = {}
+        for fact in facts:
+            try:
+                origins[fact.fact_id] = _fact_origin(fetch, fact, scope, ceiling, now)
+            except (ValueError, CatalogueStorageError, StoreError) as error:
+                if isinstance(error, StoreError) and error.args != (
+                    "store_value_unreadable",
+                ):
+                    raise
+                # A page's byte budget may stop before this fact is rendered.
+                prepared[fact.fact_id] = error
+        rows = _load_assertion_rows(
+            fetch,
+            (identity for _, identity in origins.values() if identity is not None),
+        )
+        for fact_id, (provenance, identity) in origins.items():
+            prepared[fact_id] = (
+                provenance,
+                None if identity is None else rows.get(identity),
+            )
+        return prepared
+
     def _fact(
         self,
         fetch: Fetch,
@@ -513,47 +813,40 @@ class CairnMemory:
         semantic: bool = False,
         *,
         relevance_score: float | None = None,
+        prepared: _PreparedProvenance | None = None,
+        supersedes: tuple[UUID, ...] = (),
     ) -> MemoryFact:
         principal = None
         source_type = None
-        provenance: FactProvenance | None = fact.provenance
-        source = fact
-        seen: set[UUID] = set()
-        while isinstance(source.provenance, PromotedProvenance):
-            link = source.provenance
-            if source.fact_id in seen or len(seen) >= MAX_HISTORY_RECORDS:
-                break
-            seen.add(source.fact_id)
-            loaded, _ = _load_candidates(fetch, (link.derived_from,))
-            if (
-                not loaded
-                or not _can_read(loaded[0], scope, ceiling, now)
-                or _evidence(fetch, link.evidence_id, scope, ceiling, now) is None
-            ):
-                provenance = None
-                break
-            source = loaded[0]
-        if isinstance(source.provenance, IngestedProvenance):
-            rows = fetch(
-                "SELECT principal_id, source_type, realm_id, scope_segments, classification, recorded_at FROM assertions WHERE assertion_id = ?",
-                (str(source.provenance.assertion_id),),
-            )
-            if rows:
-                owner, kind, realm, segments, classification, recorded = cast(
-                    tuple[str, str, str, str, str, str], rows[0]
+        if prepared is None:
+            provenance, assertion_id = _fact_origin(fetch, fact, scope, ceiling, now)
+            assertion = None
+            if assertion_id is not None:
+                rows = fetch(
+                    "SELECT principal_id, source_type, realm_id, scope_segments, classification, recorded_at FROM assertions WHERE assertion_id = ?",
+                    (assertion_id,),
                 )
-                if (
-                    _visible(
-                        _stored_scope(realm, segments),
-                        Classification(classification),
-                        scope,
-                        ceiling,
-                    )
-                    and parse_timestamp(recorded) <= now
-                ):
-                    principal, source_type = UUID(owner), SourceType(kind)
-                else:
-                    provenance = None
+                if rows:
+                    assertion = cast(_AssertionRow, rows[0])
+        else:
+            origin = prepared[fact.fact_id]
+            if isinstance(origin, (ValueError, CatalogueStorageError, StoreError)):
+                raise origin
+            provenance, assertion = origin
+        if assertion is not None:
+            owner, kind, realm, segments, classification, recorded = assertion
+            if (
+                _visible(
+                    _stored_scope(realm, segments),
+                    Classification(classification),
+                    scope,
+                    ceiling,
+                )
+                and parse_timestamp(recorded) <= now
+            ):
+                principal, source_type = UUID(owner), SourceType(kind)
+            else:
+                provenance = None
         score = (
             _score(fact, now, query, semantic)
             if relevance_score is None
@@ -563,7 +856,13 @@ class CairnMemory:
         values["provenance"] = provenance
         if fact.invalidated_at is not None and fact.invalidated_at > now:
             values["invalidated_at"] = None
-        return MemoryFact(MemoryFactRecord(**values), principal, source_type, score)
+        return MemoryFact(
+            MemoryFactRecord(**values),
+            principal,
+            source_type,
+            score,
+            supersedes=supersedes,
+        )
 
     def _links(
         self,
@@ -671,6 +970,109 @@ class CairnMemory:
                 )
         return disagreements, resolutions, False
 
+    def _semantic_failure(self, correlation_id: UUID) -> Callable[[], None]:
+        """One closed event per request, including suggest's internal recalls."""
+        reported = False
+
+        def report() -> None:
+            nonlocal reported
+            if self._logger is not None and not reported:
+                reported = True
+                self._logger.emit(
+                    LogEvent.RECALL_SEMANTIC_DEGRADED,
+                    transport=None,
+                    adapter_code=INVALID_EVIDENCE_CODE,
+                    correlation_id=correlation_id,
+                )
+
+        return report
+
+    def _semantic(
+        self, query: str, scope: Scope, on_invalid: Callable[[], None]
+    ) -> _Semantic:
+        """The index step, called with no catalogue read open. A failure,
+        the adapter's own timeout included, degrades recall lexically; a
+        BaseException propagates."""
+        if isinstance(self._semantic_evidence, StagedEvidenceSource):
+            # Only the embedding happens here; the scoring and
+            # the cut belong to the disclosure read (``_disclosure``).
+            try:
+                prepared = self._semantic_evidence.prepare_evidence(
+                    query, _SEMANTIC_LIMIT, _ancestry_partitions(scope)
+                )
+            except Exception:
+                return _Semantic(None, frozenset(), True)
+            return _Semantic(None, frozenset(), False, prepared)
+        if self._semantic_evidence is not None:
+            try:
+                partitions = _ancestry_partitions(scope)
+                advice = semantic_ranking.validate(
+                    self._semantic_evidence.search_with_evidence(
+                        query, _SEMANTIC_LIMIT, partitions
+                    ),
+                    query,
+                    partitions,
+                    recipe=self._embedding_recipe,
+                )
+            except Exception:
+                # Failed advice has no usable payload, regardless of the cause.
+                on_invalid()
+                return _Semantic(None, frozenset(), True)
+            return _Semantic(advice, frozenset(advice.candidate_ids), False)
+        if self._index is not None:
+            try:
+                found = frozenset(
+                    self._index.search(query, 256, _ancestry_partitions(scope))
+                )
+            except Exception:
+                # The external accelerator cannot make catalogue memory unavailable.
+                return _Semantic(None, frozenset(), True)
+            return _Semantic(None, found, False)
+        return _Semantic(None, frozenset(), False)
+
+    def _disclosures(
+        self, semantic: _Semantic, recheck: Callable[[Fetch], object]
+    ) -> Iterator[tuple[StoreConnection, _Semantic, _Held]]:
+        """The disclosure read (read D), entered by ``for``: the loop body is
+        read D's work, and it records in ``_Held`` the authority it used.
+
+        A staged source's scoring runs first on read D's connection, so that
+        grades, admission and disclosure share one REPEATABLE READ snapshot,
+        and the cut to ``GRADE_LIMIT`` is made over the admitted facts alone.
+        A read connection has no savepoint and a failed
+        statement fails its transaction, so a failure entering this read or
+        scoring in it ends the read before anything else is asked, as the
+        index's own read failed on main, and a fresh read discloses
+        lexically, marked degraded; that fresh read's own failure propagates.
+
+        That snapshot predates the scoring, so after the body, before any
+        publication or allow audit, ``recheck`` asks current authority in a
+        short fresh read; a refusal there propagates as read D's would have.
+        If the authority differs from the one the body used, the body runs
+        once more in a fresh read, lexically and marked degraded, under the
+        authority current then, as main's read D would have. Other sources
+        enter one read, as before."""
+        source = self._semantic_evidence
+        if semantic.prepared is not None and isinstance(source, StagedEvidenceSource):
+            held = _Held()
+            scored: object = None
+            with ExitStack() as stack:
+                try:
+                    connection = stack.enter_context(self._store.read())
+                    scored = source.scored_evidence(connection, semantic.prepared)
+                except Exception:
+                    scored = None
+                if scored is not None:
+                    yield connection, replace(semantic, scored=scored), held
+            if scored is not None:
+                with self._store.read() as connection:
+                    current = recheck(fetch_from(connection))
+                if current == held.authority:
+                    return
+            semantic = _Semantic(None, frozenset(), True)
+        with self._store.read() as connection:
+            yield connection, semantic, _Held()
+
     def _candidates(
         self,
         fetch: Fetch,
@@ -679,8 +1081,18 @@ class CairnMemory:
         ceiling: int,
         now: datetime,
         trust_filters: frozenset[TrustClass],
+        semantic: _Semantic,
+        *,
+        on_invalid: Callable[[], None],
+        relevant_only: bool,
+        intent: str | None = None,
+        fold: bool = True,
+        predecessors: bool = False,
     ) -> _Candidates:
-        """Admitted, trust-filtered candidates and their legacy ranking inputs."""
+        """Admitted, trust-filtered candidates and their fused ranking, in
+        the disclosure read: the catalogue scan and the index's answer are
+        joined against this one snapshot, and every list is computed over
+        the allowed set only."""
         # Query every ancestral partition, never a recency-limited prefix.
         # Only identities are materialised here; the shared loader chunks SQL.
         segments = tuple(
@@ -695,31 +1107,10 @@ class CairnMemory:
                 (scope.realm, *segments),
             )
         )
-        semantic_ids: set[UUID] = set()
-        semantic_degraded = False
-        advice: SemanticEvidence | None = None
+        semantic_ids = set(semantic.ids)
+        semantic_degraded = semantic.degraded
+        advice = semantic.advice
         catalogue_ids = ids
-        if self._semantic_evidence is not None:
-            try:
-                partitions = _ancestry_partitions(scope)
-                advice = semantic_ranking.validate(
-                    self._semantic_evidence.search_with_evidence(
-                        query, 256, partitions
-                    ),
-                    query,
-                    partitions,
-                )
-                semantic_ids.update(advice.candidate_ids)
-            except Exception:
-                semantic_degraded = True
-        elif self._index is not None:
-            try:
-                semantic_ids.update(
-                    self._index.search(query, 256, _ancestry_partitions(scope))
-                )
-            except Exception:
-                # The external accelerator cannot make catalogue memory unavailable.
-                semantic_degraded = True
         grade_ids = (
             ()
             if advice is None
@@ -743,40 +1134,182 @@ class CairnMemory:
             for identity, f in admitted.items()
             if not trust_filters or f.trust in trust_filters
         }
+        source = self._semantic_evidence
+        staged = False
+        if semantic.scored is not None and isinstance(source, StagedEvidenceSource):
+            staged = True
+            # The cut to GRADE_LIMIT runs over the facts this
+            # snapshot admitted, so an excluded fact takes no place. Every
+            # identity it can name is one of them, so nothing more loads.
+            try:
+                partitions = _ancestry_partitions(scope)
+                advice = semantic_ranking.validate(
+                    source.admitted_evidence(semantic.scored, frozenset(allowed)),
+                    query,
+                    partitions,
+                    recipe=self._embedding_recipe,
+                    postgres_recall=True,
+                )
+            except Exception:
+                # Malformed evidence can fail before a closed validator error.
+                on_invalid()
+                advice = None
+                semantic_degraded = True
+            else:
+                semantic_ids = set(advice.candidate_ids)
         grades: dict[UUID, float] = {}
         if advice is not None:
+            # PostgreSQL only: a grade whose fingerprint does not match its
+            # fact loses its grade and its semantic membership, and the rest
+            # of the answer stands (slice 6, design note 2b, decision 6).
+            # SQLite with Graphiti discards the whole answer, as before.
+            discard: set[UUID] | None = (
+                set() if self._store.dialect == "postgres" else None
+            )
             try:
                 grades = semantic_ranking.reconcile(
                     advice,
                     {identity: admitted[identity] for identity in allowed},
+                    discard,
+                    recipe=self._embedding_recipe,
                 )
             except Exception:
+                # Reconciliation failed for the envelope as a whole.
+                on_invalid()
                 advice = None
                 semantic_ids.clear()
                 semantic_degraded = True
                 allowed.intersection_update(catalogue_ids)
-        graded = advice is not None
-        ranks = (
-            {
-                identity: semantic_ranking.rank(
-                    admitted[identity],
-                    query,
-                    grades.get(identity),
-                    identity in semantic_ids,
+            else:
+                if discard is not None:
+                    # PostgreSQL supplies pooled hits in order, then any
+                    # grade-only IDs. Valid grades always confer membership.
+                    semantic_ids = set(grades)
+                    counts: Counter[Scope] = Counter()
+                    for identity in advice.candidate_ids:
+                        if identity not in allowed or identity in discard:
+                            continue
+                        partition = admitted[identity].scope
+                        if counts[partition] < _SEMANTIC_LIMIT:
+                            semantic_ids.add(identity)
+                            counts[partition] += 1
+        vectors: recall_pipeline.VectorEvidence | None = None
+        if advice is not None:
+            vectors = recall_pipeline.VectorEvidence(
+                grades, frozenset(semantic_ids), bounded_membership=staged
+            )
+        elif (
+            self._semantic_evidence is None
+            and self._index is not None
+            and not semantic_degraded
+        ):
+            # The legacy index answers members only, with no grades.
+            vectors = recall_pipeline.VectorEvidence(
+                {}, frozenset(semantic_ids), graded=False
+            )
+        facts = [admitted[identity] for identity in allowed]
+        candidates = [
+            recall_pipeline.Candidate(f.fact_id, f.body, f.recorded_at, None)
+            for f in facts
+        ]
+        known: dict[tuple[UUID, ...], dict[UUID, UUID]] = {}
+
+        def writers(asked: Sequence[UUID]) -> dict[UUID, UUID]:
+            # Lazy: only the facts folding examines, at most SELECTION_DEPTH,
+            # in this same read; never when folding is off. A second ranking
+            # asks for the same ids and reads nothing more.
+            key = tuple(asked)
+            if key not in known:
+                known[key] = _writers(
+                    fetch, (admitted[i] for i in asked), scope, ceiling, now
                 )
-                for identity in allowed
-            }
-            if graded
-            else {}
-        )
+            return known[key]
+
+        def ranking(
+            earlier: dict[UUID, list[recall_pipeline.Predecessor]] | None,
+        ) -> recall_pipeline.Ranked:
+            return recall_pipeline.rank(
+                query,
+                candidates,
+                writers=writers,
+                fold=fold,
+                intent=intent,
+                vectors=vectors,
+                # The suffix is said only where a semantic source is
+                # configured, as before; the result's own flag still
+                # reports any failure.
+                degraded=vectors is None
+                and semantic_degraded
+                and self._semantic_evidence is not None,
+                relevant_only=relevant_only,
+                predecessors=earlier,
+                # Body profiles are cached per realm, so one realm's ranking
+                # can never warm an entry another realm's ranking reads.
+                cache_namespace=scope.realm,
+            )
+
+        ranked = ranking(None)
+        shown: dict[UUID, RetrievedFact] = {}
+        if predecessors and ranked.intent == "history" and ranked.hits:
+            # The immediate predecessors of the first three hits, by
+            # history's rule (``_superseded`` and ``_can_read``: scope,
+            # clearance, recorded and invalidated by now, validity times not
+            # applied), and the caller's trust filters; then the newest
+            # MAX_FACT_SUPERSEDES of each by recorded time and id. At most
+            # MAX_HISTORY_RECORDS are loaded per hit, the lowest visible
+            # ids: past that many, a predecessor with a higher id is never
+            # considered, however recent.
+            # Ranking is a pure function of the allowed set, so the second
+            # pass keeps the same hits and places the predecessors after
+            # their successors.
+            leading = [
+                hit.fact_id
+                for hit in ranked.hits[: recall_pipeline.HISTORY_PREDECESSOR_HITS]
+            ]
+            earlier = _superseded(
+                fetch, leading, scope, ceiling, now, cap=MAX_HISTORY_RECORDS
+            )
+            wanted = tuple(
+                dict.fromkeys(
+                    identity
+                    for listed in earlier.values()
+                    for identity in listed
+                    if identity not in admitted
+                )
+            )
+            if wanted:
+                loaded, _ = _load_candidates(fetch, wanted)
+                shown = {
+                    f.fact_id: f
+                    for f in loaded
+                    if _can_read(f, scope, ceiling, now)
+                    and (not trust_filters or f.trust in trust_filters)
+                }
+            placed: dict[UUID, list[recall_pipeline.Predecessor]] = {}
+            for successor, listed in earlier.items():
+                eligible = sorted(
+                    (
+                        recall_pipeline.Predecessor(
+                            identity, shown[identity].recorded_at
+                        )
+                        for identity in listed
+                        if identity in shown
+                    ),
+                    key=lambda p: p.fact_id.int,
+                )
+                # Stable: newest first, then by id.
+                eligible.sort(key=lambda p: p.recorded_at, reverse=True)
+                placed[successor] = eligible[:MAX_FACT_SUPERSEDES]
+            if any(placed.values()):
+                ranked = ranking(placed)
         return _Candidates(
             admitted,
             allowed,
             catalogue_ids,
             semantic_ids,
-            ranks,
-            graded,
+            ranked,
             semantic_degraded,
+            shown,
         )
 
     def recall(
@@ -787,6 +1320,11 @@ class CairnMemory:
         correlation_id: UUID,
         _candidate_limit: int | None = None,
         _include_relationships: bool = True,
+        _audit_predecessors: bool = True,
+        _before_budget: list[MemoryFact] | None = None,
+        _fold: bool = True,
+        _predecessors: bool = True,
+        _on_semantic_invalid: Callable[[], None] | None = None,
     ) -> RecallResult | Rejected:
         # Private housekeeping bounds: public defaults retain the original path.
         if _candidate_limit is not None and (
@@ -795,18 +1333,22 @@ class CairnMemory:
             raise ValueError("invalid internal candidate limit")
         if type(_include_relationships) is not bool:
             raise ValueError("invalid internal relationship option")
+        # Suggest turns folding off: the duplicates it looks for must reach it.
+        if type(_fold) is not bool:
+            raise ValueError("invalid internal fold option")
+        # History intent's predecessors, flagged superseded_by on the
+        # wire; suggest turns them off, as it looks for current facts only.
+        if type(_predecessors) is not bool:
+            raise ValueError("invalid internal predecessor option")
         now = self._clock()
         action = "memory-recall"
         try:
-            with read_connection(self._data_path) as connection:
-                if self._semantic_evidence is not None:
-                    # One coherent catalogue view from grants through disclosure.
-                    # Connection closure ends this read transaction before auditing.
-                    connection.execute("BEGIN")
+            # Read A, admission: grant, clearance and every value check refuse
+            # before any provider spend or query egress. Nothing but values
+            # leaves it (PostgreSQL slice 6, design note 3, decisions 1 to 5).
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
-                grants, ceiling = self._access(
-                    fetch, actor, command.scope, now, correlation_id, action
-                )
+                self._access(fetch, actor, command.scope, now, correlation_id, action)
                 self._budget(
                     fetch,
                     actor,
@@ -822,6 +1364,20 @@ class CairnMemory:
                     or type(command.trust_filters) is not frozenset
                     or any(type(t) is not TrustClass for t in command.trust_filters)
                     or type(command.relevant_only) is not bool
+                    or not (
+                        command.max_hit_bytes is None
+                        or (
+                            type(command.max_hit_bytes) is int
+                            and MIN_HIT_BYTES <= command.max_hit_bytes <= MAX_HIT_BYTES
+                        )
+                    )
+                    or not (
+                        command.intent is None
+                        or (
+                            type(command.intent) is str
+                            and command.intent in RECALL_INTENTS
+                        )
+                    )
                 ):
                     raise self._refuse(
                         fetch,
@@ -840,6 +1396,25 @@ class CairnMemory:
                     action,
                     scope=command.scope,
                 )
+            # The index step, with no read open.
+            on_invalid = _on_semantic_invalid or self._semantic_failure(correlation_id)
+            semantic = self._semantic(command.query, command.scope, on_invalid)
+            for connection, disclosed, held in self._disclosures(
+                semantic,
+                lambda fetch: self._access(
+                    fetch, actor, command.scope, now, correlation_id, action
+                ),
+            ):
+                # Read D, disclosure: grants and clearance re-evaluated at the
+                # same now. This one coherent catalogue view governs
+                # everything disclosed and audited. Leaving the read block
+                # ends this transaction before auditing.
+                semantic = disclosed
+                fetch = fetch_from(connection)
+                grants, ceiling = self._access(
+                    fetch, actor, command.scope, now, correlation_id, action
+                )
+                held.authority = (grants, ceiling)
                 found = self._candidates(
                     fetch,
                     command.scope,
@@ -847,83 +1422,102 @@ class CairnMemory:
                     ceiling,
                     now,
                     command.trust_filters,
+                    semantic,
+                    on_invalid=on_invalid,
+                    relevant_only=command.relevant_only,
+                    intent=command.intent,
+                    fold=_fold,
+                    predecessors=_predecessors,
                 )
-                admitted, allowed = found.admitted, found.allowed
+                # A predecessor is disclosed like any hit: built, budgeted
+                # and audited from the same snapshot.
+                admitted = {**found.predecessors, **found.admitted}
                 semantic_ids = found.semantic_ids
                 semantic_degraded = found.semantic_degraded
-                graded, ranks = found.graded, found.ranks
+                fused = found.ranked
+                # Hits are the eligible facts in fused order; folded facts
+                # are eligible but not hits, and are counted as not returned.
+                ranked_hits = fused.hits
                 candidate_exhausted = False
-                if graded:
-                    ranked_ids = sorted(
-                        (
-                            identity
-                            for identity in allowed
-                            if not command.relevant_only or ranks[identity].relevant
-                        ),
-                        key=lambda identity: ranks[identity].key,
-                    )
-                    if _candidate_limit is not None:
-                        candidate_exhausted = len(ranked_ids) > _candidate_limit
-                        ranked_ids = ranked_ids[:_candidate_limit]
-                    allowed = set(ranked_ids)
-                elif _candidate_limit is not None:
-                    eligible = sorted(
-                        (
-                            (
-                                _score(f, now, command.query, identity in semantic_ids),
-                                identity,
-                            )
-                            for identity, f in admitted.items()
-                            if identity in allowed
-                        ),
-                        key=lambda item: (-item[0], str(item[1])),
-                    )
-                    if command.relevant_only:
-                        eligible = [item for item in eligible if item[0] > 0.25]
-                    candidate_exhausted = len(eligible) > _candidate_limit
-                    allowed = {identity for _, identity in eligible[:_candidate_limit]}
-                ranked = sorted(
-                    (
+                if _candidate_limit is not None:
+                    candidate_exhausted = len(ranked_hits) > _candidate_limit
+                    ranked_hits = ranked_hits[:_candidate_limit]
+                facts_to_build = [admitted[hit.fact_id] for hit in ranked_hits]
+                prepared = self._prepare_provenance(
+                    fetch, facts_to_build, command.scope, ceiling, now
+                )
+                superseded = _superseded(
+                    fetch,
+                    (f.fact_id for f in facts_to_build),
+                    command.scope,
+                    ceiling,
+                    now,
+                )
+                ranked = [
+                    replace(
                         self._fact(
                             fetch,
-                            f,
+                            admitted[hit.fact_id],
                             command.scope,
                             ceiling,
                             now,
                             command.query,
-                            f.fact_id in semantic_ids,
-                            relevance_score=ranks[identity].units / 1_000_000
-                            if graded
-                            else None,
-                        )
-                        for identity, f in admitted.items()
-                        if identity in allowed
-                    ),
-                    key=lambda f: (
-                        ranks[f.fact.fact_id].key
-                        if graded
-                        else (-f.relevance_score, str(f.fact.fact_id))
-                    ),
-                )
+                            hit.fact_id in semantic_ids,
+                            relevance_score=hit.relevance_score,
+                            prepared=prepared,
+                            supersedes=superseded.get(hit.fact_id, ()),
+                        ),
+                        superseded_by=hit.superseded_by,
+                    )
+                    for hit in ranked_hits
+                ]
                 hits: list[MemoryFact] = []
                 consumed = 0
                 exhausted = candidate_exhausted
+                # What the caller is told was left out: eligible facts only,
+                # all of them within its allowed set. A predecessor
+                # shown in history intent is disclosed but not eligible: it
+                # is never counted, and one that does not fit, or whose
+                # successor was not returned, is simply not shown.
+                eligible_count = eligible_returned = budget_skipped = 0
+                skipped_higher_ranked = False
+                returned_ids: set[UUID] = set()
+                scope_sizes: dict[Scope, int] = {}
                 # Both flags start false, the longer JSON boolean representation.
                 # Admission reserves their maximum cost; final bytes are recomputed.
                 for hit in ranked:
-                    # Recency contributes at most 0.25; a lexical cue contributes
-                    # at least 1 and semantic membership 0.5, even for old facts.
-                    if (
-                        command.relevant_only
-                        and not graded
-                        and hit.relevance_score <= 0.25
-                    ):
+                    predecessor = hit.superseded_by is not None
+                    if predecessor and hit.superseded_by not in returned_ids:
                         continue
-                    if consumed + _size(hit) > command.budget:
+                    if not predecessor:
+                        eligible_count += 1
+                    if _before_budget is not None:
+                        _before_budget.append(hit)
+                    room = command.budget - consumed
+                    if command.max_hit_bytes is None:
+                        hit_scope = hit.fact.scope
+                        scope_size = scope_sizes.get(hit_scope)
+                        if scope_size is None:
+                            scope_size = len(_json(memory_value(hit_scope)))
+                            scope_sizes[hit_scope] = scope_size
+                        # The scope JSON and the full body occupy disjoint
+                        # parts of the wire record. Encoding and escaping a
+                        # body cannot use fewer bytes than its character count.
+                        cut = hit if scope_size + len(hit.fact.body) <= room else None
+                    else:
+                        # The budget counts the excerpt if the body is cut.
+                        cut = _cut(hit, command.query, command.max_hit_bytes, room)
+                    size = _size(cut) if cut is not None else 0
+                    if cut is None or size > room:
                         exhausted = True
+                        budget_skipped += 0 if predecessor else 1
                         continue
-                    hits.append(hit)
-                    consumed += _size(hit)
+                    if not predecessor:
+                        skipped_higher_ranked |= budget_skipped > 0
+                        eligible_returned += 1
+                    hits.append(cut)
+                    returned_ids.add(cut.fact.fact_id)
+                    consumed += size
                 selected = {
                     hit.fact.fact_id: admitted[hit.fact.fact_id] for hit in hits
                 }
@@ -967,34 +1561,48 @@ class CairnMemory:
                     disclosed_links,
                     disclosed_resolutions,
                 )
+                # A folded fact is named only when the hit it folded into
+                # is returned, and is then recorded as referenced in the
+                # audit; every folded fact still counts in not_returned.
+                returned_ids = {hit.fact.fact_id for hit in hits}
+                named_folded = tuple(
+                    folded for folded, into in fused.folded if into in returned_ids
+                )[:MAX_OMITTED_FOLDED]
                 consumed = (
                     sum(_size(hit) for hit in hits)
                     + sum(_size(link) for link in disclosed_links)
                     + sum(_size(resolution) for resolution in disclosed_resolutions)
                 )
-                policy = _policy(
-                    graded,
-                    command.relevant_only,
-                    semantic_degraded,
-                    self._semantic_evidence is not None,
-                )
                 result = RecallResult(
                     tuple(hits),
                     consumed,
                     exhausted,
-                    policy,
+                    fused.policy,
                     tuple(disclosed_links),
                     tuple(disclosed_resolutions),
                     semantic_degraded,
+                    RecallOmitted(
+                        # Folded duplicates were eligible and not returned;
+                        # facts moved by the subject cap are still hits.
+                        eligible_count - eligible_returned + len(fused.folded),
+                        budget_skipped,
+                        skipped_higher_ranked,
+                        named_folded,
+                        len(fused.subject_capped),
+                    ),
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
+            # A fact returned as an excerpt was disclosed in part and is
+            # recorded as disclosed, like a whole one: the audit names facts.
             self._audit_read(
                 actor,
                 command.scope,
                 authorising.grant_id,
                 correlation_id,
                 action,
-                tuple(h.fact.fact_id for h in result.hits),
+                result.hits,
+                include_predecessors=_audit_predecessors,
+                referenced=result.omitted.folded,
             )
             return result
         except MutationRejection as error:
@@ -1007,8 +1615,16 @@ class CairnMemory:
         grant_id: UUID,
         correlation_id: UUID,
         action: str,
-        fact_ids: tuple[UUID, ...],
+        facts: Iterable[MemoryFact],
+        *,
+        include_predecessors: bool = True,
+        referenced: Iterable[UUID] = (),
     ) -> None:
+        """``referenced`` names further facts the response disclosed by id
+        alone (recall's ``omitted.folded``), recorded with the predecessor
+        ids of ``supersedes``."""
+        disclosed = tuple(facts)
+        named = set(referenced)
         self._transactions.append_audit(
             realm_draft(
                 realm_id=scope.realm,
@@ -1020,7 +1636,20 @@ class CairnMemory:
                 outcome=Outcome.ALLOW,
                 reason_code="memory_read_completed",
                 correlation_id=correlation_id,
-                affected_fact_ids=tuple(sorted(fact_ids, key=str)),
+                affected_fact_ids=tuple(
+                    sorted({fact.fact.fact_id for fact in disclosed}, key=str)
+                ),
+                referenced_fact_ids=tuple(
+                    sorted(
+                        named
+                        | (
+                            {old for fact in disclosed for old in fact.supersedes}
+                            if include_predecessors
+                            else set()
+                        ),
+                        key=str,
+                    )
+                ),
             )
         )
 
@@ -1031,6 +1660,9 @@ class CairnMemory:
         *,
         correlation_id: UUID,
         _record_limit: int = MAX_HISTORY_RECORDS,
+        _audit_predecessors: bool = True,
+        _before_budget: list[MemoryFact] | None = None,
+        _descriptors: bool = True,
     ) -> MemoryHistory | Rejected:
         if (
             type(_record_limit) is not int
@@ -1040,7 +1672,7 @@ class CairnMemory:
         now = self._clock()
         action = "memory-history"
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
                 grants, ceiling = self._access(
                     fetch, actor, command.scope, now, correlation_id, action
@@ -1119,15 +1751,25 @@ class CairnMemory:
                     limit=remaining - len(corrections),
                 )
                 exhausted |= links_exhausted
+                superseded = _superseded(fetch, visible, command.scope, ceiling, now)
                 facts = [
-                    self._fact(fetch, fact, command.scope, ceiling, now)
-                    for fact in visible.values()
+                    self._fact(
+                        fetch,
+                        fact,
+                        command.scope,
+                        ceiling,
+                        now,
+                        supersedes=superseded.get(identity, ()),
+                    )
+                    for identity, fact in visible.items()
                 ]
                 # Root first, then stable traversal. Edges are disclosed only if all
                 # named endpoints survived the byte budget.
                 chosen: list[MemoryFact] = []
                 consumed = 0
                 for fact in facts:
+                    if _before_budget is not None:
+                        _before_budget.append(fact)
                     cost = _size(fact)
                     if consumed + cost > command.budget:
                         exhausted = True
@@ -1181,6 +1823,21 @@ class CairnMemory:
                     + sum(_size(link) for link in kept_links)
                     + sum(_size(resolution) for resolution in kept_resolutions)
                 )
+                # Last, so a history without descriptors keeps every record
+                # and byte it had; each counts against the budget.
+                kept_descriptors: list[MemoryDescriptors] = []
+                # Public history only: suggest's internal reads discard
+                # descriptors, so they must not spend its budget.
+                if _descriptors and self._store.dialect == "postgres":
+                    for fact in chosen:
+                        described = _fact_descriptors(connection, fact.fact.fact_id)
+                        if described is None:
+                            continue
+                        if consumed + _size(described) <= command.budget:
+                            kept_descriptors.append(described)
+                            consumed += _size(described)
+                        else:
+                            exhausted = True
                 result = MemoryHistory(
                     tuple(chosen),
                     tuple(kept_corrections),
@@ -1188,6 +1845,7 @@ class CairnMemory:
                     tuple(kept_resolutions),
                     consumed,
                     exhausted,
+                    tuple(kept_descriptors),
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
             self._audit_read(
@@ -1196,7 +1854,8 @@ class CairnMemory:
                 authorising.grant_id,
                 correlation_id,
                 action,
-                tuple(f.fact.fact_id for f in result.facts),
+                result.facts,
+                include_predecessors=_audit_predecessors,
             )
             return result
         except MutationRejection as error:
@@ -1336,7 +1995,7 @@ class CairnMemory:
             "memory-disagree" if isinstance(command, Disagree) else "memory-resolve"
         )
         try:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 fetch = fetch_from(connection)
                 authorising, endpoints, classification = self._mutation_access(
                     fetch, actor, command, now, correlation_id, action
@@ -1404,7 +2063,7 @@ class CairnMemory:
                             str(command.right_fact_id),
                             classification.value,
                             str(actor.principal_id),
-                            command.reason,
+                            Utf8Text(command.reason),
                             canonical_timestamp(now),
                             str(transaction.mutation_id),
                         ),
@@ -1421,7 +2080,7 @@ class CairnMemory:
                             else str(command.selected_fact_id),
                             classification.value,
                             str(actor.principal_id),
-                            command.reason,
+                            Utf8Text(command.reason),
                             canonical_timestamp(now),
                             str(transaction.mutation_id),
                         ),

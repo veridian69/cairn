@@ -10,10 +10,55 @@ _LOCK_NAME = ".cairn-instance.lock"
 _LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+# Every closed code of a start-up refusal of the store, as it arrives in
+# ``LeaseError.detail``: the lease session's own checks at ``acquire()``
+# and the preflight's (``pg_startup.CODES``; a test holds the two to this).
+# ``store_open_failed``, a store that could not be built, is not one: that
+# is the database's availability, not its fitness.
+STORE_REFUSALS: frozenset[str] = frozenset(
+    {
+        # PostgresLease.acquire()
+        "store_role_mismatch",
+        "server_encoding_not_utf8",
+        "client_encoding_not_utf8",
+        # pg_startup.preflight()
+        "store_role_invalid",
+        "catalogue_definition_mismatch",
+        "catalogue_not_migrated",
+        "store_public_create",
+        "store_default_privileges",
+        "store_role_defaults",
+        "store_extension_invalid",
+        "store_durability_invalid",
+        "store_not_activated",
+    }
+)
+
+
+def shown_detail(detail: object) -> str | None:
+    """``detail`` when it is one of ``STORE_REFUSALS``, else None: the only
+    form in which a refusal's detail reaches a log line or a command's
+    output."""
+    return detail if isinstance(detail, str) and detail in STORE_REFUSALS else None
+
+
 class LeaseError(Exception):
-    def __init__(self, code: str) -> None:
+    """A refusal of ownership, on either backend: the data directory's
+    lease for SQLite, the PostgreSQL lease and what the store factory does
+    around it (``runtime.ownership``). ``code`` is ``already_locked``,
+    ``data_unavailable`` or, from a PostgreSQL owner whose catalogue is
+    bound to another instance identifier, ``instance_mismatch``;
+    ``detail``, when set, is the closed code of the start-up refusal behind
+    a ``data_unavailable``, never a server message or a value."""
+
+    def __init__(self, code: str, *, detail: str | None = None) -> None:
         self.code = code
-        super().__init__(f"data directory lease error: {code}")
+        self.detail = detail
+        super().__init__(
+            f"ownership lease error: {code}"
+            if detail is None
+            else f"ownership lease error: {code} ({detail})"
+        )
 
 
 class DataDirectoryLease:

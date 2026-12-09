@@ -38,7 +38,10 @@ def docker(*args: str) -> str:
     try:
         result = subprocess.run(
             ["docker", "--host", "unix:///var/run/docker.sock", *args],
-            env={"PATH": os.environ.get("PATH", os.defpath)},
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "PYTHON_DOTENV_DISABLED": "1",
+            },
             capture_output=True,
             text=True,
             timeout=30,
@@ -212,6 +215,7 @@ def failure_report(document: dict[str, Any], corpus: dict[str, Any]) -> dict[str
         RELEVANT_POLICY,
         SEMANTIC_UNAVAILABLE,
     )
+    from cairn.authority.recall_pipeline import fused_policies
 
     def require(condition: bool) -> None:
         if not condition:
@@ -231,6 +235,7 @@ def failure_report(document: dict[str, Any], corpus: dict[str, Any]) -> dict[str
         RELEVANT_POLICY,
         POLICY + SEMANTIC_UNAVAILABLE,
         RELEVANT_POLICY + SEMANTIC_UNAVAILABLE,
+        *fused_policies(),
     }
     rows = document["scenarios"]
     require(type(rows) is list and 0 < len(rows) <= len(corpus["queries"]))

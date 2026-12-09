@@ -41,6 +41,14 @@ func codexInstructions(identity string, roster []string, held bool) string {
 	return instructionsText(identity, roster, held, ack)
 }
 
+// toolsOnlyInstructions is the connected text for a generic MCP client (harness mcp). Garden pushes
+// nothing into such a session: messages queued for it stay pending at the gateway, and the
+// model sees them only by reading history.
+func toolsOnlyInstructions(identity string, roster []string, held bool) string {
+	ack := "Garden does not push messages into this session: messages queued for delivery to you stay pending at the gateway while the stream retains them, and appear here only when you call read_messages. read_messages returns Garden history with each message's recipients, from the oldest retained message, 50 per page by default; page on with the generation and next_seq it returns, as generation and after_seq. No receipt action is needed."
+	return instructionsText(identity, roster, held, ack)
+}
+
 func instructionsText(identity string, roster []string, held bool, ack string) string {
 	others := "No other participants are currently listed."
 	if len(roster) > 0 {
@@ -154,6 +162,8 @@ func (s *HarnessSession) connect(ctx context.Context) *HarnessSession {
 	// Codex learns its thread from its first tool call and then delivers with `codex queue`.
 	remote.awaitSession = harness == "opencode" || harness == "codex"
 	remote.codex = harness == "codex"
+	// A generic MCP client (mcp) keeps the lease but is never made deliverable and never polls.
+	remote.toolsOnly = harness == "mcp"
 	remote.consumer = consumer
 	remote.probeID = uuid.NewString()
 	remote.nudge = make(chan struct{}, 1)
@@ -181,6 +191,9 @@ func (s *HarnessSession) connect(ctx context.Context) *HarnessSession {
 		s.Instructions = codexInstructions(name, roster, true)
 		s.codex = &CodexQueue{remote: remote, binary: codexBinary}
 		s.Host = s.codex
+	}
+	if harness == "mcp" {
+		s.Instructions = toolsOnlyInstructions(name, roster, true)
 	}
 	return s
 }

@@ -21,6 +21,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from mcp.server.lowlevel import Server
 from starlette.routing import Mount, Route
 
 from cairn import __version__
@@ -30,7 +31,12 @@ from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import Operation
-from cairn.transports.mcp.mount import MOUNT_PATH, MOUNT_ROUTE_NAME, SERVER_NAME
+from cairn.transports.mcp.mount import (
+    MOUNT_PATH,
+    MOUNT_ROUTE_NAME,
+    SERVER_NAME,
+    build_session_manager,
+)
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 PRINCIPAL_ID = UUID("55555555-5555-4555-8555-555555555555")
@@ -204,6 +210,9 @@ async def test_no_session_identifier_is_issued(
             response = await call(client, INITIALIZE, bearer)
 
     assert "mcp-session-id" not in response.headers
+    # Both mounts are built by this factory; per-request attribution of the
+    # query-embedding wait (``runtime.logging``) relies on stateless mode.
+    assert build_session_manager(Server(SERVER_NAME)).stateless is True
 
 
 @pytest.mark.anyio

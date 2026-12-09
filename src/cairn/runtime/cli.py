@@ -2,12 +2,16 @@ import argparse
 import json
 import os
 import secrets
+import signal
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
+from io import UnsupportedOperation
 from pathlib import Path
-from typing import NoReturn, cast
+from types import FrameType
+from typing import TYPE_CHECKING, NoReturn, cast, get_args
 from uuid import UUID, uuid4
 
 import uvicorn
@@ -40,10 +44,18 @@ from cairn.catalogue.verification import (
 from cairn.operations.backup import BackupError, BackupResult, create_backup
 from cairn.operations.restore import RestoreError, RestoreResult, restore_bundle
 from cairn.projection.delivery import deliver_projection_outbox
-from cairn.projection.rebuild import rebuild_index
+from cairn.projection.embedding import EmbeddingCode, EmbeddingError
+from cairn.projection.models import resolve_embedding_recipe
+from cairn.projection.pg_index import (
+    REBUILD_REQUIRED,
+    PostgresIndexError,
+    offline_index,
+)
+from cairn.projection.rebuild import rebuild_index, stage_rebuild
 from cairn.projection.repair import coverage_auditor, repair_index
 from cairn.runtime.composition import (
     AdapterCredentialError,
+    StartRefusal,
     _default_index,
     build_application,
 )
@@ -53,8 +65,12 @@ from cairn.runtime.config import (
     load_config,
     resolve_config_path,
 )
-from cairn.runtime.lease import DataDirectoryLease, LeaseError
-from cairn.runtime.logging import configure_logging
+from cairn.runtime.lease import LeaseError, shown_detail
+from cairn.runtime.logging import configure_logging, quiet_postgres_driver
+from cairn.runtime.ownership import PackagingError, open_owner
+
+if TYPE_CHECKING:
+    from _typeshed import SupportsWrite
 
 UVICORN_LOGGING_CONFIG: dict[str, object] = {
     "version": 1,
@@ -82,6 +98,15 @@ UVICORN_LOGGING_CONFIG: dict[str, object] = {
         },
     },
 }
+
+
+# uvicorn's exit status for a server whose start-up failed (uvicorn.main).
+_UVICORN_STARTUP_FAILURE = 3
+
+# Commands with no PostgreSQL implementation yet (plan slice 4, PR D,
+# Step 5): with ``store:`` set each is refused before dispatch, so none
+# reads the bundle or opens or creates anything under ``paths.data``.
+_NOT_ON_POSTGRES = frozenset({"backup", "restore", "migrate"})
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -129,11 +154,77 @@ def _parser() -> argparse.ArgumentParser:
     selector = recover_parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--principal", type=UUID)
     selector.add_argument("--label")
+
+    store_parser = commands.add_parser("store", allow_abbrev=False)
+    store_commands = store_parser.add_subparsers(dest="store_command", required=True)
+    secrets_parser = store_commands.add_parser("secrets", allow_abbrev=False)
+    secrets_parser.add_argument(
+        "--dir",
+        type=Path,
+        required=True,
+        help="For a manual run in the image, bind-mount this directory. "
+        "The host source directory must be outside any Git work tree.",
+    )
+    secrets_parser.add_argument(
+        "--tls-name",
+        action="append",
+        help="DNS name or IP address for the server certificate (repeatable; "
+        "defaults to postgres and 127.0.0.1). A renewal must repeat every --tls-name.",
+    )
+    secrets_parser.add_argument(
+        "--database", help="Pre-stage database.json with --instance-id"
+    )
+    secrets_parser.add_argument("--instance-id", type=UUID)
+
+    bootstrap_store = store_commands.add_parser("bootstrap", allow_abbrev=False)
+    bootstrap_store.add_argument("--dir", type=Path, required=True)
+    bootstrap_store.add_argument("--host", required=True)
+    bootstrap_store.add_argument("--port", type=int, default=5432)
+    bootstrap_store.add_argument("--database", required=True)
+    bootstrap_store.add_argument("--instance-id", type=UUID, required=True)
+    bootstrap_store.add_argument("--marker", type=Path, help="Read-only database.json")
+
+    migrate_store = store_commands.add_parser("migrate", allow_abbrev=False)
+    migrate_store.add_argument("--config", type=Path)
+    migrate_store.add_argument("--owner-password-file", type=Path, required=True)
+    _move_arguments(store_commands.add_parser("move", allow_abbrev=False))
+    _move_arguments(commands.add_parser("store-move", allow_abbrev=False))
     return parser
 
 
+def _move_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.description = (
+        "Move a stopped SQLite installation into a dedicated empty PostgreSQL database."
+    )
+    parser.epilog = (
+        "If the result is unknown, keep the target out of service. As the owner, "
+        "check that the original transaction has settled, then inspect the schema "
+        "and loaded instance, check the effective object grants, or compare the exact "
+        "activation run ID and archive digest. "
+        "Keep an activated target. Recreate a disposable target only after confirming "
+        "a failure before activation. Save the receipt fields from stdout if activated "
+        "and the receipt file could not be written."
+    )
+    parser.add_argument("--config", type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source-dir", type=Path, help="Stopped SQLite data directory")
+    source.add_argument("--bundle", type=Path, help="v0.11 SQLite backup directory")
+    parser.add_argument("--owner-password-file", type=Path, required=True)
+    parser.add_argument("--receipt", type=Path, required=True, metavar="DIR")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if list(argv[:1]) == ["store-move"] or list(argv[:2]) == ["store", "move"]:
+        try:
+            return _run_store_move(argv)
+        finally:
+            del argv
     arguments = _parser().parse_args(argv)
+    if arguments.command == "store":
+        if arguments.store_command == "secrets":
+            return _run_store_secrets(arguments)
+        return _run_store_provisioning(arguments)
     config_path = resolve_config_path(
         cast(Path | None, arguments.config),
         os.environ,
@@ -141,15 +232,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = load_config(config_path)
     except ConfigError as error:
-        payload = {"status": "error", "code": error.code}
-        if error.field is not None:
-            payload["field"] = error.field
-        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
-        return 2
+        return _emit_config_error(error)
 
     command = cast(str, arguments.command)
+    if config.store is not None and command in _NOT_ON_POSTGRES:
+        return _emit_error("not_supported_on_postgres", 4)
     if command in {"migrate", "verify"}:
         return _run_catalogue_command(command, config)
+    if command == "rebuild-index" and config.store is not None:
+        return _stage_postgres_index(config, rebuild=True, dry_run=False)
+    if command == "repair-index" and config.store is not None:
+        return _stage_postgres_index(
+            config, rebuild=False, dry_run=cast(bool, arguments.dry_run)
+        )
     if command == "rebuild-index":
         return _run_rebuild_index(config)
     if command == "repair-index":
@@ -161,21 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command in {"bootstrap", "recover"}:
         return _run_bootstrap_command(command, config, arguments)
     if command == "serve":
-        try:
-            application = build_application(config)
-        except AdapterCredentialError as error:
-            return _emit_credential_error(error)
-        uvicorn.run(
-            application,
-            host=config.http.host,
-            port=config.http.port,
-            workers=1,
-            access_log=False,
-            lifespan="on",
-            log_config=UVICORN_LOGGING_CONFIG,
-            proxy_headers=False,
-        )
-        return 0
+        return _serve(config)
 
     print(
         json.dumps(
@@ -191,6 +272,301 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+class _InvalidMoveArguments(Exception):
+    pass
+
+
+class _MoveArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _InvalidMoveArguments
+
+    def print_help(self, file: "SupportsWrite[str] | None" = None) -> None:
+        document = self.format_help().removesuffix("\n")
+        with suppress(BaseException):
+            _write_move_line(sys.stdout if file is None else file, document)
+
+
+class _MoveInterrupted(BaseException):
+    """Checkpoint unwind, including through reader error translation."""
+
+
+class _MoveSignalOwnerRequired(Exception):
+    pass
+
+
+class _MoveCancellation:
+    pending = False
+
+    def _record(self, signum: int, frame: object) -> None:
+        self.pending = True
+
+    def checkpoint(self) -> None:
+        if self.pending:
+            raise _MoveInterrupted("move_interrupted")
+
+
+@contextmanager
+def _move_signals() -> Iterator[_MoveCancellation]:
+    if threading.current_thread() is not threading.main_thread():
+        raise _MoveSignalOwnerRequired
+    interrupt = signal.getsignal(signal.SIGINT)
+    terminate = signal.getsignal(signal.SIGTERM)
+    if interrupt is None or terminate is None:
+        raise _MoveSignalOwnerRequired
+
+    cancellation = _MoveCancellation()
+    with ExitStack() as handlers:
+        for signum, previous in (
+            (signal.SIGINT, interrupt),
+            (signal.SIGTERM, terminate),
+        ):
+            handlers.callback(signal.signal, signum, previous)
+            signal.signal(signum, cancellation._record)
+        yield cancellation
+
+
+class _MoveExit(int):
+    """Expose the closed diagnostic to embedded callers if stderr fails."""
+
+    diagnostic: dict[str, object]
+
+    def __new__(cls, code: int, diagnostic: dict[str, object]) -> "_MoveExit":
+        result = super().__new__(cls, code)
+        result.diagnostic = diagnostic
+        return result
+
+
+def _write_move_line(stream: "SupportsWrite[str] | None", document: str) -> None:
+    if stream is None:
+        raise OSError("move output unavailable")
+    line = document + "\n"
+    fileno = getattr(stream, "fileno", None)
+    try:
+        fd = fileno() if fileno is not None else None
+    except UnsupportedOperation:
+        fd = None
+
+    if fd is None:
+        # Embedded callers can supply a stream without an OS descriptor.
+        if stream.write(line) != len(line):
+            raise OSError("incomplete move output")
+        flush = getattr(stream, "flush", None)
+        if flush is not None:
+            flush()
+        return
+
+    # A failed write cannot leave Python retrying a buffered line at exit.
+    remaining = memoryview(line.encode("utf-8"))
+    while remaining:
+        count = os.write(fd, remaining)
+        if count == 0:
+            raise OSError("incomplete move output")
+        remaining = remaining[count:]
+
+
+def _emit_move_error(
+    payload: dict[str, object],
+    exit_code: int,
+    *,
+    scrub: Callable[[BaseException], None] | None = None,
+) -> int:
+    try:
+        _write_move_line(sys.stderr, json.dumps(payload, sort_keys=True))
+    except BaseException as error:
+        if scrub is not None:
+            with suppress(BaseException):
+                scrub(error)
+        return _MoveExit(exit_code, payload)
+    return exit_code
+
+
+def _move_entry_error(code: str, exit_code: int) -> int:
+    return _emit_move_error(
+        {"status": "error", "code": code, "recovery": "fix_and_retry"}, exit_code
+    )
+
+
+def _run_store_move(argv: Sequence[str]) -> int:
+    if sys.exception() is not None:
+        return _move_entry_error("move_called_while_handling_error", 4)
+
+    with ExitStack() as handlers:
+        cancellation = None
+        entry_error = None
+        try:
+            cancellation = handlers.enter_context(_move_signals())
+            from cairn.operations.move import MoveError, _scrub_move_error, move_store
+        except _MoveSignalOwnerRequired:
+            entry_error = ("move_requires_signal_owner", 4)
+        except BaseException as error:
+            interrupted = not isinstance(error, Exception) or (
+                cancellation is not None and cancellation.pending
+            )
+            entry_error = ("move_interrupted" if interrupted else "move_failed", 3)
+        if entry_error is not None:
+            del argv
+            return _move_entry_error(*entry_error)
+
+        assert cancellation is not None
+        failure: MoveError | None = None
+        arguments = None
+        try:
+            cancellation.checkpoint()
+            offset = 2 if argv[0] == "store" else 1
+            parser = _MoveArgumentParser(
+                prog="cairn " + " ".join(argv[:offset]), allow_abbrev=False
+            )
+            _move_arguments(parser)
+            arguments = parser.parse_args(argv[offset:])
+            cancellation.checkpoint()
+            try:
+                config = load_config(resolve_config_path(arguments.config, os.environ))
+            finally:
+                cancellation.checkpoint()
+        except BaseException as error:
+            if arguments is None and isinstance(error, SystemExit) and error.code == 0:
+                return 0
+            if isinstance(error, _InvalidMoveArguments):
+                code, exit_code = "invalid_arguments", 2
+            elif isinstance(error, ConfigError):
+                # The configuration reader owns the code. Its field may be caller text.
+                code, exit_code = error.code, 2
+            elif isinstance(error, Exception):
+                code, exit_code = "invalid_config", 2
+            else:
+                code, exit_code = "move_interrupted", 3
+            _scrub_move_error(error)
+        else:
+            try:
+                move_store(
+                    config,
+                    source_dir=arguments.source_dir,
+                    bundle=arguments.bundle,
+                    owner_password_file=arguments.owner_password_file,
+                    receipt_dir=arguments.receipt,
+                    _cancellation=cancellation,
+                    show_receipt=lambda document: _write_move_line(
+                        sys.stdout, document
+                    ),
+                )
+                return 0
+            except MoveError as error:
+                code = error.code
+                exit_code = (
+                    3
+                    if code
+                    in {
+                        "activation_outcome_unknown",
+                        "catalogue_unavailable",
+                        "data_unavailable",
+                        "move_failed",
+                        "move_interrupted",
+                        "move_outcome_unknown",
+                        "move_receipt_failed",
+                    }
+                    else 4
+                )
+                failure = error
+                _scrub_move_error(error)
+            finally:
+                del config
+        finally:
+            del argv, arguments
+
+        payload: dict[str, object] = {"status": "error", "code": code}
+        if failure is not None:
+            payload["recovery"] = failure.recovery
+            if failure.phase is not None:
+                payload["phase"] = failure.phase
+            if failure.table:
+                payload["table"] = failure.table
+            if failure.constraint:
+                payload["constraint"] = failure.constraint
+            if failure.receipt is not None:
+                payload["run_id"] = str(failure.receipt.run_id)
+                payload["archive_sha256"] = failure.receipt.archive_sha256
+            if failure.transaction_id is not None:
+                payload["transaction_id"] = failure.transaction_id
+                if failure.phase == "grants":
+                    payload["owner_check"] = "effective_object_grants"
+        elif code == "move_interrupted":
+            payload["recovery"] = "fix_and_retry"
+        return _emit_move_error(payload, exit_code, scrub=_scrub_move_error)
+
+
+def _run_store_secrets(arguments: argparse.Namespace) -> int:
+    from cairn.catalogue import pg_secrets
+    from cairn.catalogue.pg_migration import PgMigrationError
+
+    names = (
+        tuple(arguments.tls_name)
+        if arguments.tls_name is not None
+        else pg_secrets.DEFAULT_TLS_NAMES
+    )
+    try:
+        payload = pg_secrets.prepare_store_secrets(
+            arguments.dir,
+            tls_names=names,
+            database=arguments.database,
+            instance_id=arguments.instance_id,
+        )
+    except pg_secrets.ProvisionError as error:
+        return _emit_error(error.code, error.exit_code)
+    except PgMigrationError as error:
+        return _emit_error(error.code, 4)
+    except OSError:
+        return _emit_error("filesystem_error", 3)
+    except KeyboardInterrupt:
+        return _emit_error("secrets_interrupted", 3)
+    print(json.dumps(payload, sort_keys=True))
+    return 0
+
+
+@quiet_postgres_driver()
+def _run_store_provisioning(arguments: argparse.Namespace) -> int:
+    from cairn.catalogue import pg_provisioning
+    from cairn.catalogue.pg_migration import _RECREATE, _RECREATE_DEFINITION
+
+    operation = arguments.store_command
+    try:
+        if operation == "bootstrap":
+            outcome = pg_provisioning.bootstrap_store(
+                arguments.dir,
+                host=arguments.host,
+                port=arguments.port,
+                database=arguments.database,
+                instance_id=arguments.instance_id,
+                marker_file=arguments.marker,
+            )
+        else:
+            config = load_config(resolve_config_path(arguments.config, os.environ))
+            if config.store is None:
+                return _emit_error("postgres_store_required", 4)
+            outcome = pg_provisioning.migrate_store(
+                config.store, config.instance_id, arguments.owner_password_file
+            )
+    except ConfigError as error:
+        return _emit_config_error(error)
+    except pg_provisioning.PgProvisionError as error:
+        payload: dict[str, object] = {"status": "error", "code": error.code}
+        if error.missing_usage is not None:
+            payload["role"], payload["schema"] = error.missing_usage
+        if error.code == "catalogue_history_mismatch":
+            payload["hint"] = _RECREATE
+        if error.code == "catalogue_definition_mismatch":
+            payload["hint"] = _RECREATE_DEFINITION
+        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+        return error.exit_code
+    except KeyboardInterrupt:
+        return _emit_error("provisioning_interrupted", 3)
+    print(
+        json.dumps(
+            {"status": "ok", "operation": operation, "outcome": outcome}, sort_keys=True
+        )
+    )
+    return 0
+
+
 def _run_catalogue_command(command: str, config: CairnConfig) -> int:
     try:
         if command == "migrate":
@@ -201,10 +577,16 @@ def _run_catalogue_command(command: str, config: CairnConfig) -> int:
             payload = _verification_payload(report)
     except VerificationError as error:
         exit_code = 3 if error.code == "catalogue_unavailable" else 4
-        return _emit_error(error.code, exit_code)
+        return _emit_error(error.code, exit_code, detail=error.detail)
     except MigrationError as error:
         return _emit_error(error.code, 4)
-    except (CatalogueStorageError, LeaseError):
+    except ConfigError as error:
+        return _emit_config_error(error)
+    except PackagingError as error:
+        return _emit_error(error.code, 4)
+    except LeaseError as error:
+        return _emit_error("catalogue_unavailable", 3, detail=error.detail)
+    except CatalogueStorageError:
         return _emit_error("catalogue_unavailable", 3)
     except Exception:
         return _emit_error("internal_error", 3)
@@ -225,9 +607,9 @@ def _run_rebuild_index(config: CairnConfig) -> int:
     if not config.graphiti.enabled:
         return _emit_error("retrieval_index_disabled", 4)
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
+    owner = open_owner(config)
     try:
-        lease.acquire()
+        owned = owner.acquire()
     except LeaseError as error:
         return _emit_error(error.code, 3 if error.code == "data_unavailable" else 4)
     # Graphiti may query FalkorDB while constructing the adapter. Install the
@@ -240,15 +622,16 @@ def _run_rebuild_index(config: CairnConfig) -> int:
     # ``CatalogueTransactions`` must serialise on the same lock, not two.
     writer_gate = threading.Lock()
     try:
+        store = owned.store
         index, owned_index = _default_index(
-            config, writer_gate=writer_gate, safe_logger=logger
+            config, store=store, writer_gate=writer_gate, safe_logger=logger
         )
         if index is None:
             return _emit_error("retrieval_index_disabled", 4)
         report = rebuild_index(
-            config.paths.data,
+            store,
             CatalogueTransactions(
-                config.paths.data,
+                store,
                 writer_gate=writer_gate,
                 clock=lambda: datetime.now(UTC),
                 uuid_factory=uuid4,
@@ -291,7 +674,7 @@ def _run_rebuild_index(config: CairnConfig) -> int:
         # giving the constructor its own cleanup, not widening this.
         if owned_index is not None:
             owned_index.close()
-        lease.release()
+        owner.release()
 
     complete = report.failed == 0 and report.unreadable == 0
     # "ok" beside exit 4 told the operator the opposite of what the exit
@@ -316,7 +699,7 @@ def _run_rebuild_index(config: CairnConfig) -> int:
 
 
 def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
-    """#204 (I-99): re-project only the facts the index owes, uncapped,
+    """I-99: re-project only the facts the index owes, uncapped,
     under the instance lease like ``rebuild-index``.
 
     Enqueues a row per torn or absent fact, then drains the whole outbox
@@ -328,9 +711,9 @@ def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
     if not config.graphiti.enabled:
         return _emit_error("retrieval_index_disabled", 4)
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
+    owner = open_owner(config)
     try:
-        lease.acquire()
+        owned = owner.acquire()
     except LeaseError as error:
         return _emit_error(error.code, 3 if error.code == "data_unavailable" else 4)
     logger = configure_logging(sys.stderr)
@@ -339,8 +722,9 @@ def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
     delivered = 0
     remaining = 0
     try:
+        store = owned.store
         index, owned_index = _default_index(
-            config, writer_gate=writer_gate, safe_logger=logger
+            config, store=store, writer_gate=writer_gate, safe_logger=logger
         )
         if index is None:
             return _emit_error("retrieval_index_disabled", 4)
@@ -348,7 +732,7 @@ def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
         if auditor is None:
             return _emit_error("repair_unsupported", 4)
         transactions = CatalogueTransactions(
-            config.paths.data,
+            store,
             writer_gate=writer_gate,
             clock=lambda: datetime.now(UTC),
             uuid_factory=uuid4,
@@ -385,7 +769,7 @@ def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
         # ``_run_rebuild_index``.
         if owned_index is not None:
             owned_index.close()
-        lease.release()
+        owner.release()
 
     # A dry run drains nothing, so a fact the audit found torn or missing is
     # still owed when a row already covers it (an interrupted repair): only
@@ -409,6 +793,100 @@ def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
         )
     )
     return 0 if complete else 4
+
+
+def _stage_postgres_index(config: CairnConfig, *, rebuild: bool, dry_run: bool) -> int:
+    """``rebuild-index`` and ``repair-index`` on PostgreSQL (plan slice 6,
+    decision 11): under the instance lease they only stage durable work,
+    then release it, and the serving instance's delivery worker embeds.
+    ``rebuild-index`` queues a ``fact-rebuild`` row for every fact and
+    clears the index; ``repair-index`` audits and queues what the index
+    owes, uncapped, or with ``--dry-run`` only reports it. Neither reads
+    the provider key or calls the provider. Taking the lease still needs
+    the server stopped."""
+    if not config.semantic_enabled:
+        return _emit_error("retrieval_index_disabled", 4)
+    try:
+        owner = open_owner(config)
+    except ConfigError as error:
+        return _emit_config_error(error)
+    except PackagingError as error:
+        return _emit_error(error.code, 4)
+    except LeaseError as error:
+        return _emit_error(error.code, 3, detail=error.detail)
+    try:
+        owned = owner.acquire()
+    except LeaseError as error:
+        return _emit_error(
+            error.code,
+            3 if error.code == "data_unavailable" else 4,
+            detail=error.detail,
+        )
+    logger = configure_logging(sys.stderr)
+    payload: dict[str, object] = {
+        "status": "ok",
+        "instance_id": str(config.instance_id),
+    }
+    index = None
+    try:
+        # The owner compared the stored identity before it published,
+        # and refused a mismatch above. Asked again of the store itself:
+        # a configuration pointed at another instance's database must not
+        # stage work in it or clear its index.
+        if owned.store.describe().instance_id != str(config.instance_id):
+            return _emit_error("instance_mismatch", 4)
+        transactions = CatalogueTransactions(
+            owned.store,
+            writer_gate=threading.Lock(),
+            clock=lambda: datetime.now(UTC),
+            uuid_factory=uuid4,
+        )
+        assert config.semantic is not None
+        index = offline_index(
+            transactions,
+            config.mode,
+            recipe=resolve_embedding_recipe(config),
+            question_vectors=config.semantic.question_vectors,
+        )
+        if rebuild:
+            superseded, queued = stage_rebuild(
+                owned.store, transactions, index, uuid_factory=uuid4
+            )
+            payload |= {"queued": queued, "superseded_rows": superseded}
+        else:
+            if not dry_run:
+                index.check_space()
+            report = repair_index(
+                transactions,
+                index,
+                uuid_factory=uuid4,
+                cap=None,
+                dry_run=dry_run,
+                logger=logger,
+            )
+            payload |= {
+                "dry_run": dry_run,
+                "affected": len(report.affected),
+                "targets": report.targets,
+                "queued": report.enqueued,
+                "unrepairable": report.unrepairable,
+            }
+            if dry_run and report.affected:
+                payload["status"] = "partial"
+    except PostgresIndexError as error:
+        if error.code == REBUILD_REQUIRED:
+            return _emit_error(REBUILD_REQUIRED, 4)
+        return _emit_error("catalogue_unavailable", 3)
+    except (CatalogueStorageError, CatalogueTransactionError):
+        return _emit_error("catalogue_unavailable", 3)
+    except Exception:
+        return _emit_error("internal_error", 3)
+    finally:
+        if index is not None:
+            index.close()
+        owner.release()
+    print(json.dumps(payload, sort_keys=True))
+    return 0 if payload["status"] == "ok" else 4
 
 
 def _run_backup(config: CairnConfig, output: Path) -> int:
@@ -573,7 +1051,13 @@ def _run_bootstrap_command(
         return _emit_error(error.code, 4)
     except CatalogueTransactionError as error:
         return _emit_error(error.code, 3)
-    except (CatalogueStorageError, LeaseError):
+    except ConfigError as error:
+        return _emit_config_error(error)
+    except PackagingError as error:
+        return _emit_error(error.code, 4)
+    except LeaseError as error:
+        return _emit_error("catalogue_unavailable", 3, detail=error.detail)
+    except CatalogueStorageError:
         return _emit_error("catalogue_unavailable", 3)
     except Exception:
         return _emit_error("internal_error", 3)
@@ -636,7 +1120,14 @@ def _migration_payload(
 
 
 def _verification_payload(report: VerificationReport) -> dict[str, object]:
-    return {
+    """The inventory of a verification that found nothing. On PostgreSQL it
+    also carries the Attic's search check, apart from custody, which has
+    passed: its outcome (``search_consistent``, ``search_drift`` or
+    ``search_check_incomplete``) and its counts, never a finding and never
+    another exit status. With ``semantic:`` the semantic index's counts
+    follow in the same way (``index_consistent``, ``index_behind`` or
+    ``index_check_incomplete``)."""
+    payload: dict[str, object] = {
         "status": "ok",
         "operation": "verify",
         "schema_version": report.schema_version,
@@ -654,6 +1145,24 @@ def _verification_payload(report: VerificationReport) -> dict[str, object]:
         "evidence_outbox_depth": report.evidence_outbox_depth,
         "projection_outbox_depth": report.projection_outbox_depth,
     }
+    search = report.attic_search
+    if search is not None:
+        payload["attic_search"] = {
+            "outcome": search.outcome,
+            "searchable": search.searchable,
+            "unsearchable": search.unsearchable,
+            "missing": search.missing,
+            "mismatched": search.mismatched,
+        }
+    coverage = report.index_coverage
+    if coverage is not None:
+        payload["semantic_index"] = {
+            "outcome": coverage.outcome,
+            "indexed": coverage.indexed,
+            "missing": coverage.missing,
+            "defective": coverage.defective,
+        }
+    return payload
 
 
 def _emit_credential_error(error: AdapterCredentialError) -> int:
@@ -672,11 +1181,134 @@ def _emit_credential_error(error: AdapterCredentialError) -> int:
     return 3
 
 
-def _emit_error(code: str, exit_code: int) -> int:
-    print(
-        json.dumps({"status": "error", "code": code}, sort_keys=True),
-        file=sys.stderr,
+# The exit status of a server that stopped because its lease was lost.
+_LEASE_LOST_EXIT = 3
+
+
+class _Server(uvicorn.Server):
+    """uvicorn's server, which tells the application as soon as exit is
+    asked for, by a signal or by ``request_exit``, so that the semantic
+    index starts no further provider call while requests drain (ruling 7;
+    design note 2b, decision 1). uvicorn's own handling, ``should_exit``
+    and ``force_exit`` on a second SIGINT, is unchanged."""
+
+    def __init__(
+        self, config: uvicorn.Config, begin_shutdown: Callable[[], None]
+    ) -> None:
+        super().__init__(config)
+        self._begin_shutdown = begin_shutdown
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        # Safe in a signal handler: ``begin_shutdown`` acts once and never
+        # waits for an earlier call of itself.
+        self._begin_shutdown()
+        super().handle_exit(sig, frame)
+
+    def request_exit(self) -> None:
+        self._begin_shutdown()
+        self.should_exit = True
+
+
+def _serve(config: CairnConfig) -> int:
+    """What ``uvicorn.run`` did, with the server built here so that the
+    application can ask it to exit: on a lost lease the lifespan's
+    heartbeat calls ``request_exit``, which, as a signal does, first calls
+    the application's ``begin_shutdown``, then sets ``should_exit`` and lets
+    uvicorn shut down through the lifespan as on a signal. No signal is
+    raised, and the command then exits with ``_LEASE_LOST_EXIT``. The
+    application is built before the server, so the callback reaches the
+    server through a holder. Serving one application, it alone has the
+    lifespan freeze the garbage collector once started.
+
+    A refusal while the application is built (a host that resolves to
+    nothing, an unreadable packaged migration set) and a refusal of
+    ownership in the lifespan are printed as the closed refusal, with the
+    store's closed start-up code as ``detail`` where there is one, and
+    exit 3, as every start failure does."""
+    servers: list[_Server] = []
+    asked: list[bool] = []
+
+    def request_exit() -> None:
+        asked.append(True)
+        for server in servers:
+            server.request_exit()
+
+    try:
+        application = build_application(
+            config, request_exit=request_exit, freeze_after_start=True
+        )
+    except AdapterCredentialError as error:
+        return _emit_credential_error(error)
+    except EmbeddingError as error:
+        # The provider key or the environment refused by the embedder: its
+        # closed code only, never the key.
+        return _emit_error(error.code, _UVICORN_STARTUP_FAILURE)
+    except ConfigError as error:
+        return _emit_config_error(error)
+    except LeaseError as error:
+        return _emit_error(error.code, _UVICORN_STARTUP_FAILURE, detail=error.detail)
+    except PackagingError as error:
+        return _emit_error(error.code, _UVICORN_STARTUP_FAILURE)
+    server = _Server(
+        uvicorn.Config(
+            application,
+            host=config.http.host,
+            port=config.http.port,
+            workers=1,
+            access_log=False,
+            lifespan="on",
+            log_config=UVICORN_LOGGING_CONFIG,
+            proxy_headers=False,
+        ),
+        application.state.begin_shutdown,
     )
+    servers.append(server)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        # As uvicorn.run ends a server that did not start; uvicorn's own
+        # log of the failure is not shown (UVICORN_LOGGING_CONFIG).
+        state = getattr(application, "state", None)
+        refusal = getattr(state, "start_refusal", None)
+        if isinstance(refusal, StartRefusal):
+            if refusal.credential is not None:
+                return _emit_credential_error(
+                    AdapterCredentialError(refusal.code, refusal.credential)
+                )
+            if refusal.code in get_args(EmbeddingCode):
+                return _emit_error(refusal.code, _UVICORN_STARTUP_FAILURE)
+            _emit_error(refusal.code, _UVICORN_STARTUP_FAILURE, detail=refusal.detail)
+        sys.exit(_UVICORN_STARTUP_FAILURE)
+    # The application asks to exit only when it lost ownership of its
+    # catalogue: not a clean stop, so a supervisor that restarts on failure
+    # starts a new process, which takes the lease again or is refused.
+    if asked:
+        return _emit_error("lease_lost", _LEASE_LOST_EXIT)
+    return 0
+
+
+def _emit_config_error(error: ConfigError) -> int:
+    """A configuration refusal: its code, the field it is about when known
+    and the refused environment variable's name, and nothing of a value."""
+    payload = {"status": "error", "code": error.code}
+    if error.field is not None:
+        payload["field"] = error.field
+    if error.variable is not None:
+        payload["variable"] = error.variable
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+    return 2
+
+
+def _emit_error(code: str, exit_code: int, *, detail: object = None) -> int:
+    """A closed refusal. ``detail`` is shown only when it is one of the
+    store's closed start-up refusal codes (``shown_detail``)."""
+    payload = {"status": "error", "code": code}
+    shown = shown_detail(detail)
+    if shown is not None:
+        payload["detail"] = shown
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr)
     return exit_code
 
 

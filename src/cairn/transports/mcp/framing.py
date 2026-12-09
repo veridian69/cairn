@@ -24,7 +24,6 @@ differently has already been refused.
 """
 
 from collections.abc import Callable
-from pathlib import Path
 from uuid import UUID
 
 import anyio.to_thread
@@ -36,6 +35,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from cairn.authority.credentials import CredentialAuthenticator
 from cairn.authority.gate import Actor
 from cairn.catalogue.audit import ActionKind
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Rejected,
@@ -94,7 +94,7 @@ def bearer_authentication(
     *,
     authenticator: CredentialAuthenticator,
     transactions: CatalogueTransactions,
-    data_path: Path,
+    store: CatalogueStore,
 ) -> Authenticate:
     """P-54's authentication step: ``authenticate_request``, unchanged.
 
@@ -109,7 +109,7 @@ def bearer_authentication(
             headers,
             authenticator=authenticator,
             transactions=transactions,
-            data_path=data_path,
+            store=store,
             action_code=MOUNT_ACTION_CODE,
             action_kind=MOUNT_ACTION_KIND,
             correlation_id=correlation_id,

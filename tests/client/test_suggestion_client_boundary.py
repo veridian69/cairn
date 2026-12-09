@@ -30,7 +30,7 @@ def diagnosis() -> dict[str, Any]:
         "principal_id": AUTHOR,
         "principal_kind": "workload",
         "product_version": "0.1.0",
-        "contract_identity": "cairn.memory/v1",
+        "contract_identity": "cairn.memory/v2",
         "contract_digest": "a" * 64,
         "mcp_contract_digest": "b" * 64,
         "scope": {"realm": "acme", "segments": []},
@@ -193,7 +193,7 @@ async def test_adversarial_suggestion_evidence_is_refused(case: str) -> None:
                 await client(http).suggest(observation=BODY)
         assert caught.value.failure.code == "invalid_response"
         assert BODY not in str(caught.value)
-    assert calls == ["/memory/v1/diagnose", "/memory/v1/suggest"]
+    assert calls == ["/memory/v2/diagnose", "/memory/v2/suggest"]
 
 
 @pytest.mark.anyio
@@ -333,7 +333,7 @@ async def test_response_caps_and_safe_failures(case: str) -> None:
         with pytest.raises(MemoryOperationFailure) as caught:
             await client(http).suggest(observation=BODY, budget=65536)
         assert "private-server-body" not in str(caught.value)
-    assert calls == ["/memory/v1/diagnose", "/memory/v1/suggest"]
+    assert calls == ["/memory/v2/diagnose", "/memory/v2/suggest"]
 
 
 @pytest.mark.anyio
@@ -352,7 +352,7 @@ async def test_output_detached_frozen_and_no_followup_write() -> None:
         result = await client(http).suggest(observation=BODY)
         with pytest.raises(TypeError):
             result.items[0]["kind"] = "trusted"  # type: ignore[index]
-    assert calls == ["/memory/v1/diagnose", "/memory/v1/suggest"]
+    assert calls == ["/memory/v2/diagnose", "/memory/v2/suggest"]
 
 
 @pytest.mark.anyio
@@ -365,7 +365,7 @@ async def test_binding_and_read_diagnosis_precede_content(case: str) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
         assert BODY not in request.content.decode()
-        assert request.url.path == "/memory/v1/diagnose"
+        assert request.url.path == "/memory/v2/diagnose"
         value = diagnosis()
         if case == "wrong_instance":
             value["instance_id"] = AUTHOR
@@ -382,7 +382,7 @@ async def test_binding_and_read_diagnosis_precede_content(case: str) -> None:
         with pytest.raises(MemoryOperationFailure):
             await memory.suggest(observation=BODY)
     assert calls == (
-        [] if case in {"unbound", "changed_url"} else ["/memory/v1/diagnose"]
+        [] if case in {"unbound", "changed_url"} else ["/memory/v2/diagnose"]
     )
 
 

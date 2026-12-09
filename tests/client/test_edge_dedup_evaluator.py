@@ -40,7 +40,7 @@ def test_other_shipped_corpora_are_valid(evaluator: Any, name: str, count: int) 
 def test_unrelated_corpus_offers_candidates_only_for_invalidation(
     evaluator: Any,
 ) -> None:
-    """#272: every label there is about retiring a fact, never a duplicate,
+    """Every label there is about retiring a fact, never a duplicate,
     and each real contradiction sits among candidates that must survive."""
     items, _ = evaluator.load_corpus(
         evaluator.CORPUS.with_name("edge-dedup-unrelated-v1.json")

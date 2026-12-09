@@ -24,7 +24,7 @@ from cairn.authority.session_codec import (
 )
 from cairn.authority.session_types import CommitTurn, PrepareTurn, SessionSnapshot
 from cairn.catalogue.audit import ActionKind, Classification, Outcome
-from cairn.catalogue.sqlite import canonical_timestamp, read_connection
+from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.transactions import (
     Committed,
     FailureCode,
@@ -134,7 +134,7 @@ def commit_turn(
     correlation_id: UUID,
 ) -> MutationOutcome[SessionSnapshot]:
     try:
-        with read_connection(service._data_path) as connection:
+        with service._store.read() as connection:
             fetch = fetch_from(connection)
             preparation = _prepared(service, fetch, actor, command, correlation_id)
             grant, _ = service._access(

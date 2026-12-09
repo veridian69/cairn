@@ -242,7 +242,7 @@ def encode(value):
 
 
 # Codex records "always allow" for a Garden tool as [mcp_servers.garden.tools.<name>] with an
-# approval_mode, and writes it next to the managed table, inside the managed block (issue 156).
+# approval_mode, and writes it next to the managed table, inside the managed block.
 # Those tables are the user's, not this helper's: they are tolerated, kept on re-runs and
 # removed with the entry, but nothing else may change.
 APPROVAL_TABLE = re.compile(

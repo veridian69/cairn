@@ -1,12 +1,14 @@
 """Local realm bootstrap and grant-manage recovery.
 
 Neither procedure is ever reachable through a transport: no REST route or
-MCP operation exposes bootstrap or recovery (I-63). Both acquire and
-release their own ``DataDirectoryLease`` for the whole procedure, which is
-also what keeps them from racing a ``serve`` instance or each other, so a
-single realm/principal-existence check taken inside the compound
-transaction is sufficient — nothing else can be writing to the data
-directory while the lease is held.
+MCP operation exposes bootstrap or recovery (I-63). Both take ownership
+of the catalogue through ``open_owner`` for the whole procedure, the data
+directory's lease on SQLite and the ownership lease on PostgreSQL, which
+is also what keeps them from racing a ``serve`` instance or each other, so
+a single realm/principal-existence check taken inside the compound
+transaction is sufficient — nothing else can be writing to the catalogue
+while ownership is held. The one acquired store serves the identity read
+and the writes.
 
 Refusals decided here (unknown/existing realm, unknown principal, a
 non-current catalogue, an instance-mismatched catalogue) are local command
@@ -33,7 +35,6 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 from cairn.authority.credentials import DATA_OPERATIONS, GrantOperation, PrincipalKind
@@ -51,11 +52,12 @@ from cairn.catalogue.audit import (
 from cairn.catalogue.sqlite import (
     CatalogueStorageError,
     canonical_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.runtime.config import CairnConfig
-from cairn.runtime.lease import DataDirectoryLease
+from cairn.runtime.lease import LeaseError
+from cairn.runtime.ownership import Owned, Owner, open_owner
 
 _MANAGE_DELEGABLE_OPERATIONS: tuple[GrantOperation, ...] = tuple(
     sorted(DATA_OPERATIONS | {GrantOperation.AUDIT_READ}, key=lambda op: op.value)
@@ -98,11 +100,11 @@ def bootstrap_realm(
     if validate_label(label) is not None:
         raise BootstrapError("invalid_label")
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
+    owner = open_owner(config)
+    owned = _acquire(owner)
     try:
-        _require_current_catalogue(config)
-        transactions = _transactions(config.paths.data, clock, uuid_factory)
+        _require_current_catalogue(owned.store, config)
+        transactions = _transactions(owned.store, clock, uuid_factory)
 
         def work(transaction: CompoundTransaction) -> BootstrapResult:
             if transaction.query(
@@ -203,7 +205,7 @@ def bootstrap_realm(
 
         return transactions.execute_compound(work)
     finally:
-        lease.release()
+        owner.release()
 
 
 def recover_realm(
@@ -221,11 +223,11 @@ def recover_realm(
     if label is not None and validate_label(label) is not None:
         raise BootstrapError("invalid_label")
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
+    owner = open_owner(config)
+    owned = _acquire(owner)
     try:
-        _require_current_catalogue(config)
-        transactions = _transactions(config.paths.data, clock, uuid_factory)
+        _require_current_catalogue(owned.store, config)
+        transactions = _transactions(owned.store, clock, uuid_factory)
 
         def work(transaction: CompoundTransaction) -> RecoveryResult:
             if not transaction.query(
@@ -301,12 +303,23 @@ def recover_realm(
 
         return transactions.execute_compound(work)
     finally:
-        lease.release()
+        owner.release()
 
 
-def _require_current_catalogue(config: CairnConfig) -> None:
+def _acquire(owner: Owner) -> Owned:
+    """Ownership, with the PostgreSQL owner's refusal of a catalogue bound
+    to another instance as this module's own ``instance_mismatch``."""
     try:
-        with read_connection(config.paths.data) as connection:
+        return owner.acquire()
+    except LeaseError as error:
+        if error.code == "instance_mismatch":
+            raise BootstrapError("instance_mismatch") from error
+        raise
+
+
+def _require_current_catalogue(store: CatalogueStore, config: CairnConfig) -> None:
+    try:
+        with store.read() as connection:
             stored_instance_id = connection.execute(
                 "SELECT instance_id FROM catalogue_metadata"
             ).fetchone()[0]
@@ -319,12 +332,12 @@ def _require_current_catalogue(config: CairnConfig) -> None:
 
 
 def _transactions(
-    data_path: Path,
+    store: CatalogueStore,
     clock: Callable[[], datetime],
     uuid_factory: Callable[[], UUID],
 ) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        store,
         writer_gate=threading.Lock(),
         clock=clock,
         uuid_factory=uuid_factory,

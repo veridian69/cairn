@@ -52,6 +52,10 @@ type Remote struct {
 	// awaitSession marks a harness that becomes deliverable when its plugin reports a
 	// session (OpenCode), instead of acknowledging the Claude startup probe.
 	awaitSession bool
+	// toolsOnly marks a generic MCP client session (harness mcp). It holds the lease but never
+	// becomes deliverable and never polls, so messages queued for it stay pending at the gateway
+	// and the model reads them with read_messages.
+	toolsOnly bool
 	// codex marks a Codex thread session: it becomes deliverable on the first tool call that
 	// reveals the thread, and status reports the codex queue delivery state.
 	codex    bool
@@ -425,13 +429,14 @@ func (r *Remote) refreshInstructions(ctx context.Context) {
 }
 
 // StartDelivery starts the lease heartbeat and, for a gated Claude session, sends the startup probe.
-// Legacy gateways and --profile connections need no start and return nil.
+// Legacy gateways and --profile connections need no start and return nil. A tools-only session
+// starts only the heartbeat.
 func (r *Remote) StartDelivery(ctx context.Context, server *Stdio) error {
 	if !r.gated() {
 		return nil
 	}
 	go r.keepLease(ctx)
-	if r.awaitSession {
+	if r.awaitSession || r.toolsOnly {
 		return nil
 	}
 	r.mu.Lock()
@@ -512,6 +517,9 @@ func (r *Remote) deliveryStatus() (state, note string) {
 	}
 	if !r.isHeld() {
 		return "lease_lost", "Another session or machine holds the Garden lease for " + r.profile.Participant + ", so this session has stopped polling. Connect as another identity with GARDEN_IDENTITY=<name> if this is not expected."
+	}
+	if r.toolsOnly {
+		return "tools_only", "This generic MCP session has no delivery channel: Garden messages queued for delivery to " + r.profile.Participant + " stay pending at the gateway while the stream retains them, and are not pushed here. Call read_messages to see them in Garden history."
 	}
 	if r.codex {
 		r.mu.Lock()

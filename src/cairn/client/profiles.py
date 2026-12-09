@@ -137,7 +137,7 @@ def _endpoint(value: object) -> str:
         raise ProfileError("invalid_profile")
     url = httpx.URL(value)
     _validate_base_url(url)
-    # MemoryClient joins root-relative memory/v1 paths. Refuse a base path it
+    # MemoryClient joins root-relative memory/v2 paths. Refuse a base path it
     # would silently discard rather than contacting a different route.
     if url.path not in ("", "/") or url.userinfo:
         raise ProfileError("invalid_profile")

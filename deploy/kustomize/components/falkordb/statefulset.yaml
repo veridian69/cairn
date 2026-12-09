@@ -67,14 +67,13 @@ spec:
             # claim than it looks.
             - name: TLS
               value: "0"
-            # P-82 gate-4 ruling (25 August 2026): the queued-query
-            # ceiling the chunk-size sweep hit at its compiled default of
-            # 25. The entrypoint appends this to the `--loadmodule` line.
-            # Preserve the pinned image's result-set control while changing
-            # the queued-query ceiling. Gate-5's exact replay measured the
-            # retained graph's relationship full-text query at 1,207.9 ms,
-            # beyond the image's 1,000 ms timeout; keep a bounded 5,000 ms
-            # ceiling with margin. The delivery process's own
+            # Bulk delivery hits the queued-query ceiling at its compiled
+            # default of 25, so it is raised here. The entrypoint appends
+            # this to the `--loadmodule` line. Preserve the pinned image's
+            # result-set control while changing the queued-query ceiling. A
+            # relationship full-text query over a large graph can exceed the
+            # image's 1,000 ms timeout; the cap is raised to a still bounded
+            # 5,000 ms. The delivery process's own
             # `graphiti.index_concurrency_limit` stays below this value.
             - name: FALKORDB_ARGS
               value: "MAX_QUEUED_QUERIES 200 TIMEOUT 5000 RESULTSET_SIZE 10000"

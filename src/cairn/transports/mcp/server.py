@@ -26,7 +26,6 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -63,6 +62,7 @@ from cairn.authority.gate import (
 )
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue.audit import ActionKind
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueContention,
     CatalogueTransactions,
@@ -352,8 +352,7 @@ def frame_request_id(document: dict[str, object]) -> str | int | None:
     unroutable by the very client it answers: the pinned SDK's
     ``JSONRPCError`` model types ``id`` as ``str | int``
     (``mcp/types.py``), so an error object carrying ``id: null`` in reply
-    to an identified request fails the client's own frame validation
-    (Val's gate review of ``5b6a5ec``, 11 August 2026).
+    to an identified request fails the client's own frame validation.
     """
     try:
         return _REQUEST_FRAME.validate_python(document).id
@@ -383,8 +382,7 @@ def screen_frame(
     that passes as a Request but fails the SDK's *method-specific*
     ``ClientRequest`` validation is logged at warning level through the
     same interpolated-values string — an I-32 leak into the operational
-    log that no wire assertion can see (Val's gate review of ``5b6a5ec``,
-    11 August 2026). The notification branch is worse still: by
+    log that no wire assertion can see. The notification branch is worse still: by
     inspection of ``session.py:428-432`` a failed ``ClientNotification``
     validation logs the *entire frame* — ``f"... Message was:
     {message.message.root}"`` — at the same level. ``validation_rejection``
@@ -434,7 +432,7 @@ def screen_frame(
         # missing I-27 key at their own handler. *Present* and not an
         # object is P-56's named fault — and an explicit ``null`` is
         # present, not absent. The previous ``is not None`` guard
-        # conflated the two and admitted it (Val's gate review, finding 3).
+        # conflated the two and admitted it.
         if "arguments" in params and type(params["arguments"]) is not dict:
             raise WireRejection(400, RULE_INVALID_VALUE, "params.arguments")
 
@@ -821,7 +819,7 @@ def register_calls(
     administration: CairnAdministration,
     transactions: CatalogueTransactions,
     screen: SecretScreen,
-    data_path: Path,
+    store: CatalogueStore,
     write_gate: anyio.Lock,
     clock: Callable[[], datetime],
     instance_id: UUID,
@@ -933,7 +931,7 @@ def register_calls(
                 screen=screen,
                 actor=actor,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code=action_code,
                 action_kind=action_kind,
                 correlation_id=correlation_id,
@@ -957,7 +955,7 @@ def register_calls(
                 validated(ReadAuditEventsRequest, body)
             ),
             lambda actor, command, cid: read_audit_events(
-                data_path,
+                store,
                 transactions,
                 actor,
                 command,
@@ -1015,7 +1013,7 @@ def register_calls(
                 screen=screen,
                 actor=actor,
                 transactions=transactions,
-                data_path=data_path,
+                store=store,
                 action_code=action_code,
                 action_kind=action_kind,
                 correlation_id=correlation_id,
@@ -1071,7 +1069,7 @@ def register_calls(
         # stamps the correlation identifier before any transport sees the
         # request, so the lookups below cannot fail on any built
         # application — but "cannot fail" was the claim the guard exists
-        # to not depend on (Val's gate review, finding 4). Until the stamp
+        # to not depend on. Until the stamp
         # is read, the nil identifier is the honest one: no request
         # identity survived, and the envelope says so safely.
         correlation_id = NIL_CORRELATION_ID

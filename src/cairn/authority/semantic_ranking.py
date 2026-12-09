@@ -10,8 +10,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from cairn.authority.lexical import word_overlap
 from cairn.authority.retrieval import RetrievedFact
+from cairn.catalogue.audit import Scope
 from cairn.projection import semantic_evidence as evidence
+from cairn.projection.models import EmbeddingRecipe
 from cairn.projection.partition import canonical_partition, canonical_segments_json
 
 
@@ -27,29 +30,40 @@ def units(*, lexical: int, grade: float | None, member: bool) -> int:
     return lexical * 1_000_000 + bonus
 
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
 def _hash(value: object) -> bool:
-    return (
-        type(value) is str
-        and len(value) == 64
-        and all(c in "0123456789abcdef" for c in value)
-    )
+    return type(value) is str and _SHA256.fullmatch(value) is not None
 
 
 def validate(
-    value: object, query: str, partitions: tuple[str, ...]
+    value: object,
+    query: str,
+    partitions: tuple[str, ...],
+    *,
+    recipe: EmbeddingRecipe | None = None,
+    postgres_recall: bool = False,
 ) -> evidence.SemanticEvidence:
     """Reject hostile containers before iteration and metadata before hashing."""
     if type(value) is not evidence.SemanticEvidence:
         raise evidence.SemanticEvidenceError()
+    policy = (
+        evidence.PG_RECALL_SEARCH_POLICY if postgres_recall else evidence.SEARCH_POLICY
+    )
     if (
         not _hash(value.query_sha256)
         or value.query_sha256 != evidence.query_sha256(query)
         or not _hash(value.representation_sha256)
-        or value.representation_sha256 != evidence.local_representation_sha256()
+        or value.representation_sha256 != evidence.local_representation_sha256(recipe)
         or type(value.search_policy) is not str
-        or value.search_policy != evidence.SEARCH_POLICY
+        or value.search_policy != policy
         or type(value.candidate_ids) is not tuple
         or type(value.partitions) is not tuple
+        or (
+            postgres_recall
+            and len(value.candidate_ids) > 2 * len(partitions) * evidence.GRADE_LIMIT
+        )
         or any(type(identity) is not UUID for identity in value.candidate_ids)
     ):
         raise evidence.SemanticEvidenceError()
@@ -92,7 +106,8 @@ def validate(
                 or not _hash(grade.fingerprint)
                 or type(grade.score) is not float
                 or not math.isfinite(grade.score)
-                or not 0.60 < grade.score <= 1
+                or not 0 <= grade.score <= 1
+                or (not postgres_recall and grade.score <= 0.60)
             ):
                 raise evidence.SemanticEvidenceError()
             seen.add(grade.fact_id)
@@ -100,24 +115,41 @@ def validate(
 
 
 def reconcile(
-    value: evidence.SemanticEvidence, admitted: dict[UUID, RetrievedFact]
+    value: evidence.SemanticEvidence,
+    admitted: dict[UUID, RetrievedFact],
+    discard: set[UUID] | None = None,
+    *,
+    recipe: EmbeddingRecipe | None = None,
 ) -> dict[UUID, float]:
+    """The admitted facts' grades. A partition or membership mismatch
+    raises. So does a body fingerprint mismatch, unless ``discard`` is
+    given: then the fact is added to it and its grade skipped, so that one
+    stale grade does not cost the answer its others (PostgreSQL slice 6,
+    design note 2b, decision 6)."""
     members = set(value.candidate_ids)
     grades: dict[UUID, float] = {}
+    partitions: dict[Scope, str] = {}
+    representation = evidence.local_representation_sha256(recipe)
     for partition in value.partitions:
         for grade in partition.grades:
             fact = admitted.get(grade.fact_id)
             if fact is None:
                 continue  # R1: no body/partition binding checks for excluded IDs.
-            if (
-                fact.fact_id not in members
-                or grade.partition_key
-                != canonical_partition(
+            key = partitions.get(fact.scope)
+            if key is None:
+                key = canonical_partition(
                     fact.scope.realm, canonical_segments_json(fact.scope.segments)
                 )
-                or grade.fingerprint != evidence.local_body_fingerprint(fact.body)
-            ):
+                partitions[fact.scope] = key
+            if fact.fact_id not in members or grade.partition_key != key:
                 raise evidence.SemanticEvidenceError()
+            if grade.fingerprint != evidence.body_fingerprint(
+                fact.body, representation
+            ):
+                if discard is None:
+                    raise evidence.SemanticEvidenceError()
+                discard.add(fact.fact_id)
+                continue
             grades[fact.fact_id] = grade.score
     return grades
 
@@ -130,10 +162,7 @@ class Rank:
 
 
 def rank(fact: RetrievedFact, query: str, grade: float | None, member: bool) -> Rank:
-    lexical = len(
-        set(re.findall(r"\w+", fact.body.casefold()))
-        & set(re.findall(r"\w+", query.casefold()))
-    )
+    lexical = word_overlap(fact.body, query)
     value = units(lexical=lexical, grade=grade, member=member)
     age = fact.recorded_at.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
     micros = (age.days * 86400 + age.seconds) * 1_000_000 + age.microseconds

@@ -24,7 +24,7 @@ func hostFixture(t *testing.T) (string, string, string) {
 	config := filepath.Join(root, "host.json")
 	// Same nesting and retention fields as garden_native.garden_prepare and
 	// DockerAdapter.garden_prepare. Snapshot leaves gateway settings opaque.
-	raw := fmt.Sprintf(`{"gateway":{"listen":"0.0.0.0:9443","data_dir":%q,"daemon_url_file":%q,"tls_cert_file":"/etc/garden/tls/server.crt","tls_key_file":"/etc/garden/tls/server.key","principals":{"00000000-0000-4000-8000-000000000001":"val"},"auth":{"endpoint":"http://127.0.0.1:8100/memory/v1/diagnose","instance_id":"00000000-0000-4000-8000-000000000003","scope":{"realm":"local","segments":[]},"classification":"internal"}},"stream":{"max_age":"168h","max_bytes":1073741824}}`, data, filepath.Join(lease, "daemon.url"))
+	raw := fmt.Sprintf(`{"gateway":{"listen":"0.0.0.0:9443","data_dir":%q,"daemon_url_file":%q,"tls_cert_file":"/etc/garden/tls/server.crt","tls_key_file":"/etc/garden/tls/server.key","principals":{"00000000-0000-4000-8000-000000000001":"val"},"auth":{"endpoint":"http://127.0.0.1:8100/memory/v2/diagnose","instance_id":"00000000-0000-4000-8000-000000000003","scope":{"realm":"local","segments":[]},"classification":"internal"}},"stream":{"max_age":"168h","max_bytes":1073741824}}`, data, filepath.Join(lease, "daemon.url"))
 	if err := os.WriteFile(config, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}

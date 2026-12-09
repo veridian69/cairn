@@ -21,7 +21,9 @@ from cairn.authority.gate import Actor
 from cairn.authority.mutations import (
     AssertionIngested,
     CairnAuthority,
+    Descriptors,
     IngestAssertion,
+    Supersede,
 )
 from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import (
@@ -39,7 +41,7 @@ CREDENTIAL_ID = UUID("33333333-3333-4333-8333-333333333333")
 GRANT_ID = UUID("55555555-5555-4555-8555-555555555555")
 NOW = datetime(2026, 8, 7, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-FUTURE_TS = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 # See tests/transports/v1/test_auth.py for the provenance of this literal.
 AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
@@ -391,6 +393,9 @@ class _CountingAuthority(CairnAuthority):
         correlation_id: UUID,
         reauthorise_at_commit: bool = False,
         commit_guard: Callable[[_GuardedTransaction], None] | None = None,
+        supersedes: tuple[Supersede | None, ...] = (),
+        descriptors: tuple[Descriptors | None, ...] = (),
+        advise: bool = False,
     ) -> MutationOutcome[AssertionIngested]:
         cls = type(self)
         with cls.lock:
@@ -405,6 +410,9 @@ class _CountingAuthority(CairnAuthority):
                 correlation_id=correlation_id,
                 reauthorise_at_commit=reauthorise_at_commit,
                 commit_guard=commit_guard,
+                supersedes=supersedes,
+                descriptors=descriptors,
+                advise=advise,
             )
         finally:
             with cls.lock:

@@ -450,6 +450,60 @@ upgrade are not lost, but they are no longer in the running Garden.
 then refuses until Garden is upgraded again, because the older binary cannot
 snapshot the newer data.
 
+### Move Garden to the memory v2 surface
+
+From this release Cairn serves its memory API only under `/memory/v2`, and
+`/memory/v1` answers 404. Garden checks each participant through Cairn's
+diagnose endpoint, and a Garden of this release refuses to start with a
+configuration that names `/memory/v1/diagnose`. Garden and Cairn therefore
+change together, and neither order keeps Garden working through the change:
+
+- Garden first: the new Garden calls `/memory/v2/diagnose` on a Cairn that
+  serves only `/memory/v1`, receives 404, and every participant fails
+  authentication.
+- Cairn first: the old Garden calls `/memory/v1/diagnose`, receives 404, and
+  fails the same way until Garden changes.
+
+`garden-upgrade` keeps Garden's configuration and never changes Cairn. It reads
+the diagnose path the new release requires from that release's
+`garden/internal/gardenauth/diagnose_path.txt`; a release without that file
+must show the earlier `/memory/v1/diagnose` check in `auth.go` and nothing
+else, or the upgrade is refused. When the required path differs from the one
+in the owned Garden configuration (`host.json`, or `/etc/garden/garden.json`
+for garden-server, whose installed copy is also checked), it refuses with
+`memory_cutover_required` before any work on Garden. With no unfinished
+upgrade, Garden is still running and no journal is written. An unfinished
+upgrade left by an installer without this check is refused at every phase,
+and the message names the way back: `garden-upgrade --name team --rollback`,
+with `--restore-data` once the new release has been started. Rollback is not
+checked, and returns the earlier release with its unchanged configuration.
+The new release may have changed Garden's data before its gateway refused the
+configuration: on garden-server, for example, the daemon starts and opens its
+store first. `--restore-data` brings back the cold copy taken before the
+upgrade and sets the live data aside for recovery, as `data.pre-restore-<id>`
+beside the data directory, or `/var/lib/garden/.garden/data.pre-restore` for
+garden-server, as described above. Run
+`garden-upgrade` from a checkout of this release or later, because older
+installers lack the check.
+
+Use the installer checkout an installation was made from for its ordinary
+`resume`. On a verified native or Docker installation made before this
+release, `resume` from this release's checkout reaches participant enrolment,
+which calls `/memory/v2/diagnose` on a Cairn that serves only `/memory/v1`, and
+fails there before it reaches the Garden configuration. On an installation
+that was never verified, it stops Garden for the bootstrap before failing the
+same way, and leaves Garden stopped.
+
+For native and Docker installations made before this release, Cairn stays at
+the release it was installed from, which serves only `/memory/v1`, and this
+installer does not upgrade an existing installation. Keep Garden on a release before memory v2,
+where `garden-upgrade` works as before, or create a new installation from this
+release; the installer does not move Cairn's catalogue or Garden's data into
+it. For garden-server, Cairn is a separate server, but the installer cannot
+change the recorded `garden.json`, and editing it by hand makes `resume` and
+later upgrades refuse the changed file. There is no supported in-place cutover
+for an existing installation yet.
+
 ### Back up Garden
 
 ```sh

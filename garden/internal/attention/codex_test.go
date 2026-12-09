@@ -477,7 +477,7 @@ func (f *fakeCodex) handle(ctx context.Context, conn *websocket.Conn, mode strin
 			f.t.Errorf("turn/start sent to an active thread")
 			return false
 		case "server-request":
-			// A host request must be left unanswered (issue 156), and the turn still proceeds. Any
+			// A host request must be left unanswered, and the turn still proceeds. Any
 			// answer would reach the fake's read loop as a frame without a method and fail there.
 			if f.send(ctx, conn, map[string]any{"id": "srv-1", "method": "item/tool/call", "params": map[string]any{}}) != nil {
 				return false

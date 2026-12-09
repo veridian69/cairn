@@ -171,7 +171,7 @@ class DurableMemorySession:
         replaces_turn_id: UUID | None = None,
         budget: int = 16384,
         recall_query: str | None = None,
-        relevant_only: bool = False,
+        relevant_only: bool = True,
     ) -> DurableTurnResult:
         if (
             type(turn_id) is not UUID
@@ -200,6 +200,7 @@ class DurableMemorySession:
                 _recall_query(user_input) if recall_query is None else recall_query,
                 budget=budget,
                 relevant_only=relevant_only,
+                as_given=True,
             )
             operation = "turn-begin"
             begin = await self._client.begin_turn(

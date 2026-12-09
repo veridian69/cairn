@@ -25,17 +25,15 @@ exactly the one this module would otherwise stop noticing.
 """
 
 import json
-import sqlite3
 from collections.abc import Awaitable, Callable
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from conftest import OTHER_REPO, REALM, REPO, Instance, ingest_body, serve
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
 from transport import MCP, REST, OperationOutcome, TransportClient
-
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 
 # One fixed key, so the replay case replays and the commit cases do not
 # depend on the seam's own counter agreeing between two clients.
@@ -213,18 +211,24 @@ def comparable(outcome: OperationOutcome) -> dict[str, object]:
 
 
 def audit_evidence(instance: Instance) -> list[dict[str, object]]:
-    """Every event the interaction appended, in the order it appended
-    them, projected onto I-90's four members."""
-    with (
-        closing(sqlite3.connect(instance.data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events ORDER BY rowid"
-        ).fetchall()
+    """Every event the interaction appended, projected onto I-90's four
+    members: on SQLite in the order it appended them across the chains
+    (``rowid``); on PostgreSQL, which keeps no order of insertion across
+    chains, chain by chain in each chain's own sequence. Both transports
+    are read the same way on one backend, so every event of every chain is
+    compared on both; what PostgreSQL's order cannot show is one chain's
+    events interleaved differently with another's."""
+    order = (
+        "rowid"
+        if instance.catalogue.backend == "sqlite"
+        else "chain_kind, chain_identity, sequence"
+    )
     evidence: list[dict[str, object]] = []
-    for row in rows:
-        event = json.loads(row[0])
+    for (canonical,) in catalogue_rows.rows(
+        instance.data_path,
+        f"SELECT canonical_event FROM audit_events ORDER BY {order}",
+    ):
+        event = json.loads(canonical)
         assert type(event) is dict
         evidence.append(_audit_projection(event))
     return evidence
@@ -239,23 +243,13 @@ def side_effects(instance: Instance) -> dict[str, int]:
     hand-written list of tables would only ever contain the ones somebody
     did.
     """
-    with (
-        closing(sqlite3.connect(instance.data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        names = [
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-            )
-            if not str(row[0]).startswith("sqlite_")
-        ]
-        counts: dict[str, int] = {}
-        for name in names:
-            assert name.isidentifier(), name
-            counts[name] = int(
-                connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
-            )
+    counts: dict[str, int] = {}
+    for name in catalogue_rows.tables(instance.data_path):
+        assert name.isidentifier(), name
+        ((found,),) = catalogue_rows.rows(
+            instance.data_path, f"SELECT COUNT(*) FROM {name}"
+        )
+        counts[name] = int(found)
     return counts
 
 
@@ -266,10 +260,12 @@ class Observation:
     side_effects: dict[str, int]
 
 
-async def observe(case: Case, tmp_path: Path, transport: str) -> Observation:
+async def observe(
+    case: Case, tmp_path: Path, transport: str, catalogue: Catalogue
+) -> Observation:
     root = tmp_path / transport
     root.mkdir()
-    instance = Instance(root, case.name)
+    instance = Instance(root, case.name, catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=GRANTED_OPERATIONS)
     async with serve(instance, transport) as running:
         outcomes = await case.run(running.client, token)
@@ -300,10 +296,10 @@ def claimed(observation: Observation) -> list[str]:
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 @pytest.mark.anyio
 async def test_both_transports_answer_one_interaction_identically(
-    case: Case, tmp_path: Path
+    case: Case, tmp_path: Path, catalogue: Catalogue
 ) -> None:
-    rest = await observe(case, tmp_path, REST)
-    mcp = await observe(case, tmp_path, MCP)
+    rest = await observe(case, tmp_path, REST, catalogue)
+    mcp = await observe(case, tmp_path, MCP, catalogue)
 
     for observation in (rest, mcp):
         assert tuple(claimed(observation)) == case.expect, observation.answers

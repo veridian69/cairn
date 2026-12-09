@@ -24,8 +24,26 @@ text is embedded once per fact while every occurrence retains its span. Limits
 bound occurrences and vector children for the maximum fact size.
 
 `cairn.fact-local-search/v5` grades a fact by its best matching local unit.
-Memory recall combines lexical overlap with that quantised grade; recency and
-UUID provide deterministic tie-breaking. Scores advise attention only. Final
+Memory recall ranks with `fused/v1`: reciprocal rank fusion, k 60 and equal
+weights, of up to three lists, each keeping ranks up to 256 (facts sharing a rank are
+kept together). Identifiers are active when
+the query has one; body words when it has a content token, by BM25 when
+semantic evidence is present and by the count of shared content tokens without
+it; body vectors when semantic evidence is present, by quantised grade, ungraded
+members sharing the next rank if it is within 256. Ties go
+to the newer fact, then the fact UUID. With `relevant_only` a fact is eligible if it shares an identifier with the query, is a graded fact or member of the
+semantic evidence (on PostgreSQL, only if it holds one of the body-vector
+list's 256 places), or shares a word: any raw word when a grading source answered, otherwise a
+content token, which drops common English words and folds plural and tense
+endings. The filter is therefore broad: the ranking and the byte budget decide
+what a caller sees.
+The client checks `suggest` policies against a closed set, so an older client
+refuses `fused/v1`. Upgrade in the order the
+[client guide](../clients.md#upgrade-order-for-memory-predecessors) gives:
+clients first only between builds serving the same memory surface version;
+across the move to `/memory/v2` clients cannot go first.
+Scores
+advise attention only. Final
 admission, currentness, body binding, ranking budget and disclosure remain
 catalogue operations. Original `/v1/retrieve` retains pooled-vector behaviour.
 

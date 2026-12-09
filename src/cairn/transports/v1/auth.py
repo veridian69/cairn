@@ -13,7 +13,6 @@ the granular reason travels only on the private chain, which realm
 """
 
 import hashlib
-from pathlib import Path
 from uuid import UUID
 
 from starlette.datastructures import Headers
@@ -31,7 +30,7 @@ from cairn.authority.gate import (
     instance_id,
 )
 from cairn.catalogue.audit import ActionKind
-from cairn.catalogue.sqlite import read_connection
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -66,7 +65,7 @@ def authenticate_request(
     *,
     authenticator: CredentialAuthenticator,
     transactions: CatalogueTransactions,
-    data_path: Path,
+    store: CatalogueStore,
     action_code: str,
     action_kind: ActionKind,
     correlation_id: UUID,
@@ -87,7 +86,7 @@ def authenticate_request(
     def deny(reason_code: str, fingerprint_source: str | None) -> Rejected:
         return _deny_authentication(
             transactions,
-            data_path,
+            store,
             action_code=action_code,
             action_kind=action_kind,
             correlation_id=correlation_id,
@@ -124,7 +123,7 @@ def screen_addressing(
     screen: SecretScreen,
     actor: Actor,
     transactions: CatalogueTransactions,
-    data_path: Path,
+    store: CatalogueStore,
     action_code: str,
     action_kind: ActionKind,
     correlation_id: UUID,
@@ -152,7 +151,7 @@ def screen_addressing(
             continue
         finding = findings[0]
         draft = instance_denial_draft(
-            _current_instance_id(data_path),
+            _current_instance_id(store),
             actor,
             action_code,
             audit_reason_code(finding.rule),
@@ -177,7 +176,7 @@ def screen_addressing(
 
 def _deny_authentication(
     transactions: CatalogueTransactions,
-    data_path: Path,
+    store: CatalogueStore,
     *,
     action_code: str,
     action_kind: ActionKind,
@@ -186,7 +185,7 @@ def _deny_authentication(
     fingerprint_source: str | None,
 ) -> Rejected:
     draft = instance_denial_draft(
-        _current_instance_id(data_path),
+        _current_instance_id(store),
         None,
         action_code,
         reason_code,
@@ -207,8 +206,8 @@ def _deny_authentication(
     return transactions.reject(draft, failure)
 
 
-def _current_instance_id(data_path: Path) -> str:
-    with read_connection(data_path) as connection:
+def _current_instance_id(store: CatalogueStore) -> str:
+    with store.read() as connection:
         return instance_id(fetch_from(connection))
 
 

@@ -129,7 +129,7 @@ def _in_process_instance(
     credential_id = UUID("33333333-3333-4333-8333-333333333333")
     token = mint_token(credential_id, lambda count: bytes(range(count)))
     timestamp = canonical_timestamp(now)
-    expires = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+    expires = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
     with _open_write_connection(data, create=False) as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(

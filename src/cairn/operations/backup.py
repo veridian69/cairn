@@ -39,7 +39,7 @@ from cairn.catalogue.sqlite import (
     _open_write_connection,
     canonical_timestamp,
 )
-from cairn.catalogue.transactions import _begin_immediate
+from cairn.catalogue.sqlite_store import begin_write
 from cairn.evidence.attic import ATTIC_FILENAME
 from cairn.runtime.config import CairnConfig
 
@@ -107,7 +107,7 @@ def create_backup(
     created_at = clock()
     bundle_path: Path
     with _open_write_connection(config.paths.data, create=False) as connection:
-        _begin_immediate(connection)
+        begin_write(connection)
         barrier_started = time.monotonic()
         try:
             instance_id = _verified_identity(connection, config.instance_id)

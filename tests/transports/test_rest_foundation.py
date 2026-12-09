@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid1, uuid4
 
+import anyio
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI, Request
@@ -16,6 +17,7 @@ from httpx import Response as HTTPXResponse
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from support.store import catalogue_store
 
 import cairn.runtime.composition as composition_module
 from cairn.authority.gate import INTERNAL_ERROR_MESSAGE
@@ -27,7 +29,12 @@ from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.lease import LeaseError
-from cairn.runtime.logging import Operation, configure_logging
+from cairn.runtime.logging import (
+    QUERY_EMBEDDING_WAITS,
+    Operation,
+    configure_logging,
+    record_query_embedding_wait,
+)
 from cairn.transports.rest.middleware import FoundationMiddleware
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -250,31 +257,31 @@ def test_the_registered_routes_are_exactly_the_expected_set(tmp_path: Path) -> N
         # against the eleven the OpenAPI artefact publishes.
         "/v1/mcp",
         # The separate memory surface, including its explicit slash refusal.
-        "/memory/v1/diagnose",
-        "/memory/v1/remember",
-        "/memory/v1/recall",
-        "/memory/v1/recall-page",
-        "/memory/v1/evidence-window",
-        "/memory/v1/history",
-        "/memory/v1/disagree",
-        "/memory/v1/resolve",
-        "/memory/v1/correct",
-        "/memory/v1/suggest",
-        "/memory/v1/propose",
-        "/memory/v1/proposal-read",
-        "/memory/v1/proposal-list",
-        "/memory/v1/proposal-accept",
-        "/memory/v1/proposal-reject",
-        "/memory/v1/session-open",
-        "/memory/v1/session-read",
-        "/memory/v1/turn-begin",
-        "/memory/v1/turn-prepare",
-        "/memory/v1/turn-commit",
-        "/memory/v1/turn-abandon",
-        "/memory/v1/visit-issue",
-        "/memory/v1/visit-acknowledge",
-        "/memory/v1/mcp",
-        "/memory/v1/mcp/",
+        "/memory/v2/diagnose",
+        "/memory/v2/remember",
+        "/memory/v2/recall",
+        "/memory/v2/recall-page",
+        "/memory/v2/evidence-window",
+        "/memory/v2/history",
+        "/memory/v2/disagree",
+        "/memory/v2/resolve",
+        "/memory/v2/correct",
+        "/memory/v2/suggest",
+        "/memory/v2/propose",
+        "/memory/v2/proposal-read",
+        "/memory/v2/proposal-list",
+        "/memory/v2/proposal-accept",
+        "/memory/v2/proposal-reject",
+        "/memory/v2/session-open",
+        "/memory/v2/session-read",
+        "/memory/v2/turn-begin",
+        "/memory/v2/turn-prepare",
+        "/memory/v2/turn-commit",
+        "/memory/v2/turn-abandon",
+        "/memory/v2/visit-issue",
+        "/memory/v2/visit-acknowledge",
+        "/memory/v2/mcp",
+        "/memory/v2/mcp/",
     }
 
 
@@ -446,7 +453,7 @@ def _append_mutation_event(
     since it asks only that the mutation identity appears in the chain.
     """
     CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: recorded_at,
         uuid_factory=uuid4,
@@ -642,6 +649,118 @@ async def test_unexpected_failure_is_fixed_and_observability_is_safe() -> None:
         'operation="health_live",outcome_code="internal_error"'
         in rendered_metrics.decode("utf-8")
     )
+
+
+@pytest.mark.anyio
+async def test_request_completed_reports_the_sum_of_its_waits_and_only_a_wait() -> None:
+    """Slice 7, S5 restated: samples recorded in the route's worker
+    threads, as the PostgreSQL index records them, reach this request's
+    event as their sum, also when the request then fails, and a sample of
+    0.0 is kept; a request that recorded none has no field at all, never
+    0, and the metrics never carry one."""
+    log_stream = StringIO()
+    metrics = Metrics()
+    application = FastAPI()
+    application.add_middleware(
+        FoundationMiddleware, logger=configure_logging(log_stream), metrics=metrics
+    )
+
+    @application.post("/twice", name=Operation.MEMORY_SUGGEST.value)
+    async def twice() -> Response:
+        await anyio.to_thread.run_sync(record_query_embedding_wait, 12.5)
+        await anyio.to_thread.run_sync(record_query_embedding_wait, 7.5)
+        return PlainTextResponse("ok")
+
+    @application.post("/none", name=Operation.MEMORY_RECALL.value)
+    async def none() -> Response:
+        return PlainTextResponse("ok")
+
+    @application.post("/failed", name=Operation.MEMORY_RECALL.value)
+    async def failed() -> Response:
+        await anyio.to_thread.run_sync(record_query_embedding_wait, 4.0)
+        raise RuntimeError(SENTINEL)
+
+    @application.post("/ready", name=Operation.MEMORY_RECALL.value)
+    async def ready() -> Response:
+        await anyio.to_thread.run_sync(record_query_embedding_wait, 0.0)
+        return PlainTextResponse("ok")
+
+    async with AsyncClient(
+        transport=ASGITransport(app=application, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        for path in ("/twice", "/none", "/failed", "/ready"):
+            await client.post(path)
+            # The transport runs the application in this task: the
+            # middleware must leave the context as it found it.
+            assert QUERY_EMBEDDING_WAITS.get() is None
+
+    twice_line, none_line, failed_line, ready_line = map(
+        json.loads, log_stream.getvalue().splitlines()
+    )
+    base = {"correlation_id", "duration_ms", "event", "operation"}
+    base |= {"outcome_code", "time", "transport"}
+    assert set(twice_line) == base | {"query_embedding_wait_ms"}
+    assert twice_line["query_embedding_wait_ms"] == 20.0
+    assert set(none_line) == base
+    assert set(failed_line) == base | {
+        "query_embedding_wait_ms",
+        "exception_type",
+        "stack_location",
+    }
+    assert failed_line["query_embedding_wait_ms"] == 4.0
+    assert failed_line["outcome_code"] == "internal_error"
+    # A sample of 0.0 (vector already there) is present, not dropped.
+    assert set(ready_line) == base | {"query_embedding_wait_ms"}
+    assert ready_line["query_embedding_wait_ms"] == 0.0
+    assert "wait" not in metrics.render()[0].decode("utf-8")
+
+
+@pytest.mark.anyio
+async def test_overlapping_requests_each_report_their_own_waits() -> None:
+    """Two requests in flight together, each recording its own wait while
+    the other is recording, are each logged with their own sum against
+    their own correlation identifier."""
+    log_stream = StringIO()
+    application = FastAPI()
+    application.add_middleware(
+        FoundationMiddleware, logger=configure_logging(log_stream), metrics=Metrics()
+    )
+    recorded = {"count": 0}
+    both = anyio.Event()
+
+    @application.post("/wait/{milliseconds}", name=Operation.MEMORY_RECALL.value)
+    async def wait(milliseconds: float) -> Response:
+        await anyio.to_thread.run_sync(record_query_embedding_wait, milliseconds)
+        recorded["count"] += 1
+        if recorded["count"] == 2:
+            both.set()
+        with anyio.fail_after(5):
+            await both.wait()
+        await anyio.to_thread.run_sync(record_query_embedding_wait, milliseconds)
+        return PlainTextResponse("ok")
+
+    identities = {uuid4(): 3.0, uuid4(): 50.0}
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+
+        async def send(identity: UUID, milliseconds: float) -> None:
+            response = await client.post(
+                f"/wait/{milliseconds}",
+                headers={"X-Correlation-ID": str(identity)},
+            )
+            assert response.status_code == 200
+
+        async with anyio.create_task_group() as group:
+            for identity, milliseconds in identities.items():
+                group.start_soon(send, identity, milliseconds)
+
+    logged = {
+        UUID(line["correlation_id"]): line["query_embedding_wait_ms"]
+        for line in map(json.loads, log_stream.getvalue().splitlines())
+    }
+    assert logged == {identity: 2 * ms for identity, ms in identities.items()}
 
 
 @pytest.mark.anyio
@@ -1397,3 +1516,24 @@ def test_the_internal_error_message_is_one_message() -> None:
     second reader and this test acquired a reason to exist.
     """
     assert INTERNAL_ERROR_MESSAGE == "The request could not be completed."
+
+
+def test_a_store_error_is_located_at_its_caller_not_in_the_store(
+    tmp_path: Path,
+) -> None:
+    """A driver error is re-raised inside the store implementation. The
+    safe location the middleware logs is still the line that issued the
+    statement, and the type name is still the driver's."""
+    from support.store import catalogue_store
+
+    from cairn.transports.rest.middleware import _safe_exception_details
+
+    config = make_config(tmp_path)
+    try:
+        with catalogue_store(config.paths.data).read() as connection:
+            connection.execute("SELECT * FROM no_such_table")
+    except Exception as error:  # noqa: BLE001
+        exception_type, location = _safe_exception_details(error)
+    assert exception_type == "OperationalError"
+    assert location is not None
+    assert location.startswith("test_rest_foundation.py:")

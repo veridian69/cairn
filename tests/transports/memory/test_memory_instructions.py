@@ -1,4 +1,4 @@
-"""#108: the memory MCP server tells clients its conventions."""
+"""The memory MCP server tells clients its conventions."""
 
 import hashlib
 import json
@@ -89,7 +89,7 @@ async def _initialize(instance: Instance) -> dict[str, Any]:
     _, token = instance.add_actor()
     async with serve(instance) as http:
         response = await http.post(
-            "/memory/v1/mcp",
+            "/memory/v2/mcp",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",

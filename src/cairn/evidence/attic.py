@@ -54,7 +54,9 @@ class AtticStorageError(Exception):
     ``attic_file_unavailable``, ``attic_open_failed``,
     ``attic_profile_unavailable``, ``attic_store_failed``,
     ``attic_fetch_failed``, ``attic_search_failed``, ``attic_corrupt``,
-    ``query_too_large``, ``invalid_query``, ``invalid_limit``.
+    ``query_too_large``, ``invalid_query``, ``invalid_limit``, and
+    ``attic_not_transactional`` (delivery on PostgreSQL refusing an Attic
+    that cannot store inside the catalogue's transaction).
     """
 
     def __init__(self, code: str) -> None:

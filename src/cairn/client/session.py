@@ -64,7 +64,7 @@ def _payload_digest(turn: ModelTurn) -> bytes:
 
 
 def _recall_query(user_input: str) -> str:
-    """Retain cues from both ends within memory/v1's UTF-8 query limit."""
+    """Retain cues from both ends within memory/v2's UTF-8 query limit."""
     safe = user_input.encode("utf-8", errors="replace").decode("utf-8")
     raw = safe.encode("utf-8")
     if len(raw) <= MAX_QUERY_BYTES:
@@ -156,7 +156,7 @@ class MemorySession:
         turn_id: UUID,
         budget: int = 16384,
         recall_query: str | None = None,
-        relevant_only: bool = False,
+        relevant_only: bool = True,
     ) -> TurnResult:
         if type(turn_id) is not UUID:
             raise TypeError("turn_id must be UUID")
@@ -169,8 +169,9 @@ class MemorySession:
         query = _recall_query(user_input) if recall_query is None else recall_query
         self._started_turns.add(turn_id)
         try:
+            # Built by this program, not a model: never refused for its form.
             recalled = await self._client.recall(
-                query, budget=budget, relevant_only=relevant_only
+                query, budget=budget, relevant_only=relevant_only, as_given=True
             )
         except BaseException:
             # No callback has begun, so retrying failed recall is still safe.

@@ -1,34 +1,53 @@
+import errno
 import hashlib
 import json
 import shutil
 import sqlite3
+import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
+from cairn import legacy_sqlite
+from cairn.catalogue import sqlite, sqlite_store, sqlite_verifier, verification
+from cairn.catalogue.audit import ZERO_HASH
 from cairn.catalogue.migration import (
     _PACKAGED_MIGRATIONS,
     Advanced,
     Created,
     Current,
     MigrationError,
+    _apply_pending_migrations,
     _migrate_catalogue,
     execute_migration_statements,
     load_migration_set,
     migrate_catalogue,
 )
-from cairn.catalogue.sqlite import APPLICATION_ID, CATALOGUE_FILENAME, read_connection
+from cairn.catalogue.sqlite import (
+    APPLICATION_ID,
+    CATALOGUE_FILENAME,
+    _open_write_connection,
+    read_connection,
+)
 from cairn.catalogue.verification import verify_catalogue
+from cairn.evidence.adapter import PayloadStored
+from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
+from cairn.legacy_sqlite import SourceError, _retained_sqlite, open_schema13, schema13
+from cairn.legacy_sqlite.schema13 import schema13_migrations
+from cairn.operations import restore
+from cairn.operations.move_inventory import digest_rows
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.lease import DataDirectoryLease, LeaseError
+from cairn.runtime.ownership import open_owner
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 10, 11, 12, 123456, tzinfo=UTC)
@@ -51,6 +70,667 @@ def _config(
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
     )
+
+
+def test_legacy_sqlite_retains_move_dependencies(tmp_path: Path) -> None:
+    assert legacy_sqlite.__all__ == ["SourceError", "open_schema13"]
+    assert legacy_sqlite.open_schema13 is open_schema13
+    assert legacy_sqlite.SourceError is SourceError
+    assert set(_retained_sqlite.__all__).isdisjoint(vars(legacy_sqlite))
+    for name in (
+        "SqliteStore",
+        "read_connection",
+        "sqlite",
+        "sqlite_verifier",
+        "verify_store",
+    ):
+        assert not hasattr(schema13, name)
+    assert _retained_sqlite.sqlite is sqlite
+    assert _retained_sqlite.sqlite_store is sqlite_store
+    assert _retained_sqlite.sqlite_verifier is sqlite_verifier
+    assert _retained_sqlite.ATTIC_FILENAME == ATTIC_FILENAME
+    assert _retained_sqlite.ATTIC_PAYLOADS_DDL == (
+        "CREATE TABLE IF NOT EXISTS payloads ("
+        "id INTEGER PRIMARY KEY, "
+        "evidence_id TEXT NOT NULL UNIQUE, "
+        "payload BLOB NOT NULL, "
+        "digest BLOB NOT NULL"
+        ") STRICT"
+    )
+    assert _retained_sqlite.read_connection is sqlite.read_connection
+    assert _retained_sqlite.canonical_timestamp is sqlite.canonical_timestamp
+    assert _retained_sqlite.parse_timestamp is sqlite.parse_timestamp
+    assert _retained_sqlite.SqliteStore is sqlite_store.SqliteStore
+    assert _retained_sqlite.as_connection is sqlite_store.as_connection
+    assert _retained_sqlite.verify_store is verification.verify_store
+    assert _retained_sqlite.load_migration_set is load_migration_set
+    assert _retained_sqlite.execute_migration_statements is execute_migration_statements
+    assert _retained_sqlite.DataDirectoryLease is DataDirectoryLease
+    assert _retained_sqlite.LeaseError is LeaseError
+    assert _retained_sqlite.restore_bundle is restore.restore_bundle
+    assert _retained_sqlite.open_owner is open_owner
+    owner = _retained_sqlite.open_owner(_config(tmp_path))
+    try:
+        assert isinstance(owner.acquire().store, _retained_sqlite.SqliteStore)
+    finally:
+        owner.release()
+
+    resource_names = {
+        "manifest.json",
+        "0001_catalogue_foundation.sql",
+        "0002_authority_administration.sql",
+        "0003_custody_lifecycle.sql",
+        "0004_projection_sequence.sql",
+        "0005_projection_rebuild_work.sql",
+        "0006_idempotency_uuid_versions.sql",
+        "0007_projection_extraction_cache.sql",
+        "0008_shared_memory.sql",
+        "0009_memory_sessions.sql",
+        "0010_session_custody.sql",
+        "0011_session_commit_claims.sql",
+        "0012_memory_proposals.sql",
+        "0013_rebuild_indexes.sql",
+    }
+    packaged = files(_retained_sqlite.migrations)
+    for name in resource_names:
+        assert (
+            packaged.joinpath(name).read_bytes()
+            == (_retained_sqlite.MIGRATIONS_ROOT / name).read_bytes()
+        )
+    assert {entry.resource for entry in schema13_migrations()} == resource_names - {
+        "manifest.json"
+    }
+
+
+@pytest.mark.parametrize("need_wal", [False, True], ids=["checkpointed", "wal"])
+def test_schema13_reads_ordered_rows_without_writing_source(
+    tmp_path: Path, need_wal: bool
+) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    source = tmp_path / "stopped"
+    source.mkdir()
+    migrate_catalogue(_config(live), lambda: NOW)
+    timestamp = sqlite.canonical_timestamp(NOW)
+    with _open_write_connection(live, create=False) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.executemany(
+            "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
+            [("zulu", timestamp), ("alpha", timestamp)],
+        )
+        connection.executemany(
+            "INSERT INTO audit_heads (chain_kind, chain_identity, last_sequence, "
+            "last_hash) VALUES ('realm', ?, 0, ?)",
+            [("zulu", ZERO_HASH), ("alpha", ZERO_HASH)],
+        )
+        if need_wal:
+            wal = f"{CATALOGUE_FILENAME}-wal"
+            committed_size = (live / wal).stat().st_size
+            connection.execute("PRAGMA cache_size = 1")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(
+                "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
+                [(f"uncommitted-{index:04d}", timestamp) for index in range(256)],
+            )
+            assert connection.in_transaction
+            assert (live / wal).stat().st_size > committed_size
+            # Capture the stopped image before the writer closes or rolls back.
+            for name in (CATALOGUE_FILENAME, wal):
+                shutil.copy2(live / name, source / name)
+            connection.rollback()
+    if not need_wal:
+        shutil.copy2(live / CATALOGUE_FILENAME, source / CATALOGUE_FILENAME)
+
+    def contents() -> dict[str, tuple[bytes, int]]:
+        return {
+            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in source.iterdir()
+        }
+
+    before = contents()
+    with open_schema13(source) as reader:
+        assert reader.history == tuple(
+            (entry.version, entry.name, entry.sha256, timestamp)
+            for entry in schema13_migrations()
+        )
+        assert list(reader.rows("realms")) == [
+            ("alpha", timestamp),
+            ("zulu", timestamp),
+        ]
+        assert not hasattr(reader, "verification_store")
+        report = reader.verify(INSTANCE_ID)
+        assert report.schema_version == 13
+        assert report.realm_count == 2
+        assert contents() == before
+    assert contents() == before
+
+
+def test_schema13_refuses_an_unknown_source_table(tmp_path: Path) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    with _open_write_connection(tmp_path, create=False) as connection:
+        # This prefix also catches an unescaped underscore in a LIKE filter.
+        connection.execute("CREATE TABLE sqlitex (value TEXT) STRICT")
+    with pytest.raises(SourceError, match="^source_table_unknown$"):
+        with open_schema13(tmp_path):
+            pytest.fail("accepted an unknown table")
+
+
+def test_schema13_refuses_scratch_inside_the_source(tmp_path: Path) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    with pytest.raises(SourceError, match="^source_scratch_invalid$"):
+        with open_schema13(tmp_path, scratch_parent=tmp_path):
+            pytest.fail("accepted scratch space in the source")
+
+
+@pytest.mark.parametrize("inside_alias", [False, True], ids=["same-dir", "descendant"])
+def test_schema13_refuses_a_second_mount_of_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside_alias: bool
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    alias = tmp_path / "second-mount"
+    alias.mkdir()
+    scratch = alias / "child" if inside_alias else alias
+    scratch.mkdir(exist_ok=True)
+    migrate_catalogue(_config(source), lambda: NOW)
+    before = list(scratch.iterdir())
+    samefile = Path.samefile
+
+    def same_directory(path: Path, other: Path) -> bool:
+        # Model a bind mount with distinct paths and equal filesystem identity.
+        return {path, other} == {source, alias} or samefile(path, other)
+
+    monkeypatch.setattr(Path, "samefile", same_directory)
+    with pytest.raises(SourceError, match="^source_scratch_invalid$"):
+        with open_schema13(source, scratch_parent=scratch):
+            pytest.fail("accepted scratch space in a second mount of the source")
+    assert list(scratch.iterdir()) == before
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        pytest.param(
+            "DROP TRIGGER trg_realms_no_update",
+            "source_schema_invalid",
+            id="drop-trigger",
+        ),
+        pytest.param(
+            "DROP INDEX ix_audit_events_recorded_at",
+            "source_schema_invalid",
+            id="drop-index",
+        ),
+        pytest.param(
+            "CREATE INDEX extra_index ON realms(created_at)",
+            "source_schema_invalid",
+            id="extra-index",
+        ),
+        pytest.param(
+            "CREATE VIEW extra_view_canary AS SELECT realm_id FROM realms",
+            "source_schema_invalid",
+            id="extra-view",
+        ),
+        pytest.param(
+            "ALTER TABLE realms ADD COLUMN extra TEXT",
+            "source_schema_invalid",
+            id="column-added",
+        ),
+        pytest.param(
+            "UPDATE sqlite_schema SET sql = replace(sql, 'created_at TEXT', 'created_at BLOB') "
+            "WHERE name = 'realms'",
+            "source_schema_invalid",
+            id="column-type",
+        ),
+        pytest.param(None, "source_schema_invalid", id="utf16"),
+        pytest.param(
+            "PRAGMA user_version = 12", "catalogue_identity_mismatch", id="version"
+        ),
+        pytest.param(
+            "PRAGMA application_id = 1",
+            "catalogue_identity_mismatch",
+            id="foreign-application",
+        ),
+        pytest.param(
+            "DELETE FROM schema_migrations WHERE version = 13",
+            "migration_history_invalid",
+            id="history-missing",
+        ),
+        pytest.param(
+            "INSERT INTO schema_migrations SELECT 14, 'extra_migration', sql_sha256, "
+            "applied_at FROM schema_migrations WHERE version = 13",
+            "migration_history_invalid",
+            id="history-extra",
+        ),
+        pytest.param(
+            "UPDATE schema_migrations SET name = 'history_name_canary' WHERE version = 13",
+            "migration_history_invalid",
+            id="history-name",
+        ),
+        pytest.param(
+            "UPDATE schema_migrations SET sql_sha256 = zeroblob(32) WHERE version = 1",
+            "migration_history_invalid",
+            id="history-digest",
+        ),
+        pytest.param(
+            "UPDATE schema_migrations SET applied_at = '2026-13-05T10:11:12.123456Z' "
+            "WHERE version = 13",
+            "migration_history_invalid",
+            id="history-timestamp",
+        ),
+    ],
+)
+def test_schema13_refuses_changed_identity_schema_or_history(
+    tmp_path: Path, mutation: str | None, code: str
+) -> None:
+    if mutation is None:
+        path = tmp_path / CATALOGUE_FILENAME
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            connection.execute("PRAGMA encoding = 'UTF-16le'")
+            assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == (
+                "wal",
+            )
+            _apply_pending_migrations(
+                connection,
+                schema13_migrations(),
+                instance_id=str(INSTANCE_ID),
+                applied_at=sqlite.canonical_timestamp(NOW),
+                target_version=13,
+                fresh=True,
+            )
+            assert connection.execute("PRAGMA encoding").fetchone() == ("UTF-16le",)
+        path.chmod(0o660)
+    else:
+        migrate_catalogue(_config(tmp_path), lambda: NOW)
+        with _open_write_connection(tmp_path, create=False) as connection:
+            if mutation.startswith(
+                ("UPDATE schema_migrations ", "DELETE FROM schema_migrations ")
+            ):
+                operation = mutation.split(maxsplit=1)[0].lower()
+                trigger = f"trg_schema_migrations_no_{operation}"
+                (ddl,) = connection.execute(
+                    "SELECT sql FROM sqlite_schema WHERE name = ?", (trigger,)
+                ).fetchone()
+                connection.execute(f"DROP TRIGGER {trigger}")
+                connection.execute(mutation)
+                connection.execute(ddl)
+            else:
+                if mutation.startswith("UPDATE sqlite_schema "):
+                    connection.execute("PRAGMA writable_schema = ON")
+                connection.execute(mutation)
+
+    with pytest.raises(SourceError, match=f"^{code}$") as refused:
+        with open_schema13(tmp_path):
+            pytest.fail("yielded a reader for a changed catalogue")
+    _assert_closed_source_error(
+        refused.value, "extra_view_canary", "history_name_canary"
+    )
+
+
+def test_schema13_refuses_a_changed_manifest_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    monkeypatch.setattr(schema13, "_MANIFEST_SHA256", "0" * 64)
+    with pytest.raises(SourceError, match="^packaged_migrations_invalid$"):
+        with open_schema13(tmp_path):
+            pytest.fail("yielded a reader with a mismatched manifest pin")
+
+
+def _assert_closed_source_error(error: SourceError, *canaries: str) -> None:
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    _assert_no_catalogue_locals(error, *canaries)
+
+
+def _assert_no_catalogue_locals(error: BaseException, *canaries: str) -> None:
+    traceback = error.__traceback__
+    while traceback is not None:
+        frame = traceback.tb_frame
+        if frame.f_globals.get("__name__", "").startswith("cairn."):
+            for value in frame.f_locals.values():
+                assert all(canary not in repr(value) for canary in canaries)
+        traceback = traceback.tb_next
+
+
+def test_schema13_refuses_invalid_utf8_without_leaking_rows(tmp_path: Path) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    previous = "first-row-canary"
+    invalid = "invalid-utf8-canary"
+    with _open_write_connection(tmp_path, create=False) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
+            (previous, sqlite.canonical_timestamp(NOW)),
+        )
+        connection.execute(
+            "INSERT INTO realms (realm_id, created_at) VALUES ('zulu', CAST(? AS TEXT))",
+            (invalid.encode() + b"\x80",),
+        )
+    with (
+        open_schema13(tmp_path) as reader,
+        pytest.raises(SourceError, match="^source_text_invalid$") as refused,
+    ):
+        digest_rows(reader.rows("realms"))
+    _assert_closed_source_error(refused.value, previous, invalid)
+
+
+def test_move_digest_refuses_invalid_text_without_leaking_rows() -> None:
+    canary = "invalid-digest-canary"
+    with pytest.raises(SourceError, match="^source_text_invalid$") as refused:
+        digest_rows([("first-row-canary",), (canary + "\ud800",)])
+    _assert_closed_source_error(refused.value, canary, "first-row-canary")
+
+
+@pytest.mark.parametrize(
+    "failure", ["memory-error", "released-memoryview", "interrupt"]
+)
+def test_move_digest_drops_neighbouring_text_on_encoding_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    canary = "neighbouring-text-canary"
+    view = memoryview(b"bytes")
+    interrupt = KeyboardInterrupt()
+
+    def fail_encoding(_encoded: object, **_options: Any) -> str:
+        if failure == "interrupt":
+            raise interrupt
+        raise MemoryError
+
+    with monkeypatch.context() as patch:
+        if failure == "released-memoryview":
+            view.release()
+        else:
+            patch.setattr(json, "dumps", fail_encoding)
+        with pytest.raises((SourceError, KeyboardInterrupt)) as raised:
+            digest_rows([(view, canary)])
+    if failure == "interrupt":
+        assert raised.value is interrupt
+        _assert_no_catalogue_locals(raised.value, canary)
+    else:
+        assert isinstance(raised.value, SourceError)
+        assert raised.value.code == "source_text_invalid"
+        _assert_closed_source_error(raised.value, canary)
+
+
+def test_schema13_drops_history_rows_when_validation_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    interrupt = KeyboardInterrupt()
+
+    def interrupt_validation(_value: object) -> bool:
+        raise interrupt
+
+    monkeypatch.setattr(schema13, "_canonical_timestamp", interrupt_validation)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        with open_schema13(tmp_path):
+            pytest.fail("yielded a reader after a validation interrupt")
+    assert raised.value is interrupt
+    _assert_no_catalogue_locals(raised.value, sqlite.canonical_timestamp(NOW))
+
+
+def test_schema13_verify_drops_driver_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    canary = "verifier-utf8-canary"
+    with _open_write_connection(tmp_path, create=False) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO realms (realm_id, created_at) VALUES ('realm', CAST(? AS TEXT))",
+            (canary.encode() + b"\x80",),
+        )
+    # Reach the verifier's own text decoder even though the row fails a CHECK.
+    monkeypatch.setattr(verification, "_verify_engine", lambda connection, engine: None)
+    with (
+        open_schema13(tmp_path) as reader,
+        pytest.raises(SourceError, match="^catalogue_identity_invalid$") as refused,
+    ):
+        reader.verify(INSTANCE_ID)
+    _assert_closed_source_error(refused.value, canary)
+
+
+def test_schema13_refuses_a_bad_migration_resource_without_leaking_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    canary = "bad-migration-canary"
+    migrations = tmp_path / "migrations"
+    shutil.copytree(_PACKAGED_MIGRATIONS, migrations)
+    (migrations / "0001_catalogue_foundation.sql").write_bytes(
+        canary.encode() + b"\xff"
+    )
+    monkeypatch.setattr(_retained_sqlite, "MIGRATIONS_ROOT", migrations)
+    with pytest.raises(SourceError, match="^packaged_migrations_invalid$") as refused:
+        with open_schema13(tmp_path):
+            pytest.fail("yielded a reader with a damaged migration resource")
+    _assert_closed_source_error(refused.value, canary)
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["enospc", "interrupt"])
+@pytest.mark.parametrize("member", ["catalogue", "attic"])
+def test_schema13_reports_scratch_write_failure_without_leaking_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool, member: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    canary = "copy-chunk-canary"
+    if member == "attic":
+        assert (
+            SqliteAttic(source).store(INSTANCE_ID, canary.encode()) == PayloadStored()
+        )
+    else:
+        with _open_write_connection(source, create=False) as connection:
+            connection.execute(
+                "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
+                (canary, sqlite.canonical_timestamp(NOW)),
+            )
+    open_path = Path.open
+    write_error = KeyboardInterrupt() if interrupted else OSError(errno.ENOSPC, canary)
+    raised_from_write: list[OSError | KeyboardInterrupt] = []
+
+    class FailingWriter:
+        def write(self, chunk: bytes) -> int:
+            if canary.encode() in chunk:
+                raised_from_write.append(write_error)
+                raise write_error
+            return len(chunk)
+
+    def open_file(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        filename = ATTIC_FILENAME if member == "attic" else CATALOGUE_FILENAME
+        if mode == "wb" and path.name == filename and path.is_relative_to(scratch):
+            return nullcontext(FailingWriter())
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises((SourceError, KeyboardInterrupt)) as raised:
+        with open_schema13(source, scratch_parent=scratch):
+            pytest.fail("yielded a reader after a scratch write failure")
+    assert raised_from_write == [write_error]
+    if isinstance(write_error, OSError):
+        assert write_error.errno == errno.ENOSPC
+        assert isinstance(raised.value, SourceError)
+        assert raised.value.code == "source_scratch_write_failed"
+        _assert_closed_source_error(raised.value, canary)
+    else:
+        assert raised.value is write_error
+        assert raised.value.args == ()
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        _assert_no_catalogue_locals(raised.value, canary)
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("bad_member", ["missing-catalogue", "symlinked-wal"])
+def test_schema13_closes_source_file_errors(tmp_path: Path, bad_member: str) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    if bad_member == "symlinked-wal":
+        migrate_catalogue(_config(source), lambda: NOW)
+        (source / f"{CATALOGUE_FILENAME}-wal").symlink_to(source / CATALOGUE_FILENAME)
+    with pytest.raises(SourceError, match="^catalogue_file_unavailable$") as refused:
+        with open_schema13(source, scratch_parent=scratch):
+            pytest.fail("yielded a reader despite a source file refusal")
+    _assert_closed_source_error(refused.value)
+    assert list(scratch.iterdir()) == []
+
+
+def test_schema13_cleans_up_default_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    with open_schema13(source):
+        (copy,) = scratch.iterdir()
+        assert (copy / CATALOGUE_FILENAME).is_file()
+    assert list(scratch.iterdir()) == []
+
+
+def test_schema13_refuses_before_tempfile_can_probe_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setattr(tempfile, "_candidate_tempdir_list", lambda: [str(tmp_path)])
+
+    def unexpected_probe(*_args: object, **_kwargs: object) -> str:
+        pytest.fail("attempted to probe the source for scratch space")
+
+    monkeypatch.setattr(tempfile, "gettempdir", unexpected_probe)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", unexpected_probe)
+    with pytest.raises(SourceError, match="^source_scratch_invalid$"):
+        with open_schema13(tmp_path):
+            pytest.fail("accepted default scratch space inside the source")
+
+
+def test_schema13_uses_tmpdir_before_cwd_inside_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    monkeypatch.chdir(source)
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    with open_schema13(source):
+        (copy,) = scratch.iterdir()
+        assert (copy / CATALOGUE_FILENAME).is_file()
+    assert list(scratch.iterdir()) == []
+
+
+def test_schema13_skips_unsafe_and_unusable_scratch_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    unusable = tmp_path / "unusable"
+    unusable.write_text("file in place of a directory")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setenv("TMPDIR", str(source))
+    monkeypatch.setenv("TEMP", str(unusable))
+    monkeypatch.setenv("TMP", str(scratch))
+    before = set(source.iterdir())
+
+    with open_schema13(source):
+        (copy,) = scratch.iterdir()
+        assert (copy / CATALOGUE_FILENAME).is_file()
+        assert set(source.iterdir()) == before
+    assert list(scratch.iterdir()) == []
+
+
+def test_schema13_cleans_up_scratch_on_body_exception(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    caller_error = OSError("caller stopped")
+    with pytest.raises(OSError) as raised:
+        with open_schema13(source, scratch_parent=scratch):
+            (copy,) = scratch.iterdir()
+            assert (copy / CATALOGUE_FILENAME).is_file()
+            raise caller_error
+    assert raised.value is caller_error
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("body_fails", [False, True], ids=["cleanup-only", "both-fail"])
+def test_schema13_handles_scratch_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body_fails: bool
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    migrate_catalogue(_config(source), lambda: NOW)
+    caller_error = OSError("body-canary")
+    cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail_cleanup(directory: tempfile.TemporaryDirectory[str]) -> None:
+        cleanup(directory)
+        raise OSError("cleanup-canary")
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", fail_cleanup)
+    with pytest.raises((OSError, SourceError)) as raised:
+        with open_schema13(source, scratch_parent=scratch):
+            if body_fails:
+                raise caller_error
+    assert list(scratch.iterdir()) == []
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    if body_fails:
+        assert raised.value is caller_error
+        assert caller_error.__notes__ == ["schema-13 scratch cleanup failed"]
+        _assert_no_catalogue_locals(raised.value, "body-canary", "cleanup-canary")
+    else:
+        assert isinstance(raised.value, SourceError)
+        assert raised.value.code == "source_scratch_unavailable"
+        _assert_closed_source_error(raised.value, "cleanup-canary")
+
+
+def test_schema13_keeps_caller_text_as_utf8_bytes(tmp_path: Path) -> None:
+    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    with _open_write_connection(tmp_path, create=False) as connection:
+        # The reader test needs a body and its storage type, without provenance.
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        timestamp = sqlite.canonical_timestamp(NOW)
+        connection.execute(
+            "INSERT INTO realms (realm_id, created_at) VALUES ('realm', ?)",
+            (timestamp,),
+        )
+        body = "café\0memory"
+        connection.execute(
+            "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
+            "classification, recorded_at) VALUES (?, 'realm', '[]', ?, ?, ?, ?)",
+            (str(INSTANCE_ID), body, "candidate", "internal", timestamp),
+        )
+    with open_schema13(tmp_path) as reader:
+        (row,) = reader.rows("facts")
+        values = dict(
+            zip(
+                (column.name for column in reader.tables["facts"].columns),
+                row,
+                strict=True,
+            )
+        )
+        assert values["body"] == body.encode("utf-8")
+        assert values["realm_id"] == "realm"
+        assert values["evidence_id"] is None
 
 
 def _migration_root_with_second(tmp_path: Path, sql: bytes) -> Path:

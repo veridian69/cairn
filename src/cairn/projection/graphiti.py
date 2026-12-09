@@ -515,7 +515,7 @@ class _BoundedFalkorDriverSession(FalkorDriverSession):
         self._init_owner = owner
 
     async def run(self, query: str | list, **kwargs: Any) -> Any:  # type: ignore[type-arg]
-        """Send ``query``, splitting an oversized ``UNWIND`` list (issue #275).
+        """Send ``query``, splitting an oversized ``UNWIND`` list.
 
         A query that opens with ``UNWIND $<name> AS`` and whose ``<name>``
         parameter holds more than ``_BULK_WRITE_ROWS`` rows goes out as one
@@ -562,12 +562,11 @@ class _BoundedFalkorDriverSession(FalkorDriverSession):
 
 # graphiti-core 0.31.2 saves a bulk chunk's episodes, episodic edges and entity
 # edges with one ``UNWIND`` query each (entity nodes already go one per
-# query, so they are never split), and the FalkorDB client inlines parameters as Cypher text: 500 memories
-# (about 15,500 edges, each with a 1024-float embedding) made one query of
-# about 190 MB, which FalkorDB peaked about 950 MiB above rest to parse and
-# was OOM-killed in production. Slicing the list into 200-row queries cut
-# FalkorDB's peak from about 980 MiB to about 340 MiB with an identical
-# resulting graph (issue #275).
+# query, so they are never split), and the FalkorDB client inlines parameters as Cypher text: a
+# large chunk, whose entity edges each carry an embedding, makes one very
+# large query, and parsing it can exhaust FalkorDB's memory. Slicing the list
+# into queries of at most 200 rows reduces that parsing pressure; it sets no
+# byte or memory ceiling.
 _BULK_WRITE_ROWS = 200
 _BULK_WRITE_UNWIND = re.compile(r"\s*UNWIND\s+\$(\w+)\s+AS\s")
 
@@ -967,8 +966,10 @@ class GraphitiIndex:
         edge_batch_max_facts: int = 80,
         extraction_cache: _CacheStore | None = None,
         safe_logger: SafeLogger | None = None,
+        graphiti_candidates: bool = True,
     ) -> None:
         self._index_concurrency_limit = index_concurrency_limit
+        self._graphiti_candidates = graphiti_candidates
         # Per adapter, not global: this trades overload for head-of-line queueing
         # inside the existing request deadline. Contention binds it to the owned loop.
         self._search_bound = asyncio.Semaphore(
@@ -1142,7 +1143,7 @@ class GraphitiIndex:
 
     @contextmanager
     def _projecting(self) -> Iterator[None]:
-        """#281: count projections in flight and begun, for the search
+        """Count projections in flight and begun, for the search
         refusal's log event only. They decide nothing about coverage."""
         with _IN_FLIGHT_LOCK:
             self._in_flight = getattr(self, "_in_flight", 0) + 1
@@ -1170,6 +1171,20 @@ class GraphitiIndex:
                     self._project_many(states), timeout=timeout, contain_tasks=True
                 ),
             )
+
+    @property
+    def graphiti_candidates(self) -> bool:
+        """Whether a search adds Graphiti's episode and edge candidates.
+
+        On, always, in a running server: this is no configuration key. The
+        recall evaluator turns it off to measure, on one projected index,
+        what those candidates contribute. Cairn's own pooled and clause-unit
+        searches, the coverage gates and the grades do not depend on it.
+        """
+        return getattr(self, "_graphiti_candidates", True)
+
+    def set_graphiti_candidates(self, enabled: bool) -> None:
+        self._graphiti_candidates = enabled
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -1257,7 +1272,8 @@ class GraphitiIndex:
         )
 
     def clear(self, partition_keys: tuple[str, ...] | None) -> None:
-        # #318: before and after, so no read establishes across the clear.
+        # Partition verdicts: before and after, so no read establishes across
+        # the clear.
         self._verdicts().drop()
         try:
             self._call(self._clear(partition_keys))
@@ -1265,7 +1281,7 @@ class GraphitiIndex:
             self._verdicts().drop()
 
     def coverage_audit(self, partition_key: str) -> CoverageAudit:
-        """#204: which episodes the read-side gates would refuse, by the
+        """Startup repair: which episodes the read-side gates would refuse, by the
         same predicates search applies, so a repaired fact passes them."""
         return self._call(self._coverage_audit(partition_key))
 
@@ -1284,7 +1300,7 @@ class GraphitiIndex:
     def _written[ResultT](
         self, states: tuple[ProjectedFactState, ...], call: Callable[[], ResultT]
     ) -> ResultT:
-        """#318: a projection withdraws its partition's verdict while it
+        """Partition verdicts: a projection withdraws its partition's verdict while it
         runs and restores it only on the terms ``PartitionVerdicts`` sets.
         ``call`` is the whole adapter call, so a bulk call's child tasks
         have settled before anything it wrote is checked. One partition per
@@ -1579,7 +1595,7 @@ class GraphitiIndex:
             # audit has run, or while it found more than the cap, nothing
             # here proves the partitions complete. Same refusal, same event.
             raise FactVectorError("fact_vector_rebuild_required")
-        # #281 (I-101): an episode being projected fails the coverage gates
+        # I-101: an episode being projected fails the coverage gates
         # for its whole partition until its marker is written. The refusal
         # is the same; only the event differs, so a save in progress does
         # not read as a call for repair. Decided here, where the refusal
@@ -1655,7 +1671,7 @@ class GraphitiIndex:
         for partition in partition_keys:
             group_id = derive_group_id(partition)
             driver = driver_leases.enter_context(self._lease_search_driver(group_id))
-            # #318: a partition that passed its gates since its last write is
+            # A partition that passed its gates since its last write is
             # not walked again. Without a verdict the read is gated exactly
             # as before, and a pass establishes one.
             held = await self._held_verdict(driver, group_id, fact_units is not None)
@@ -1677,12 +1693,18 @@ class GraphitiIndex:
                 query.replace("\n", " ")
             )
             for partition, group_id, driver, trusted, epoch in partitions:
-                results = await self._graphiti.search_with_vector(
-                    query,
-                    config,
-                    group_ids=[group_id],
-                    driver=driver,
-                    query_vector=query_vector,
+                # Off, the search is not issued at all: what is measured
+                # without Graphiti must not depend on its search succeeding.
+                results = (
+                    await self._graphiti.search_with_vector(
+                        query,
+                        config,
+                        group_ids=[group_id],
+                        driver=driver,
+                        query_vector=query_vector,
+                    )
+                    if self.graphiti_candidates
+                    else None
                 )
                 # This statement also rechecks coverage after preflight, before
                 # any candidates escape. A defect discards the whole search.
@@ -1711,7 +1733,7 @@ class GraphitiIndex:
                 if trusted:
                     # A write that began during the read withdrew the
                     # verdict it relied on: refused, as the gates refuse a
-                    # search a projection overlaps (#281).
+                    # search a projection overlaps.
                     if not verdicts.unchanged(group_id, epoch):
                         raise FactVectorError("fact_vector_rebuild_required")
                 else:
@@ -1720,9 +1742,11 @@ class GraphitiIndex:
                     )
                 # Preserve existing episode/edge candidate order, then append
                 # relation-independent fact-body candidates.
-                values = [episode.uuid for episode in results.episodes]
-                for edge in results.edges:
-                    values.extend(edge.episodes)
+                values: list[Any] = []
+                if results is not None:
+                    values.extend(episode.uuid for episode in results.episodes)
+                    for edge in results.edges:
+                        values.extend(edge.episodes)
                 values.extend(fact_hits)
                 if unit_result is not None and grades is not None:
                     count, unit_hits = unit_result
@@ -1933,7 +1957,7 @@ class GraphitiIndex:
                 self._work_failure = error.code
             logger = getattr(self, "_safe_logger", None)
             if error.code == "fact_vector_rebuild_required" and logger is not None:
-                # #281 (I-101): the refused search says whether a projection
+                # I-101: the refused search says whether a projection
                 # overlapped it; any other raiser leaves the flag unset.
                 logger.emit(
                     LogEvent.SEMANTIC_PROJECTION_IN_FLIGHT

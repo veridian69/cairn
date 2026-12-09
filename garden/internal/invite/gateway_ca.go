@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 )
 
 // PinCA finds the CA that clients must pin in the gateway's TLS chain file. The chain is the
@@ -29,6 +32,11 @@ func PinCA(chainPEM []byte, host string) (*x509.Certificate, error) {
 		}
 		certs = append(certs, cert)
 	}
+	return PinPeerCA(certs, host)
+}
+
+// PinPeerCA selects the self-signed CA in a peer's chain using the same rules as PinCA.
+func PinPeerCA(certs []*x509.Certificate, host string) (*x509.Certificate, error) {
 	if len(certs) < 2 {
 		return nil, errors.New("the TLS chain must end with its CA")
 	}
@@ -65,6 +73,24 @@ func PinCA(chainPEM []byte, host string) (*x509.Certificate, error) {
 		return nil, errors.New("the TLS chain must end with its CA")
 	}
 	return nil, errors.New("the TLS server certificate does not verify for the public endpoint host against the CA in the chain")
+}
+
+// LoadGatewayCA reads the public chain file and checks its CA for host.
+func LoadGatewayCA(path, host string) (*x509.Certificate, error) {
+	const maxChainBytes = 1 << 20
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("TLS chain file: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxChainBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("TLS chain file: %w", err)
+	}
+	if len(data) > maxChainBytes {
+		return nil, errors.New("TLS chain file is too large")
+	}
+	return PinCA(data, host)
 }
 
 // CADigest returns the hex SHA-256 of the CA's DER encoding, the value an invite code pins.

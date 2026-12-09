@@ -433,3 +433,52 @@ async def test_adapter_pages_through_cursor_without_loss_or_duplicates(
             raise AssertionError("paging did not finish")
         assert len(seen) == len(set(seen))
         assert set(seen) == saved
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("pages", [True, False])
+async def test_adapter_relays_question_refusal_and_as_given(
+    tmp_path: Path,
+    memory_support: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    pages: bool,
+) -> None:
+    from cairn.authority.memory_page_types import QUESTION_MESSAGE, QUESTION_REMEDY
+    from cairn.transports.memory.models import AS_GIVEN_DESCRIPTION
+
+    schema = conversation.INPUTS["recall"].model_json_schema()
+    assert schema["properties"]["as_given"]["description"] == AS_GIVEN_DESCRIPTION
+    assert "as_given" not in schema.get("required", [])
+    if not pages:
+        monkeypatch.setattr(conversation, "supports_pages", lambda diagnostic: False)
+    instance = memory_support.Instance(tmp_path)
+    principal, token = instance.add_actor()
+    async with memory_support.serve(instance) as http:
+        http.headers["Authorization"] = f"Bearer {token}"
+        service = adapter(http, instance, principal)
+        question = "Which zebrafish tank holds the quokka?"
+        refused = await service.call("recall", {"query": question})
+        insisted = await service.call("recall", {"query": question, "as_given": True})
+        statement = await service.call(
+            "recall", {"query": "The zebrafish tank holds the quokka."}
+        )
+        explicit_false = await service.call(
+            "recall",
+            {"query": "The zebrafish tank holds the quokka.", "as_given": False},
+        )
+        on_cursor = await service.call("recall", {"cursor": CURSOR, "as_given": True})
+    assert refused["status"] != "ok", refused
+    assert refused["error"] == {
+        "code": "invalid_request",
+        "operation": "recall-page" if pages else "recall",
+        "message": QUESTION_MESSAGE,
+        "detail": {"reason": "question_shaped_query", "remedy": QUESTION_REMEDY},
+    }
+    visible = json.dumps(refused)
+    for word in ("zebrafish", "quokka", "tank"):
+        assert word not in visible
+    ordering = "recall-page" if pages else "legacy-fallback"
+    for result in (insisted, statement, explicit_false):
+        assert result["status"] == "ok", result
+        assert result["ordering"] == ordering
+    assert on_cursor["error"] == {"code": "cursor_requires_no_query"}

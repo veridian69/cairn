@@ -769,7 +769,7 @@ garden_token_status() {
   { printf 'header = "Authorization: Bearer '; tr -d '\n' <"$token_file"; printf '"\n'; } |
     curl --disable --silent --show-error --noproxy '*' --max-time 15 --config - \
       --header 'Content-Type: application/json' --data-binary @"$run_dir/$name-diagnose.json" \
-      --output /dev/null --write-out '%{http_code}' "$(base_url "$name")/memory/v1/diagnose"
+      --output /dev/null --write-out '%{http_code}' "$(base_url "$name")/memory/v2/diagnose"
 }
 garden_remove_config() {
   local name=$1 token_file="$run_dir/$1-old-participant.token" status=0

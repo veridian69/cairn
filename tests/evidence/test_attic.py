@@ -6,6 +6,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from support.catalogue_fixture import Catalogue
+from support.pg_custody import world_for
 
 import cairn.evidence.attic as attic_module
 from cairn.evidence.adapter import (
@@ -15,6 +17,7 @@ from cairn.evidence.adapter import (
     PayloadStored,
 )
 from cairn.evidence.attic import ATTIC_FILENAME, AtticStorageError, SqliteAttic
+from cairn.evidence.pg_attic import PostgresAttic
 
 _EVIDENCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 _OTHER_EVIDENCE_ID = UUID("22222222-2222-4222-8222-222222222222")
@@ -72,57 +75,94 @@ def test_fetch_of_directly_corrupted_row_is_corrupt(tmp_path: Path) -> None:
     assert attic.fetch(_EVIDENCE_ID) == PayloadCorrupt()
 
 
-def test_search_matches_fts5_content_and_returns_identities_only(
-    tmp_path: Path,
-) -> None:
-    attic = SqliteAttic(tmp_path)
-    attic.store(_EVIDENCE_ID, b"the quick brown fox")
-    attic.store(_OTHER_EVIDENCE_ID, b"a slow green turtle")
+# --- Search, on both backends (slice 5, design note 4, Tests) ----------------
 
-    results = attic.search("fox", limit=10)
+
+class _Searchable:
+    """The backend's Attic for search: SQLite's file, whose FTS5 row is
+    written at store, or ``PostgresAttic`` in the fixture's catalogue, where
+    a payload is searchable only after a repair pass has indexed it. On
+    PostgreSQL each stored payload is given an exact record first, as
+    ``store()`` requires."""
+
+    def __init__(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        self.world = world_for(catalogue) if catalogue.backend == "postgres" else None
+        self.attic: SqliteAttic | PostgresAttic = (
+            SqliteAttic(tmp_path) if self.world is None else self.world.attic
+        )
+
+    def store(self, evidence_id: UUID, payload: bytes) -> None:
+        if self.world is not None:
+            self.world.add_record(evidence_id, payload)
+        assert self.attic.store(evidence_id, payload) == PayloadStored()
+        if isinstance(self.attic, PostgresAttic):
+            for _ in range(20):
+                if self.attic.repair_search(logger=None)[1] == 0:
+                    return
+            raise AssertionError("the repair pass did not finish in 20 passes")
+
+    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
+        return self.attic.search(query, limit)
+
+
+@pytest.fixture
+def searchable(catalogue: Catalogue, tmp_path: Path) -> _Searchable:
+    return _Searchable(catalogue, tmp_path)
+
+
+def test_search_matches_fts5_content_and_returns_identities_only(
+    searchable: _Searchable,
+) -> None:
+    searchable.store(_EVIDENCE_ID, b"the quick brown fox")
+    searchable.store(_OTHER_EVIDENCE_ID, b"a slow green turtle")
+
+    results = searchable.search("fox", limit=10)
 
     assert results == (_EVIDENCE_ID,)
 
 
-def test_search_honours_limit(tmp_path: Path) -> None:
-    attic = SqliteAttic(tmp_path)
-    attic.store(_EVIDENCE_ID, b"shared term one")
-    attic.store(_OTHER_EVIDENCE_ID, b"shared term two")
+def test_search_honours_limit(searchable: _Searchable) -> None:
+    searchable.store(_EVIDENCE_ID, b"shared term one")
+    searchable.store(_OTHER_EVIDENCE_ID, b"shared term two")
 
-    results = attic.search("shared", limit=1)
+    results = searchable.search("shared", limit=1)
 
     assert len(results) == 1
     assert results[0] in (_EVIDENCE_ID, _OTHER_EVIDENCE_ID)
 
 
-def test_search_rejects_query_over_i30_8kib_bound(tmp_path: Path) -> None:
-    attic = SqliteAttic(tmp_path)
+def test_search_rejects_query_over_i30_8kib_bound(searchable: _Searchable) -> None:
     oversize_query = "x" * 8193
 
     with pytest.raises(AtticStorageError) as raised:
-        attic.search(oversize_query, limit=10)
+        searchable.search(oversize_query, limit=10)
 
     assert raised.value.code == "query_too_large"
 
 
-def test_search_accepts_query_at_exactly_8kib_bound(tmp_path: Path) -> None:
-    attic = SqliteAttic(tmp_path)
+def test_search_accepts_query_at_exactly_8kib_bound(searchable: _Searchable) -> None:
+    """On PostgreSQL the one word is longer than 2,047 bytes, so it is
+    skipped and the query has no lexeme: no match, as on SQLite. The
+    payload's own word matches first, so the miss is not an empty index's."""
+    searchable.store(_EVIDENCE_ID, b"x x x")
+    assert searchable.search("x", limit=10) == (_EVIDENCE_ID,)
     boundary_query = "x" * 8192
 
-    assert attic.search(boundary_query, limit=10) == ()
+    assert searchable.search(boundary_query, limit=10) == ()
 
 
 @pytest.mark.parametrize("limit", [0, -1])
-def test_search_rejects_invalid_limit(tmp_path: Path, limit: int) -> None:
-    attic = SqliteAttic(tmp_path)
-
+def test_search_rejects_invalid_limit(searchable: _Searchable, limit: int) -> None:
     with pytest.raises(AtticStorageError) as raised:
-        attic.search("term", limit=limit)
+        searchable.search("term", limit=limit)
 
     assert raised.value.code == "invalid_limit"
 
 
 def test_search_rejects_malformed_fts5_syntax_with_typed_error(tmp_path: Path) -> None:
+    """SQLite's alone: FTS5 has a query grammar to violate, while
+    ``websearch_to_tsquery`` raises no syntax error, and PostgreSQL matches
+    the unbalanced phrase instead (``test_pg_attic.py``)."""
     attic = SqliteAttic(tmp_path)
 
     with pytest.raises(AtticStorageError) as raised:
@@ -307,7 +347,11 @@ def test_a_failed_fetch_raises_the_typed_error_not_a_raw_sqlite_error(
 def test_a_corrupt_database_makes_search_a_typed_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``search``'s gap was the narrowest and the most misleading: it already
+    """SQLite's alone: it stubs the SQLite Attic's own connection.
+    PostgreSQL's seam failure is ``attic_search_failed`` too
+    (``test_pg_attic.py``).
+
+    ``search``'s gap was the narrowest and the most misleading: it already
     caught ``OperationalError`` around its query, so it looked handled, while
     every other ``sqlite3`` failure escaped raw.
 

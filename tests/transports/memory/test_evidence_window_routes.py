@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 from memory_support import SCOPE, Api, Instance, serve
+from support.store import catalogue_store
 
 from cairn.catalogue.sqlite import read_connection
 from cairn.catalogue.transactions import CatalogueTransactions
@@ -27,7 +28,7 @@ def _deliver(instance: Instance) -> None:
     """Stand in for the Attic delivery loop, deterministically."""
     deliver_evidence_outbox(
         CatalogueTransactions(
-            instance.data_path,
+            catalogue_store(instance.data_path),
             writer_gate=threading.Lock(),
             clock=instance.clock,
             uuid_factory=uuid4,
@@ -65,7 +66,7 @@ async def _raw(
     }
     if transport == "rest":
         response = await http.post(
-            "/memory/v1/evidence-window", content=arguments, headers=headers
+            "/memory/v2/evidence-window", content=arguments, headers=headers
         )
         result = response.json()
     else:
@@ -73,7 +74,7 @@ async def _raw(
             b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
             b'{"name":"evidence-window","arguments":' + arguments + b"}}"
         )
-        response = await http.post("/memory/v1/mcp", content=frame, headers=headers)
+        response = await http.post("/memory/v2/mcp", content=frame, headers=headers)
         result = json.loads(response.json()["result"]["content"][0]["text"])
     assert isinstance(result, dict)
     return result
@@ -207,7 +208,7 @@ async def test_rest_page_failure_status_is_400(tmp_path: Path) -> None:
     async with serve(instance) as http:
         evidence_id = await _saved_evidence(Api(http, token), instance, "port 8123\n")
         response = await http.post(
-            "/memory/v1/evidence-window",
+            "/memory/v2/evidence-window",
             json={"scope": SCOPE, "evidence_id": evidence_id, "budget": 1},
             headers={"Authorization": f"Bearer {token}"},
         )

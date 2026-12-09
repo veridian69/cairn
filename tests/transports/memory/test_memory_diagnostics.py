@@ -46,7 +46,7 @@ async def test_diagnostics_authenticate_identity_and_exact_scope_permissions(
         assert result.get("principal_id") == str(principal), result
         assert result["principal_kind"] == "workload"
         assert result["instance_id"] == str(instance.config.instance_id)
-        assert result["contract_identity"] == "cairn.memory/v1"
+        assert result["contract_identity"] == "cairn.memory/v2"
         assert (
             result["contract_digest"]
             == hashlib.sha256(packaged_bytes(OPENAPI_NAME)).hexdigest()
@@ -80,6 +80,11 @@ async def test_diagnostics_authenticate_identity_and_exact_scope_permissions(
             "evaluated_at",
             "permission_basis",
         }
+        # Every key it sends is one the published schema requires.
+        published = json.loads(packaged_bytes(OPENAPI_NAME))
+        assert set(result) == set(
+            published["components"]["schemas"]["DiagnoseBody"]["required"]
+        )
         public = await api.call("diagnose", {**body, "classification": "public"})
         assert public["permissions"]["retrieve"] is True
         sibling = await api.call(
@@ -169,7 +174,7 @@ async def test_diagnostics_reject_bad_and_expired_credentials_without_identity(
         instance.clock.now += timedelta(seconds=1)
         for presented in (token, "bad-token"):
             response = await http.post(
-                "/memory/v1/diagnose" if transport == "rest" else "/memory/v1/mcp",
+                "/memory/v2/diagnose" if transport == "rest" else "/memory/v2/mcp",
                 headers={
                     "Authorization": f"Bearer {presented}",
                     "Accept": "application/json",

@@ -229,7 +229,7 @@ async def test_the_administration_chain_and_plaintext_once(
     and the token never reaches catalogue bytes, logs or metrics."""
     config = make_config(tmp_path)
     root, _ = seed(config)
-    application = build_application(config)
+    application = build_application(config, clock=lambda: NOW)
 
     async with LifespanManager(application):
         async with AsyncClient(
@@ -364,7 +364,7 @@ async def test_delegation_beyond_the_envelope_is_rejected(
     refuses each excess, coarsely."""
     config = make_config(tmp_path)
     root, scoped = seed(config)
-    application = build_application(config)
+    application = build_application(config, clock=lambda: NOW)
 
     async with LifespanManager(application):
         async with AsyncClient(
@@ -392,7 +392,7 @@ async def test_delegation_beyond_the_envelope_is_rejected(
 async def test_a_malformed_grant_segment_names_the_field(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     root, _ = seed(config)
-    application = build_application(config)
+    application = build_application(config, clock=lambda: NOW)
 
     async with LifespanManager(application):
         async with AsyncClient(
@@ -420,7 +420,7 @@ async def test_recovery_and_stranger_revocation_split(
     grant it did not issue; a non-issuer, non-root manager may not."""
     config = make_config(tmp_path)
     root, scoped = seed(config)
-    application = build_application(config)
+    application = build_application(config, clock=lambda: NOW)
 
     async with LifespanManager(application):
         async with AsyncClient(
@@ -479,7 +479,7 @@ async def test_key_reuse_with_a_different_command_conflicts_without_detail(
     code, and no ``detail``."""
     config = make_config(tmp_path)
     root, _ = seed(config)
-    application = build_application(config)
+    application = build_application(config, clock=lambda: NOW)
 
     async with LifespanManager(application):
         async with AsyncClient(

@@ -18,6 +18,17 @@ class OutboxQueue(StrEnum):
     PROJECTION = "projection"
 
 
+class DriftCheckOutcome(StrEnum):
+    """A drift check that asked the provider, by result: every serving
+    check, and a start's or a start retry's that confirmed drift."""
+
+    MATCH = "match"
+    UNCONFIRMED = "unconfirmed"
+    SUSPECTED = "suspected"
+    DRIFT = "drift"
+    UNAVAILABLE = "unavailable"
+
+
 class Metrics:
     def __init__(self) -> None:
         self._registry = CollectorRegistry()
@@ -46,6 +57,39 @@ class Metrics:
             "than lag (I-83, P-47).",
             registry=self._registry,
         )
+        self._retrieve_semantic_degraded = Counter(
+            "cairn_retrieve_semantic_degraded_total",
+            "Retrieves on PostgreSQL answered without search by meaning because "
+            "the query could not be embedded.",
+            registry=self._registry,
+        )
+        self._drift_checks = Counter(
+            "cairn_embedding_drift_checks_total",
+            "Embedding drift checks of the configured provider by outcome: "
+            "match, unconfirmed (a round below the threshold the next did not "
+            "repeat), suspected (a round below it whose confirmation went "
+            "unanswered), drift, or unavailable (the provider did not answer; "
+            "never drift). Serving checks, and a start that newly confirmed "
+            "drift; not a start that found drift already recorded.",
+            ("outcome",),
+            registry=self._registry,
+        )
+        self._drift_similarity = Gauge(
+            "cairn_embedding_drift_min_similarity",
+            "Lowest cosine between a canary's reference and its fresh vector, "
+            "as reported by the last drift check that returned a similarity "
+            "(NaN before the first).",
+            registry=self._registry,
+        )
+        self._drift_similarity.set(math.nan)
+        self._drift_held = Gauge(
+            "cairn_embedding_drift_held",
+            "1 while semantic search is refused for embedding drift: newly "
+            "confirmed, recorded earlier and found by a start, or a start held "
+            "while a stored mismatch is unresolved; 0 otherwise.",
+            registry=self._registry,
+        )
+        self._drift_held.set(0)
         self._outbox_depth = Gauge(
             "cairn_outbox_depth",
             "Pending rows in a Cairn outbox queue (P-18).",
@@ -104,6 +148,29 @@ class Metrics:
 
     def observe_stale_index(self) -> None:
         self._stale_index.inc()
+
+    def observe_retrieve_semantic_degraded(self) -> None:
+        self._retrieve_semantic_degraded.inc()
+
+    def observe_drift_check(
+        self, outcome: DriftCheckOutcome, similarity: float | None = None
+    ) -> None:
+        if type(outcome) is not DriftCheckOutcome:
+            raise TypeError("outcome must be a DriftCheckOutcome")
+        if similarity is not None and (
+            type(similarity) is not float
+            or not math.isfinite(similarity)
+            or not -1.0 <= similarity <= 1.0
+        ):
+            raise TypeError("similarity must be a finite float in [-1, 1]")
+        self._drift_checks.labels(outcome=outcome.value).inc()
+        if similarity is not None:
+            self._drift_similarity.set(similarity)
+
+    def set_drift_held(self, held: bool) -> None:
+        if type(held) is not bool:
+            raise TypeError("held must be a bool")
+        self._drift_held.set(1 if held else 0)
 
     def set_outbox_state(
         self,

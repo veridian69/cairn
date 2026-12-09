@@ -26,7 +26,7 @@ class CrashAfterOperation:
         async def output(message: Message) -> None:
             if (
                 self.operation
-                and scope.get("path") == "/memory/v1/" + self.operation
+                and scope.get("path") == "/memory/v2/" + self.operation
                 and message["type"] == "http.response.start"
                 and message["status"] == 200
             ):

@@ -33,10 +33,10 @@ func TestAdminCheckNameAcceptsOnlyLabelSafeNames(t *testing.T) {
 
 func TestAdminCairnBaseURL(t *testing.T) {
 	good := map[[2]string]string{
-		{"", "http://127.0.0.1:8100/memory/v1/diagnose"}:          "http://127.0.0.1:8100",
+		{"", "http://127.0.0.1:8100/memory/v2/diagnose"}:          "http://127.0.0.1:8100",
 		{"http://[::1]:8100/", ""}:                                "http://[::1]:8100",
 		{"https://cairn.example.net", ""}:                         "https://cairn.example.net",
-		{"", "https://cairn.example.net:8443/memory/v1/diagnose"}: "https://cairn.example.net:8443",
+		{"", "https://cairn.example.net:8443/memory/v2/diagnose"}: "https://cairn.example.net:8443",
 	}
 	for in, want := range good {
 		got, err := CairnBaseURL(in[0], in[1])
@@ -52,7 +52,7 @@ func TestAdminCairnBaseURL(t *testing.T) {
 		{"https://cairn.example.net/v1", ""},
 		{"https://user:pass@cairn.example.net", ""},
 		{"https://cairn.example.net?x=1", ""},
-		{"", "http://cairn.example.net/memory/v1/diagnose"},
+		{"", "http://cairn.example.net/memory/v2/diagnose"},
 		{"", ""},
 	}
 	for _, in := range bad {

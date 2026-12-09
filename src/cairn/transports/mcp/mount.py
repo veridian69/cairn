@@ -27,7 +27,6 @@ eleven tools ``server.py`` projects from the shared operation table.
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 import anyio
@@ -37,6 +36,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from cairn.administration.commands import CairnAdministration
 from cairn.authority.mutations import CairnAuthority
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.runtime.logging import Transport
 from cairn.screening import SecretScreen
@@ -68,7 +68,7 @@ def build_mcp_server(
     administration: CairnAdministration,
     transactions: CatalogueTransactions,
     screen: SecretScreen,
-    data_path: Path,
+    store: CatalogueStore,
     write_gate: anyio.Lock,
     clock: Callable[[], datetime],
     instance_id: UUID,
@@ -95,7 +95,7 @@ def build_mcp_server(
         administration=administration,
         transactions=transactions,
         screen=screen,
-        data_path=data_path,
+        store=store,
         write_gate=write_gate,
         clock=clock,
         instance_id=instance_id,

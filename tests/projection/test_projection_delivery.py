@@ -20,6 +20,7 @@ from typing import cast
 from uuid import UUID
 
 import pytest
+from support.store import catalogue_store
 
 from cairn.authority.credentials import GrantOperation, PrincipalKind
 from cairn.authority.custody import FactDraft, SourceType
@@ -251,7 +252,7 @@ def _transactions(
     data_path: Path, *, now: datetime = _NOW, uuid_seed: int = 0x10000000
 ) -> CatalogueTransactions:
     return CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(uuid_seed),
@@ -266,7 +267,7 @@ def _authority(
     retrieval_index_enabled: bool = True,
 ) -> CairnAuthority:
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         _transactions(data_path, now=now, uuid_seed=seed),
         clock=lambda: now,
         uuid_factory=_uuid_seq(seed),

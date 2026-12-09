@@ -403,7 +403,7 @@ func TestRemoteChatRefusesAsOfAnotherIdentity(t *testing.T) {
 }
 
 // Unlocking a sealed identity waits for the passphrase, so the session must open without the
-// call's deadline (Val's review, 8 November 2026).
+// call's deadline.
 func TestRemoteOpenIsNotUnderTheCallDeadline(t *testing.T) {
 	for name, run := range map[string]func() error{
 		"say":     func() error { return sayCmd.RunE(sayCmd, []string{"hi"}) },

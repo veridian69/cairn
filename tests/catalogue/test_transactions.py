@@ -5,17 +5,19 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import UUID
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
+from support.catalogue_fixture import Catalogue
 
+from cairn.catalogue import sqlite_store
 from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
@@ -28,8 +30,13 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.sqlite import CATALOGUE_FILENAME
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreCommitUnknown,
+    StoreError,
+    StoreWriteConnection,
+)
 from cairn.catalogue.transactions import (
     AuditReceipt,
     CatalogueContention,
@@ -51,6 +58,31 @@ from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
+
+
+# The tests' own statements, which a PostgreSQL store accepts through the
+# fixture's extended registry.
+TEST_SHAPES = (
+    "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",
+    "SELECT sequence, previous_hash, event_hash, canonical_event FROM audit_events ORDER BY sequence",
+    "SELECT last_sequence, last_hash FROM audit_heads WHERE chain_kind = 'instance' AND chain_identity = ?",
+    "SELECT sequence, role, ordinal, segment_kind, segment_id FROM audit_scope_index ORDER BY sequence, role, ordinal",
+    "UPDATE audit_heads SET last_sequence = ? WHERE chain_kind = 'instance' AND chain_identity = ?",
+    "SELECT count(*) FROM audit_events",
+    "SELECT last_sequence FROM audit_heads WHERE chain_kind = 'instance'",
+    "SELECT count(*) FROM idempotency_records",
+    "SELECT count(*) FROM realms WHERE realm_id = 'created'",
+    "SELECT count(*) FROM realms WHERE realm_id = 'residue'",
+    "SELECT count(*) FROM realms",
+    "SELECT chain_kind, chain_identity, last_sequence FROM audit_heads",
+    "SELECT command_digest, mutation_id FROM idempotency_records",
+    "SELECT 1",
+    "SELECT realm_id FROM realms WHERE realm_id = ?",
+    "SELECT outcome, reason_code FROM audit_events",
+    "SELECT last_sequence FROM audit_heads WHERE chain_kind = 'realm' AND chain_identity = 'local'",
+    "SELECT sequence FROM audit_events WHERE chain_kind = 'instance' ORDER BY sequence",
+    "SELECT outcome, reason_code, canonical_event FROM audit_events ORDER BY chain_kind, sequence",
+)
 
 
 def _config(data_path: Path) -> CairnConfig:
@@ -98,20 +130,38 @@ def _values[T](values: list[T]) -> Iterator[T]:
     yield from values
 
 
-def _add_realm_head(data_path: Path, realm: str) -> None:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    connection.execute(
-        "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",
-        (realm, "2026-08-05T12:00:00.000000Z"),
-    )
-    connection.execute(
-        "INSERT INTO audit_heads "
-        "(chain_kind, chain_identity, last_sequence, last_hash) "
-        "VALUES ('realm', ?, 0, ?)",
-        (realm, bytes(32)),
-    )
-    connection.commit()
-    connection.close()
+def _create(catalogue: Catalogue, name: str = "c") -> None:
+    catalogue.extend(TEST_SHAPES, "tests/catalogue/test_transactions.py")
+    catalogue.create(name, INSTANCE_ID, NOW)
+
+
+_EXAMPLES = itertools.count()
+
+
+@contextmanager
+def _example(catalogue: Catalogue) -> Iterator[str]:
+    """A fresh catalogue for one hypothesis example, released after it."""
+    name = f"example-{next(_EXAMPLES)}"
+    _create(catalogue, name)
+    try:
+        yield name
+    finally:
+        catalogue.release(name)
+
+
+def _add_realm_head(catalogue: Catalogue, realm: str, name: str = "c") -> None:
+    with catalogue.store(name).write() as connection:
+        connection.execute(
+            "INSERT INTO realms(realm_id, created_at) VALUES (?, ?)",
+            (realm, "2026-08-05T12:00:00.000000Z"),
+        )
+        connection.execute(
+            "INSERT INTO audit_heads "
+            "(chain_kind, chain_identity, last_sequence, last_hash) "
+            "VALUES ('realm', ?, 0, ?)",
+            (realm, bytes(32)),
+        )
+        connection.commit()
 
 
 def _encode_result(value: str, receipt: MutationReceipt) -> bytes:
@@ -161,8 +211,10 @@ def _mutate(
     )
 
 
-def test_append_advances_instance_chain_with_canonical_events(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+def test_append_advances_instance_chain_with_canonical_events(
+    catalogue: Catalogue,
+) -> None:
+    _create(catalogue)
     times = _values([NOW + timedelta(seconds=1), NOW + timedelta(seconds=2)])
     event_ids = _values(
         [
@@ -171,7 +223,7 @@ def test_append_advances_instance_chain_with_canonical_events(tmp_path: Path) ->
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: next(times),
         uuid_factory=lambda: next(event_ids),
@@ -182,7 +234,7 @@ def test_append_advances_instance_chain_with_canonical_events(tmp_path: Path) ->
 
     assert first.sequence == 1
     assert second.sequence == 2
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         rows = connection.execute(
             "SELECT sequence, previous_hash, event_hash, canonical_event "
             "FROM audit_events ORDER BY sequence"
@@ -198,10 +250,10 @@ def test_append_advances_instance_chain_with_canonical_events(tmp_path: Path) ->
         ).fetchone() == (2, rows[1][2])
 
 
-def test_realm_chains_advance_independently(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "alpha")
-    _add_realm_head(tmp_path, "beta")
+def test_realm_chains_advance_independently(catalogue: Catalogue) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "alpha")
+    _add_realm_head(catalogue, "beta")
     event_ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -210,7 +262,7 @@ def test_realm_chains_advance_independently(tmp_path: Path) -> None:
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(event_ids),
@@ -232,14 +284,14 @@ def test_realm_chains_advance_independently(tmp_path: Path) -> None:
 
 
 def test_concurrent_appends_are_serialised_by_supplied_writer_gate(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     ids = _values(
         [UUID(f"{index:08x}-0000-4000-8000-000000000000") for index in range(1, 9)]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -257,10 +309,10 @@ def test_concurrent_appends_are_serialised_by_supplied_writer_gate(
 
 
 def test_scope_projection_distinguishes_absent_root_and_segments(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     event_ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -268,7 +320,7 @@ def test_scope_projection_distinguishes_absent_root_and_segments(
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(event_ids),
@@ -287,7 +339,7 @@ def test_scope_projection_distinguishes_absent_root_and_segments(
     store.append_audit(realm_draft)
     store.append_audit(replace(realm_draft, source_scope=None, requested_scope=None))
 
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT sequence, role, ordinal, segment_kind, segment_id "
             "FROM audit_scope_index ORDER BY sequence, role, ordinal"
@@ -298,12 +350,12 @@ def test_scope_projection_distinguishes_absent_root_and_segments(
 
 
 def test_stale_head_compare_and_set_rolls_back_event(
-    tmp_path: Path,
+    catalogue: Catalogue,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -312,7 +364,7 @@ def test_stale_head_compare_and_set_rolls_back_event(
     sabotaged = False
 
     def sabotage(
-        connection: sqlite3.Connection,
+        connection: StoreWriteConnection,
         event: AuditEvent,
         role: ScopeRole,
         scope: Scope | None,
@@ -322,9 +374,9 @@ def test_stale_head_compare_and_set_rolls_back_event(
         if not sabotaged:
             sabotaged = True
             connection.execute(
-                "UPDATE audit_heads SET last_sequence = 99 "
+                "UPDATE audit_heads SET last_sequence = ? "
                 "WHERE chain_kind = 'instance' AND chain_identity = ?",
-                (str(INSTANCE_ID),),
+                (99, str(INSTANCE_ID)),
             )
 
     monkeypatch.setattr(store, "_insert_scope", sabotage)
@@ -333,7 +385,7 @@ def test_stale_head_compare_and_set_rolls_back_event(
         store.append_audit(_draft("stale_head"))
 
     assert caught.value.code == "stale_audit_head"
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             0,
         )
@@ -342,9 +394,11 @@ def test_stale_head_compare_and_set_rolls_back_event(
         ).fetchone() == (0,)
 
 
-def test_idempotent_mutation_commits_and_replays_exact_result(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+def test_idempotent_mutation_commits_and_replays_exact_result(
+    catalogue: Catalogue,
+) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -353,7 +407,7 @@ def test_idempotent_mutation_commits_and_replays_exact_result(tmp_path: Path) ->
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -378,7 +432,7 @@ def test_idempotent_mutation_commits_and_replays_exact_result(tmp_path: Path) ->
     )
     committed = _mutate(store, draft, mutation)
     restarted = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=2),
         uuid_factory=lambda: next(ids),
@@ -392,7 +446,7 @@ def test_idempotent_mutation_commits_and_replays_exact_result(tmp_path: Path) ->
     assert committed.audit_receipt.sequence == 1
     assert replayed.audit_receipt.sequence == 2
     assert calls == 1
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT count(*) FROM idempotency_records"
         ).fetchone() == (1,)
@@ -401,9 +455,9 @@ def test_idempotent_mutation_commits_and_replays_exact_result(tmp_path: Path) ->
         ).fetchone() == (1,)
 
 
-def test_changed_command_is_audited_idempotency_conflict(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+def test_changed_command_is_audited_idempotency_conflict(catalogue: Catalogue) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -412,7 +466,7 @@ def test_changed_command_is_audited_idempotency_conflict(tmp_path: Path) -> None
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -454,12 +508,12 @@ def test_changed_command_is_audited_idempotency_conflict(tmp_path: Path) -> None
 
 
 def test_mutation_failure_rolls_back_domain_audit_and_idempotency(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -490,7 +544,7 @@ def test_mutation_failure_rolls_back_domain_audit_and_idempotency(
             decode=_decode_result,
         )
 
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT count(*) FROM realms WHERE realm_id = 'residue'"
         ).fetchone() == (0,)
@@ -502,10 +556,10 @@ def test_mutation_failure_rolls_back_domain_audit_and_idempotency(
         ).fetchone() == (0,)
 
 
-def test_audit_only_rejection_is_durable(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+def test_audit_only_rejection_is_durable(catalogue: Catalogue) -> None:
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -529,9 +583,11 @@ def test_audit_only_rejection_is_durable(tmp_path: Path) -> None:
     assert rejected.audit_receipt.sequence == 1
 
 
-def test_replay_detects_corrupt_stored_result_after_restart(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+def test_replay_detects_corrupt_stored_result_after_restart(
+    catalogue: Catalogue,
+) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -544,7 +600,7 @@ def test_replay_detects_corrupt_stored_result_after_restart(tmp_path: Path) -> N
         chain_identity="local",
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -554,16 +610,13 @@ def test_replay_detects_corrupt_stored_result_after_restart(tmp_path: Path) -> N
         return "created"
 
     _mutate(store, draft, mutation)
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    connection.execute("DROP TRIGGER trg_idempotency_records_no_update")
-    connection.execute(
-        "UPDATE idempotency_records SET result_digest = ?",
-        (bytes(32),),
-    )
-    connection.commit()
-    connection.close()
+    with catalogue.tamper("c", "data") as connection:
+        connection.execute(
+            "UPDATE idempotency_records SET result_digest = ?",
+            (bytes(32),),
+        )
     restarted = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=2),
         uuid_factory=lambda: next(ids),
@@ -575,25 +628,30 @@ def test_replay_detects_corrupt_stored_result_after_restart(tmp_path: Path) -> N
     assert caught.value.code == "idempotency_record_corrupt"
 
 
-def test_audit_event_guard_rejects_update_and_delete(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+@pytest.mark.sqlite_only
+def test_audit_event_guard_rejects_update_and_delete(catalogue: Catalogue) -> None:
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
     )
     store.append_audit(_draft("guard_check"))
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with closing(
+        sqlite3.connect(catalogue.path("c") / CATALOGUE_FILENAME)
+    ) as connection:
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("UPDATE audit_events SET reason_code = 'changed'")
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("DELETE FROM audit_events")
 
 
-def test_matching_idempotency_state_resolves_ambiguous_commit(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+def test_matching_idempotency_state_resolves_ambiguous_commit(
+    catalogue: Catalogue,
+) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -601,12 +659,12 @@ def test_matching_idempotency_state_resolves_ambiguous_commit(tmp_path: Path) ->
         ]
     )
 
-    def commit_then_lose_acknowledgement(connection: sqlite3.Connection) -> None:
+    def commit_then_lose_acknowledgement(connection: StoreWriteConnection) -> None:
         connection.commit()
         raise CommitAmbiguity
 
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -621,17 +679,17 @@ def test_matching_idempotency_state_resolves_ambiguous_commit(tmp_path: Path) ->
     outcome = _mutate(store, draft, lambda _transaction: "created")
 
     assert isinstance(outcome, Committed)
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT count(*) FROM idempotency_records"
         ).fetchone() == (1,)
 
 
 def test_absent_idempotency_state_records_error_after_ambiguous_commit(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -640,12 +698,12 @@ def test_absent_idempotency_state_records_error_after_ambiguous_commit(
         ]
     )
 
-    def lose_before_commit(connection: sqlite3.Connection) -> None:
+    def lose_before_commit(connection: StoreWriteConnection) -> None:
         connection.rollback()
         raise CommitAmbiguity
 
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -661,13 +719,484 @@ def test_absent_idempotency_state_records_error_after_ambiguous_commit(
         _mutate(store, draft, lambda _transaction: "created")
 
     assert caught.value.code == "commit_outcome_unknown"
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT count(*) FROM idempotency_records"
         ).fetchone() == (0,)
         assert connection.execute(
             "SELECT outcome, reason_code FROM audit_events"
         ).fetchall() == [("error", "commit_ambiguous")]
+
+
+# --- Every commit path with its acknowledgement lost (slice 4, PR B, Step 1) ---
+
+
+class _LosingConnection:
+    """A write connection whose commit, when its store is armed, is lost
+    the way a PostgreSQL store's is when the connection drops at COMMIT:
+    the store raises ``StoreCommitUnknown``, the commit having taken effect
+    (``after``) or not (``before``)."""
+
+    def __init__(self, inner: Any, store: "_Losing") -> None:
+        self._inner = inner
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def commit(self) -> None:
+        lost, self._store.lost = self._store.lost, None
+        if lost != "before":
+            self._inner.commit()
+        else:
+            self._inner.rollback()
+        if lost is not None:
+            if self._store.on_lost is not None:
+                self._store.on_lost()
+            raise StoreCommitUnknown("store_commit_unknown")
+
+
+class _Losing:
+    """The catalogue's store, losing the next commit made through it once
+    ``lost`` is set; every connection it hands out is the store's own."""
+
+    def __init__(self, inner: CatalogueStore) -> None:
+        self._inner = inner
+        self.dialect = inner.dialect
+        self.lost: str | None = None
+        # Runs once the commit is lost, before the store says so.
+        self.on_lost: Callable[[], None] | None = None
+
+    def describe(self) -> Any:
+        return self._inner.describe()
+
+    def read(self) -> Any:
+        return self._inner.read()
+
+    @contextmanager
+    def write(self) -> Iterator[Any]:
+        with self._inner.write() as connection:
+            yield _LosingConnection(connection, self)
+
+    @contextmanager
+    def resolve(self) -> Iterator[Any]:
+        with self._inner.resolve() as connection:
+            yield _LosingConnection(connection, self)
+
+
+_DENIED = StableFailure(
+    code=FailureCode.AUTHORISATION_DENIED,
+    safe_message="The operation is not authorised.",
+    correlation_id=UUID("22222222-2222-4222-8222-222222222222"),
+    retry=RetryClass.NEVER,
+)
+_PRINCIPAL = UUID("66666666-6666-4666-8666-666666666666")
+_KEY = UUID("77777777-7777-4777-8777-777777777777")
+
+# What reaches the caller of each path when its commit is lost, after the
+# commit took effect and before, and the audit events then stored, as
+# (outcome, reason), by chain and sequence. The audit-only paths (the
+# denial after a rejected mutation, ``reject`` and ``append_audit``) resolve
+# nothing, having no idempotency row to prove a commit by: their caller is
+# told the outcome is unknown, and the event is there or it is not. No path
+# lets the store's own StoreCommitUnknown through ("raw") for a lost commit.
+LOST_COMMITS: dict[tuple[str, str], tuple[str, list[tuple[str, str]]]] = {
+    ("fresh", "after"): ("committed", [("allow", "realm_created")]),
+    ("fresh", "before"): ("commit_outcome_unknown", [("error", "commit_ambiguous")]),
+    ("replay", "after"): (
+        "commit_outcome_unknown",
+        [
+            ("allow", "realm_created"),
+            ("allow", "idempotent_replay"),
+            ("error", "commit_ambiguous"),
+        ],
+    ),
+    ("replay", "before"): (
+        "commit_outcome_unknown",
+        [("allow", "realm_created"), ("error", "commit_ambiguous")],
+    ),
+    ("conflict", "after"): (
+        "commit_outcome_unknown",
+        [
+            ("allow", "realm_created"),
+            ("deny", "idempotency_conflict"),
+            ("error", "commit_ambiguous"),
+        ],
+    ),
+    ("conflict", "before"): (
+        "commit_outcome_unknown",
+        [("allow", "realm_created"), ("error", "commit_ambiguous")],
+    ),
+    ("denial", "after"): ("commit_outcome_unknown", [("deny", "authorisation_denied")]),
+    ("denial", "before"): ("commit_outcome_unknown", []),
+    ("reject", "after"): ("commit_outcome_unknown", [("deny", "authorisation_denied")]),
+    ("reject", "before"): ("commit_outcome_unknown", []),
+    ("audit", "after"): ("commit_outcome_unknown", [("allow", "audit_check")]),
+    ("audit", "before"): ("commit_outcome_unknown", []),
+    ("compound", "after"): ("commit_outcome_unknown", [("allow", "first_event")]),
+    ("compound", "before"): ("commit_outcome_unknown", []),
+}
+
+
+def _realm_draft() -> AuditDraft:
+    return replace(
+        _draft("realm_created"), chain_kind=ChainKind.REALM, chain_identity="local"
+    )
+
+
+def lost_commit(
+    path: str, transactions: CatalogueTransactions, arm: Callable[[], None]
+) -> object:
+    """Runs one commit path on a catalogue with the realm ``local``, its
+    commit lost by ``arm``, called just before the path runs, and gives
+    what reached the caller: the outcome, ``commit_outcome_unknown`` or
+    the store's own exception. A replay and a conflict follow a mutation
+    committed first under the same key."""
+    draft = _realm_draft()
+    if path in ("replay", "conflict"):
+        assert isinstance(_mutate(transactions, draft, lambda _t: "created"), Committed)
+    denial = replace(draft, outcome=Outcome.DENY, reason_code="authorisation_denied")
+
+    def deny(_transaction: _MutationTransaction) -> str:
+        raise MutationRejection(_DENIED, denial)
+
+    def compound(transaction: CompoundTransaction) -> None:
+        transaction.append(_draft("first_event"))
+
+    arm()
+    try:
+        if path in ("fresh", "replay"):
+            return _mutate(transactions, draft, lambda _t: "created")
+        if path == "conflict":
+            return _mutate(
+                transactions,
+                draft,
+                lambda _t: "must-not-run",
+                command_digest=bytes.fromhex("22" * 32),
+            )
+        if path == "denial":
+            return _mutate(transactions, draft, deny)
+        if path == "reject":
+            return transactions.reject(
+                replace(
+                    _draft("authorisation_denied"),
+                    outcome=Outcome.DENY,
+                ),
+                _DENIED,
+            )
+        if path == "audit":
+            return transactions.append_audit(_draft("audit_check"))
+        assert path == "compound"
+        return transactions.execute_compound(compound)
+    except (CatalogueTransactionError, StoreCommitUnknown) as error:
+        return error
+
+
+def signal(reached: object) -> str:
+    """The signal the caller got, named as ``LOST_COMMITS`` names it."""
+    if isinstance(reached, Committed):
+        return "committed"
+    if isinstance(reached, CatalogueTransactionError):
+        return reached.code
+    if type(reached) is StoreCommitUnknown:
+        return "raw"
+    return repr(reached)
+
+
+def stored_events(store: CatalogueStore) -> list[tuple[str, str, bytes]]:
+    with store.read() as connection:
+        return [
+            (outcome, reason, bytes(canonical))
+            for outcome, reason, canonical in connection.execute(
+                "SELECT outcome, reason_code, canonical_event FROM audit_events "
+                "ORDER BY chain_kind, sequence"
+            ).fetchall()
+        ]
+
+
+def ambiguous_draft(path: str) -> AuditDraft:
+    """The ERROR event the transaction layer appends for an unresolved
+    idempotent mutation: the caller's draft, today's fields."""
+    return replace(
+        _realm_draft(),
+        principal_id=_PRINCIPAL,
+        outcome=Outcome.ERROR,
+        reason_code="commit_ambiguous",
+        idempotency_key=_KEY,
+        mutation_id=None,
+        command_digest=bytes.fromhex(("22" if path == "conflict" else "11") * 32),
+        replay_of_mutation_id=None,
+        evidence_reference=None,
+        evidence_digest=None,
+    )
+
+
+def check_lost_commit(
+    path: str, lost: str, reached: object, events: list[tuple[str, str, bytes]]
+) -> None:
+    """What reached the caller and the audit events stored are what
+    ``LOST_COMMITS`` records, and an ERROR event carries today's fields."""
+    expected_signal, expected_events = LOST_COMMITS[path, lost]
+    assert signal(reached) == expected_signal
+    assert [(outcome, reason) for outcome, reason, _ in events] == expected_events
+    for outcome, _, canonical in events:
+        if outcome == "error":
+            assert parse_canonical_audit_bytes(canonical).draft == ambiguous_draft(path)
+
+
+@pytest.mark.parametrize("lost", ["after", "before"])
+@pytest.mark.parametrize(
+    "path",
+    ["fresh", "replay", "conflict", "denial", "reject", "audit", "compound"],
+)
+def test_each_commit_path_gives_its_signal_when_the_commit_is_lost(
+    catalogue: Catalogue, path: str, lost: str
+) -> None:
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    store = _Losing(catalogue.store("c"))
+    transactions = CatalogueTransactions(
+        store,
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=_uuid_sequence(),
+    )
+
+    def arm() -> None:
+        store.lost = lost
+
+    reached = lost_commit(path, transactions, arm)
+
+    assert store.lost is None, "the commit was not lost"
+    check_lost_commit(path, lost, reached, stored_events(catalogue.store("c")))
+
+
+def _losing(catalogue: Catalogue) -> tuple[_Losing, CatalogueTransactions]:
+    """A catalogue with the realm ``local``, and transactions on a store
+    that loses a commit when armed."""
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    store = _Losing(catalogue.store("c"))
+    return store, CatalogueTransactions(
+        store,
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=_uuid_sequence(),
+    )
+
+
+def _reached(attempt: Callable[[], object]) -> object:
+    try:
+        return attempt()
+    except CatalogueTransactionError as error:
+        return error
+
+
+_CHANGED: dict[str, object] = {
+    "command_digest": bytes.fromhex("33" * 32),
+    "mutation_id": "99999999-9999-4999-8999-999999999999",
+    "original_event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+}
+
+
+@pytest.mark.parametrize("field", ["none", *_CHANGED])
+def test_a_lost_commit_is_proved_only_by_its_row_exactly_as_written(
+    catalogue: Catalogue, field: str
+) -> None:
+    """The commit took effect, and before the resolution reads its row one
+    field of it is changed: a row that merely exists, or that matches in
+    two fields of the three, proves nothing."""
+    store, transactions = _losing(catalogue)
+
+    def change() -> None:
+        if field == "none":
+            return
+        with catalogue.tamper("c", "data") as connection:
+            connection.execute(
+                f"UPDATE idempotency_records SET {field} = ?", (_CHANGED[field],)
+            )
+
+    store.lost, store.on_lost = "after", change
+
+    reached = _reached(lambda: _mutate(transactions, _realm_draft(), lambda _t: "c"))
+
+    reasons = [(o, r) for o, r, _ in stored_events(catalogue.store("c"))]
+    if field == "none":
+        assert isinstance(reached, Committed)
+        assert reasons == [("allow", "realm_created")]
+    else:
+        assert signal(reached) == "commit_outcome_unknown"
+        assert reasons == [("allow", "realm_created"), ("error", "commit_ambiguous")]
+
+
+def test_the_ambiguity_event_clears_the_evidence_fields_of_the_callers_draft(
+    catalogue: Catalogue,
+) -> None:
+    store, transactions = _losing(catalogue)
+    draft = replace(
+        _realm_draft(),
+        action_kind=ActionKind.DATA,
+        action_code="ingest",
+        evidence_reference=UUID("88888888-8888-4888-8888-888888888888"),
+        evidence_digest=bytes(range(32)),
+    )
+    store.lost = "before"
+
+    reached = _reached(lambda: _mutate(transactions, draft, lambda _t: "created"))
+
+    assert signal(reached) == "commit_outcome_unknown"
+    ((outcome, _, canonical),) = stored_events(catalogue.store("c"))
+    assert outcome == "error"
+    recorded = parse_canonical_audit_bytes(canonical).draft
+    assert recorded.evidence_reference is None and recorded.evidence_digest is None
+    assert recorded == replace(
+        ambiguous_draft("fresh"), action_kind=ActionKind.DATA, action_code="ingest"
+    )
+
+
+@pytest.mark.parametrize("where", ["reauthorise", "mutation"])
+def test_an_unknown_commit_raised_before_the_commit_is_not_resolved(
+    catalogue: Catalogue, where: str
+) -> None:
+    """Only the commit's own loss is resolved: one a callback raises is
+    handled as any failure, rolled back and raised as it is."""
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    transactions = CatalogueTransactions(
+        catalogue.store("c"),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=_uuid_sequence(),
+    )
+
+    def lose(_transaction: Any) -> Any:
+        raise StoreCommitUnknown("store_commit_unknown")
+
+    with pytest.raises(StoreCommitUnknown) as caught:
+        transactions.mutate_idempotent(
+            _realm_draft(),
+            principal_id=_PRINCIPAL,
+            operation="realm-bootstrap",
+            idempotency_key=_KEY,
+            command_digest=bytes.fromhex("11" * 32),
+            result_schema="cairn.result/test-v1",
+            mutation=lose if where == "mutation" else (lambda _t: "created"),
+            encode=_encode_result,
+            decode=_decode_result,
+            reauthorise=lose if where == "reauthorise" else None,
+        )
+
+    assert type(caught.value) is StoreCommitUnknown
+    assert stored_events(catalogue.store("c")) == []
+
+
+class _LosingStatement(_LosingConnection):
+    """A write connection whose INSERT of an audit event raises
+    ``StoreCommitUnknown``: an unknown commit that is not the commit's."""
+
+    def execute(self, sql: str, *rest: Any) -> Any:
+        if sql.startswith("INSERT INTO audit_events"):
+            raise StoreCommitUnknown("store_commit_unknown")
+        return self._inner.execute(sql, *rest)
+
+
+class _LosingStatements(_Losing):
+    @contextmanager
+    def write(self) -> Iterator[Any]:
+        with self._inner.write() as connection:
+            yield _LosingStatement(connection, self)
+
+
+@pytest.mark.parametrize("path", ["denial", "reject", "audit"])
+def test_an_unknown_commit_raised_by_an_audit_only_append_is_not_its_commits(
+    catalogue: Catalogue, path: str
+) -> None:
+    """The audit-only paths report ``commit_outcome_unknown`` for the loss
+    of their own commit alone: the same exception from the statement
+    before it is raised as it is, and no event is stored."""
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    transactions = CatalogueTransactions(
+        _LosingStatements(catalogue.store("c")),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=_uuid_sequence(),
+    )
+
+    reached = lost_commit(path, transactions, lambda: None)
+
+    assert signal(reached) == "raw"
+    assert stored_events(catalogue.store("c")) == []
+
+
+def test_a_resolution_is_one_transaction(catalogue: Catalogue) -> None:
+    _create(catalogue)
+    with catalogue.store("c").resolve() as connection:
+        assert connection.owned
+        with pytest.raises(StoreError, match="a resolution is one transaction"):
+            connection.begin()
+
+
+@pytest.mark.sqlite_only
+def test_a_catalogue_the_resolution_cannot_open_leaves_the_outcome_unknown(
+    catalogue: Catalogue,
+) -> None:
+    """The catalogue file goes between the lost commit and the
+    resolution: the store's failure to open it is the seam's, and the
+    caller is told the outcome is unknown, not the opener's error."""
+    store, transactions = _losing(catalogue)
+    path = catalogue.path("c") / CATALOGUE_FILENAME
+    away = path.with_name("away.sqlite3")
+
+    def take_away() -> None:
+        path.rename(away)
+
+    store.lost, store.on_lost = "before", take_away
+    try:
+        reached = _reached(
+            lambda: _mutate(transactions, _realm_draft(), lambda _t: "created")
+        )
+    finally:
+        away.rename(path)
+
+    assert signal(reached) == "commit_outcome_unknown"
+    assert stored_events(catalogue.store("c")) == []
+
+
+@pytest.mark.sqlite_only
+def test_a_driver_error_ending_the_resolution_leaves_the_outcome_unknown(
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resolution's append fails (its chain's head has gone), and the
+    rollback that ends its transaction then fails in the driver: the
+    caller is told the outcome is unknown, not the driver's error."""
+    store, transactions = _losing(catalogue)
+    real = sqlite_store._Guard.store_control
+    armed: list[bool] = []
+
+    @contextmanager
+    def failing(self: Any) -> Iterator[None]:
+        # Once armed, the first transaction control issued while a
+        # transaction is open: the rollback ending the resolution's.
+        ending = bool(armed) and self._raw.in_transaction
+        with real(self):
+            yield
+        if ending:
+            armed.clear()
+            raise sqlite3.OperationalError("disk I/O error")
+
+    def lose_the_head() -> None:
+        with catalogue.tamper("c", "data") as connection:
+            connection.execute("DELETE FROM audit_heads WHERE chain_kind = 'realm'")
+        armed.append(True)
+
+    monkeypatch.setattr(sqlite_store._Guard, "store_control", failing)
+    store.lost, store.on_lost = "before", lose_the_head
+
+    reached = _reached(lambda: _mutate(transactions, _realm_draft(), lambda _t: "c"))
+
+    assert signal(reached) == "commit_outcome_unknown"
+    assert not armed, "the rollback ending the resolution did not fail"
 
 
 _HOSTILE_REALM = "'; DROP TABLE audit_events; --‮EVIL"
@@ -681,13 +1210,14 @@ def _catalogue_bytes(data_path: Path) -> bytes:
     )
 
 
+@pytest.mark.sqlite_only
 def test_unbindable_request_records_only_a_fingerprint_in_the_instance_chain(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     fingerprint = hashlib.sha256(_HOSTILE_REALM.encode()).digest()
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -702,7 +1232,7 @@ def test_unbindable_request_records_only_a_fingerprint_in_the_instance_chain(
 
     assert receipt.chain_kind is ChainKind.INSTANCE
     assert receipt.chain_identity == str(INSTANCE_ID)
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
+    connection = sqlite3.connect(catalogue.path("c") / CATALOGUE_FILENAME)
     canonical = connection.execute(
         "SELECT canonical_event FROM audit_events"
     ).fetchone()[0]
@@ -719,7 +1249,7 @@ def test_unbindable_request_records_only_a_fingerprint_in_the_instance_chain(
         0,
     )
     connection.close()
-    assert _HOSTILE_REALM.encode() not in _catalogue_bytes(tmp_path)
+    assert _HOSTILE_REALM.encode() not in _catalogue_bytes(catalogue.path("c"))
 
 
 def test_hostile_realm_text_cannot_enter_instance_identity_or_scope() -> None:
@@ -743,11 +1273,11 @@ def test_hostile_realm_text_cannot_enter_instance_identity_or_scope() -> None:
 
 
 def test_unknown_realm_append_fails_closed_without_creating_authority_state(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -763,7 +1293,7 @@ def test_unknown_realm_append_fails_closed_without_creating_authority_state(
         store.append_audit(draft)
 
     assert caught.value.code == "audit_chain_unavailable"
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM realms").fetchone() == (0,)
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             0,
@@ -797,7 +1327,11 @@ _OPERATIONS = st.from_regex(r"[a-z][a-z0-9-]{0,20}[a-z0-9]", fullmatch=True)
 _RESULT_TEXT = st.text(st.characters(exclude_categories=["Cs"]), max_size=40)
 
 
-@settings(max_examples=25, deadline=None)
+@settings(
+    max_examples=25,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 @given(
     principal_id=st.uuids(version=4),
     operation=_OPERATIONS,
@@ -806,17 +1340,16 @@ _RESULT_TEXT = st.text(st.characters(exclude_categories=["Cs"]), max_size=40)
     value=_RESULT_TEXT,
 )
 def test_replay_returns_the_exact_committed_result_for_any_command(
+    catalogue: Catalogue,
     principal_id: UUID,
     operation: str,
     idempotency_key: UUID,
     command_digest: bytes,
     value: str,
 ) -> None:
-    with TemporaryDirectory() as raw_path:
-        data_path = Path(raw_path)
-        migrate_catalogue(_config(data_path), lambda: NOW)
+    with _example(catalogue) as name:
         store = CatalogueTransactions(
-            data_path,
+            catalogue.store(name),
             writer_gate=threading.Lock(),
             clock=lambda: NOW + timedelta(seconds=1),
             uuid_factory=_uuid_sequence(),
@@ -846,16 +1379,17 @@ def test_replay_returns_the_exact_committed_result_for_any_command(
         assert committed.value == value
         assert replayed.value == value
         assert replayed.mutation_receipt == committed.mutation_receipt
-        connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-        try:
+        with catalogue.store(name).read() as connection:
             assert connection.execute(
                 "SELECT count(*) FROM idempotency_records"
             ).fetchone() == (1,)
-        finally:
-            connection.close()
 
 
-@settings(max_examples=25, deadline=None)
+@settings(
+    max_examples=25,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 @given(
     principal_id=st.uuids(version=4),
     operation=_OPERATIONS,
@@ -864,6 +1398,7 @@ def test_replay_returns_the_exact_committed_result_for_any_command(
     second_digest=st.binary(min_size=32, max_size=32),
 )
 def test_reused_idempotency_key_with_another_command_always_conflicts(
+    catalogue: Catalogue,
     principal_id: UUID,
     operation: str,
     idempotency_key: UUID,
@@ -871,11 +1406,9 @@ def test_reused_idempotency_key_with_another_command_always_conflicts(
     second_digest: bytes,
 ) -> None:
     assume(first_digest != second_digest)
-    with TemporaryDirectory() as raw_path:
-        data_path = Path(raw_path)
-        migrate_catalogue(_config(data_path), lambda: NOW)
+    with _example(catalogue) as name:
         store = CatalogueTransactions(
-            data_path,
+            catalogue.store(name),
             writer_gate=threading.Lock(),
             clock=lambda: NOW + timedelta(seconds=1),
             uuid_factory=_uuid_sequence(),
@@ -904,24 +1437,21 @@ def test_reused_idempotency_key_with_another_command_always_conflicts(
         assert isinstance(rejected, Rejected)
         assert rejected.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
         assert rejected.failure.retry is RetryClass.NEVER
-        connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-        try:
+        with catalogue.store(name).read() as connection:
             assert connection.execute(
                 "SELECT command_digest, mutation_id FROM idempotency_records"
             ).fetchall() == [
                 (first_digest, str(committed.mutation_receipt.mutation_id))
             ]
-        finally:
-            connection.close()
 
 
 def test_mutation_transaction_query_sees_uncommitted_writes_and_expires(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -957,13 +1487,13 @@ def test_mutation_transaction_query_sees_uncommitted_writes_and_expires(
 
 
 def test_mutation_rejection_rolls_back_and_records_durable_denial(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     calls = 0
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=_uuid_sequence(),
@@ -999,7 +1529,7 @@ def test_mutation_rejection_rolls_back_and_records_durable_denial(
     assert isinstance(outcome, Rejected)
     assert outcome.failure == failure
     assert outcome.audit_receipt.sequence == 1
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute(
             "SELECT count(*) FROM realms WHERE realm_id = 'residue'"
         ).fetchone() == (0,)
@@ -1011,10 +1541,13 @@ def test_mutation_rejection_rolls_back_and_records_durable_denial(
         ).fetchall() == [("deny", "authorisation_denied")]
         assert calls == 1
 
-        retried = _mutate(store, draft, reject)
+    retried = _mutate(store, draft, reject)
 
-        assert isinstance(retried, Rejected)
-        assert calls == 2, "a retried attempt with the same key must re-evaluate"
+    assert isinstance(retried, Rejected)
+    assert calls == 2, "a retried attempt with the same key must re-evaluate"
+    # A read transaction holds its snapshot on both backends, so the second
+    # look is a second transaction.
+    with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             2,
         )
@@ -1024,10 +1557,10 @@ def test_mutation_rejection_rolls_back_and_records_durable_denial(
 
 
 def test_execute_compound_commits_two_chained_events_and_domain_rows(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     ids = _values(
         [
             UUID("33333333-3333-4333-8333-333333333333"),
@@ -1035,7 +1568,7 @@ def test_execute_compound_commits_two_chained_events_and_domain_rows(
         ]
     )
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: next(ids),
@@ -1067,7 +1600,7 @@ def test_execute_compound_commits_two_chained_events_and_domain_rows(
 
     assert first.sequence == 1
     assert second.sequence == 2
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             2,
         )
@@ -1081,12 +1614,12 @@ def test_execute_compound_commits_two_chained_events_and_domain_rows(
 
 
 def test_execute_compound_failure_after_first_append_rolls_back_everything(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -1108,7 +1641,7 @@ def test_execute_compound_failure_after_first_append_rolls_back_everything(
     with pytest.raises(RuntimeError):
         store.execute_compound(work)
 
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             0,
         )
@@ -1122,12 +1655,12 @@ def test_execute_compound_failure_after_first_append_rolls_back_everything(
 
 
 def test_execute_compound_transaction_expires_after_work_returns(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -1144,15 +1677,15 @@ def test_execute_compound_transaction_expires_after_work_returns(
     assert caught.value.code == "transaction_expired"
 
 
-def test_execute_compound_ambiguous_commit_fails_closed(tmp_path: Path) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+def test_execute_compound_ambiguous_commit_fails_closed(catalogue: Catalogue) -> None:
+    _create(catalogue)
 
-    def lose_after_commit(connection: sqlite3.Connection) -> None:
+    def lose_after_commit(connection: StoreWriteConnection) -> None:
         connection.commit()
         raise CommitAmbiguity
 
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -1197,21 +1730,22 @@ def _captured_busy_error(data_path: Path) -> sqlite3.OperationalError:
         contender.close()
 
 
-def test_a_busy_commit_or_statement_is_typed_contention(tmp_path: Path) -> None:
+@pytest.mark.sqlite_only
+def test_a_busy_commit_or_statement_is_typed_contention(catalogue: Catalogue) -> None:
     """I-49 promises the busy timeout becomes a typed retryable failure,
     not that ``BEGIN IMMEDIATE`` does. A checkpointer or a second process
     can make a statement, the commit or the rollback time out; mapped
     only at the ``BEGIN``, those surfaced raw and the REST middleware
     rendered them as the 500 the decision exists to eliminate."""
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
-    _add_realm_head(tmp_path, "local")
-    busy = _captured_busy_error(tmp_path)
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    busy = _captured_busy_error(catalogue.path("c"))
 
-    def busy_commit(connection: sqlite3.Connection) -> None:
+    def busy_commit(connection: StoreWriteConnection) -> None:
         raise busy
 
     committing = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -1227,7 +1761,7 @@ def test_a_busy_commit_or_statement_is_typed_contention(tmp_path: Path) -> None:
         _mutate(committing, realm_draft, lambda _transaction: "created")
 
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=lambda: UUID("44444444-4444-4444-8444-444444444444"),
@@ -1240,13 +1774,14 @@ def test_a_busy_commit_or_statement_is_typed_contention(tmp_path: Path) -> None:
         store.execute_compound(busy_statement)
 
 
-def test_a_non_contention_operational_error_stays_raw(tmp_path: Path) -> None:
+@pytest.mark.sqlite_only
+def test_a_non_contention_operational_error_stays_raw(catalogue: Catalogue) -> None:
     """The other half of the mapping: only the busy and locked primary
     codes are contention. Anything else is a defect, and labelling it
     retryable would mislead every caller."""
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW,
         uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
@@ -1260,11 +1795,11 @@ def test_a_non_contention_operational_error_stays_raw(tmp_path: Path) -> None:
 
 
 def test_writer_gate_serialises_compound_and_idempotent_mutations(
-    tmp_path: Path,
+    catalogue: Catalogue,
 ) -> None:
-    migrate_catalogue(_config(tmp_path), lambda: NOW)
+    _create(catalogue)
     store = CatalogueTransactions(
-        tmp_path,
+        catalogue.store("c"),
         writer_gate=threading.Lock(),
         clock=lambda: NOW + timedelta(seconds=1),
         uuid_factory=_uuid_sequence(),
@@ -1296,7 +1831,7 @@ def test_writer_gate_serialises_compound_and_idempotent_mutations(
         for future in futures:
             future.result()
 
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue.store("c").read() as connection:
         sequences = [
             row[0]
             for row in connection.execute(
@@ -1305,3 +1840,75 @@ def test_writer_gate_serialises_compound_and_idempotent_mutations(
             ).fetchall()
         ]
         assert sequences == list(range(1, 13))
+
+
+def test_execute_compound_maps_the_seams_unknown_commit(catalogue: Catalogue) -> None:
+    """A store that cannot say whether a commit took effect raises the
+    seam's own exception. The transaction layer answers it exactly as it
+    answers the injected ambiguity above."""
+    _create(catalogue)
+
+    def lose_after_commit(connection: StoreWriteConnection) -> None:
+        connection.commit()
+        raise StoreCommitUnknown
+
+    store = CatalogueTransactions(
+        catalogue.store("c"),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
+        commit=lose_after_commit,
+    )
+
+    def work(transaction: CompoundTransaction) -> None:
+        transaction.append(_draft("first_event"))
+
+    with pytest.raises(CatalogueTransactionError) as caught:
+        store.execute_compound(work)
+
+    assert caught.value.code == "commit_outcome_unknown"
+    assert CommitAmbiguity is StoreCommitUnknown
+
+
+@pytest.mark.sqlite_only
+def test_contention_while_recording_an_ambiguous_commit_stays_contention(
+    catalogue: Catalogue,
+) -> None:
+    """Lost acknowledgement, no matching receipt, and another process holds
+    the write lock past the busy timeout while the error event is being
+    appended. The caller is told to retry after a delay, as before the
+    seam: a retry with the same key replays or performs the mutation."""
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    blocker = sqlite3.connect(
+        catalogue.path("c") / CATALOGUE_FILENAME, timeout=5.0, isolation_level=None
+    )
+    try:
+
+        def lose_and_be_blocked(connection: StoreWriteConnection) -> None:
+            connection.rollback()
+            blocker.execute("BEGIN IMMEDIATE")
+            raise CommitAmbiguity
+
+        identities = iter(
+            UUID(f"{i:08x}-0000-4000-8000-000000000000") for i in range(1, 50)
+        )
+        transactions = CatalogueTransactions(
+            catalogue.store("c"),
+            writer_gate=threading.Lock(),
+            clock=lambda: NOW + timedelta(seconds=1),
+            uuid_factory=lambda: next(identities),
+            commit=lose_and_be_blocked,
+        )
+        draft = replace(
+            _draft("realm_created"), chain_kind=ChainKind.REALM, chain_identity="local"
+        )
+        with pytest.raises(CatalogueContention):
+            _mutate(transactions, draft, lambda _transaction: "created")
+    finally:
+        blocker.rollback()
+        blocker.close()
+    with catalogue.store("c").read() as reader:
+        assert reader.execute(
+            "SELECT count(*) FROM audit_events WHERE chain_kind = 'realm'"
+        ).fetchone() == (0,)

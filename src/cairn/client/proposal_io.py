@@ -62,7 +62,7 @@ async def _exchange(
     try:
         async with client._http.stream(
             "POST",
-            client._base_url.join(f"/memory/v1/{name}"),
+            client._base_url.join(f"/memory/v2/{name}"),
             json=body,
             headers=headers,
             follow_redirects=False,

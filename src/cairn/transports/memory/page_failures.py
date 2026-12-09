@@ -1,21 +1,33 @@
-"""REST and MCP renderers for the recall-page/evidence-window failure packet.
+"""REST and MCP renderers for the operation-local failure packets of recall,
+recall-page and evidence-window.
 
 Legacy FailureBody/StableFailure.detail stay closed; these operations carry
-their own detail (models.PageFailureEnvelope), rendered identically here on
-both transports.
+their own detail (models.PageFailureEnvelope, models.QuestionFailureEnvelope),
+rendered identically here on both transports.
 """
+
+from uuid import UUID
 
 from mcp.types import CallToolResult, TextContent
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from cairn.authority.memory_page_types import PageBudgetTooSmall, PageRejected
+from cairn.authority.memory_page_types import (
+    QUESTION_MESSAGE,
+    PageBudgetTooSmall,
+    PageRejected,
+    QuestionShaped,
+)
+from cairn.catalogue.transactions import FailureCode, RetryClass, StableFailure
 from cairn.transports.mcp.server import _canonical_json
 from cairn.transports.memory.models import (
     ContinuationDetailBody,
     PageBudgetDetailBody,
     PageFailureBody,
     PageFailureEnvelope,
+    QuestionFailureBody,
+    QuestionFailureEnvelope,
+    QuestionShapedDetailBody,
 )
 from cairn.transports.rest.middleware import OWNED_FAILURE_STATE_KEY
 from cairn.transports.rest.v1.errors import (
@@ -25,14 +37,48 @@ from cairn.transports.rest.v1.errors import (
 )
 
 
-def page_failure_envelope(value: PageRejected) -> PageFailureEnvelope:
+def question_refusal(correlation_id: UUID) -> PageRejected:
+    """The question_shaped_query refusal: fixed text, never the query."""
+    return PageRejected(
+        StableFailure(
+            FailureCode.INVALID_REQUEST,
+            QUESTION_MESSAGE,
+            correlation_id,
+            RetryClass.NEVER,
+        ),
+        QuestionShaped(),
+    )
+
+
+def page_failure_envelope(
+    value: PageRejected,
+) -> PageFailureEnvelope | QuestionFailureEnvelope:
     detail = value.detail
+    code = value.failure.code.value
+    message = value.failure.safe_message
+    retry = value.failure.retry.value
+    correlation_id = str(value.failure.correlation_id)
+    if isinstance(detail, QuestionShaped):
+        # question_refusal() builds exactly these; the envelope admits no other.
+        if (code, retry) != ("invalid_request", "never"):
+            raise ValueError("question refusal metadata")
+        return QuestionFailureEnvelope(
+            failure=QuestionFailureBody(
+                code="invalid_request",
+                message=message,
+                retry="never",
+                correlation_id=correlation_id,
+                detail=QuestionShapedDetailBody(
+                    reason="question_shaped_query", remedy=detail.remedy
+                ),
+            )
+        )
     return PageFailureEnvelope(
         failure=PageFailureBody(
-            code=value.failure.code.value,
-            message=value.failure.safe_message,
-            retry=value.failure.retry.value,
-            correlation_id=str(value.failure.correlation_id),
+            code=code,
+            message=message,
+            retry=retry,
+            correlation_id=correlation_id,
             detail=PageBudgetDetailBody(
                 reason="page_budget_too_small",
                 minimum_budget=detail.minimum_budget,

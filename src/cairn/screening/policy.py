@@ -26,7 +26,7 @@ Stated residuals, accepted rather than undiscovered:
   a caller must redact or reformulate a false positive. A false negative writes
   a credential into permanent custody; a false positive costs a rewording.
   I-98 narrows one class: lowercase words joined by ``-``, ``_`` or ``/`` fire
-  only when the keyword labels them, so ``cairn-credential-spike-wsl`` or a
+  only when the keyword labels them, so ``cairn-credential-probe-vps`` or a
   branch name in a note no longer does.
 - **Unlabelled word passphrases.** The price of I-98: a lowercase word
   passphrase near a keyword but not labelled by it — "the vault password, for
@@ -213,8 +213,31 @@ _AUTHORIZATION_HEADER_VALUE = re.compile(
 # userinfo on the first colon only, so ``p4:ssw0rd`` is a legal raw DSN
 # password, and excluding the colon from both components let exactly that
 # password through unscreened.
+#
+# Written so that matching is linear in the text; the plain form
+# ``[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@]+(?::|%3A)[^\s/?#@]+@`` matches the
+# same texts but was quadratic. It began a scheme at every letter of a long
+# run and rescanned the run each time, so one request could stall the server.
+# A scheme now starts only at the start of a run of scheme characters, then
+# skips the non-letters before the run's first letter: ``1https://`` is still
+# found through its ``h``, which a bare lookbehind on the letter would miss.
+# The username stops at the first delimiter after its first character, so each
+# ``%3A`` in a long userinfo no longer reruns the password scan. The earliest
+# delimiter loses no match, because the rest of the username and any later
+# delimiter fit the password's wider charset. The username loop is possessive
+# (``*+``): giving a character back can never expose a delimiter, and without
+# it the engine keeps a stack frame for every character of a long username.
+#
+# To change it safely, under IGNORECASE: the lookbehind and the scheme's tail
+# must name the same set; the leading non-letters and the first letter must
+# split that set in two with nothing left over (drop ``+`` from the leading
+# class and ``+x://`` is missed); the two username alternatives must stay
+# disjoint; and ``/`` must stay outside the userinfo classes, since it bounds
+# how far two attempts can scan the same text. The tests hold the plain form
+# as the oracle.
 _CREDENTIAL_URI_PATTERN = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@]+(?::|%3A)[^\s/?#@]+@",
+    r"(?<![A-Za-z0-9+.\-])[0-9+.\-]*[A-Za-z][A-Za-z0-9+.\-]*://"
+    r"[^\s:/?#@](?:[^\s:/?#@%]|%(?!3A))*+(?::|%3A)[^\s/?#@]+@",
     re.IGNORECASE,
 )
 
@@ -317,7 +340,7 @@ _HEX_ENTROPY_FLOOR = 2.5
 # relation to the string, so a word-shaped candidate fires only when the
 # keyword labels it — ``password: X``, ``token=X``, ``secret is X``, or the
 # keyword as the run's own prefix, directly followed by ``-``, ``_`` or ``/``
-# (#114: ``token2-build-runner-service`` is not labelled) — and a passphrase in
+# (a digit breaks it: ``token2-build-runner-service`` is not labelled) — and a passphrase in
 # looser prose is the accepted residual. Every other candidate keeps the plain window test.
 # Amendment, 14 October 2026: file names. The word grammar takes case-consistent
 # tokens (``docs/P4-Window``), still with the twelve-letter cap on each run.
@@ -351,7 +374,7 @@ _SPACE_GAP = re.compile(r"[ \t]+")
 _WORD = re.compile(r"\S+")
 # A flag word may open with punctuation or symbols (``(`--password-raw X`)``,
 # ``**--password-raw X**``, ``>--password-raw X``), at the word start or after
-# any ``=`` in it (``X="--password-raw X"``, ``A[0]=``, ``A+=``) (#125). The
+# any ``=`` in it (``X="--password-raw X"``, ``A[0]=``, ``A+=``). The
 # run excludes ``=``, so each attempt stops at the next one: linear per word.
 _FLAG_START = re.compile(r"(?:(?<!\S)|(?<==))(?:[^\w\s=]|_)*--")
 
@@ -435,7 +458,7 @@ def _keyword_labels(
 ) -> bool:
     # Gap checks are bounded by the window; the word lookup is a bisection.
     # A run-start keyword labels only when a joiner follows it: ``password-…``
-    # does, ``token2-build-runner-service`` (a digit) does not (#114).
+    # does, ``token2-build-runner-service`` (a digit) does not.
     if candidate.start() == keyword.start():
         return text[keyword.end() : keyword.end() + 1] in ("-", "_", "/")
     if candidate.start() < keyword.end():

@@ -1682,9 +1682,14 @@ def test_sigterm_stops_active_child_before_releasing_lock(tmp_path: Path) -> Non
     source = source_tree(tmp_path)
     state_root = tmp_path / "state"
     child_pid_file = tmp_path / "child.pid"
+    # The pid is written whole under another name and renamed into place:
+    # the file the test waits for never exists empty or half written.
     child_program = (
         "import os,time; from pathlib import Path; "
-        f"Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"
+        f"ready = Path({str(child_pid_file)!r}); "
+        "partial = ready.with_name(ready.name + '.partial'); "
+        "partial.write_text(str(os.getpid())); os.replace(partial, ready); "
+        "time.sleep(60)"
     )
     program = f"""
 import sys
@@ -1702,43 +1707,46 @@ raise SystemExit(cli.main([
 """
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(Path(__file__).parents[2] / "src")
-    process = subprocess.Popen(
+    # Entered, so that its pipes are closed however the test ends: left to
+    # the collector, a failure's open pipes would be reported against
+    # whichever later test it happened to run in.
+    with subprocess.Popen(
         [sys.executable, "-c", program],
         cwd=Path(__file__).parents[2],
         env=environment,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    )
-    child_pid: int | None = None
-    try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not child_pid_file.exists():
-            if process.poll() is not None:
-                break
-            time.sleep(0.02)
-        assert child_pid_file.exists(), process.communicate(timeout=1)
-        child_pid = int(child_pid_file.read_text())
+    ) as process:
+        child_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not child_pid_file.exists():
+                if process.poll() is not None:
+                    break
+                time.sleep(0.02)
+            assert child_pid_file.exists(), process.communicate(timeout=1)
+            child_pid = int(child_pid_file.read_text())
 
-        process.send_signal(signal.SIGTERM)
-        _stdout, stderr = process.communicate(timeout=10)
+            process.send_signal(signal.SIGTERM)
+            _stdout, stderr = process.communicate(timeout=10)
 
-        assert process.returncode == 2
-        assert "interrupted" in stderr
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
-        with open_context(state_root, "signal-test") as ctx:
-            assert ctx.state["run_id"]
-            assert ctx.state["instance_id"]
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        if child_pid is not None:
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            assert process.returncode == 2
+            assert "interrupted" in stderr
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            with open_context(state_root, "signal-test") as ctx:
+                assert ctx.state["run_id"]
+                assert ctx.state["instance_id"]
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def test_main_restores_signal_handlers(

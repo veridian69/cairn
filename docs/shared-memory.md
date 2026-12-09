@@ -5,8 +5,8 @@ attributed knowledge. An observation is a candidate belief, not established
 truth. A disagreement records a conflict; it does not decide who is right. A
 correction ends a belief's current validity while preserving its history.
 
-The interface is versioned separately at `/memory/v1`, with MCP at
-`/memory/v1/mcp`. Existing `/v1` clients retain their original behaviour. Both
+The interface is versioned separately at `/memory/v2`, with MCP at
+`/memory/v2/mcp`. Existing `/v1` clients retain their original behaviour. Both
 interfaces use the same authoritative catalogue and authenticated principals.
 
 ## Conversation entry points
@@ -67,33 +67,63 @@ Some provenance and correction fields are withheld when disclosure would cross
 the caller's scope or clearance. A missing reference therefore does not prove
 that no history exists.
 
-## Fading, relevance and limits
+## Relevance and limits
 
-Fading changes which eligible memories fit into everyday recall. It does not
-delete them, lower their trust or erase authorship. A strong cue can resurface
-an old memory; repeated retrieval does not make it more authoritative.
+Recall ranks the eligible memories for a query and returns those that fit the
+budget. It does not delete them, lower their trust or erase authorship. Age
+lowers a memory's rank only on a tie, which goes to the newer memory, so a
+strong cue can resurface an old memory; repeated retrieval does not make it
+more authoritative.
 
-The initial policy combines lexical relevance and bounded age decay. An
-optional semantic index supplies candidate advice, but the catalogue remains
-authoritative. If semantic retrieval fails, recall falls back to the catalogue
-and reports `semantic_degraded`. Set `relevant_only: true` to require a lexical
-or semantic signal; this does not give a lexical-only instance semantic
-understanding.
+`recall`, `recall-page` and `suggest` rank with the `fused/v1` policy:
+reciprocal rank fusion of up to three lists over the facts the caller may
+read, namely identifiers shared with the query, body words, and body vectors
+when an optional semantic index answers. Ties go to the newer fact, then the
+fact identifier. The
+[semantic fact search guide](operations/semantic-fact-search.md) gives the
+parameters. The semantic index supplies candidate advice, but the catalogue
+remains authoritative. If semantic retrieval fails, recall ranks without the
+body-vector list and reports `semantic_degraded`.
+
+By default (`relevant_only: true`) a fact is eligible only if it shares an
+identifier with the query, the semantic index graded it or returned it as a
+member, or it shares a word with the query. When a grading semantic index
+answered, any shared word counts, a common one such as "the" included;
+otherwise only a shared content token counts (common words dropped, endings
+folded), so a common word alone does not. On PostgreSQL a fact that qualifies
+only through the index must also hold one of the body-vector list's 256
+places. Membership is the index's answer, not a check that the fact is about
+the query. The filter is therefore broad: the ranking and the byte budget
+decide what a caller sees. In `history` intent, given or read from the query, `recall` can
+also add predecessors of its first three ranked hits, counted before the
+budget is applied, each marked `superseded_by` whether or not it matches the
+query. A predecessor appears only if the hit that replaced it is returned and
+it fits the budget; a skipped hit does not pass its place to the fourth. Set
+`relevant_only: false` only when the task needs facts that match on none of
+these;
+nothing in a hit says whether it matched. This does not give a lexical-only
+instance semantic understanding.
 
 Recall gives facts priority over relationship detail. Preserve
 `has_disagreement`, `disagreement_context_incomplete`, degradation, budget and
 omission warnings alongside the fact. History expansion is bounded and
 cycle-safe; an exhausted result is not proof that every related record was
-returned. Permanent deletion is a separate retention operation, not fading.
+returned. Permanent deletion is a separate retention operation; recall never
+deletes.
 
 ## Ordered recall
 
-`recall-page` (`POST /memory/v1/recall-page`, MCP tool `recall-page`) is a read
+`recall-page` (`POST /memory/v2/recall-page`, MCP tool `recall-page`) is a read
 that returns recall results ordered by `relevance` (default), `newest` or
 `oldest`, and continues them with an opaque `cursor`. It needs `retrieve`,
-rejects idempotency keys and creates no knowledge. Legacy `recall` is unchanged;
-the new operation stops at the first whole record that does not fit, so pages
-lose nothing.
+rejects idempotency keys and creates no knowledge. Where `recall` skips a
+record that does not fit its budget and goes on, `recall-page` stops before
+the first whole record that would exceed the remaining budget and leaves it
+for the next page; if that record would be the page's first, the call is
+refused with `page_budget_too_small` (below). The `relevance` order is the
+fused order; `newest` and `oldest` sort the same eligible set by time. Paging
+covers at most the first 4,096 eligible facts, and every page re-checks
+grants, clearance, validity and trust before disclosure.
 
 - `time_basis` (`source` default, or `recorded`) is for chronological orders
   only; omit it for `relevance`. Source time is a caller-supplied claim, and a
@@ -110,18 +140,28 @@ lose nothing.
   whether another presently disclosable snapshot fact exists. If a snapshot expired or was
   evicted before the next cursor could be issued, the page is still returned with
   `facts_remaining: true` and `next_cursor: null`; it never claims completion, so
-  start a fresh query. Preserve `context_incomplete` and `selection_complete`
-  too; `selection_complete: false` means narrow the query.
+  repeat the first page's request without the cursor. Preserve `context_incomplete` and `selection_complete`
+  too. `selection_complete: false` means more facts were eligible than a
+  snapshot holds. Repeat the first page's request at the same scope without
+  the cursor and change one thing only: set `relevant_only` true if it was
+  false; or, to narrow by trust, drop at least one of the trust classes
+  already allowed while keeping at least one. Keep `trust_filters` as it was
+  otherwise: omitting it, or sending an empty list, allows every class.
+  Rewording the query does not shrink the eligible set while `relevant_only`
+  is false, and a different query is a new search, which can admit other
+  memories as well as leave some out. With `relevant_only` already true and
+  only one trust class allowed, the selection cannot be narrowed further from
+  that request.
 - Refusals use HTTP 400 with `detail` of exactly
   `{"reason":"page_budget_too_small","minimum_budget":N}` (N is the size of the
-  whole first eligible record; resubmit with at least that budget) or `{"reason":"continuation_unavailable"}` (start a fresh query).
+  whole first eligible record; resubmit with at least that budget) or `{"reason":"continuation_unavailable"}` (repeat the first page's request without the cursor).
 - Snapshots are process-local, hold at most 4,096 fact identities for 300
   seconds, 4 per principal (the oldest of that principal is evicted), 64 per
   process and 32 MiB in total. They do not survive a restart.
 
 ## Evidence window
 
-`evidence-window` (`POST /memory/v1/evidence-window`, MCP tool `evidence-window`)
+`evidence-window` (`POST /memory/v2/evidence-window`, MCP tool `evidence-window`)
 reads one bounded, byte-exact excerpt of a single Cairn-held evidence payload,
 usually the `source_evidence_id` of a `recall-page` hit. It is a read: it needs
 `retrieve`, rejects idempotency keys and creates no knowledge. Every call repeats

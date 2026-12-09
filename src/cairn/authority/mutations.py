@@ -81,6 +81,7 @@ from cairn.authority.grants import (
     is_live,
     is_scope_prefix,
 )
+from cairn.catalogue import descriptors as descriptor_rules
 from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
@@ -93,13 +94,15 @@ from cairn.catalogue.audit import (
     TrustClass,
     TrustTransition,
 )
+from cairn.catalogue.descriptors import DESCRIPTORS_ABSENT as DESCRIPTORS_ABSENT
 from cairn.catalogue.sqlite import (
     CatalogueStorageError,
     canonical_timestamp,
     parse_timestamp,
-    read_connection,
 )
+from cairn.catalogue.store import CatalogueStore, Utf8Text
 from cairn.catalogue.transactions import (
+    CatalogueTransactionError,
     CatalogueTransactions,
     FailureCode,
     FailureDetail,
@@ -111,6 +114,7 @@ from cairn.catalogue.transactions import (
     StableFailure,
     _GuardedTransaction,
     _MutationTransaction,
+    invalidation_command_digest,
 )
 from cairn.evidence.adapter import AtticAdapter
 from cairn.operations.metrics import Metrics
@@ -145,6 +149,32 @@ _INVALIDATE = "invalidate"
 
 
 @dataclass(frozen=True, slots=True)
+class Supersede:
+    """Facts a new fact replaces, invalidated in the ingest's transaction with
+    ``superseded_by`` naming the new fact, exactly as the memory surface's
+    ``correct`` at the ingest's scope would invalidate them."""
+
+    fact_ids: tuple[UUID, ...]
+    reason: str
+
+
+# Descriptor bounds and canonical form live in cairn.catalogue.descriptors,
+# shared with the verifier and the client.
+
+
+@dataclass(frozen=True, slots=True)
+class Descriptors:
+    """Search keys a writer supplies with one new fact on the memory
+    surface's remember: what it is about, questions it answers and exact
+    keys it names. Never a claim and never part of the body. Stored apart
+    (``fact_descriptors``, PostgreSQL only) in the fact's transaction."""
+
+    subject: str | None = None
+    questions: tuple[str, ...] = ()
+    identifiers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class IngestAssertion:
     scope: Scope
     classification: Classification
@@ -166,6 +196,21 @@ class AssertionIngested:
     assertion_id: UUID
     fact_ids: tuple[UUID, ...]
     evidence_id: UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class SupersedingIngested(AssertionIngested):
+    """The receipt of an ingest that superseded: ``supersessions`` pairs each
+    new fact that superseded others with the facts it superseded, sorted, in
+    draft order. A separate type, so that every other ingest's receipt, and
+    each record that stores one, keeps its exact shape."""
+
+    supersessions: tuple[tuple[UUID, tuple[UUID, ...]], ...]
+    child_keys: tuple[UUID, ...]
+    # Per new fact, in draft order, its closed advice codes: None (absent)
+    # unless the memory surface's remember asked for advice on PostgreSQL,
+    # then possibly empty.
+    advice: tuple[tuple[UUID, tuple[str, ...]], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +299,7 @@ class _PendingEvidence:
 class CairnAuthority:
     def __init__(
         self,
-        data_path: Path,
+        store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
@@ -266,7 +311,11 @@ class CairnAuthority:
         metrics: Metrics | None = None,
         logger: SafeLogger | None = None,
     ) -> None:
-        self._data_path = data_path
+        self._store = store
+        # The data directory, for ``retrieve`` alone: its Attic modality
+        # hands it to ``cairn.evidence.reconciliation``, which still takes
+        # a path. Every catalogue read here goes through the store.
+        self._data_path: Path | None = getattr(self._store, "data_path", None)
         self._transactions = transactions
         self._clock = clock
         self._uuid_factory = uuid_factory
@@ -310,6 +359,9 @@ class CairnAuthority:
         correlation_id: UUID,
         reauthorise_at_commit: bool = False,
         commit_guard: Callable[[_GuardedTransaction], None] | None = None,
+        supersedes: tuple[Supersede | None, ...] = (),
+        descriptors: tuple[Descriptors | None, ...] = (),
+        advise: bool = False,
     ) -> MutationOutcome[AssertionIngested]:
         """Ingest with an optional internal, transaction-scoped policy guard.
 
@@ -318,6 +370,21 @@ class CairnAuthority:
         guard may query the transaction and raise ``MutationRejection``; it
         must not acquire another writer lock or perform external work.
         Omission preserves the existing v1 timing and replay semantics.
+
+        ``supersedes``, from the memory surface's remember only, is empty or
+        holds one entry per fact in draft order: the facts that new fact
+        supersedes, or None. See ``_supersede``. When any fact supersedes,
+        the receipt is a ``SupersedingIngested``.
+
+        ``descriptors``, from the same remember only, is empty or holds one
+        entry per fact in draft order, None for a fact without any. Its
+        shape is refused before standing, after the supersedes shape; on a
+        SQLite catalogue, which has no table for them, well-formed
+        descriptors are refused after standing (``not_supported_on_sqlite``).
+        ``advise``, from the memory surface's remember only, asks for the
+        receipt's ``advice`` on PostgreSQL: ``descriptors_absent`` for each
+        new fact saved without questions, carried on a
+        ``SupersedingIngested``. v1 ingest never advises.
         """
         effective_at = self._clock()
         scope = command.scope
@@ -332,45 +399,66 @@ class CairnAuthority:
                 fingerprint=_realm_fingerprint(scope.realm),
             )
 
-        with read_connection(self._data_path) as connection:
+        supersede_failure = _supersede_limit_failure(command, supersedes)
+        if supersede_failure is not None:
+            reason, fingerprint = supersede_failure
+            return self._reject_instance(
+                actor,
+                correlation_id,
+                reason,
+                action_code=_INVALIDATE,
+                fingerprint=fingerprint,
+            )
+        # After the supersedes shape, so a request bad in both is refused
+        # for its supersedes. Before standing, on the instance chain, as
+        # those are: the shape reads nothing stored.
+        descriptor_shape = _descriptor_shape_failure(command, descriptors)
+        if descriptor_shape is not None:
+            return self._reject_instance(
+                actor, correlation_id, descriptor_shape, action_code=_INGEST
+            )
+
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, scope.realm):
-                return self._reject_unknown_realm(
-                    fetch, actor, scope, correlation_id, action_code=_INGEST
+            authorising = (
+                _authorisation_failure(
+                    command,
+                    _sorted_grants(fetch, actor.principal_id, scope.realm),
+                    effective_at,
                 )
-            grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
-            authorising = _authorisation_failure(command, grants, effective_at)
-            if isinstance(authorising, str):
-                # On the instance chain, not the realm's, by the same rule
-                # promotion and invalidation already follow: a refusal decided
-                # before the actor is proven to have standing may not touch a
-                # realm chain. ``Rejected`` carries its ``audit_receipt``,
-                # whose ``chain_identity`` and ``sequence`` would otherwise
-                # hand an unauthorised actor the realm chain's name and its
-                # exact length — and appending would advance that sequence,
-                # letting it perturb, and meter, a chain it cannot read. The
-                # realm chain resumes below, where the grant is settled.
-                #
-                # All three of _authorisation_failure's reasons come here
-                # together, including the two where the actor does hold a
-                # covering ingest grant: I-67 makes them one public
-                # ``authorisation_denied``, and ``chain_kind`` travels back on
-                # the receipt, so splitting them by chain would rebuild in the
-                # receipt the very oracle the shared failure code denies.
-                #
-                # fetch=: the read connection is already open, so the refusal
-                # does not open a second.
-                return self._reject_instance(
+                if _realm_exists(fetch, scope.realm)
+                else None
+            )
+            # I-67: both unknown realms and ingest standing refusals belong
+            # on the instance chain. Build the event before releasing the read.
+            if authorising is None:
+                denial = _instance_rejection(
+                    fetch,
                     actor,
                     correlation_id,
-                    authorising,
-                    action_code=_INGEST,
-                    code=FailureCode.AUTHORISATION_DENIED,
-                    message=_AUTHORISATION_DENIED_MESSAGE,
-                    fetch=fetch,
-                    fingerprint=_realm_fingerprint(scope.realm),
+                    _INGEST,
+                    "realm_not_found",
+                    FailureCode.NOT_FOUND,
+                    _NOT_FOUND_MESSAGE,
+                    _realm_fingerprint(scope.realm),
                 )
+            elif isinstance(authorising, str):
+                denial = _instance_rejection(
+                    fetch,
+                    actor,
+                    correlation_id,
+                    _INGEST,
+                    authorising,
+                    FailureCode.AUTHORISATION_DENIED,
+                    _AUTHORISATION_DENIED_MESSAGE,
+                    _realm_fingerprint(scope.realm),
+                )
+            else:
+                denial = None
+        if denial is not None:
+            return self._transactions.reject(denial.denial_draft, denial.failure)
 
+        assert isinstance(authorising, GrantRecord)
         grant_id = authorising.grant_id
         limit_failure = _limit_failure(command, self._exact_evidence_enabled)
         if limit_failure is not None:
@@ -382,6 +470,18 @@ class CairnAuthority:
                 FailureCode.INVALID_REQUEST,
                 _INVALID_REQUEST_MESSAGE,
                 limit_failure,
+                action_code=_INGEST,
+            )
+        if descriptors and self._store.dialect != "postgres":
+            # Well-formed descriptors, but no table to hold them (Q10).
+            return self._deny(
+                actor,
+                scope,
+                grant_id,
+                correlation_id,
+                FailureCode.INVALID_REQUEST,
+                _INVALID_REQUEST_MESSAGE,
+                "not_supported_on_sqlite",
                 action_code=_INGEST,
             )
 
@@ -409,6 +509,12 @@ class CairnAuthority:
                 )
             )
             projection_work_ids = self._projection_work_ids(len(command.facts))
+            # Last, so an ingest that supersedes nothing mints exactly what it
+            # always has: the invalidations, then their work rows.
+            supersessions = _supersessions(actor, supersedes, fact_ids, effective_at)
+            supersession_work_ids = self._projection_work_ids(
+                sum(len(item.records) for item in supersessions)
+            )
         # AuditValueError as well as CustodyValueError: custody delegates scope
         # shape to Scope itself, so its violations arrive under a different
         # type. The command's own scope is already settled by
@@ -427,11 +533,39 @@ class CairnAuthority:
                 action_code=_INGEST,
             )
 
+        admitted: list[tuple[_Supersession, _Standing]] = []
+        if supersessions:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                for item in supersessions:
+                    standing = _invalidation_standing(
+                        fetch,
+                        actor,
+                        item.command,
+                        scope,
+                        True,
+                        effective_at,
+                        pending_replacement=facts[item.index],
+                    )
+                    if isinstance(standing, _StandingRefusal):
+                        denial = _standing_denial(
+                            fetch, actor, correlation_id, standing
+                        )
+                        break
+                    admitted.append((item, standing))
+            if denial is not None:
+                return self._transactions.reject(denial.denial_draft, denial.failure)
+
         receipt = AssertionIngested(
             assertion_id=assertion_id,
             fact_ids=tuple(sorted(fact_ids, key=str)),
             evidence_id=None if evidence is None else evidence.record.evidence_id,
         )
+        advice = _advice(
+            descriptors, fact_ids, advise and self._store.dialect == "postgres"
+        )
+        locked_visibility: _CorrectionVisibility | None = None
+        locked_grants: _GrantCache | None = None
         draft = _realm_draft(
             realm_id=scope.realm,
             actor=actor,
@@ -452,6 +586,10 @@ class CairnAuthority:
         )
 
         def mutation(transaction: _MutationTransaction) -> AssertionIngested:
+            if locked_visibility is not None and effective_at > locked_visibility.now:
+                raise _scoped_correction_denial(
+                    transaction.query, actor, correlation_id
+                )
             _revalidate(
                 transaction.query,
                 actor,
@@ -474,7 +612,7 @@ class CairnAuthority:
             # command, so nothing can change under the scan; the cost is the
             # scan running under the writer gate, bounded by I-30's request
             # ceiling at roughly a second.
-            finding = _screen_ingest_payload(command, self._screen)
+            finding = _screen_ingest_payload(command, self._screen, descriptors)
             if finding is not None:
                 raise _secret_denial(
                     finding,
@@ -500,35 +638,119 @@ class CairnAuthority:
                         effective_at,
                         kind="fact-ingested",
                     )
-            return receipt
+            for fact, entry in zip(facts, descriptors, strict=False):
+                if entry is not None:
+                    _insert_descriptor(transaction, fact.fact_id, entry, effective_at)
+            if not admitted:
+                if advice is None:
+                    return receipt
+                return SupersedingIngested(
+                    receipt.assertion_id,
+                    receipt.fact_ids,
+                    receipt.evidence_id,
+                    (),
+                    (),
+                    advice,
+                )
+            assert locked_visibility is not None and locked_grants is not None
+            child_keys = self._supersede(
+                transaction,
+                actor,
+                admitted,
+                supersession_work_ids,
+                effective_at,
+                correlation_id,
+                locked_visibility.now,
+                locked_grants,
+            )
+            return SupersedingIngested(
+                receipt.assertion_id,
+                receipt.fact_ids,
+                receipt.evidence_id,
+                tuple(
+                    (item.replacement, tuple(sorted(item.command.fact_ids, key=str)))
+                    for item in supersessions
+                ),
+                child_keys,
+                advice,
+            )
 
         def reauthorise(transaction: _GuardedTransaction) -> None:
+            nonlocal locked_visibility, locked_grants
+            locked_at = self._clock()
+            fetch = transaction.query
             _revalidate(
-                transaction.query,
+                fetch,
                 actor,
                 command,
                 authorising,
-                self._clock(),
+                locked_at,
                 correlation_id,
                 action_code=_INGEST,
             )
             if commit_guard is not None:
                 commit_guard(transaction)
+            if admitted:
+                locked_grants = _GrantCache(fetch, actor.principal_id)
+                locked_visibility = _correction_visibility(
+                    locked_grants, scope, locked_at
+                )
+                for item, standing in admitted:
+                    _revalidate_invalidation_standing(
+                        fetch,
+                        actor,
+                        item.command.fact_ids,
+                        standing,
+                        locked_at,
+                        correlation_id,
+                        locked_grants,
+                        locked_visibility,
+                        replacement=facts[item.index],
+                    )
+
+        def authorise_replay(
+            transaction: _GuardedTransaction, value: AssertionIngested
+        ) -> None:
+            assert locked_visibility is not None
+            if not isinstance(value, SupersedingIngested) or len(
+                value.supersessions
+            ) != len(admitted):
+                raise CatalogueTransactionError("idempotency_result_corrupt")
+            for (item, standing), pair, key in zip(
+                admitted, value.supersessions, value.child_keys, strict=True
+            ):
+                _replay_child_correction(
+                    transaction,
+                    actor,
+                    item.command,
+                    standing,
+                    locked_visibility,
+                    correlation_id,
+                    pair,
+                    key,
+                    value.fact_ids,
+                )
 
         return self._transactions.mutate_idempotent(
             draft,
             principal_id=actor.principal_id,
             operation=_INGEST,
             idempotency_key=idempotency_key,
-            command_digest=_ingest_digest(command),
+            command_digest=_ingest_digest(command, supersedes, descriptors),
             result_schema=_ASSERTION_RESULT_SCHEMA,
             mutation=mutation,
-            encode=_encode_assertion_ingested,
+            encode=lambda value, receipt: _encode_assertion_ingested(
+                value,
+                receipt,
+                supersessions,
+                _descriptor_digests(fact_ids, descriptors),
+            ),
             decode=_decode_assertion_ingested,
             restate_identities=_restate_assertion_identities,
             reauthorise=reauthorise
-            if reauthorise_at_commit or commit_guard is not None
+            if reauthorise_at_commit or commit_guard is not None or admitted
             else None,
+            authorise_replay=authorise_replay if admitted else None,
         )
 
     def promote(
@@ -588,7 +810,7 @@ class CairnAuthority:
                 fingerprint=_promote_fingerprint(command),
             )
 
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
             grants = _GrantCache(fetch, actor.principal_id)
             # From here to the homogeneity check every refusal is filed off
@@ -875,10 +1097,18 @@ class CairnAuthority:
         correlation_id: UUID,
         reauthorise_at_commit: bool = False,
         expected_scope: Scope | None = None,
+        allow_own_supersession: bool = False,
     ) -> MutationOutcome[FactsInvalidated]:
         """End each named fact's belief validity by appending one immutable
         ``fact_invalidations`` row per fact. Rows are never edited; belief
         liveness is derived from the presence of the row, never stored.
+
+        ``allow_own_supersession`` admits the narrow own-notes grant, and only
+        the memory surface's ``correct`` sets it. When the actor lacks an
+        ``invalidate`` grant over the named facts, it may still supersede them
+        if every one is a candidate it ingested itself under a scope its live
+        ``ingest`` grant still covers, and ``superseded_by`` names a live fact
+        it also ingested at that same scope. See ``_own_supersession_grant``.
 
         Batch shape is settled first, exactly as for promotion: it is pure
         command shape, needs no read connection, and its refusals go on the
@@ -895,107 +1125,38 @@ class CairnAuthority:
         one scope — the same class of leak I-67 forbids for ``fact_unknown``.
         """
         effective_at = self._clock()
-        limit_failure = _invalidate_limit_failure(command)
-        if limit_failure is not None:
+        shape_failure = _invalidation_shape_failure(command, expected_scope)
+        if shape_failure is not None:
+            reason, fingerprint = shape_failure
             return self._reject_instance(
                 actor,
                 correlation_id,
-                limit_failure,
+                reason,
                 action_code=_INVALIDATE,
-                fingerprint=_fact_batch_fingerprint(command.fact_ids),
+                fingerprint=fingerprint,
             )
 
-        if expected_scope is not None and (
-            type(expected_scope) is not Scope
-            or _scope_shape_failure(expected_scope) is not None
-            or any(
-                type(identity) is not UUID or identity.version != 4
-                for identity in command.fact_ids
-            )
-            or (
-                command.superseded_by is not None
-                and (
-                    type(command.superseded_by) is not UUID
-                    or command.superseded_by.version != 4
-                )
-            )
-        ):
-            return self._reject_instance(
-                actor, correlation_id, "invalid_scope", action_code=_INVALIDATE
-            )
-
-        with read_connection(self._data_path) as connection:
+        with self._store.read() as connection:
             fetch = _fetch_from(connection)
-            if expected_scope is not None and not _scoped_invalidation_allowed(
-                fetch, actor, command, expected_scope, effective_at
-            ):
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    "scoped_correction_denied",
-                    action_code=_INVALIDATE,
-                    code=FailureCode.AUTHORISATION_DENIED,
-                    message=_AUTHORISATION_DENIED_MESSAGE,
-                    fetch=fetch,
-                )
-            grants = _GrantCache(fetch, actor.principal_id)
-            try:
-                sources = _load_sources(fetch, command.fact_ids)
-                visibility = _invalidate_visibility(
-                    command.fact_ids, sources, grants, effective_at
-                )
-            except (CustodyValueError, AuditValueError) as error:
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    error.code,
-                    action_code=_INVALIDATE,
-                    fetch=fetch,
-                    fingerprint=_fact_batch_fingerprint(command.fact_ids),
-                )
-            if isinstance(visibility, str):
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    visibility,
-                    action_code=_INVALIDATE,
-                    code=FailureCode.AUTHORISATION_DENIED,
-                    message=_AUTHORISATION_DENIED_MESSAGE,
-                    fetch=fetch,
-                    fingerprint=_fact_batch_fingerprint(command.fact_ids),
-                )
-            if _heterogeneous_scope(command.fact_ids, sources):
-                # P-13's invalidate binding is narrower than promotion's: the
-                # batch shares one stored scope, not necessarily one
-                # classification or trust class. May span two realms, so
-                # there is no single realm the event could honestly name.
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    "heterogeneous_batch",
-                    action_code=_INVALIDATE,
-                    fetch=fetch,
-                    fingerprint=_fact_batch_fingerprint(command.fact_ids),
-                )
-
-            # Every fact is now proven to exist, to be covered by a live
-            # invalidate grant, and to share one stored scope — so naming the
-            # realm discloses nothing the actor could not already learn.
-            shared_scope = sources[command.fact_ids[0]].scope
-            invalidate_grant = visibility
-
-            if command.superseded_by is not None:
-                superseded_failure = _superseded_by_failure(
-                    fetch, command.superseded_by, shared_scope.realm
-                )
-                if superseded_failure is not None:
-                    return self._deny_invalidate(
-                        actor,
-                        shared_scope,
-                        invalidate_grant.grant_id,
-                        correlation_id,
-                        superseded_failure,
-                    )
+            standing = _invalidation_standing(
+                fetch,
+                actor,
+                command,
+                expected_scope,
+                allow_own_supersession,
+                effective_at,
+            )
+            denial = (
+                _standing_denial(fetch, actor, correlation_id, standing)
+                if isinstance(standing, _StandingRefusal)
+                else None
+            )
+        if denial is not None:
+            return self._transactions.reject(denial.denial_draft, denial.failure)
+        assert isinstance(standing, _Standing)
+        shared_scope = standing.shared_scope
+        invalidate_grant = standing.grant
+        own_supersession = standing.own_supersession
 
         # Deterministic identity assignment: one InvalidationRecord per fact
         # in command order, then one projection work row per fact — no new
@@ -1020,29 +1181,22 @@ class CairnAuthority:
             fact_ids=tuple(sorted(command.fact_ids, key=str)),
             invalidated_at=effective_at,
         )
-        draft = _realm_draft(
-            realm_id=shared_scope.realm,
-            actor=actor,
-            grant_id=invalidate_grant.grant_id,
-            action_kind=ActionKind.DATA,
-            action_code=_INVALIDATE,
-            requested_scope=shared_scope,
-            outcome=Outcome.ALLOW,
-            reason_code="facts_invalidated",
-            correlation_id=correlation_id,
-            affected_fact_ids=receipt.fact_ids,
-            # P-16: invalidate carries neither evidence field. Left absent.
+        draft = _invalidation_allow_draft(
+            actor, standing, correlation_id, receipt.fact_ids
         )
+        locked_at: datetime | None = None
+        locked_grants: _GrantCache | None = None
 
         def mutation(transaction: _MutationTransaction) -> FactsInvalidated:
             _revalidate_invalidate(
                 transaction.query,
                 actor,
-                command.fact_ids,
-                shared_scope,
-                invalidate_grant,
+                command,
+                standing,
                 effective_at,
                 correlation_id,
+                locked_at,
+                locked_grants,
             )
             # See ingest for the in-callback placement.
             finding = first_finding(self._screen, (("reason", command.reason),))
@@ -1072,35 +1226,25 @@ class CairnAuthority:
             return receipt
 
         def reauthorise(transaction: _GuardedTransaction) -> None:
-            now = self._clock()
-            if expected_scope is not None and not _scoped_invalidation_allowed(
-                transaction.query, actor, command, expected_scope, now
-            ):
-                raise MutationRejection(
-                    StableFailure(
-                        FailureCode.AUTHORISATION_DENIED,
-                        _AUTHORISATION_DENIED_MESSAGE,
-                        correlation_id,
-                        RetryClass.NEVER,
-                    ),
-                    _instance_denial_draft(
-                        _instance_id(transaction.query),
-                        actor,
-                        _INVALIDATE,
-                        "scoped_correction_denied",
-                        correlation_id,
-                        action_kind=ActionKind.DATA,
-                    ),
-                )
-            _revalidate_invalidate(
-                transaction.query,
+            nonlocal locked_at, locked_grants
+            locked_at = self._clock()
+            fetch = transaction.query
+            locked_grants = _GrantCache(fetch, actor.principal_id)
+            visibility = (
+                None
+                if expected_scope is None
+                else _correction_visibility(locked_grants, expected_scope, locked_at)
+            )
+            _revalidate_invalidation_standing(
+                fetch,
                 actor,
                 command.fact_ids,
-                shared_scope,
-                invalidate_grant,
-                now,
+                standing,
+                locked_at,
                 correlation_id,
-                check_fact_state=False,
+                locked_grants,
+                visibility,
+                replacement=command.superseded_by,
             )
 
         # No restate_identities: unlike ingest and promotion, invalidation
@@ -1118,10 +1262,84 @@ class CairnAuthority:
             mutation=mutation,
             encode=_encode_facts_invalidated,
             decode=_decode_facts_invalidated,
+            # Own supersession always re-checks under the lock, replays
+            # included: its standing is an ingest grant a writer can revoke.
             reauthorise=reauthorise
-            if reauthorise_at_commit or expected_scope is not None
+            if reauthorise_at_commit or expected_scope is not None or own_supersession
             else None,
         )
+
+    def _supersede(
+        self,
+        transaction: _MutationTransaction,
+        actor: Actor,
+        admitted: list[tuple["_Supersession", "_Standing"]],
+        work_ids: tuple[UUID, ...],
+        effective_at: datetime,
+        correlation_id: UUID,
+        locked_at: datetime,
+        grants: "_GrantCache",
+    ) -> tuple[UUID, ...]:
+        """Apply fresh-write checks and record each admitted correction.
+
+        The replacement facts are already in the transaction. A refusal
+        rolls back the entire ingest and records the correction denial.
+        """
+        fetch = transaction.query
+        for item, standing in admitted:
+            _revalidate_invalidate(
+                fetch,
+                actor,
+                item.command,
+                standing,
+                effective_at,
+                correlation_id,
+                locked_at,
+                grants,
+            )
+            finding = first_finding(
+                self._screen,
+                ((f"facts[{item.index}].supersede_reason", item.command.reason),),
+            )
+            if finding is not None:
+                raise _secret_denial(
+                    finding,
+                    correlation_id,
+                    realm_id=standing.shared_scope.realm,
+                    actor=actor,
+                    grant_id=standing.grant.grant_id,
+                    action_code=_INVALIDATE,
+                    requested_scope=standing.shared_scope,
+                )
+        keys: list[UUID] = []
+        work = iter(work_ids)
+        for item, standing in admitted:
+            invalidated = FactsInvalidated(
+                tuple(sorted(item.command.fact_ids, key=str)), effective_at
+            )
+            key, receipt = transaction.defer_mutation(
+                _invalidation_allow_draft(
+                    actor, standing, correlation_id, invalidated.fact_ids
+                ),
+                operation=_INVALIDATE,
+                command_digest=_invalidate_digest(item.command),
+                result_schema=_INVALIDATION_RESULT_SCHEMA,
+                value=invalidated,
+                encode=_encode_facts_invalidated,
+            )
+            keys.append(key)
+            for record in item.records:
+                _insert_invalidation(transaction, record)
+                if work_ids:
+                    _insert_projection_outbox(
+                        transaction,
+                        next(work),
+                        record.fact_id,
+                        effective_at,
+                        kind="fact-invalidated",
+                        mutation_id=receipt.mutation_id,
+                    )
+        return tuple(keys)
 
     def retrieve(
         self,
@@ -1141,7 +1359,7 @@ class CairnAuthority:
         from cairn.authority import retrieval
 
         return retrieval.retrieve(
-            self._data_path,
+            self._store,
             self._transactions,
             actor,
             command,
@@ -1165,7 +1383,7 @@ class CairnAuthority:
         from cairn.authority.evidence_read import read_evidence
 
         return read_evidence(
-            self._data_path,
+            self._store,
             self._transactions,
             actor,
             command,
@@ -1192,7 +1410,7 @@ class CairnAuthority:
         from cairn.authority.evidence_window import evidence_window
 
         return evidence_window(
-            self._data_path,
+            self._store,
             self._transactions,
             actor,
             command,
@@ -1255,7 +1473,7 @@ class CairnAuthority:
         when the alternative is telling a realm's auditors nothing at all.
         """
         if fetch is None:
-            with read_connection(self._data_path) as connection:
+            with self._store.read() as connection:
                 identity = _instance_id(_fetch_from(connection))
         else:
             identity = _instance_id(fetch)
@@ -1269,26 +1487,6 @@ class CairnAuthority:
             safe_request_fingerprint=fingerprint,
         )
         return self._reject(draft, code, message, correlation_id)
-
-    def _reject_unknown_realm(
-        self,
-        fetch: _Fetch,
-        actor: Actor,
-        scope: Scope,
-        correlation_id: UUID,
-        *,
-        action_code: str,
-    ) -> Rejected:
-        return self._reject_instance(
-            actor,
-            correlation_id,
-            "realm_not_found",
-            action_code=action_code,
-            code=FailureCode.NOT_FOUND,
-            message=_NOT_FOUND_MESSAGE,
-            fetch=fetch,
-            fingerprint=_realm_fingerprint(scope.realm),
-        )
 
     def _deny_promotion(
         self,
@@ -1543,7 +1741,7 @@ def _revalidate(
     lock. See ``_reauthorise`` for why it fails closed on a swapped grant.
 
     The grant re-derivation is wrapped against a hostile stored grant row —
-    see ``_revalidate_invalidate`` for why this in-transaction window needs
+    see ``_revalidate_invalidate_grant`` for why this in-transaction window needs
     the same guard the outer gate has via ``gate._row_to_grant``'s typed
     readers, closing it uniformly across all three commands rather than
     leaving it asymmetric.
@@ -1613,7 +1811,7 @@ def _stored_scope(realm_id: str, scope_segments: str) -> Scope:
     a row the schema accepts can still carry ``[{"kind": 7, "id": 1}]``, and
     reconstructing ``ScopeSegment`` is what refuses it — as a typed
     ``AuditValueError`` carrying a code, rather than a ``TypeError`` from
-    inside ``re`` or a raw ``sqlite3.IntegrityError`` raised while recording
+    inside ``re`` or a raw constraint violation raised while recording
     the very denial that was supposed to contain it.
     """
     documents = json.loads(scope_segments)
@@ -1938,7 +2136,7 @@ def _revalidate_promotion(
     real, and a guard that can be raced is not a guard.
 
     The grant re-derivation is wrapped against a hostile stored grant row for
-    the same reason — see ``_revalidate_invalidate``.
+    the same reason — see ``_revalidate_invalidate_grant``.
     """
     # Both grants live in one realm: the ancestor check has already refused
     # any target outside the source's realm.
@@ -2013,6 +2211,185 @@ def _revalidate_promotion(
 # --- invalidation authorisation -----------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _Standing:
+    """What ``_invalidation_standing`` proved: one shared stored scope, the
+    grant that admits the invalidation, and which rule admitted it."""
+
+    shared_scope: Scope
+    grant: GrantRecord
+    own_supersession: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _StandingRefusal:
+    """Why ``_invalidation_standing`` refused, and on which chain. With no
+    ``realm_scope`` the refusal was decided before standing over the named
+    facts was proven, so it belongs on the instance chain (I-67)."""
+
+    reason_code: str
+    code: FailureCode = FailureCode.AUTHORISATION_DENIED
+    message: str = _AUTHORISATION_DENIED_MESSAGE
+    realm_scope: Scope | None = None
+    grant_id: UUID | None = None
+    fingerprint: bytes | None = None
+
+
+def _invalidation_standing(
+    fetch: _Fetch,
+    actor: Actor,
+    command: InvalidateFacts,
+    expected_scope: Scope | None,
+    allow_own_supersession: bool,
+    effective_at: datetime,
+    *,
+    pending_replacement: FactRecord | None = None,
+) -> _Standing | _StandingRefusal:
+    """The outer standing evaluation of ``invalidate`` and superseding remember.
+
+    The order and every refusal are invalidate's own: see its docstring for
+    why the invalidate grant is checked per fact before homogeneity."""
+    fingerprint = _fact_batch_fingerprint(command.fact_ids)
+    grants = _GrantCache(fetch, actor.principal_id)
+    replacement = (
+        command.superseded_by if pending_replacement is None else pending_replacement
+    )
+    if expected_scope is not None and not _scoped_invalidation_allowed(
+        fetch,
+        command.fact_ids,
+        replacement,
+        _correction_visibility(grants, expected_scope, effective_at),
+    ):
+        return _StandingRefusal("scoped_correction_denied")
+    own_supersession = False
+    try:
+        sources = _load_sources(fetch, command.fact_ids)
+        visibility = _invalidate_visibility(
+            command.fact_ids, sources, grants, effective_at
+        )
+        if allow_own_supersession and visibility == "invalidate_grant_not_held":
+            visibility = _own_supersession_grant(
+                fetch, actor, command, sources, grants, effective_at
+            )
+            own_supersession = True
+    except (CustodyValueError, AuditValueError) as error:
+        return _StandingRefusal(
+            error.code,
+            FailureCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            fingerprint=fingerprint,
+        )
+    if isinstance(visibility, str):
+        return _StandingRefusal(visibility, fingerprint=fingerprint)
+    if _heterogeneous_scope(command.fact_ids, sources):
+        # P-13's invalidate binding is narrower than promotion's: the batch
+        # shares one stored scope, not necessarily one classification or trust
+        # class. May span two realms, so there is no single realm the event
+        # could honestly name.
+        return _StandingRefusal(
+            "heterogeneous_batch",
+            FailureCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            fingerprint=fingerprint,
+        )
+
+    # Every fact is now proven to exist, to be covered by a live invalidate
+    # grant, and to share one stored scope — so naming the realm discloses
+    # nothing the actor could not already learn.
+    shared_scope = sources[command.fact_ids[0]].scope
+    standing = _Standing(shared_scope, visibility, own_supersession)
+    if replacement is not None:
+        refusal = _replacement_refusal(
+            fetch, actor, replacement, standing, effective_at
+        )
+        if refusal is not None:
+            return refusal
+    return standing
+
+
+def _invalidation_allow_draft(
+    actor: Actor,
+    standing: _Standing,
+    correlation_id: UUID,
+    fact_ids: tuple[UUID, ...],
+) -> AuditDraft:
+    return _realm_draft(
+        realm_id=standing.shared_scope.realm,
+        actor=actor,
+        grant_id=standing.grant.grant_id,
+        action_kind=ActionKind.DATA,
+        action_code=_INVALIDATE,
+        requested_scope=standing.shared_scope,
+        outcome=Outcome.ALLOW,
+        # The own-supersession allow event names the ingest grant, so its
+        # reason has to say which rule admitted it.
+        reason_code="own_facts_superseded"
+        if standing.own_supersession
+        else "facts_invalidated",
+        correlation_id=correlation_id,
+        affected_fact_ids=fact_ids,
+        # P-16: invalidate carries neither evidence field. Left absent.
+    )
+
+
+def _instance_rejection(
+    fetch: _Fetch,
+    actor: Actor,
+    correlation_id: UUID,
+    action: str,
+    reason: str,
+    code: FailureCode,
+    message: str,
+    fingerprint: bytes | None,
+) -> MutationRejection:
+    return MutationRejection(
+        StableFailure(code, message, correlation_id, RetryClass.NEVER),
+        _instance_denial_draft(
+            _instance_id(fetch),
+            actor,
+            action,
+            reason,
+            correlation_id,
+            action_kind=ActionKind.DATA,
+            safe_request_fingerprint=fingerprint,
+        ),
+    )
+
+
+def _standing_denial(
+    fetch: _Fetch, actor: Actor, correlation_id: UUID, refusal: _StandingRefusal
+) -> MutationRejection:
+    """Build the ordinary invalidation refusal in the current snapshot."""
+    if refusal.realm_scope is None:
+        return _instance_rejection(
+            fetch,
+            actor,
+            correlation_id,
+            _INVALIDATE,
+            refusal.reason_code,
+            refusal.code,
+            refusal.message,
+            refusal.fingerprint,
+        )
+    failure = StableFailure(
+        refusal.code, refusal.message, correlation_id, RetryClass.NEVER
+    )
+    return MutationRejection(
+        failure,
+        _realm_draft(
+            realm_id=refusal.realm_scope.realm,
+            actor=actor,
+            grant_id=refusal.grant_id,
+            action_kind=ActionKind.DATA,
+            action_code=_INVALIDATE,
+            requested_scope=refusal.realm_scope,
+            outcome=Outcome.DENY,
+            reason_code=refusal.reason_code,
+            correlation_id=correlation_id,
+        ),
+    )
+
+
 def _invalidate_visibility(
     fact_ids: tuple[UUID, ...],
     sources: dict[UUID, _SourceFact],
@@ -2073,6 +2450,215 @@ def _superseded_by_failure(
     return None
 
 
+def _ingesting_principals(fetch: _Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, str]:
+    """The principal that ingested each directly ingested fact, as stored.
+
+    A promoted fact has no assertion of its own (``ck_facts_provenance_form``),
+    so it is absent here: its promoting principal did not write the body, and
+    the principal who did may not be the one now asking. Compared as stored
+    text, never parsed, so a hostile row can only fail to match.
+    """
+    placeholders = ",".join("?" * len(fact_ids))
+    rows = fetch(
+        "SELECT f.fact_id, a.principal_id FROM facts f "
+        "JOIN assertions a ON a.assertion_id = f.assertion_id "
+        f"WHERE f.derived_from IS NULL AND f.fact_id IN ({placeholders})",
+        [str(fact_id) for fact_id in fact_ids],
+    )
+    return {UUID(cast(str, row[0])): cast(str, row[1]) for row in rows}
+
+
+def _recorded_at(fetch: _Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, str]:
+    """Each existing fact's ``recorded_at`` as stored, left unparsed so that a
+    malformed value on a named fact is judged per fact, only once the actor's
+    ownership of it is proven (see ``_not_yet_recorded``). The replacement is
+    judged before ownership; any failure there is ``superseded_by_unknown``."""
+    placeholders = ",".join("?" * len(fact_ids))
+    rows = fetch(
+        f"SELECT fact_id, recorded_at FROM facts WHERE fact_id IN ({placeholders})",
+        [str(fact_id) for fact_id in fact_ids],
+    )
+    return {UUID(cast(str, row[0])): cast(str, row[1]) for row in rows}
+
+
+def _not_yet_recorded(stored: str, effective_at: datetime) -> bool:
+    """A fact recorded after the request's ``effective_at`` does not yet exist
+    for it, and an invalidation dated before its target's own recording fails
+    catalogue verification (``custody_temporal_invalid``). A value that does
+    not parse is treated the same way, so it fails closed as ``fact_unknown``
+    rather than as a distinct public ``invalid_request``."""
+    try:
+        return _stored_timestamp(stored) > effective_at
+    except CustodyValueError:
+        return True
+
+
+def _own_supersession_grant(
+    fetch: _Fetch,
+    actor: Actor,
+    command: InvalidateFacts,
+    sources: dict[UUID, _SourceFact],
+    grants: _GrantCache,
+    effective_at: datetime,
+) -> GrantRecord | str:
+    """The narrow own-notes grant: the live ``ingest`` grant under which the
+    actor may supersede its own candidate facts, or the audit reason it may
+    not.
+
+    Reached when the actor holds no ``invalidate`` grant over at least one
+    named fact. ``_invalidate_visibility`` stops at the first such fact, so
+    later facts are not yet known to exist: an unknown or not-yet-recorded
+    identity is ``fact_unknown`` here, as there. Every condition is evaluated
+    per fact before homogeneity, for the reason ``_invalidate_visibility``
+    gives: until standing over each fact is proven, a refusal must not depend
+    on whether the others exist or where they live. Every refusal is the same
+    public ``authorisation_denied``; the reasons differ only in audit.
+
+    The rule admits no withdrawal (a replacement is required), nothing
+    validated or failed-approach, nothing promoted and nothing another
+    principal ingested. Clearance needs no separate check: the actor wrote
+    each body itself, and the current grant must still permit writing its
+    classification. The replacement is checked after homogeneity, by
+    ``_own_replacement_failure``.
+    """
+    if command.superseded_by is None:
+        return "own_supersession_needs_replacement"
+    if command.superseded_by in command.fact_ids:
+        return "own_supersession_self_reference"
+    owners = _ingesting_principals(fetch, command.fact_ids)
+    recorded = _recorded_at(fetch, command.fact_ids)
+    authorising: GrantRecord | None = None
+    for fact_id in command.fact_ids:
+        source = sources.get(fact_id)
+        if source is None:
+            return "fact_unknown"
+        if owners.get(fact_id) != str(actor.principal_id):
+            return "own_supersession_not_source"
+        if _not_yet_recorded(recorded[fact_id], effective_at):
+            return "fact_unknown"
+        if source.trust is not TrustClass.CANDIDATE:
+            return "own_supersession_not_candidate"
+        authorising = find_authorising_grant(
+            grants.for_realm(source.scope.realm),
+            realm_id=source.scope.realm,
+            segments=source.scope.segments,
+            operation=GrantOperation.INGEST,
+            at=effective_at,
+        )
+        if (
+            authorising is None
+            or source.classification not in authorising.write_classifications
+        ):
+            return "own_supersession_ingest_not_held"
+    # fact_ids is non-empty: _invalidate_limit_failure has already run.
+    assert authorising is not None
+    return authorising
+
+
+def _own_replacement_failure(
+    fetch: _Fetch,
+    actor: Actor,
+    superseded_by: UUID,
+    shared_scope: Scope,
+    ingest_grant: GrantRecord,
+    effective_at: datetime,
+) -> str | None:
+    """The own-supersession replacement must be a fact the actor ingested
+    itself, already recorded, at exactly the batch's scope, in a
+    classification its ingest grant still permits writing.
+
+    Unknown, other-realm, other-scope and not-yet-recorded replacements share
+    ``superseded_by_unknown`` with the ordinary path. Whether the replacement
+    is still live is decided under the writer lock, not here.
+    """
+    try:
+        found = _load_sources(fetch, (superseded_by,)).get(superseded_by)
+        if (
+            found is None
+            or found.scope != shared_scope
+            or _not_yet_recorded(
+                _recorded_at(fetch, (superseded_by,))[superseded_by], effective_at
+            )
+        ):
+            return "superseded_by_unknown"
+    except (AuditValueError, CustodyValueError):
+        return "superseded_by_unknown"
+    if _ingesting_principals(fetch, (superseded_by,)).get(superseded_by) != str(
+        actor.principal_id
+    ):
+        return "own_supersession_replacement_not_own"
+    if found.classification not in ingest_grant.write_classifications:
+        return "own_supersession_ingest_not_held"
+    return None
+
+
+def _replacement_refusal(
+    fetch: _Fetch,
+    actor: Actor,
+    replacement: UUID | FactRecord,
+    standing: _Standing,
+    at: datetime,
+) -> _StandingRefusal | None:
+    scope = standing.shared_scope
+    grant = standing.grant
+    if isinstance(replacement, FactRecord):
+        # A pending fact belongs to the actor's assertion by construction.
+        reason = (
+            "own_supersession_ingest_not_held"
+            if standing.own_supersession
+            and replacement.classification not in grant.write_classifications
+            else None
+        )
+    elif standing.own_supersession:
+        reason = _own_replacement_failure(fetch, actor, replacement, scope, grant, at)
+    else:
+        reason = _superseded_by_failure(fetch, replacement, scope.realm)
+    return (
+        None
+        if reason is None
+        else _StandingRefusal(reason, realm_scope=scope, grant_id=grant.grant_id)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Supersession:
+    """One new fact's supersession: its draft index, its minted identity,
+    the ``correct`` command it is equivalent to, and that command's rows."""
+
+    index: int
+    replacement: UUID
+    command: InvalidateFacts
+    records: tuple[InvalidationRecord, ...]
+
+
+def _supersessions(
+    actor: Actor,
+    supersedes: tuple[Supersede | None, ...],
+    fact_ids: tuple[UUID, ...],
+    effective_at: datetime,
+) -> tuple[_Supersession, ...]:
+    """Built with the other records, before the transaction, so a value the
+    record refuses is an ordinary ``invalid_request``. Shape is already
+    settled by ``_supersede_limit_failure``."""
+    built: list[_Supersession] = []
+    for index, (fact_id, entry) in enumerate(zip(fact_ids, supersedes, strict=False)):
+        if entry is None:
+            continue
+        invalidation = InvalidateFacts(entry.fact_ids, entry.reason, fact_id)
+        built.append(
+            _Supersession(
+                index,
+                fact_id,
+                invalidation,
+                tuple(
+                    _invalidation_record(old, actor, invalidation, effective_at)
+                    for old in entry.fact_ids
+                ),
+            )
+        )
+    return tuple(built)
+
+
 def _invalidation_record(
     fact_id: UUID,
     actor: Actor,
@@ -2088,42 +2674,20 @@ def _invalidation_record(
     )
 
 
-def _revalidate_invalidate(
+def _revalidate_invalidate_grant(
     fetch: _Fetch,
     actor: Actor,
-    fact_ids: tuple[UUID, ...],
-    shared_scope: Scope,
-    invalidate_grant: GrantRecord,
+    standing: _Standing,
     effective_at: datetime,
     correlation_id: UUID,
-    *,
-    check_fact_state: bool = True,
+    grants: _GrantCache | None,
 ) -> None:
-    """The authoritative evaluation, under the write lock.
-
-    The invalidate grant is re-derived once, against the already-established
-    shared scope — safe because homogeneity was already proven at the outer
-    gate and facts are immutable, so re-deriving it per fact here would be
-    pure redundancy, not a guard against anything that can change between the
-    two evaluations.
-
-    ``fact_already_invalidated`` is checked here and only here.
-    ``fact_invalidations`` is additive and the outer read happened on a
-    different connection before the writer gate was taken, so the window is
-    real (P-07). It is a data precondition rather than an authorisation
-    check, checked on first execution only — by analogy with Task 8's
-    ``source_invalidated`` ruling — so a replay of an invalidation that
-    already committed returns its original receipt rather than being denied.
-
-    The grant re-derivation is wrapped for the same reason ``_load_sources``
-    is at the outer gate: a grant row can be hostile in the same
-    shape-without-meaning way a fact row can (see ``gate._row_to_grant``).
-    ``_revalidate`` and ``_revalidate_promotion`` carry the identical guard,
-    so the window is closed uniformly across all three commands rather than
-    only where this task happened to be looking.
-    """
+    """Re-select at the given instant and require the admitted operation and grant."""
+    shared_scope = standing.shared_scope
+    if grants is None:
+        grants = _GrantCache(fetch, actor.principal_id)
     try:
-        grants = _sorted_grants(fetch, actor.principal_id, shared_scope.realm)
+        available = grants.for_realm(shared_scope.realm)
     except AuditValueError as error:
         raise _denial(
             FailureCode.INVALID_REQUEST,
@@ -2139,14 +2703,18 @@ def _revalidate_invalidate(
         ) from error
     reason = _reauthorise(
         find_authorising_grant(
-            grants,
+            available,
             realm_id=shared_scope.realm,
             segments=shared_scope.segments,
-            operation=GrantOperation.INVALIDATE,
+            operation=GrantOperation.INVALIDATE
+            if not standing.own_supersession
+            else GrantOperation.INGEST,
             at=effective_at,
         ),
-        invalidate_grant,
-        "invalidate_grant_not_held",
+        standing.grant,
+        "invalidate_grant_not_held"
+        if not standing.own_supersession
+        else "own_supersession_ingest_not_held",
     )
     if reason is not None:
         raise _denial(
@@ -2161,10 +2729,29 @@ def _revalidate_invalidate(
             requested_scope=shared_scope,
             reason_code=reason,
         )
-    # A memory pre-replay guard checks authority, not the fresh-mutation
-    # precondition: a successfully invalidated fact must remain replayable.
-    if not check_fact_state:
-        return
+
+
+def _revalidate_invalidate(
+    fetch: _Fetch,
+    actor: Actor,
+    command: InvalidateFacts,
+    standing: _Standing,
+    effective_at: datetime,
+    correlation_id: UUID,
+    locked_at: datetime | None,
+    grants: _GrantCache | None,
+) -> None:
+    """Fresh custody preconditions. Replays retain the original mutation."""
+    # The request instant governs fresh writes, including which grant
+    # would authorise at that instant. Reuse the locked verdict if it is
+    # the same instant and the locked grant rows otherwise.
+    if effective_at != locked_at:
+        _revalidate_invalidate_grant(
+            fetch, actor, standing, effective_at, correlation_id, grants
+        )
+    fact_ids = command.fact_ids
+    shared_scope = standing.shared_scope
+    own_replacement = command.superseded_by if standing.own_supersession else None
     placeholders = ",".join("?" * len(fact_ids))
     if fetch(
         f"SELECT 1 FROM fact_invalidations WHERE fact_id IN ({placeholders})",
@@ -2181,6 +2768,21 @@ def _revalidate_invalidate(
             action_code=_INVALIDATE,
             requested_scope=shared_scope,
             reason_code="fact_already_invalidated",
+        )
+    if own_replacement is not None and fetch(
+        "SELECT 1 FROM fact_invalidations WHERE fact_id = ?", (str(own_replacement),)
+    ):
+        raise _denial(
+            FailureCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            correlation_id,
+            realm_id=shared_scope.realm,
+            actor=actor,
+            grant_id=None,
+            action_kind=ActionKind.DATA,
+            action_code=_INVALIDATE,
+            requested_scope=shared_scope,
+            reason_code="superseded_by_invalidated",
         )
 
 
@@ -2306,7 +2908,9 @@ _ATTESTED_DIGEST_PLACEHOLDER = "<attested-digest>"
 _TOKEN_CHARSET = r"[A-Za-z0-9+/=_%.~-]"
 
 
-def _ingest_screened_fields(command: IngestAssertion) -> Iterator[tuple[str, str]]:
+def _ingest_screened_fields(
+    command: IngestAssertion, descriptors: tuple["Descriptors | None", ...] = ()
+) -> Iterator[tuple[str, str]]:
     """The caller-authored text on an ingest, in the command's field order.
 
     A generator rather than a tuple, because ``first_finding`` stops at the
@@ -2352,6 +2956,17 @@ def _ingest_screened_fields(command: IngestAssertion) -> Iterator[tuple[str, str
     """
     for index, draft in enumerate(command.facts):
         yield f"facts[{index}].body", draft.body
+    # Descriptors are caller text like bodies, screened unmasked and whole,
+    # each string under its own path.
+    for index, entry in enumerate(descriptors):
+        if entry is None:
+            continue
+        if entry.subject is not None:
+            yield f"facts[{index}].subject", entry.subject
+        for position, question in enumerate(entry.questions):
+            yield f"facts[{index}].questions[{position}]", question
+        for position, identifier in enumerate(entry.identifiers):
+            yield f"facts[{index}].identifiers[{position}]", identifier
     digests = tuple(
         hashlib.sha256(draft.body.encode("utf-8")).hexdigest()
         for draft in command.facts
@@ -2465,6 +3080,103 @@ def _limit_failure(
     return None
 
 
+def _supersede_limit_failure(
+    command: IngestAssertion, supersedes: tuple[Supersede | None, ...]
+) -> tuple[str, bytes | None] | None:
+    """Apply scoped correction's shape rules to each item before the call-wide
+    rules. Compound target failures fingerprint the combined ordered IDs."""
+    if type(supersedes) is not tuple:
+        return "invalid_supersedes", None
+    if not supersedes:
+        return None
+    if len(supersedes) != len(command.facts):
+        return "invalid_supersedes", None
+    named: list[UUID] = []
+    for entry in supersedes:
+        if entry is None:
+            continue
+        if (
+            type(entry) is not Supersede
+            or type(entry.fact_ids) is not tuple
+            or any(type(identity) is not UUID for identity in entry.fact_ids)
+        ):
+            return "invalid_supersedes", None
+        failure = _invalidation_shape_failure(
+            InvalidateFacts(entry.fact_ids, entry.reason, None), command.scope
+        )
+        if failure is not None:
+            return failure
+        named.extend(entry.fact_ids)
+    if len(named) > MAX_BATCH_FACTS:
+        return BATCH_TOO_LARGE, _fact_batch_fingerprint(tuple(named))
+    if len(set(named)) != len(named):
+        return DUPLICATE_IDENTITY, _fact_batch_fingerprint(tuple(named))
+    return None
+
+
+def descriptor_bytes(entry: Descriptors) -> bytes:
+    return descriptor_rules.canonical_bytes(
+        descriptor_rules.document(entry.subject, entry.questions, entry.identifiers)
+    )
+
+
+def descriptor_shape_failure(entry: object) -> bool:
+    """True when one fact's descriptors break the contract (the shared
+    rules of ``cairn.catalogue.descriptors``), wrong types included."""
+    # The command's own types first: questions and identifiers are tuples
+    # (translation turns wire nulls and lists into them), so screening and
+    # storage can iterate them. Then the shared content rules.
+    if (
+        type(entry) is not Descriptors
+        or not (entry.subject is None or type(entry.subject) is str)
+        or type(entry.questions) is not tuple
+        or type(entry.identifiers) is not tuple
+    ):
+        return True
+    return descriptor_rules.shape_failure(
+        entry.subject, entry.questions, entry.identifiers
+    )
+
+
+def _descriptor_shape_failure(
+    command: IngestAssertion, descriptors: tuple[Descriptors | None, ...]
+) -> str | None:
+    """Command shape, decided before standing like the supersedes shape:
+    it reads nothing stored, so it discloses nothing. No fingerprint, as
+    for ``invalid_supersedes``: the only material is caller text."""
+    if type(descriptors) is not tuple:
+        return "invalid_descriptors"
+    if not descriptors:
+        return None
+    if len(descriptors) != len(command.facts) or all(
+        entry is None for entry in descriptors
+    ):
+        return "invalid_descriptors"
+    if any(
+        entry is not None and descriptor_shape_failure(entry) for entry in descriptors
+    ):
+        return "invalid_descriptors"
+    return None
+
+
+def _advice(
+    descriptors: tuple[Descriptors | None, ...],
+    fact_ids: tuple[UUID, ...],
+    advise: bool,
+) -> tuple[tuple[UUID, tuple[str, ...]], ...] | None:
+    """Each new fact saved without questions, in draft order, possibly
+    none, when the remember asks for advice on PostgreSQL; otherwise None,
+    so the receipt keeps its shape."""
+    if not advise:
+        return None
+    entries = descriptors or (None,) * len(fact_ids)
+    return tuple(
+        (fact_id, (descriptor_rules.DESCRIPTORS_ABSENT,))
+        for fact_id, entry in zip(fact_ids, entries, strict=True)
+        if entry is None or not entry.questions
+    )
+
+
 def _promote_limit_failure(command: PromoteFacts) -> str | None:
     """P-13's ``duplicate_identity`` is enforced here and was not for ingest,
     which is not an inconsistency: ``IngestAssertion`` carries drafts, which
@@ -2530,31 +3242,53 @@ def _promote_fingerprint(command: PromoteFacts) -> bytes:
     return _fact_batch_fingerprint(command.fact_ids)
 
 
-def _scoped_invalidation_allowed(
-    fetch: _Fetch,
-    actor: Actor,
-    command: InvalidateFacts,
-    scope: Scope,
-    now: datetime,
-) -> bool:
-    """Additional host boundary; ordinary invalidation authority remains mandatory."""
+@dataclass(frozen=True, slots=True)
+class _CorrectionVisibility:
+    scope: Scope
+    now: datetime
+    ceiling: int
+
+
+def _correction_visibility(
+    grants: _GrantCache, scope: Scope, now: datetime
+) -> _CorrectionVisibility:
     try:
-        grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
         ceiling = max(
             (
                 CLEARANCE_ORDER[grant.read_clearance]
-                for grant in grants
+                for grant in grants.for_realm(scope.realm)
                 if GrantOperation.RETRIEVE in grant.operations
                 and is_scope_prefix(grant.segments, scope.segments)
                 and is_live(grant, now)
             ),
             default=-1,
         )
-        if ceiling < 0:
+    except (AuditValueError, CustodyValueError, ValueError, TypeError):
+        ceiling = -1
+    return _CorrectionVisibility(scope, now, ceiling)
+
+
+def _scoped_invalidation_allowed(
+    fetch: _Fetch,
+    fact_ids: tuple[UUID, ...],
+    replacement: UUID | FactRecord | None,
+    visibility: _CorrectionVisibility,
+) -> bool:
+    """Check stored identities and, when present, the pending draft metadata."""
+    scope, now, ceiling = visibility.scope, visibility.now, visibility.ceiling
+    if ceiling < 0:
+        return False
+    identities = set(fact_ids)
+    if isinstance(replacement, FactRecord):
+        if (
+            replacement.realm_id != scope.realm
+            or replacement.segments != scope.segments
+            or CLEARANCE_ORDER[replacement.classification] > ceiling
+        ):
             return False
-        identities = set(command.fact_ids)
-        if command.superseded_by is not None:
-            identities.add(command.superseded_by)
+    elif replacement is not None:
+        identities.add(replacement)
+    try:
         rows = fetch(
             "SELECT realm_id, scope_segments, classification, recorded_at FROM facts WHERE fact_id IN ("
             + ",".join("?" for _ in identities)
@@ -2569,6 +3303,67 @@ def _scoped_invalidation_allowed(
         )
     except (AuditValueError, CustodyValueError, ValueError, TypeError):
         return False
+
+
+def _scoped_correction_denial(
+    fetch: _Fetch, actor: Actor, correlation_id: UUID
+) -> MutationRejection:
+    return _standing_denial(
+        fetch, actor, correlation_id, _StandingRefusal("scoped_correction_denied")
+    )
+
+
+def _revalidate_invalidation_standing(
+    fetch: _Fetch,
+    actor: Actor,
+    fact_ids: tuple[UUID, ...],
+    standing: _Standing,
+    now: datetime,
+    correlation_id: UUID,
+    grants: _GrantCache,
+    visibility: _CorrectionVisibility | None,
+    *,
+    replacement: UUID | FactRecord | None,
+) -> None:
+    if visibility is not None and not _scoped_invalidation_allowed(
+        fetch, fact_ids, replacement, visibility
+    ):
+        raise _scoped_correction_denial(fetch, actor, correlation_id)
+    _revalidate_invalidate_grant(fetch, actor, standing, now, correlation_id, grants)
+
+
+def _replay_child_correction(
+    transaction: _GuardedTransaction,
+    actor: Actor,
+    incoming: InvalidateFacts,
+    standing: _Standing,
+    visibility: _CorrectionVisibility,
+    correlation_id: UUID,
+    pair: tuple[UUID, tuple[UUID, ...]],
+    key: UUID,
+    parent_facts: tuple[UUID, ...],
+) -> None:
+    replacement, targets = pair
+    if replacement not in parent_facts or targets != tuple(
+        sorted(incoming.fact_ids, key=str)
+    ):
+        raise CatalogueTransactionError("idempotency_result_corrupt")
+    fetch = transaction.query
+    if not _scoped_invalidation_allowed(fetch, (), replacement, visibility):
+        raise _scoped_correction_denial(fetch, actor, correlation_id)
+    refusal = _replacement_refusal(fetch, actor, replacement, standing, visibility.now)
+    if refusal is not None:
+        raise _standing_denial(fetch, actor, correlation_id, refusal)
+    stored = transaction.replay_child(
+        principal_id=actor.principal_id,
+        operation=_INVALIDATE,
+        key=key,
+        command_digest=_invalidate_digest(replace(incoming, superseded_by=replacement)),
+        result_schema=_INVALIDATION_RESULT_SCHEMA,
+        decode=_decode_facts_invalidated,
+    )
+    if stored.fact_ids != targets:
+        raise CatalogueTransactionError("idempotency_result_corrupt")
 
 
 def _invalidate_limit_failure(command: InvalidateFacts) -> str | None:
@@ -2587,6 +3382,32 @@ def _invalidate_limit_failure(command: InvalidateFacts) -> str | None:
         validate_reason(command.reason)
     except CustodyValueError as error:
         return error.code
+    return None
+
+
+def _invalidation_shape_failure(
+    command: InvalidateFacts, expected_scope: Scope | None
+) -> tuple[str, bytes | None] | None:
+    """The pre-standing denial reason and fingerprint for a correction."""
+    limit_failure = _invalidate_limit_failure(command)
+    if limit_failure is not None:
+        return limit_failure, _fact_batch_fingerprint(command.fact_ids)
+    if expected_scope is not None and (
+        type(expected_scope) is not Scope
+        or _scope_shape_failure(expected_scope) is not None
+        or any(
+            type(identity) is not UUID or identity.version != 4
+            for identity in command.fact_ids
+        )
+        or (
+            command.superseded_by is not None
+            and (
+                type(command.superseded_by) is not UUID
+                or command.superseded_by.version != 4
+            )
+        )
+    ):
+        return "invalid_scope", None
     return None
 
 
@@ -2669,8 +3490,9 @@ def _observation_instant(value: datetime | None) -> datetime | None:
 def _screen_ingest_payload(
     command: IngestAssertion,
     screen: SecretScreen,
+    descriptors: tuple[Descriptors | None, ...] = (),
 ) -> SecretFinding | None:
-    return first_finding(screen, _ingest_screened_fields(command))
+    return first_finding(screen, _ingest_screened_fields(command, descriptors))
 
 
 def _ingest_records(
@@ -2816,7 +3638,7 @@ def _insert_fact(transaction: _MutationTransaction, fact: FactRecord) -> None:
             str(fact.fact_id),
             fact.realm_id,
             _segments_column(fact.segments),
-            fact.body,
+            Utf8Text(fact.body),
             fact.trust.value,
             fact.classification.value,
             *lineage,
@@ -2824,6 +3646,39 @@ def _insert_fact(transaction: _MutationTransaction, fact: FactRecord) -> None:
             None if fact.valid_to is None else canonical_timestamp(fact.valid_to),
             canonical_timestamp(fact.recorded_at),
         ),
+    )
+
+
+def _descriptor_digests(
+    fact_ids: tuple[UUID, ...], descriptors: tuple[Descriptors | None, ...]
+) -> tuple[tuple[UUID, str], ...]:
+    """Per described fact, the SHA-256 of its stored descriptor bytes,
+    sorted by fact identity: what the ingest's stored result records so
+    the verifier can bind each fact_descriptors row to the ingest that
+    wrote it."""
+    return tuple(
+        sorted(
+            (
+                (fact_id, descriptor_rules.digest(descriptor_bytes(entry)))
+                for fact_id, entry in zip(fact_ids, descriptors, strict=False)
+                if entry is not None
+            ),
+            key=lambda pair: str(pair[0]),
+        )
+    )
+
+
+def _insert_descriptor(
+    transaction: _MutationTransaction,
+    fact_id: UUID,
+    entry: Descriptors,
+    effective_at: datetime,
+) -> None:
+    """PostgreSQL only: ingest refuses descriptors on SQLite before this."""
+    transaction.execute(
+        "INSERT INTO fact_descriptors (fact_id, descriptor, recorded_at) "
+        "VALUES (?, ?, ?)",
+        (str(fact_id), descriptor_bytes(entry), canonical_timestamp(effective_at)),
     )
 
 
@@ -2840,7 +3695,7 @@ def _insert_invalidation(
             canonical_timestamp(record.invalidated_at),
             str(record.principal_id),
             None if record.superseded_by is None else str(record.superseded_by),
-            record.reason,
+            Utf8Text(record.reason),
         ),
     )
 
@@ -2904,6 +3759,7 @@ def _insert_projection_outbox(
     effective_at: datetime,
     *,
     kind: str,
+    mutation_id: UUID | None = None,
 ) -> None:
     # Content-free per I-68: the identity of the affected fact and nothing
     # about what it says. P-17 fixes the kind vocabulary at fact-ingested,
@@ -2915,7 +3771,7 @@ def _insert_projection_outbox(
             str(work_id),
             kind,
             str(fact_id),
-            str(transaction.mutation_id),
+            str(transaction.mutation_id if mutation_id is None else mutation_id),
             canonical_timestamp(effective_at),
         ),
     )
@@ -2953,7 +3809,11 @@ def _scope_document(scope: Scope) -> dict[str, object]:
     return {"realm": scope.realm, "segments": _segment_documents(scope.segments)}
 
 
-def _ingest_digest(command: IngestAssertion) -> bytes:
+def _ingest_digest(
+    command: IngestAssertion,
+    supersedes: tuple[Supersede | None, ...] = (),
+    descriptors: tuple[Descriptors | None, ...] = (),
+) -> bytes:
     document: dict[str, object] = {
         "command": "ingest",
         "schema": _AUTHORITY_SCHEMA,
@@ -2981,6 +3841,28 @@ def _ingest_digest(command: IngestAssertion) -> bytes:
         if command.evidence_payload is None
         else hashlib.sha256(command.evidence_payload).hexdigest(),
     }
+    # Only when something is superseded, so every other ingest keeps the
+    # digest it always had. Order-preserved, as invalidate's fact_ids are.
+    if any(entry is not None for entry in supersedes):
+        document["supersedes"] = [
+            None
+            if entry is None
+            else {
+                "fact_ids": [str(fact_id) for fact_id in entry.fact_ids],
+                "reason": entry.reason,
+            }
+            for entry in supersedes
+        ]
+    # Likewise only when any fact carries descriptors.
+    if any(entry is not None for entry in descriptors):
+        document["descriptors"] = [
+            None
+            if entry is None
+            else descriptor_rules.document(
+                entry.subject, entry.questions, entry.identifiers
+            )
+            for entry in descriptors
+        ]
     return hashlib.sha256(_canonical_json(document).encode()).digest()
 
 
@@ -3040,22 +3922,49 @@ def _receipt_from_document(document: dict[str, object]) -> MutationReceipt:
 
 
 def _encode_assertion_ingested(
-    value: AssertionIngested, receipt: MutationReceipt
+    value: AssertionIngested,
+    receipt: MutationReceipt,
+    supersessions: tuple[_Supersession, ...],
+    descriptor_digests: tuple[tuple[UUID, str], ...] = (),
 ) -> bytes:
     # Identities only: a fact body or an evidence payload in these bytes would
     # be durable plaintext custody outside the one table that is meant to hold
-    # it.
+    # it. Supersessions only when there are any, so other results keep their
+    # bytes.
+    result: dict[str, object] = {
+        "assertion_id": str(value.assertion_id),
+        "fact_ids": [str(fact_id) for fact_id in value.fact_ids],
+        "evidence_id": None if value.evidence_id is None else str(value.evidence_id),
+    }
+    if isinstance(value, SupersedingIngested) and value.advice is not None:
+        result["advice"] = [
+            {"fact_id": str(fact_id), "codes": list(codes)}
+            for fact_id, codes in value.advice
+        ]
+    # Custody evidence for the verifier, never part of the public receipt:
+    # only when facts carried descriptors, so other results keep their
+    # bytes. Not itself hash-chained, a known limit of the verifier.
+    if descriptor_digests:
+        result["descriptor_sha256"] = [
+            {"fact_id": str(fact_id), "sha256": sha256}
+            for fact_id, sha256 in descriptor_digests
+        ]
+    if isinstance(value, SupersedingIngested) and value.supersessions:
+        result["supersessions"] = [
+            {
+                "fact_id": str(fact_id),
+                "supersedes": [str(old) for old in superseded],
+                "child_key": str(key),
+                # The verifier needs request order to rebuild the child
+                # command digest.
+                "command_fact_ids": [str(old) for old in item.command.fact_ids],
+            }
+            for (fact_id, superseded), key, item in zip(
+                value.supersessions, value.child_keys, supersessions, strict=True
+            )
+        ]
     return _canonical_json(
-        {
-            "mutation_receipt": _receipt_document(receipt),
-            "result": {
-                "assertion_id": str(value.assertion_id),
-                "fact_ids": [str(fact_id) for fact_id in value.fact_ids],
-                "evidence_id": None
-                if value.evidence_id is None
-                else str(value.evidence_id),
-            },
-        }
+        {"mutation_receipt": _receipt_document(receipt), "result": result}
     ).encode()
 
 
@@ -3071,6 +3980,43 @@ def _decode_assertion_ingested(
         if result["evidence_id"] is None
         else UUID(result["evidence_id"]),
     )
+    advice: tuple[tuple[UUID, tuple[str, ...]], ...] | None = None
+    if "advice" in result:
+        stored = result["advice"]
+        if type(stored) is not list or any(
+            type(item) is not dict or type(item.get("codes")) is not list
+            for item in stored
+        ):
+            raise CatalogueTransactionError("idempotency_result_corrupt")
+        try:
+            advice = tuple(
+                (UUID(item["fact_id"]), tuple(str(code) for code in item["codes"]))
+                for item in result["advice"]
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise CatalogueTransactionError("idempotency_result_corrupt") from error
+        if any(codes != (descriptor_rules.DESCRIPTORS_ABSENT,) for _, codes in advice):
+            raise CatalogueTransactionError("idempotency_result_corrupt")
+        value = SupersedingIngested(
+            value.assertion_id, value.fact_ids, value.evidence_id, (), (), advice
+        )
+    if "supersessions" in result:
+        try:
+            items = result["supersessions"]
+            pairs = tuple(
+                (UUID(item["fact_id"]), tuple(UUID(old) for old in item["supersedes"]))
+                for item in items
+            )
+            keys = tuple(UUID(item["child_key"]) for item in items)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise CatalogueTransactionError("idempotency_result_corrupt") from error
+        if len(set(keys)) != len(keys) or len({fact_id for fact_id, _ in pairs}) != len(
+            pairs
+        ):
+            raise CatalogueTransactionError("idempotency_result_corrupt")
+        value = SupersedingIngested(
+            value.assertion_id, value.fact_ids, value.evidence_id, pairs, keys, advice
+        )
     return value, _receipt_from_document(document["mutation_receipt"])
 
 
@@ -3141,18 +4087,11 @@ def _decode_facts_promoted(data: bytes) -> tuple[FactsPromoted, MutationReceipt]
 
 
 def _invalidate_digest(command: InvalidateFacts) -> bytes:
-    document: dict[str, object] = {
-        "command": "invalidate",
-        "schema": _AUTHORITY_SCHEMA,
-        # Order-preserved, as promotion's fact_ids are: a reordered batch is a
-        # different command, not a replay of the same one.
-        "fact_ids": [str(fact_id) for fact_id in command.fact_ids],
-        "reason": command.reason,
-        "superseded_by": (
-            None if command.superseded_by is None else str(command.superseded_by)
-        ),
-    }
-    return hashlib.sha256(_canonical_json(document).encode()).digest()
+    return invalidation_command_digest(
+        [str(fact_id) for fact_id in command.fact_ids],
+        command.reason,
+        None if command.superseded_by is None else str(command.superseded_by),
+    )
 
 
 def _encode_facts_invalidated(

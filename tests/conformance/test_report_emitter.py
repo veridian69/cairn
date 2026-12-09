@@ -27,6 +27,7 @@ from conftest import (
     pytest_sessionfinish,
     render_report,
 )
+from support.pg_inventory import REPORT_ENV
 from transport import REST
 
 from cairn.transports.mcp.manifest import packaged_manifest_bytes
@@ -44,16 +45,23 @@ class _Marker:
 class _CallSpec:
     """The transport parameterisation the emitter reads a run off."""
 
-    def __init__(self, transport: str) -> None:
+    def __init__(self, transport: str, backend: str | None) -> None:
         self.params = {"transport": transport}
+        if backend is not None:
+            self.params["store_backend"] = backend
 
 
 class _Item:
     """Stands in for a pytest item carrying (or lacking) a scenario mark."""
 
-    def __init__(self, scenario_id: str | None, transport: str = REST) -> None:
+    def __init__(
+        self,
+        scenario_id: str | None,
+        transport: str = REST,
+        backend: str | None = "sqlite",
+    ) -> None:
         self._marker = None if scenario_id is None else _Marker(scenario_id)
-        self.callspec = _CallSpec(transport)
+        self.callspec = _CallSpec(transport, backend)
         self.nodeid = f"tests/conformance/test_x.py::test_y[{transport}]"
 
     def get_closest_marker(self, name: str) -> _Marker | None:
@@ -107,6 +115,9 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     test cannot corrupt the outcomes of the real run it is part of."""
     monkeypatch.setattr(emitter, "_outcomes", {})
     monkeypatch.setattr(emitter, "REPORT_DIR", tmp_path / "conformance")
+    # Whatever run this is part of, the tests below are of a conformance
+    # run's own behaviour.
+    monkeypatch.delenv(REPORT_ENV, raising=False)
     return emitter.report_path(REST)
 
 
@@ -218,6 +229,33 @@ def test_the_hook_records_the_outcome(
     assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == expected
 
 
+@pytest.mark.parametrize(
+    "report",
+    [
+        pytest.param(_Report(when="call"), id="passed"),
+        pytest.param(_Report(when="call", failed=True), id="failed"),
+        pytest.param(_Report(when="setup", failed=True), id="setup-error"),
+    ],
+)
+def test_a_postgres_case_records_nothing(isolated: Path, report: _Report) -> None:
+    """The report is SQLite's: a PostgreSQL case of a scenario, whatever
+    its outcome, is no row of it and overwrites none."""
+    drive(_Item("AUTH-01"), _Report(when="call"))
+    recorded = {key: dict(value) for key, value in emitter._outcomes.items()}
+    assert recorded[(REST, "AUTH-01")]["outcome"] == "passed"
+
+    drive(_Item("AUTH-01", backend="postgres"), report)
+    drive(_Item("AUTH-02", backend="postgres"), report)
+
+    assert emitter._outcomes == recorded
+
+
+def test_a_scenario_on_no_declared_backend_is_refused(isolated: Path) -> None:
+    """Asserted rather than defaulted, as the transport is."""
+    with pytest.raises(AssertionError):
+        drive(_Item("AUTH-01", backend=None), _Report(when="call"))
+
+
 def test_an_unexpected_pass_is_not_a_pass(isolated: Path) -> None:
     """I-90 admits no expected failure and no waiver. A non-strict
     ``xfail`` that unexpectedly passes reaches this hook as a plain pass
@@ -277,6 +315,51 @@ def test_a_run_that_establishes_nothing_removes_a_stale_report(
 
     assert not stale.exists()
     assert not isolated.exists()
+
+
+def test_a_run_that_is_not_a_conformance_run_leaves_the_reports_alone(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the switch off (the execution inventory's run, an inner run of
+    one scenario) nothing is pruned, whatever ran, and nothing is written,
+    a complete corpus included: such a run establishes no report and may
+    not take away one an earlier run did."""
+    monkeypatch.setenv(REPORT_ENV, "off")
+    isolated.parent.mkdir(parents=True, exist_ok=True)
+    isolated.write_text('{"transport": "rest"}\n', encoding="utf-8")
+    other = emitter.report_path("mcp")
+    other.write_text('{"transport": "mcp"}\n', encoding="utf-8")
+
+    drive(_Item("AUTH-01", backend="postgres"), _Report(when="call"))
+    pytest_sessionfinish(None, 0)  # type: ignore[arg-type]
+    for scenario_id in APPLICABLE:
+        drive(_Item(scenario_id), _Report(when="call"))
+    pytest_sessionfinish(None, 0)  # type: ignore[arg-type]
+
+    assert isolated.read_text(encoding="utf-8") == '{"transport": "rest"}\n'
+    assert other.read_text(encoding="utf-8") == '{"transport": "mcp"}\n'
+
+
+class _Collecting:
+    """A session of ``pytest --collect-only``, as far as the emitter looks."""
+
+    class config:  # noqa: N801 - the attribute's name
+        class option:  # noqa: N801
+            collectonly = True
+
+
+def test_a_session_that_only_collected_leaves_the_reports_alone(
+    isolated: Path,
+) -> None:
+    """``--collect-only`` over this package, which the backend gate runs in
+    a child process, records no outcome; it neither writes a report nor
+    prunes one an earlier run established."""
+    isolated.parent.mkdir(parents=True, exist_ok=True)
+    isolated.write_text('{"transport": "rest"}\n', encoding="utf-8")
+
+    pytest_sessionfinish(_Collecting(), 0)  # type: ignore[arg-type]
+
+    assert isolated.read_text(encoding="utf-8") == '{"transport": "rest"}\n'
 
 
 def test_a_complete_run_emits_the_rendered_report(

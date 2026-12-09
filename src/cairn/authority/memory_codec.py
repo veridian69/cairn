@@ -7,7 +7,7 @@ from typing import cast
 from uuid import UUID
 
 from cairn.authority.custody import IngestedProvenance, PromotedProvenance
-from cairn.authority.memory_types import MemoryFact
+from cairn.authority.memory_types import MemoryFact, MemoryHistory, RecallOmitted
 from cairn.catalogue.sqlite import canonical_timestamp
 
 
@@ -34,6 +34,16 @@ def memory_value(value: object) -> object:
     if isinstance(value, MemoryFact):
         fact = cast(dict[str, object], memory_value(value.fact))
         del fact["provenance"]
+        # A recall hit cut to max_hit_bytes discloses its excerpt in place of
+        # the body; every other fact keeps exactly its old shape.
+        if value.excerpt is not None:
+            del fact["body"]
+            fact["excerpt"] = {
+                "text": value.excerpt.text,
+                "start": value.excerpt.start,
+                "end": value.excerpt.end,
+            }
+            fact["body_bytes"] = value.body_bytes
         provenance = value.fact.provenance
         ingested = provenance if isinstance(provenance, IngestedProvenance) else None
         promoted = provenance if isinstance(provenance, PromotedProvenance) else None
@@ -48,6 +58,36 @@ def memory_value(value: object) -> object:
             "relevance_score": value.relevance_score,
             "has_disagreement": value.has_disagreement,
             "disagreement_context_incomplete": value.disagreement_context_incomplete,
+            # Absent rather than empty, so a fact that replaced nothing costs
+            # and shows what it always did.
+            **(
+                {"supersedes": [str(identity) for identity in value.supersedes]}
+                if value.supersedes
+                else {}
+            ),
+            # Only on a predecessor recall shows in history intent; counted
+            # by the budget like any other field.
+            **(
+                {"superseded_by": str(value.superseded_by)}
+                if value.superseded_by is not None
+                else {}
+            ),
+        }
+    if isinstance(value, RecallOmitted):
+        return {
+            "not_returned": value.not_returned,
+            "budget_skipped": value.budget_skipped,
+            "skipped_higher_ranked": value.skipped_higher_ranked,
+            "folded": [str(identity) for identity in value.folded],
+            "subject_capped": value.subject_capped,
+        }
+    if isinstance(value, MemoryHistory) and not value.descriptors:
+        # Absent rather than empty, so a history without descriptors shows
+        # what it always did.
+        return {
+            field.name: memory_value(getattr(value, field.name))
+            for field in fields(value)
+            if field.name != "descriptors"
         }
     if is_dataclass(value) and not isinstance(value, type):
         return {

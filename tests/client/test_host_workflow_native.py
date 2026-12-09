@@ -380,7 +380,7 @@ def test_real_scoped_checkpoint_receipt_and_recovery(
                 denied_config["scope"]["segments"][segment]["identifier"] = str(uuid4())
                 with httpx.Client(trust_env=False, timeout=2) as http:
                     diagnosis = http.post(
-                        config["endpoint"] + "/memory/v1/diagnose",
+                        config["endpoint"] + "/memory/v2/diagnose",
                         headers={"Authorization": "Bearer " + token},
                         json={
                             "scope": denied_config["scope"],

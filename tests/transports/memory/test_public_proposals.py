@@ -637,7 +637,7 @@ async def test_duplicate_json_and_read_only_tool_annotations(tmp_path: Path) -> 
     _, token = instance.add_actor()
     async with serve(instance) as http:
         response = await http.post(
-            "/memory/v1/propose",
+            "/memory/v2/propose",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
@@ -653,7 +653,7 @@ async def test_duplicate_json_and_read_only_tool_annotations(tmp_path: Path) -> 
                 == 1
             )
         tools = await http.post(
-            "/memory/v1/mcp",
+            "/memory/v2/mcp",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
@@ -721,7 +721,7 @@ async def test_lost_acceptance_response_then_explicit_client_replay(
                 idempotency_key=key,
             )
         assert error.value.failure.code == "transport_error"
-        assert transport.calls.count("/memory/v1/proposal-accept") == 1
+        assert transport.calls.count("/memory/v2/proposal-accept") == 1
         assert (
             len(rows(instance, "facts")) == 2
             and len(rows(instance, "memory_proposal_decisions")) == 1
@@ -733,12 +733,12 @@ async def test_lost_acceptance_response_then_explicit_client_replay(
             idempotency_key=key,
         )
         assert replay.outcome == "replayed"
-        assert transport.calls.count("/memory/v1/proposal-accept") == 2
+        assert transport.calls.count("/memory/v2/proposal-accept") == 2
         assert (
             len(rows(instance, "facts")) == 2
             and len(rows(instance, "memory_proposal_decisions")) == 1
         )
-        assert transport.calls[-1] == "/memory/v1/proposal-accept"
+        assert transport.calls[-1] == "/memory/v2/proposal-accept"
 
 
 @pytest.mark.anyio

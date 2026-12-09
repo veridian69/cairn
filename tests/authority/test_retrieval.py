@@ -13,21 +13,31 @@ through the composed REST application is conformance's (P-46), not this
 file's.
 """
 
+import asyncio
 import hashlib
 import itertools
 import json
-import sqlite3
+import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
+from unittest.mock import patch
 from uuid import UUID
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from support import catalogue_rows
+from support.catalogue_fixture import Catalogue
+from support.catalogue_rows import utf8
+from support.store import catalogue_store
+from support.store_scopes import Scopes, TrackedStore
 
+from cairn.authority import lexical, retrieval
 from cairn.authority.credentials import GrantOperation, PrincipalKind
 from cairn.authority.custody import (
     FactDraft,
@@ -35,13 +45,14 @@ from cairn.authority.custody import (
     PromotedProvenance,
     SourceType,
 )
-from cairn.authority.gate import Actor
+from cairn.authority.gate import Actor, Fetch, fetch_from
 from cairn.authority.mutations import (
     CairnAuthority,
     ExternalEvidenceReference,
     IngestAssertion,
     InvalidateFacts,
     PromoteFacts,
+    _scope_shape_failure,
 )
 from cairn.authority.retrieval import (
     MAX_BUDGET_BYTES,
@@ -56,40 +67,52 @@ from cairn.catalogue.audit import (
     AuditEvent,
     ChainKind,
     Classification,
+    Outcome,
     Scope,
     ScopeSegment,
     TrustClass,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-)
+from cairn.catalogue.store import CatalogueStore, StoreError
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
     FailureCode,
     Rejected,
     RetryClass,
+    StableFailure,
 )
 from cairn.evidence.adapter import (
+    AtticAdapter,
     FetchedPayload,
     PayloadAbsent,
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import AtticStorageError
+from cairn.evidence.attic import AtticStorageError, SqliteAttic
+from cairn.evidence.delivery import deliver_evidence_outbox
+from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics
 from cairn.projection.adapter import (
     FactProjected,
+    IndexAdapter,
     ProjectedFactState,
     ProjectionFailed,
+    QueryEmbeddingError,
 )
+from cairn.projection.embedding import QUERY_SECONDS
+from cairn.projection.models import EMBEDDING_DIMENSION, TEST_EMBEDDING_SPACE
 from cairn.projection.partition import canonical_partition, canonical_segments_json
+from cairn.projection.pg_index import (
+    DeterministicEmbedder,
+    DeterministicEmbedding,
+    PostgresIndex,
+    PostgresIndexError,
+)
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import SafeLogger, configure_logging
 from cairn.screening import ALL_RULES, POLICY_VERSION, SecretScreen, audit_reason_code
+from cairn.transports.v1.wire import failure_envelope
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 _TS = "2026-08-05T10:11:12.123456Z"
@@ -239,16 +262,16 @@ def _authority(
     data_path: Path,
     *,
     now: datetime = _NOW,
-    index: _ScriptedIndex | None = None,
-    attic: _ScriptedAttic | None = None,
+    index: IndexAdapter | None = None,
+    attic: AtticAdapter | None = None,
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
 ) -> CairnAuthority:
     uuid_seed = next(_UUID_SEEDS)
     return CairnAuthority(
-        data_path,
+        catalogue_store(data_path),
         CatalogueTransactions(
-            data_path,
+            catalogue_store(data_path),
             writer_gate=threading.Lock(),
             clock=lambda: now,
             uuid_factory=_uuid_seq(uuid_seed + 0x00080000),
@@ -265,8 +288,7 @@ def _authority(
 
 
 def _add_realm(data_path: Path, realm_id: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (realm_id, _TS)
         )
@@ -276,11 +298,20 @@ def _add_realm(data_path: Path, realm_id: str) -> None:
             "VALUES ('realm', ?, 0, ?)",
             (realm_id, bytes(32)),
         )
-        connection.commit()
 
 
-def _seed_catalogue(data_path: Path, *, realms: tuple[str, ...] = (_REALM,)) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
+def _seed_catalogue(
+    data_path: Path,
+    *,
+    realms: tuple[str, ...] = (_REALM,),
+    catalogue: Catalogue | None = None,
+) -> None:
+    """With ``catalogue``, the fixture makes the catalogue on both backends,
+    so that ``catalogue.tamper`` reaches it by ``catalogue.name_of``."""
+    if catalogue is None:
+        catalogue_rows.create_at(data_path, _INSTANCE_ID, _NOW)
+    else:
+        catalogue.create_at(data_path, _INSTANCE_ID, _NOW)
     for realm_id in realms:
         _add_realm(data_path, realm_id)
 
@@ -291,14 +322,12 @@ def _insert_principal(
     *,
     label: str,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (str(principal_id), PrincipalKind.WORKLOAD.value, label, _TS),
         )
-        connection.commit()
 
 
 def _insert_credential(
@@ -306,15 +335,13 @@ def _insert_credential(
     credential_id: UUID,
     principal_id: UUID,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credentials "
             "(credential_id, principal_id, verifier, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, NULL)",
             (str(credential_id), str(principal_id), bytes(32), _TS),
         )
-        connection.commit()
 
 
 def _json_column(value: object) -> str:
@@ -333,8 +360,7 @@ def _insert_grant(
     write_classifications: frozenset[Classification] = _ALL_CLASSIFICATIONS,
     expires_at: str | None = _FUTURE_TS,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
             "operations, read_clearance, write_classifications, "
@@ -352,7 +378,6 @@ def _insert_grant(
                 _TS,
             ),
         )
-        connection.commit()
 
 
 def _seed_agent(
@@ -403,11 +428,7 @@ def _outsider_actor() -> Actor:
 
 
 def _rows(data_path: Path, sql: str) -> list[tuple[object, ...]]:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    try:
-        return connection.execute(sql).fetchall()
-    finally:
-        connection.close()
+    return catalogue_rows.rows(data_path, sql)
 
 
 def _audit_rows(data_path: Path) -> list[tuple[object, ...]]:
@@ -431,10 +452,8 @@ def _mark_projection_delivered(data_path: Path) -> None:
     """What a drained deliverer leaves behind: no undelivered rows. The
     mutation helpers below end with this so their facts read as indexed —
     the I-83 tests that need genuine lag skip the helpers' cleanup."""
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute("DELETE FROM projection_outbox")
-        connection.commit()
 
 
 def _ingest_facts(
@@ -530,10 +549,10 @@ def _retrieve(
     data_path: Path,
     command: Retrieve,
     *,
-    index: _ScriptedIndex | None,
+    index: IndexAdapter | None,
     now: datetime = _NOW,
     actor: Actor | None = None,
-    attic: _ScriptedAttic | None = None,
+    attic: AtticAdapter | None = None,
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
 ) -> RetrievalResult | Rejected:
@@ -562,7 +581,9 @@ def _command(
 # === Authorisation and shape =================================================
 
 
-def test_retrieve_denied_without_a_retrieve_grant(tmp_path: Path) -> None:
+def test_retrieve_denied_without_a_retrieve_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The instance chain, by the data-plane rule: an actor with no standing
     may not read — or meter — a realm chain through its own refusal."""
     _seed_catalogue(tmp_path)
@@ -580,7 +601,9 @@ def test_retrieve_denied_without_a_retrieve_grant(tmp_path: Path) -> None:
     assert index.calls == []
 
 
-def test_retrieve_denied_for_an_expired_grant(tmp_path: Path) -> None:
+def test_retrieve_denied_for_an_expired_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path, expires_at=_EXPIRED_TS)
 
@@ -591,6 +614,7 @@ def test_retrieve_denied_for_an_expired_grant(tmp_path: Path) -> None:
 
 
 def test_a_grant_on_an_ancestor_scope_authorises_a_descendant_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -606,7 +630,9 @@ def test_a_grant_on_an_ancestor_scope_authorises_a_descendant_request(
     assert outcome.hits == ()
 
 
-def test_a_grant_on_a_sibling_scope_does_not_authorise(tmp_path: Path) -> None:
+def test_a_grant_on_a_sibling_scope_does_not_authorise(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path, segments=(_SIBLING_JOB,))
 
@@ -616,7 +642,9 @@ def test_a_grant_on_a_sibling_scope_does_not_authorise(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
 
 
-def test_retrieve_in_an_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_retrieve_in_an_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
 
@@ -631,7 +659,9 @@ def test_retrieve_in_an_unknown_realm_is_not_found(tmp_path: Path) -> None:
     ]
 
 
-def test_a_malformed_scope_is_settled_before_anything_else(tmp_path: Path) -> None:
+def test_a_malformed_scope_is_settled_before_anything_else(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     scope = Scope(_REALM, (_JOB,))
@@ -649,7 +679,9 @@ def test_a_malformed_scope_is_settled_before_anything_else(tmp_path: Path) -> No
 # === The disabled posture (P-48) =============================================
 
 
-def test_retrieve_without_an_index_is_retrieval_disabled(tmp_path: Path) -> None:
+def test_retrieve_without_an_index_is_retrieval_disabled(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """``invalid_request``, never a 503: no retry will ever help, which is
     exactly what the after-delay class would falsely promise."""
     _seed_catalogue(tmp_path)
@@ -667,7 +699,9 @@ def test_retrieve_without_an_index_is_retrieval_disabled(tmp_path: Path) -> None
 # === Value and limit validation ==============================================
 
 
-def test_query_bounds_are_enforced_in_bytes(tmp_path: Path) -> None:
+def test_query_bounds_are_enforced_in_bytes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     index = _ScriptedIndex()
@@ -692,7 +726,7 @@ def test_query_bounds_are_enforced_in_bytes(tmp_path: Path) -> None:
     assert len(index.calls) == 1
 
 
-def test_budget_bounds_are_enforced(tmp_path: Path) -> None:
+def test_budget_bounds_are_enforced(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     index = _ScriptedIndex()
@@ -706,7 +740,7 @@ def test_budget_bounds_are_enforced(tmp_path: Path) -> None:
     assert {row[4] for row in _audit_rows(tmp_path)} == {"invalid_budget"}
 
 
-def test_a_boolean_budget_is_refused(tmp_path: Path) -> None:
+def test_a_boolean_budget_is_refused(catalogue: Catalogue, tmp_path: Path) -> None:
     """``True`` is an ``int`` to the interpreter and must not be one here."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
@@ -717,7 +751,9 @@ def test_a_boolean_budget_is_refused(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
 
 
-def test_a_non_trust_class_filter_member_is_refused(tmp_path: Path) -> None:
+def test_a_non_trust_class_filter_member_is_refused(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     filters = cast(frozenset[TrustClass], frozenset({"validated"}))
@@ -733,7 +769,7 @@ def test_a_non_trust_class_filter_member_is_refused(tmp_path: Path) -> None:
     ]
 
 
-def test_a_naive_as_of_is_refused(tmp_path: Path) -> None:
+def test_a_naive_as_of_is_refused(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
 
@@ -754,6 +790,7 @@ def test_a_naive_as_of_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_secret_bearing_query_is_rejected_before_the_index_is_consulted(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -780,7 +817,9 @@ def test_a_secret_bearing_query_is_rejected_before_the_index_is_consulted(
     ]
 
 
-def test_no_query_text_reaches_the_audit_chain(tmp_path: Path) -> None:
+def test_no_query_text_reaches_the_audit_chain(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The query is screened caller content (I-31): the allow event records
     scope, grant, disclosed identities and the filter fingerprint — never
     the query, on any outcome."""
@@ -799,6 +838,7 @@ def test_no_query_text_reaches_the_audit_chain(tmp_path: Path) -> None:
 
 
 def test_the_index_is_asked_for_the_ancestry_chain_root_through_self(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -828,6 +868,7 @@ def test_the_index_is_asked_for_the_ancestry_chain_root_through_self(
 
 
 def test_a_reconciled_candidate_is_disclosed_with_its_stored_fields(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -856,6 +897,7 @@ def test_a_reconciled_candidate_is_disclosed_with_its_stored_fields(
 
 
 def test_a_promoted_fact_disclosed_with_its_promotion_provenance(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -894,6 +936,7 @@ def test_a_promoted_fact_disclosed_with_its_promotion_provenance(
 
 
 def test_an_unknown_candidate_is_discarded_without_a_public_failure(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -909,6 +952,7 @@ def test_an_unknown_candidate_is_discarded_without_a_public_failure(
 
 
 def test_a_candidate_whose_stored_row_the_value_layer_refuses_is_discarded(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Migration 0003 pins ``scope_segments`` to minified JSON arrays but
@@ -921,8 +965,7 @@ def test_a_candidate_whose_stored_row_the_value_layer_refuses_is_discarded(
     (good_fact,) = _ingest_facts(tmp_path, bodies=("intact fact",))
     hostile_fact = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     rows = _rows(tmp_path, "SELECT assertion_id FROM assertions")
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute(
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
             "classification, assertion_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -930,14 +973,13 @@ def test_a_candidate_whose_stored_row_the_value_layer_refuses_is_discarded(
                 str(hostile_fact),
                 _REALM,
                 '[{"id":1,"kind":7}]',
-                "hostile body",
+                utf8("hostile body"),
                 "validated",
                 "internal",
                 cast(str, rows[0][0]),
                 _TS,
             ),
         )
-        connection.commit()
 
     outcome = _retrieve(
         tmp_path, _command(), index=_ScriptedIndex((hostile_fact, good_fact))
@@ -947,7 +989,9 @@ def test_a_candidate_whose_stored_row_the_value_layer_refuses_is_discarded(
     assert [hit.fact_id for hit in outcome.hits] == [good_fact]
 
 
-def test_sibling_and_descendant_scope_facts_are_invisible(tmp_path: Path) -> None:
+def test_sibling_and_descendant_scope_facts_are_invisible(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """SCOPE-01's inherited-ancestor rule, enforced against the index's own
     claims: a request at ``job-1`` sees realm-root and own-scope facts, and
     neither a sibling's nor a descendant's, whatever the adapter returns."""
@@ -974,7 +1018,9 @@ def test_sibling_and_descendant_scope_facts_are_invisible(tmp_path: Path) -> Non
     assert {hit.fact_id for hit in outcome.hits} == {root_fact, own_fact}
 
 
-def test_a_cross_realm_candidate_is_invisible(tmp_path: Path) -> None:
+def test_a_cross_realm_candidate_is_invisible(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path, realms=(_REALM, _OTHER_REALM))
     _seed_agent(tmp_path)
     _insert_grant(
@@ -996,6 +1042,7 @@ def test_a_cross_realm_candidate_is_invisible(tmp_path: Path) -> None:
 
 
 def test_trust_defaults_to_validated_and_widens_only_by_explicit_filter(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """TRUST-01 and TRUST-02's shape at module level: candidate and
@@ -1030,6 +1077,7 @@ def test_trust_defaults_to_validated_and_widens_only_by_explicit_filter(
 
 
 def test_the_classification_ceiling_is_the_maximum_across_covering_grants(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-80: the ceiling is derived server-side from the live ``retrieve``
@@ -1060,7 +1108,9 @@ def test_the_classification_ceiling_is_the_maximum_across_covering_grants(
     assert [hit.fact_id for hit in admitted.hits] == [fact_id]
 
 
-def test_a_fact_recorded_after_as_of_is_invisible(tmp_path: Path) -> None:
+def test_a_fact_recorded_after_as_of_is_invisible(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("late fact",), now=_NOW)
@@ -1076,7 +1126,9 @@ def test_a_fact_recorded_after_as_of_is_invisible(tmp_path: Path) -> None:
     assert outcome.hits == ()
 
 
-def test_world_validity_is_the_half_open_window(tmp_path: Path) -> None:
+def test_world_validity_is_the_half_open_window(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     valid_from = _NOW + timedelta(hours=1)
@@ -1101,7 +1153,9 @@ def test_world_validity_is_the_half_open_window(tmp_path: Path) -> None:
     assert isinstance(at_end, RetrievalResult) and at_end.hits == ()
 
 
-def test_point_in_time_recall_of_an_invalidated_fact(tmp_path: Path) -> None:
+def test_point_in_time_recall_of_an_invalidated_fact(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """I-81: invisible at and after its invalidation — including at the
     default query-time ``as_of`` — and visible to an earlier ``as_of``.
 
@@ -1134,6 +1188,7 @@ def test_point_in_time_recall_of_an_invalidated_fact(tmp_path: Path) -> None:
 
 
 def test_a_historical_hit_never_discloses_a_later_invalidation(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """P-42: a point-in-time read learns nothing recorded after the instant
@@ -1169,7 +1224,9 @@ def test_a_historical_hit_never_discloses_a_later_invalidation(
 # === Ordering, budget and duplicates =========================================
 
 
-def test_hits_are_ordered_by_recorded_at_ascending(tmp_path: Path) -> None:
+def test_hits_are_ordered_by_recorded_at_ascending(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     times = [_NOW + timedelta(minutes=offset) for offset in (0, 1, 2)]
@@ -1189,7 +1246,9 @@ def test_hits_are_ordered_by_recorded_at_ascending(tmp_path: Path) -> None:
     assert [hit.fact_id for hit in outcome.hits] == facts
 
 
-def test_same_instant_hits_tie_break_on_fact_identity(tmp_path: Path) -> None:
+def test_same_instant_hits_tie_break_on_fact_identity(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     # One assertion, two facts: identical recorded_at by construction. The
@@ -1205,6 +1264,7 @@ def test_same_instant_hits_tie_break_on_fact_identity(tmp_path: Path) -> None:
 
 
 def test_budget_assembly_stops_at_the_first_fact_that_does_not_fit(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-82: whole facts in deterministic order until the *next* would not
@@ -1233,6 +1293,7 @@ def test_budget_assembly_stops_at_the_first_fact_that_does_not_fit(
 
 
 def test_the_budget_counts_encoded_bytes_and_never_splits_a_fact(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1249,7 +1310,9 @@ def test_the_budget_counts_encoded_bytes_and_never_splits_a_fact(
     assert outcome.budget_exhausted is True
 
 
-def test_duplicate_candidates_collapse_to_one_hit(tmp_path: Path) -> None:
+def test_duplicate_candidates_collapse_to_one_hit(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("once only",))
@@ -1267,6 +1330,7 @@ def test_duplicate_candidates_collapse_to_one_hit(tmp_path: Path) -> None:
 
 
 def test_a_successful_retrieve_appends_the_allow_event_and_nothing_else(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """The read-audit-events precedent on the data plane: one durable allow
@@ -1319,29 +1383,53 @@ def test_a_successful_retrieve_appends_the_allow_event_and_nothing_else(
 # === index_pending (I-83) ====================================================
 
 
-def test_undelivered_relevant_projection_work_is_index_pending(
-    tmp_path: Path,
+def _assert_pending_by_backend(
+    catalogue: Catalogue,
+    data_path: Path,
+    outcome: RetrievalResult | Rejected,
+    index: _ScriptedIndex,
 ) -> None:
-    """The one public retrieval failure in the after-delay class: the index
-    is known to be behind and a retry after the deliverer catches up will
-    genuinely help. The lagging index is never even asked."""
-    _seed_catalogue(tmp_path)
-    _seed_agent(tmp_path)
-    _ingest_facts(tmp_path, bodies=("not yet projected",), deliver=False)
-    index = _ScriptedIndex()
-
-    outcome = _retrieve(tmp_path, _command(), index=index)
-
+    """I-83 by backend (PostgreSQL slice 6, ruling 4; note 3a, decision 5).
+    On SQLite with Graphiti, relevant pending work is ``index_pending`` in
+    the after-delay class and the lagging index is never asked. On
+    PostgreSQL it only means "not yet indexed": the index is asked once and
+    the request is allowed."""
+    retrieves = [row for row in _audit_rows(data_path) if row[2] == "retrieve"]
+    if catalogue.backend == "postgres":
+        assert isinstance(outcome, RetrievalResult)
+        assert len(index.calls) == 1
+        assert retrieves == [
+            ("realm", "data", "retrieve", "allow", "retrieval_completed")
+        ]
+        return
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INDEX_PENDING
     assert outcome.failure.retry is RetryClass.AFTER_DELAY
     assert index.calls == []
-    assert [row for row in _audit_rows(tmp_path) if row[2] == "retrieve"] == [
-        ("realm", "data", "retrieve", "deny", "index_pending")
-    ]
+    assert retrieves == [("realm", "data", "retrieve", "deny", "index_pending")]
 
 
-def test_pending_work_for_a_sibling_scope_does_not_block(tmp_path: Path) -> None:
+def test_undelivered_relevant_projection_work(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    """On SQLite, an after-delay failure: the index is known to be behind
+    and a retry after the deliverer catches up will genuinely help."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    (fact_id,) = _ingest_facts(tmp_path, bodies=("not yet projected",), deliver=False)
+    index = _ScriptedIndex()
+
+    outcome = _retrieve(tmp_path, _command(query="projected"), index=index)
+
+    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    if isinstance(outcome, RetrievalResult):
+        assert [hit.fact_id for hit in outcome.hits] == [fact_id]
+
+
+def test_pending_work_for_a_sibling_scope_does_not_block(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path, segments=())
     (own_fact,) = _ingest_facts(tmp_path, bodies=("own fact",))
@@ -1358,25 +1446,30 @@ def test_pending_work_for_a_sibling_scope_does_not_block(tmp_path: Path) -> None
     assert [hit.fact_id for hit in outcome.hits] == [own_fact]
 
 
-def test_pending_ancestor_scope_work_blocks_a_descendant_request(
+def test_pending_ancestor_scope_work_and_a_descendant_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """A realm-root fact is a candidate for every request in the realm
     (SCOPE-01), so undelivered root work means every descendant's recall
-    has a known gap."""
+    has a known gap: on SQLite, ``index_pending``."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path, segments=())
     _ingest_facts(
         tmp_path, bodies=("root fact",), scope=Scope(_REALM, ()), deliver=False
     )
+    index = _ScriptedIndex()
 
-    outcome = _retrieve(tmp_path, _command(), index=_ScriptedIndex())
+    outcome = _retrieve(tmp_path, _command(), index=index)
 
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.code is FailureCode.INDEX_PENDING
+    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    if isinstance(outcome, RetrievalResult):
+        assert outcome.hits == ()
 
 
-def test_pending_work_created_after_as_of_does_not_block(tmp_path: Path) -> None:
+def test_pending_work_created_after_as_of_does_not_block(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """A row queued after the moment the caller asks about cannot make that
     moment's answer stale: I-83 bounds the check at or before ``as_of``."""
     _seed_catalogue(tmp_path)
@@ -1396,29 +1489,35 @@ def test_pending_work_created_after_as_of_does_not_block(tmp_path: Path) -> None
     assert [hit.fact_id for hit in outcome.hits] == [old_fact]
 
 
-def test_an_undelivered_invalidation_also_blocks(tmp_path: Path) -> None:
+def test_an_undelivered_invalidation(catalogue: Catalogue, tmp_path: Path) -> None:
     """Both projection kinds matter: an undelivered invalidation means the
-    index still serves belief the catalogue has ended."""
+    index still serves belief the catalogue has ended, so on SQLite it is
+    ``index_pending`` too. On PostgreSQL the catalogue's own filters hide
+    the ended fact the index still names."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("soon retracted",))
     _invalidate_fact(tmp_path, fact_id, now=_NOW + timedelta(minutes=5), deliver=False)
+    index = _ScriptedIndex((fact_id,))
 
     outcome = _retrieve(
         tmp_path,
         _command(),
-        index=_ScriptedIndex((fact_id,)),
+        index=index,
         now=_NOW + timedelta(minutes=10),
     )
 
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.code is FailureCode.INDEX_PENDING
+    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    if isinstance(outcome, RetrievalResult):
+        assert outcome.hits == ()
 
 
 # === stale_index observability (P-47) ========================================
 
 
-def test_an_unknown_candidate_raises_the_stale_index_signal(tmp_path: Path) -> None:
+def test_an_unknown_candidate_raises_the_stale_index_signal(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """Operator signal, never a wire failure: the metric increments, the log
     event carries only the candidate UUID and the correlation id, and the
     response is served normally from the surviving candidates."""
@@ -1451,7 +1550,9 @@ def test_an_unknown_candidate_raises_the_stale_index_signal(tmp_path: Path) -> N
     }
 
 
-def test_discarded_but_present_candidates_raise_no_signal(tmp_path: Path) -> None:
+def test_discarded_but_present_candidates_raise_no_signal(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """P-47's line: lagging, invalidated, out-of-scope and trust-filtered
     candidates are ordinary I-79 discards — no metric, no log, nothing a
     caller or operator could mistake for corruption."""
@@ -1485,6 +1586,7 @@ def test_discarded_but_present_candidates_raise_no_signal(tmp_path: Path) -> Non
 
 
 def test_a_value_layer_refused_row_is_not_the_stale_index_signal(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Its identity exists, so what it evidences is catalogue corruption,
@@ -1494,8 +1596,7 @@ def test_a_value_layer_refused_row_is_not_the_stale_index_signal(
     _ingest_facts(tmp_path, bodies=("anchor fact",))
     hostile_fact = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     rows = _rows(tmp_path, "SELECT assertion_id FROM assertions")
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute(
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
             "classification, assertion_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1503,14 +1604,13 @@ def test_a_value_layer_refused_row_is_not_the_stale_index_signal(
                 str(hostile_fact),
                 _REALM,
                 '[{"id":1,"kind":7}]',
-                "hostile body",
+                utf8("hostile body"),
                 "validated",
                 "internal",
                 cast(str, rows[0][0]),
                 _TS,
             ),
         )
-        connection.commit()
     metrics = Metrics()
     stream = StringIO()
     logger = configure_logging(stream)
@@ -1533,6 +1633,7 @@ def test_a_value_layer_refused_row_is_not_the_stale_index_signal(
 
 
 def test_the_result_is_independent_of_the_adapter_candidate_order(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1652,6 +1753,7 @@ def test_budget_assembly_is_deterministic_and_never_splits_a_fact(
 
 
 def test_evidence_01_an_attic_hit_maps_to_the_facts_of_its_assertion(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """`EVIDENCE-01`: an authorised exact-evidence hit at the requested
@@ -1674,7 +1776,9 @@ def test_evidence_01_an_attic_hit_maps_to_the_facts_of_its_assertion(
     assert attic.calls == [("how did the build go", 4096)]
 
 
-def test_evidence_01_reaches_evidence_at_an_ancestor_scope(tmp_path: Path) -> None:
+def test_evidence_01_reaches_evidence_at_an_ancestor_scope(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """The amended P-43 direction: evidence recorded at an ancestor of the
     request scope is in reach, exactly as an ancestor-scope fact is under
     SCOPE-01. The pre-amendment (audit-read) direction would discard it."""
@@ -1696,6 +1800,7 @@ def test_evidence_01_reaches_evidence_at_an_ancestor_scope(tmp_path: Path) -> No
 
 
 def test_evidence_02_sibling_descendant_and_cross_realm_hits_are_discarded(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """`EVIDENCE-02`, all three directions at once, with the adapter naming
@@ -1729,6 +1834,7 @@ def test_evidence_02_sibling_descendant_and_cross_realm_hits_are_discarded(
 
 
 def test_evidence_03_unknown_and_above_clearance_hits_are_discarded(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """`EVIDENCE-03`: an identity the catalogue never held and a record
@@ -1754,6 +1860,7 @@ def test_evidence_03_unknown_and_above_clearance_hits_are_discarded(
 
 
 def test_an_attic_candidate_whose_payload_digest_mismatches_is_discarded(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-69's digest check still stands in front of the mapping: bytes that
@@ -1777,7 +1884,9 @@ def test_an_attic_candidate_whose_payload_digest_mismatches_is_discarded(
     assert b"cairn_evidence_digest_mismatch_total 1.0" in metrics.render()[0]
 
 
-def test_attic_facts_face_the_identical_fact_filters(tmp_path: Path) -> None:
+def test_attic_facts_face_the_identical_fact_filters(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """P-43's "each of which passes the identical I-79/I-80/I-81 fact
     filters": reaching a fact through evidence is not a way around trust or
     point-in-time visibility. The same assertion's facts are visible before
@@ -1808,6 +1917,7 @@ def test_attic_facts_face_the_identical_fact_filters(tmp_path: Path) -> None:
 
 
 def test_a_fact_reached_by_both_modalities_is_disclosed_once(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1816,7 +1926,7 @@ def test_a_fact_reached_by_both_modalities_is_disclosed_once(
 
     outcome = _retrieve(
         tmp_path,
-        _command(),
+        _command(query="claim"),
         index=_ScriptedIndex(fact_ids),
         attic=_ScriptedAttic((evidence_id,)),
     )
@@ -1827,6 +1937,7 @@ def test_a_fact_reached_by_both_modalities_is_disclosed_once(
 
 
 def test_the_two_modalities_are_merged_before_ordering_and_budget(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-82 governs the merged set, not each modality's share of it: an
@@ -1855,6 +1966,7 @@ def test_the_two_modalities_are_merged_before_ordering_and_budget(
 
 
 def test_a_failing_attic_search_narrows_recall_without_failing_the_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """An Attic outage must not fail a retrieval the index can already
@@ -1874,7 +1986,9 @@ def test_a_failing_attic_search_narrows_recall_without_failing_the_request(
     assert [hit.fact_id for hit in outcome.hits] == [fact_id]
 
 
-def test_a_disabled_attic_is_simply_not_consulted(tmp_path: Path) -> None:
+def test_a_disabled_attic_is_simply_not_consulted(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """P-14's absence-not-null-object rule: with exact evidence disabled
     there is no adapter, retrieval runs the index modality alone, and the
     evidence-backed facts remain reachable through the index."""
@@ -1890,7 +2004,9 @@ def test_a_disabled_attic_is_simply_not_consulted(tmp_path: Path) -> None:
     assert [hit.fact_id for hit in outcome.hits] == list(fact_ids)
 
 
-def test_external_custody_evidence_maps_to_no_facts(tmp_path: Path) -> None:
+def test_external_custody_evidence_maps_to_no_facts(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     """A reconciled record with no assertion — external-custody evidence a
     hostile adapter may name — maps to nothing and is dropped, rather than
     reaching for facts that do not exist."""
@@ -1928,7 +2044,9 @@ def test_external_custody_evidence_maps_to_no_facts(tmp_path: Path) -> None:
     assert outcome.hits == ()
 
 
-def test_an_attic_returning_nothing_adds_nothing(tmp_path: Path) -> None:
+def test_an_attic_returning_nothing_adds_nothing(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("index-only fact",))
@@ -1942,3 +2060,1634 @@ def test_an_attic_returning_nothing_adds_nothing(tmp_path: Path) -> None:
 
     assert isinstance(outcome, RetrievalResult)
     assert [hit.fact_id for hit in outcome.hits] == [fact_id]
+
+
+# === The read boundary (slice 5, design note 4, decision 5) ==================
+
+
+class _ProbedIndex(_ScriptedIndex):
+    """As ``_ScriptedIndex``, recording the reads open at each search, and
+    running ``meanwhile`` there when given: the point another request
+    overlaps this one."""
+
+    def __init__(
+        self,
+        scopes: Scopes,
+        results: tuple[UUID, ...] = (),
+        meanwhile: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(results)
+        self.scopes = scopes
+        self.meanwhile = meanwhile
+
+    def search(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> tuple[UUID, ...]:
+        self.scopes.at_index.append(self.scopes.reads)
+        if self.meanwhile is not None:
+            self.meanwhile()
+        return super().search(query, limit, partition_keys)
+
+
+class _ProbedAttic(_ScriptedAttic):
+    """As ``_ScriptedAttic``, recording the reads open at each search and
+    each fetch."""
+
+    def __init__(self, scopes: Scopes, results: tuple[UUID, ...] = ()) -> None:
+        super().__init__(results)
+        self.scopes = scopes
+
+    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
+        self.scopes.at_search.append(self.scopes.reads)
+        return super().search(query, limit)
+
+    def fetch(
+        self, evidence_id: UUID
+    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
+        self.scopes.at_fetch.append(self.scopes.reads)
+        return super().fetch(evidence_id)
+
+
+# Pages past this raise, which retrieval swallows as a failed search, so
+# that a paging loop that never ends fails its test instead of hanging it.
+_PAGE_GUARD = 50
+
+
+class _ProbedPagingAttic(_ProbedAttic):
+    """As ``_ProbedAttic``, and ``SearchPaging``: each result's payload id
+    is its place in ``results``, from 1, and the bound is the last. A page
+    past ``_PAGE_GUARD`` raises, so that paging that never ends fails the
+    test rather than hanging it."""
+
+    def search_bound(self) -> int:
+        self.scopes.at_search.append(self.scopes.reads)
+        return len(self.results)
+
+    def search_after(
+        self, query: str, limit: int, after: int, through: int
+    ) -> tuple[tuple[int, UUID], ...]:
+        self.scopes.at_search.append(self.scopes.reads)
+        if len(self.scopes.at_search) > _PAGE_GUARD:
+            raise AssertionError("the paging did not end")
+        numbered = tuple(enumerate(self.results, 1))
+        return tuple(p for p in numbered if after < p[0] <= through)[:limit]
+
+
+def _tracked_retrieve(
+    data_path: Path,
+    scopes: Scopes,
+    command: Retrieve,
+    *,
+    index: _ScriptedIndex,
+    attic: AtticAdapter | None,
+    actor: Actor | None = None,
+) -> RetrievalResult | Rejected:
+    """As ``_retrieve``, with the authority's reads and its transactions'
+    writes on one store counted in ``scopes``."""
+    store = cast(CatalogueStore, TrackedStore(catalogue_store(data_path), scopes))
+    seed = next(_UUID_SEEDS)
+    authority = CairnAuthority(
+        store,
+        CatalogueTransactions(
+            store,
+            writer_gate=threading.Lock(),
+            clock=lambda: _NOW,
+            uuid_factory=_uuid_seq(seed + 0x00080000),
+        ),
+        clock=lambda: _NOW,
+        uuid_factory=_uuid_seq(seed),
+        exact_evidence_enabled=True,
+        screen=SecretScreen(),
+        index=index,
+        attic=attic,
+    )
+    return authority.retrieve(
+        actor or _agent_actor(), command, correlation_id=_CORRELATION_ID
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("allow", "retrieval_completed"),
+        ("paged", "retrieval_completed"),
+        ("shape", "invalid_scope"),
+        ("realm", "realm_not_found"),
+        ("grant", "retrieve_grant_not_held"),
+        ("value", "invalid_budget"),
+        ("screen", None),
+        ("pending", "index_pending"),
+    ],
+)
+def test_a_retrieve_holds_one_store_scope_at_a_time(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    reason: str | None,
+) -> None:
+    """Design note 4, build condition 3, as note 3a orders the reads:
+    admission is one read, closed before the index, the Attic or the audit
+    is reached; reconciliation's read and the final read D are each their
+    own, D loading the index candidates and mapping the Attic's evidence.
+    No read is open at the index's search, the Attic's search or any
+    fetch, or when the audit write is entered. The pure scope-shape check
+    runs before any connection is taken or has been; its refusal reads the
+    instance identity in a read of its own. An Attic that pages (PR 5.4b)
+    has its bound read, then is searched and reconciled in reads of their
+    own per page: here, with pages of seven, a full page of seven unknown
+    identities, then the claim's own short page. The pending fixture is
+    refused in admission on SQLite and allowed on PostgreSQL, where I-83
+    is not checked (note 3a, decision 5)."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    _seed_outsider(tmp_path)
+    fact_ids, evidence_id = _ingest_with_evidence(tmp_path, bodies=("a claim",))
+    if case == "pending":
+        _ingest_facts(tmp_path, bodies=("not yet projected",), deliver=False)
+        if catalogue.backend == "postgres":
+            reason = "retrieval_completed"
+    malformed = Scope(_REALM, (_JOB,))
+    object.__setattr__(malformed, "segments", (_JOB,) * 17)
+    command = {
+        "shape": _command(scope=malformed),
+        "realm": _command(scope=Scope("ghost", (_JOB,))),
+        "value": _command(budget=0),
+        "screen": _command(query=_PEM_QUERY),
+    }.get(case, _command())
+    monkeypatch.setattr(retrieval, "_ATTIC_PAGE", 7)
+    scopes = Scopes()
+    index = _ProbedIndex(scopes, fact_ids)
+    unknown = tuple(UUID(f"dddddddd-{n:04x}-4ddd-8ddd-dddddddddddd") for n in range(7))
+    attic = (
+        _ProbedPagingAttic(scopes, (*unknown, evidence_id))
+        if case == "paged"
+        else _ProbedAttic(scopes, (evidence_id,))
+    )
+    shape_checked: list[tuple[int, int]] = []
+    shape_check = _scope_shape_failure
+
+    def probed_shape_check(scope: Scope) -> str | None:
+        shape_checked.append((scopes.held, scopes.opened))
+        return shape_check(scope)
+
+    monkeypatch.setattr(retrieval, "_scope_shape_failure", probed_shape_check)
+
+    outcome = _tracked_retrieve(
+        tmp_path,
+        scopes,
+        command,
+        index=index,
+        attic=attic,
+        actor=_outsider_actor() if case == "grant" else None,
+    )
+
+    paged = case == "paged"
+    allowed = case in ("allow", "paged") or (
+        case == "pending" and catalogue.backend == "postgres"
+    )
+    assert isinstance(outcome, RetrievalResult if allowed else Rejected)
+    if allowed:
+        assert [hit.fact_id for hit in cast(RetrievalResult, outcome).hits] == list(
+            fact_ids
+        )
+    assert scopes.at_index == ([0] if allowed else [])
+    assert scopes.at_search == ([0, 0, 0] if paged else [0] if allowed else [])
+    assert scopes.at_fetch == ([0] if allowed else [])
+    assert scopes.at_write == [0]
+    assert shape_checked == [(0, 0)]
+    assert scopes.most == 1
+    # A, a reconciliation read per page, D.
+    assert scopes.opened == (4 if paged else 3 if allowed else 1)
+    if reason is not None:
+        assert [row[4] for row in _audit_rows(tmp_path) if row[2] == "retrieve"] == [
+            reason
+        ]
+
+
+def test_two_overlapping_retrieves_each_hold_one_store_scope(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Build condition 3's overlap: the first retrieve is held in its index
+    search while a second runs to completion on the same store; each
+    request still holds at most one store scope, and neither has a read
+    open at the other's work."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    fact_ids, evidence_id = _ingest_with_evidence(tmp_path, bodies=("a claim",))
+    first, second = Scopes(), Scopes()
+    outcomes: list[RetrievalResult | Rejected] = []
+
+    def overlap() -> None:
+        outcomes.append(
+            _tracked_retrieve(
+                tmp_path,
+                second,
+                _command(),
+                index=_ProbedIndex(second, fact_ids),
+                attic=_ProbedAttic(second, (evidence_id,)),
+            )
+        )
+
+    outcomes.append(
+        _tracked_retrieve(
+            tmp_path,
+            first,
+            _command(),
+            index=_ProbedIndex(first, fact_ids, meanwhile=overlap),
+            attic=_ProbedAttic(first, (evidence_id,)),
+        )
+    )
+
+    assert len(outcomes) == 2
+    for outcome in outcomes:
+        assert isinstance(outcome, RetrievalResult)
+        assert [hit.fact_id for hit in outcome.hits] == list(fact_ids)
+    for scopes in (first, second):
+        assert scopes.at_index == scopes.at_search == scopes.at_fetch == [0]
+        assert scopes.at_write == [0]
+        assert scopes.most == 1
+        assert scopes.opened == 3
+
+
+def test_the_assertion_mapping_is_chunked_and_crosses_a_chunk_boundary(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build condition 1: the mapping binds at most ``_SELECT_CHUNK``
+    evidence identities per statement, in one read, and returns the exact
+    union of what every chunk reaches, each fact once. With the chunk made
+    two, the first chunk alone reaches one fact, the second alone another,
+    and a third is reached from both, through a copy of its evidence
+    record in the second."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    (first,), first_evidence = _ingest_with_evidence(tmp_path, bodies=("first",))
+    (shared,), shared_evidence = _ingest_with_evidence(tmp_path, bodies=("shared",))
+    (second,), second_evidence = _ingest_with_evidence(tmp_path, bodies=("second",))
+    copy = UUID("dddddddd-0001-4ddd-8ddd-dddddddddddd")
+    with catalogue_rows.write(tmp_path) as connection:
+        connection.execute(
+            "INSERT INTO evidence_records (evidence_id, realm_id, "
+            "scope_segments, classification, payload_digest, assertion_id, "
+            "payload_length, external_uri, recorded_at) "
+            "SELECT ?, realm_id, scope_segments, classification, "
+            "payload_digest, assertion_id, payload_length, external_uri, "
+            "recorded_at FROM evidence_records WHERE evidence_id = ?",
+            (str(copy), str(shared_evidence)),
+        )
+    monkeypatch.setattr(retrieval, "_SELECT_CHUNK", 2)
+    # Chunks: (first, shared) and (second, the shared copy).
+    identities = (first_evidence, shared_evidence, second_evidence, copy)
+    union = tuple(sorted((first, shared, second), key=str))
+    sent: list[int] = []
+    with catalogue_store(tmp_path).read() as connection:
+        fetch = fetch_from(connection)
+
+        def recording(
+            sql: str, parameters: Sequence[object]
+        ) -> tuple[tuple[object, ...], ...]:
+            sent.append(len(parameters))
+            return fetch(sql, parameters)
+
+        assert retrieval._assertion_fact_ids(recording, identities) == union
+    assert sent == [2, 2]
+
+    outcome = _retrieve(
+        tmp_path,
+        _command(),
+        index=_ScriptedIndex(),
+        attic=_ScriptedAttic(identities),
+    )
+    assert isinstance(outcome, RetrievalResult)
+    assert sorted((hit.fact_id for hit in outcome.hits), key=str) == list(union)
+
+
+# === The cap after eligibility (PR 5.4b) ======================================
+#
+# A difference from SQLite, by Operator's decision: PostgreSQL's Attic pages past
+# the matches reconciliation rejects, so that the cap applies after
+# eligibility and a match the caller may not see cannot displace one it may
+# see. SQLite's Attic is searched once with the cap, before eligibility, so
+# there it can, a known limit; these tests pin that it still does. The page is made
+# two matches, so that a few payloads cross real page boundaries.
+
+_TEST_PAGE = 2
+
+
+class _CountedPostgresAttic(PostgresAttic):
+    """PostgreSQL's real Attic, recording the bound read, the position,
+    size and bound of each page asked for, how many matches each page
+    returned, and each identity fetched."""
+
+    def __init__(self, transactions: CatalogueTransactions) -> None:
+        super().__init__(transactions)
+        self.bounds: list[int] = []
+        self.pages: list[tuple[int, int, int]] = []
+        self.returned: list[int] = []
+        self.fetched: list[UUID] = []
+
+    def search_bound(self) -> int:
+        self.bounds.append(super().search_bound())
+        return self.bounds[-1]
+
+    def search_after(
+        self, query: str, limit: int, after: int, through: int
+    ) -> tuple[tuple[int, UUID], ...]:
+        self.pages.append((after, limit, through))
+        if len(self.pages) > _PAGE_GUARD:
+            raise AssertionError("the paging did not end")
+        page = super().search_after(query, limit, after, through)
+        self.returned.append(len(page))
+        return page
+
+    def fetch(
+        self, evidence_id: UUID
+    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
+        self.fetched.append(evidence_id)
+        return super().fetch(evidence_id)
+
+
+class _CountedSqliteAttic(SqliteAttic):
+    """SQLite's real Attic, recording each search and each identity
+    fetched."""
+
+    def __init__(self, data_path: Path) -> None:
+        super().__init__(data_path)
+        self.searches: list[tuple[str, int]] = []
+        self.fetched: list[UUID] = []
+
+    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
+        self.searches.append((query, limit))
+        return super().search(query, limit)
+
+    def fetch(
+        self, evidence_id: UUID
+    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
+        self.fetched.append(evidence_id)
+        return super().fetch(evidence_id)
+
+
+def _attic_transactions(store: CatalogueStore) -> CatalogueTransactions:
+    return CatalogueTransactions(
+        store,
+        writer_gate=threading.Lock(),
+        clock=lambda: _NOW,
+        uuid_factory=_uuid_seq(0x0E000000),
+    )
+
+
+def _attic_world(
+    catalogue: Catalogue,
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hidden: int,
+    visible: tuple[str, ...] = ("y",),
+) -> tuple[
+    _CountedPostgresAttic | _CountedSqliteAttic, tuple[UUID, ...], tuple[UUID, ...]
+]:
+    """A caller cleared for internal; ``hidden`` restricted assertions,
+    stored first so that their payloads have the lower ids; then an
+    internal assertion of each one-byte fact in ``visible``. Every payload
+    is the same matching bytes, delivered to the backend's real Attic and,
+    on PostgreSQL, made searchable by repair passes. The facts are
+    reachable only through the Attic. The identities minted from the
+    visible assertions on are the same in every world, so that two worlds'
+    results compare whole. Returns the Attic, the hidden evidence and the
+    visible evidence."""
+    _seed_catalogue(path, catalogue=catalogue)
+    _seed_agent(path, read_clearance=Classification.INTERNAL)
+    hidden_evidence = tuple(
+        _ingest_with_evidence(
+            path, bodies=(f"h{n}",), classification=Classification.RESTRICTED
+        )[1]
+        for n in range(hidden)
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__], "_UUID_SEEDS", itertools.count(0x0F000000, 0x00100000)
+    )
+    visible_evidence = tuple(
+        _ingest_with_evidence(path, bodies=(body,))[1] for body in visible
+    )
+    transactions = _attic_transactions(catalogue_store(path))
+    attic: _CountedPostgresAttic | _CountedSqliteAttic
+    if catalogue.backend == "postgres":
+        attic = _CountedPostgresAttic(transactions)
+    else:
+        attic = _CountedSqliteAttic(path)
+    assert (
+        deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW).remaining == 0
+    )
+    if isinstance(attic, PostgresAttic):
+        assert any(attic.repair_search(logger=None)[1] == 0 for _ in range(20))
+    return attic, hidden_evidence, visible_evidence
+
+
+def _realm_sequence(path: Path) -> int:
+    rows = _rows(
+        path,
+        "SELECT max(sequence) FROM audit_events WHERE chain_kind = 'realm'",
+    )
+    return cast(int, rows[0][0])
+
+
+def _attic_retrieve(
+    path: Path, attic: AtticAdapter, scopes: Scopes | None = None
+) -> tuple[RetrievalResult, tuple[UUID, ...]]:
+    """A retrieve at a budget of one byte whose query every payload
+    matches, its store scopes counted in ``scopes`` when given, and the
+    fact identities of the one realm event it appends, which is its allow
+    event."""
+    before = _realm_sequence(path)
+    command = _command(query="deterministic", budget=1)
+    outcome = (
+        _retrieve(path, command, index=_ScriptedIndex(), attic=attic)
+        if scopes is None
+        else _tracked_retrieve(
+            path, scopes, command, index=_ScriptedIndex(), attic=attic
+        )
+    )
+    assert isinstance(outcome, RetrievalResult)
+    assert _realm_sequence(path) == before + 1
+    event = _last_realm_event(path).draft
+    assert (
+        event.action_code,
+        event.outcome,
+        event.reason_code,
+        event.affected_fact_ids,
+    ) == (
+        "retrieve",
+        Outcome.ALLOW,
+        "retrieval_completed",
+        tuple(sorted((hit.fact_id for hit in outcome.hits), key=str)),
+    )
+    return outcome, event.affected_fact_ids
+
+
+def _payload_ids(path: Path) -> list[int]:
+    """PostgreSQL's payload ids, ascending."""
+    rows = _rows(path, "SELECT id FROM attic_payloads ORDER BY id")
+    return [cast(int, row[0]) for row in rows]
+
+
+def _page_starts(ids: list[int], through: int) -> list[int]:
+    """Where pages of ``_TEST_PAGE`` over these matches start, up to the
+    bound: 0, then after each full page's last id below it."""
+    return [0, *(i for i in ids[_TEST_PAGE - 1 :: _TEST_PAGE] if i < through)]
+
+
+@pytest.mark.parametrize("hidden", [1, 5])
+def test_an_unseen_earlier_attic_match_does_not_displace_a_visible_hit(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hidden: int,
+) -> None:
+    """The security review's P1 on PR 5.4, with pages of two matches: one
+    restricted match shares the visible fact's page; five fill two whole
+    pages of rejected candidates before it. On PostgreSQL the response is
+    the one it is with no restricted match: the same hits in the same
+    order, the same budget fields and the same fact identities in the allow
+    event; the bound is read once, each page is of the fixed size, starts
+    after the last payload of the one before and stops at the bound, and
+    no restricted payload is fetched. On SQLite the visible fact is still
+    lost, a known limit."""
+    monkeypatch.setattr(retrieval, "_ATTIC_PAGE", _TEST_PAGE)
+    alone_attic, _, _ = _attic_world(
+        catalogue, tmp_path / "alone", monkeypatch, hidden=0
+    )
+    attic, hidden_evidence, _ = _attic_world(
+        catalogue, tmp_path / "hidden", monkeypatch, hidden=hidden
+    )
+
+    alone, alone_audited = _attic_retrieve(tmp_path / "alone", alone_attic)
+    seen, seen_audited = _attic_retrieve(tmp_path / "hidden", attic)
+
+    assert [hit.body for hit in alone.hits] == ["y"]
+    assert (alone.budget_consumed, alone.budget_exhausted) == (1, False)
+    assert not set(attic.fetched) & set(hidden_evidence)
+    if isinstance(attic, _CountedPostgresAttic):
+        assert (seen, seen_audited) == (alone, alone_audited)
+        ids = _payload_ids(tmp_path / "hidden")
+        assert attic.bounds == [ids[-1]]
+        whole = hidden // _TEST_PAGE
+        starts = [0, *(ids[n * _TEST_PAGE - 1] for n in range(1, whole + 1))]
+        assert attic.pages == [(at, _TEST_PAGE, ids[-1]) for at in starts]
+    else:
+        assert (seen.hits, seen.budget_consumed, seen_audited) == ((), 0, ())
+        assert attic.searches == [("deterministic", 1)]
+
+
+@pytest.mark.parametrize("hidden", [4, 5])
+def test_an_attic_search_whose_every_match_is_unseen_ends_with_no_hit(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hidden: int,
+) -> None:
+    """Restricted matches and nothing else, with pages of two, and every
+    store scope of the retrieve counted. On PostgreSQL the bound is read
+    once and the paging ends at the bound (after two full pages of four) or
+    at a page that is not full (one match after five); the store reads are
+    the admission and the final read D, the bound's, and one search and
+    one reconciliation admission per page, not per match, one at a time.
+    On SQLite one search, and the admission, reconciliation and final
+    reads. Neither fetches a restricted payload."""
+    monkeypatch.setattr(retrieval, "_ATTIC_PAGE", _TEST_PAGE)
+    world, _, _ = _attic_world(
+        catalogue, tmp_path, monkeypatch, hidden=hidden, visible=()
+    )
+    scopes = Scopes()
+    attic = world
+    if isinstance(world, _CountedPostgresAttic):
+        tracked = TrackedStore(catalogue_store(tmp_path), scopes)
+        attic = _CountedPostgresAttic(
+            _attic_transactions(cast(CatalogueStore, tracked))
+        )
+
+    outcome, audited = _attic_retrieve(tmp_path, attic, scopes)
+
+    assert (outcome.hits, outcome.budget_consumed, audited) == ((), 0, ())
+    assert attic.fetched == []
+    assert scopes.most == 1
+    if isinstance(attic, _CountedPostgresAttic):
+        ids = _payload_ids(tmp_path)
+        assert attic.bounds == [ids[-1]]
+        starts = _page_starts(ids, ids[-1])
+        assert attic.pages == [(at, _TEST_PAGE, ids[-1]) for at in starts]
+        pages = len(starts)
+        assert pages == -(-hidden // _TEST_PAGE) < hidden
+        # Admission and the final read D, the bound, then a search and a
+        # reconciliation admission per page; no fetch.
+        assert scopes.opened == 2 + 1 + 2 * pages
+    else:
+        assert attic.searches == [("deterministic", 1)]
+        assert scopes.opened == 3
+
+
+def test_a_one_byte_budget_fetches_one_of_a_pages_eligible_candidates(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three eligible one-byte facts, all returned by one page of the real
+    size: at a budget of one byte only the first payload is fetched, and
+    its fact is the hit."""
+    attic, _, visible = _attic_world(
+        catalogue, tmp_path, monkeypatch, hidden=0, visible=("y", "z", "w")
+    )
+
+    outcome, _ = _attic_retrieve(tmp_path, attic)
+
+    assert [hit.body for hit in outcome.hits] == ["y"]
+    assert attic.fetched == [visible[0]]
+    if isinstance(attic, _CountedPostgresAttic):
+        bound = _payload_ids(tmp_path)[-1]
+        assert attic.pages == [(0, retrieval._ATTIC_PAGE, bound)]
+        assert attic.returned == [3]
+
+
+# === Read D and the failure rule (PostgreSQL slice 6, design note 3a) =========
+#
+# Retrieve admits in read A, asks the index with no read open, reconciles the
+# Attic's evidence under A's ceiling, then decides everything disclosed and
+# audited in one final read D that re-evaluates the caller's grants and
+# ceiling. Changes after admission are made inside an adapter
+# double by W, on stores of its own: a grant revocation is fixture injection,
+# a direct row insert that no principal is authorised to make, while W's
+# ingest and invalidation go through the authority under W's own grant. W
+# records each receipt or exception, re-raises nothing, and the test asserts
+# the exact list after the request returns. The request has a
+# correlation id of its own, so that its events are told from W's and the
+# fixture's.
+
+_REQUEST_CID = UUID("88888888-0000-4888-8888-000000000001")
+_WRITER_CID = UUID("88888888-0000-4888-8888-000000000002")
+_WRITER_ID = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+_WRITER_CREDENTIAL_ID = UUID("cccccccc-dddd-4ccc-8ccc-cccccccccccc")
+_WRITER_GRANT_ID = UUID("eeeeeeee-3333-4eee-8eee-eeeeeeeeeeee")
+
+
+def _seed_writer(data_path: Path) -> None:
+    _insert_principal(data_path, _WRITER_ID, label="writer")
+    _insert_credential(data_path, _WRITER_CREDENTIAL_ID, _WRITER_ID)
+    _insert_grant(
+        data_path,
+        grant_id=_WRITER_GRANT_ID,
+        principal_id=_WRITER_ID,
+        segments=(),
+        operations=frozenset(
+            {GrantOperation.INGEST, GrantOperation.PROMOTE, GrantOperation.INVALIDATE}
+        ),
+    )
+
+
+def _revoke_row(data_path: Path, grant_id: UUID, *, by: UUID | None = None) -> None:
+    with catalogue_rows.write(data_path) as connection:
+        connection.execute(
+            "INSERT INTO grant_revocations "
+            "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
+            (str(grant_id), _TS, None if by is None else str(by), "test_revocation"),
+        )
+
+
+class _Writer:
+    """W: on its own stores, at the request's clock, with its own
+    correlation id; each receipt or exception recorded in order. Its ingest
+    and invalidation are authorised by W's grant; ``revoke`` is fixture
+    injection, not an act of W's authority."""
+
+    def __init__(self, data_path: Path) -> None:
+        self.data_path = data_path
+        self.receipts: list[object] = []
+        base = next(_UUID_SEEDS)  # a window of its own, as every authority's
+        self._authority = CairnAuthority(
+            catalogue_store(data_path),
+            CatalogueTransactions(
+                catalogue_store(data_path),
+                writer_gate=threading.Lock(),
+                clock=lambda: _NOW,
+                uuid_factory=_uuid_seq(base + 0x00080000),
+            ),
+            clock=lambda: _NOW,
+            uuid_factory=_uuid_seq(base),
+            exact_evidence_enabled=True,
+            screen=SecretScreen(),
+        )
+        self._actor = Actor(
+            principal_id=_WRITER_ID, credential_id=_WRITER_CREDENTIAL_ID
+        )
+
+    def revoke(self, grant_id: UUID) -> None:
+        """Fixture injection: the revocation row inserted directly, with no
+        revoker, as no authorised operation of W's."""
+        try:
+            _revoke_row(self.data_path, grant_id)
+            self.receipts.append(("revoked", grant_id))
+        except Exception as error:  # recorded, asserted after the request
+            self.receipts.append(error)
+
+    def ingest(self, body: str) -> tuple[tuple[UUID, ...], UUID | None]:
+        """A validated internal fact with its exact evidence; its fact ids
+        and evidence id, or nothing if the ingest did not commit."""
+        try:
+            outcome = self._authority.ingest(
+                self._actor,
+                IngestAssertion(
+                    scope=_SCOPE,
+                    classification=Classification.INTERNAL,
+                    source_type=SourceType.AGENT_CLAIM,
+                    facts=(FactDraft(body=body, valid_from=None, valid_to=None),),
+                    requested_trust=TrustClass.VALIDATED,
+                    evidence_payload=_EVIDENCE_PAYLOAD,
+                ),
+                idempotency_key=_next_key(),
+                correlation_id=_WRITER_CID,
+            )
+        except Exception as error:
+            self.receipts.append(error)
+            return (), None
+        self.receipts.append(outcome)
+        if not isinstance(outcome, Committed):
+            return (), None
+        return outcome.value.fact_ids, outcome.value.evidence_id
+
+    def invalidate(self, fact_id: UUID) -> None:
+        """Invalidated at the request's clock, which is its ``as_of``."""
+        try:
+            self.receipts.append(
+                self._authority.invalidate(
+                    self._actor,
+                    InvalidateFacts((fact_id,), "superseded meanwhile", None),
+                    idempotency_key=_next_key(),
+                    correlation_id=_WRITER_CID,
+                )
+            )
+        except Exception as error:
+            self.receipts.append(error)
+
+
+class _HookedIndex(_ScriptedIndex):
+    """As ``_ScriptedIndex``, running ``meanwhile`` inside the search before
+    it answers, or raising when ``fails``; ``scopes``, when given, records
+    the reads open at the search."""
+
+    def __init__(
+        self,
+        results: tuple[UUID, ...] = (),
+        *,
+        scopes: Scopes | None = None,
+        fails: bool = False,
+    ) -> None:
+        super().__init__(results)
+        self.meanwhile: Callable[[], None] | None = None
+        self.scopes = scopes
+        self.fails = fails
+
+    def search(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> tuple[UUID, ...]:
+        if self.scopes is not None:
+            self.scopes.at_index.append(self.scopes.reads)
+        if self.meanwhile is not None:
+            self.meanwhile()
+        found = super().search(query, limit, partition_keys)
+        if self.fails:
+            raise TimeoutError("index wait elapsed")
+        return found
+
+
+class _HookedAttic(_ScriptedAttic):
+    """As ``_ScriptedAttic``, running ``meanwhile`` inside the search before
+    it answers, or inside the fetch numbered ``at_fetch`` (from 1)."""
+
+    def __init__(
+        self, results: tuple[UUID, ...] = (), *, at_fetch: int | None = None
+    ) -> None:
+        super().__init__(results)
+        self.meanwhile: Callable[[], None] | None = None
+        self.at_fetch = at_fetch
+
+    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
+        if self.at_fetch is None and self.meanwhile is not None:
+            self.meanwhile()
+        return super().search(query, limit)
+
+    def fetch(
+        self, evidence_id: UUID
+    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
+        fetched = super().fetch(evidence_id)
+        if len(self.fetches) == self.at_fetch and self.meanwhile is not None:
+            self.meanwhile()
+        return fetched
+
+
+def _request(
+    data_path: Path, index: _ScriptedIndex, attic: AtticAdapter | None
+) -> RetrievalResult | Rejected:
+    return _authority(data_path, index=index, attic=attic).retrieve(
+        _agent_actor(), _command(), correlation_id=_REQUEST_CID
+    )
+
+
+def _events(data_path: Path, correlation_id: UUID) -> list[AuditEvent]:
+    rows = _rows(
+        data_path,
+        "SELECT canonical_event FROM audit_events ORDER BY chain_kind, sequence",
+    )
+    events = [parse_canonical_audit_bytes(bytes(cast(bytes, r[0]))) for r in rows]
+    return [e for e in events if e.draft.correlation_id == correlation_id]
+
+
+def _allowed_ids(data_path: Path, outcome: RetrievalResult | Rejected) -> list[UUID]:
+    """The hits, sorted, after asserting the request's one event is an
+    allow recording exactly them."""
+    assert isinstance(outcome, RetrievalResult), outcome
+    hits = sorted((hit.fact_id for hit in outcome.hits), key=str)
+    (event,) = _events(data_path, _REQUEST_CID)
+    assert (event.draft.outcome, event.draft.affected_fact_ids) == (
+        Outcome.ALLOW,
+        tuple(hits),
+    )
+    return hits
+
+
+def _r2_run(
+    data_path: Path, where: str, *, revoke: bool, ingest: bool, before: bool = False
+) -> tuple[RetrievalResult | Rejected, UUID, list[object], list[UUID]]:
+    """R2's fixture and request: one covering grant G, and F1 the index
+    names. The changes run in the index's search or the Attic's
+    (``where``): G revoked by fixture injection, then F2 ingested by W with
+    its evidence, which that double then
+    names; or G is revoked before the request, the ungranted control.
+    Gives the outcome, F1, W's receipts and F2's fact ids."""
+    data_path.mkdir()
+    _seed_catalogue(data_path)
+    _seed_agent(data_path)
+    _seed_writer(data_path)
+    (f1,) = _ingest_facts(data_path, bodies=("quartz alpha",))
+    if before:
+        _revoke_row(data_path, _DATA_GRANT_ID)
+    writer = _Writer(data_path)
+    index, attic = _HookedIndex((f1,)), _HookedAttic()
+    ingested: list[UUID] = []
+
+    def act() -> None:
+        if revoke:
+            writer.revoke(_DATA_GRANT_ID)
+        if ingest:
+            fact_ids, evidence_id = writer.ingest("quartz beta")
+            ingested.extend(fact_ids)
+            if where == "index":
+                index.results = (f1, *fact_ids)
+            elif evidence_id is not None:
+                attic.results = (evidence_id,)
+
+    (index if where == "index" else attic).meanwhile = act
+    return _request(data_path, index, attic), f1, writer.receipts, ingested
+
+
+@pytest.mark.parametrize("where", ["index", "attic"])
+def test_r2_a_revocation_and_an_ingest_after_admission_are_refused_in_d(
+    catalogue: Catalogue, tmp_path: Path, where: str
+) -> None:
+    """Note 3a's R2: after admission the fixture revokes the
+    only covering grant (a direct row insert), then W ingests F2, which the
+    index (or the Attic, by its evidence) names. D refuses as an ungranted caller is refused in A: the
+    same failure bytes, and the request's one event equal to the ungranted
+    control's field for field, an instance-chain DENY with no grant. The
+    ingest alone is disclosed, so the refusal is D's decision."""
+    both, _, receipts, _ = _r2_run(tmp_path / "both", where, revoke=True, ingest=True)
+    reference, _, unused, _ = _r2_run(
+        tmp_path / "reference", where, revoke=False, ingest=False, before=True
+    )
+
+    assert unused == []
+    assert isinstance(both, Rejected) and isinstance(reference, Rejected)
+    assert failure_envelope(both.failure).model_dump_json() == (
+        failure_envelope(reference.failure).model_dump_json()
+    )
+    assert both.failure.code is FailureCode.AUTHORISATION_DENIED
+    (denial,) = _events(tmp_path / "both", _REQUEST_CID)
+    (expected,) = _events(tmp_path / "reference", _REQUEST_CID)
+    assert (denial.draft, denial.recorded_at) == (expected.draft, expected.recorded_at)
+    assert (
+        denial.draft.chain_kind,
+        denial.draft.grant_id,
+        denial.draft.reason_code,
+    ) == (ChainKind.INSTANCE, None, "retrieve_grant_not_held")
+    assert receipts[0] == ("revoked", _DATA_GRANT_ID)
+    assert len(receipts) == 2 and isinstance(receipts[1], Committed)
+    assert [
+        (event.draft.outcome, event.draft.reason_code)
+        for event in _events(tmp_path / "both", _WRITER_CID)
+    ] == [(Outcome.ALLOW, "assertion_ingested")]
+
+    # The ingest alone: D is fresh, so it discloses F2 beside F1.
+    allowed, f1, receipts, f2 = _r2_run(
+        tmp_path / "ingest", where, revoke=False, ingest=True
+    )
+    assert len(receipts) == 1 and isinstance(receipts[0], Committed)
+    assert len(f2) == 1
+    assert _allowed_ids(tmp_path / "ingest", allowed) == sorted([f1, *f2], key=str)
+
+
+def test_r2_facts_invalidated_during_the_last_attic_fetch_are_not_disclosed(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Note 3a's R2, ALLOW case: during the Attic's last fetch, W
+    invalidates X, which the index names, and Y, which the Attic's evidence
+    maps to, at the request's ``as_of``. D's snapshot alone decides, so the
+    allow names neither; a fact load taken before D would still hold them.
+    The control without W discloses all four."""
+
+    def run(data_path: Path, *, invalidate: bool) -> tuple[list[UUID], list[UUID]]:
+        data_path.mkdir()
+        _seed_catalogue(data_path)
+        _seed_agent(data_path)
+        _seed_writer(data_path)
+        x, k1 = _ingest_facts(data_path, bodies=("x fact", "k1 fact"))
+        (y,), e_y = _ingest_with_evidence(data_path, bodies=("y fact",))
+        (k2,), e_k2 = _ingest_with_evidence(data_path, bodies=("k2 fact",))
+        writer = _Writer(data_path)
+        attic = _HookedAttic((e_y, e_k2), at_fetch=2)
+
+        def act() -> None:
+            writer.invalidate(x)
+            writer.invalidate(y)
+
+        attic.meanwhile = act if invalidate else None
+        outcome = _request(data_path, _HookedIndex((x, k1)), attic)
+        assert attic.fetches == [e_y, e_k2]
+        assert [type(receipt) for receipt in writer.receipts] == (
+            [Committed, Committed] if invalidate else []
+        )
+        return _allowed_ids(data_path, outcome), [x, y, k1, k2]
+
+    hits, (_, _, k1, k2) = run(tmp_path / "meanwhile", invalidate=True)
+    assert hits == sorted([k1, k2], key=str)
+    control, every = run(tmp_path / "control", invalidate=False)
+    assert control == sorted(every, key=str)
+
+
+def test_r3_a_lowered_ceiling_in_d_governs_both_modalities(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Note 3a's R3: grants G1 (restricted) and G2 (internal) both cover
+    the scope; the fixture revokes G1 (a direct row insert) inside the
+    Attic's search. The index names R1 (restricted) and I1 (internal); the
+    Attic names E_R and E_I. Both are fetched under A's ceiling; D's is
+    lower, so the Attic's whole contribution is dropped before it is mapped
+    (no evidence reaches the mapping, I_E included), and R1 is hidden: the
+    allow names G2 and discloses I1 alone, and the budget fields count I1's
+    two bytes and nothing dropped. The control maps both evidence ids once
+    and discloses all four under G1."""
+    mapped: list[tuple[UUID, ...]] = []
+    mapping = retrieval._assertion_fact_ids
+
+    def spied(fetch: Fetch, evidence_ids: tuple[UUID, ...]) -> tuple[UUID, ...]:
+        mapped.append(tuple(evidence_ids))
+        return mapping(fetch, evidence_ids)
+
+    monkeypatch.setattr(retrieval, "_assertion_fact_ids", spied)
+
+    def run(
+        data_path: Path, *, revoke: bool
+    ) -> tuple[RetrievalResult | Rejected, list[UUID], list[UUID], _Writer]:
+        data_path.mkdir()
+        _seed_catalogue(data_path)
+        _seed_agent(data_path)  # G1: restricted
+        _insert_grant(
+            data_path,
+            grant_id=_SECOND_GRANT_ID,
+            operations=frozenset({GrantOperation.RETRIEVE}),
+            read_clearance=Classification.INTERNAL,
+        )
+        _seed_writer(data_path)
+        (r1,) = _ingest_facts(
+            data_path, bodies=("r1",), classification=Classification.RESTRICTED
+        )
+        (i1,) = _ingest_facts(data_path, bodies=("i1",))
+        (r_e,), e_r = _ingest_with_evidence(
+            data_path, bodies=("re",), classification=Classification.RESTRICTED
+        )
+        (i_e,), e_i = _ingest_with_evidence(data_path, bodies=("ie",))
+        writer = _Writer(data_path)
+        attic = _HookedAttic((e_r, e_i))
+        if revoke:
+            attic.meanwhile = lambda: writer.revoke(_DATA_GRANT_ID)
+        mapped.clear()
+        outcome = _request(data_path, _HookedIndex((r1, i1)), attic)
+        assert attic.fetches == [e_r, e_i]
+        return outcome, [r1, i1, r_e, i_e], [e_r, e_i], writer
+
+    outcome, (_, i1, _, _), _, writer = run(tmp_path / "lowered", revoke=True)
+    assert writer.receipts == [("revoked", _DATA_GRANT_ID)]
+    assert mapped == []
+    assert _allowed_ids(tmp_path / "lowered", outcome) == [i1]
+    assert isinstance(outcome, RetrievalResult)
+    assert (outcome.budget_consumed, outcome.budget_exhausted) == (2, False)
+    (event,) = _events(tmp_path / "lowered", _REQUEST_CID)
+    assert event.draft.grant_id == _SECOND_GRANT_ID
+
+    control, every, evidence, _ = run(tmp_path / "control", revoke=False)
+    assert mapped == [tuple(evidence)]
+    assert _allowed_ids(tmp_path / "control", control) == sorted(every, key=str)
+    assert isinstance(control, RetrievalResult)
+    assert (control.budget_consumed, control.budget_exhausted) == (8, False)
+    (event,) = _events(tmp_path / "control", _REQUEST_CID)
+    assert event.draft.grant_id == _DATA_GRANT_ID
+
+
+def test_r4_an_index_that_raises_is_an_audited_dependency_unavailable(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Note 3a's R4: an index that raises, its own bounded wait included,
+    answers ``dependency_unavailable`` in the after-delay class, audited as
+    one realm-chain DENY ``index_unavailable`` naming the admitting grant.
+    The Attic is never asked, no read follows admission, and no read is
+    open at the index or the write. The wire is the conformance corpus's
+    (``test_index_scenarios.py``)."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    _, evidence_id = _ingest_with_evidence(tmp_path, bodies=("a claim",))
+    scopes = Scopes()
+    attic = _ProbedAttic(scopes, (evidence_id,))
+    before = len(_audit_rows(tmp_path))
+
+    outcome = _tracked_retrieve(
+        tmp_path,
+        scopes,
+        _command(),
+        index=_HookedIndex(scopes=scopes, fails=True),
+        attic=attic,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure == StableFailure(
+        FailureCode.DEPENDENCY_UNAVAILABLE,
+        "Dependency unavailable.",
+        _CORRELATION_ID,
+        RetryClass.AFTER_DELAY,
+    )
+    assert len(_audit_rows(tmp_path)) == before + 1
+    event = _last_realm_event(tmp_path).draft
+    assert (
+        event.outcome,
+        event.reason_code,
+        event.grant_id,
+        event.requested_scope,
+        event.action_code,
+    ) == (Outcome.DENY, "index_unavailable", _DATA_GRANT_ID, _SCOPE, "retrieve")
+    assert attic.calls == [] and attic.fetches == []
+    assert scopes.at_index == [0] and scopes.at_search == []
+    assert scopes.opened == 1
+    assert scopes.at_write == [0]
+    assert scopes.most == 1
+
+
+# === Catalogue words (PostgreSQL slice 7, PR 7.3) =============================
+
+
+def test_word_matches_reach_assembly_in_recording_order(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    _ingest_facts(tmp_path, bodies=("x",))
+    later = _NOW + timedelta(seconds=1)
+    _ingest_facts(tmp_path, bodies=("X",), now=later)
+
+    outcome = _retrieve(
+        tmp_path, _command(query="x", budget=1), index=_ScriptedIndex(), now=later
+    )
+
+    assert isinstance(outcome, RetrievalResult)
+    if catalogue.backend == "postgres":
+        assert [hit.body for hit in outcome.hits] == ["x"]
+        assert (outcome.budget_consumed, outcome.budget_exhausted) == (1, True)
+    else:
+        assert outcome == RetrievalResult((), 0, False)
+
+
+def test_restricted_word_matches_cannot_displace_an_eligible_fact(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path, read_clearance=Classification.INTERNAL)
+    _ingest_facts(
+        tmp_path,
+        bodies=tuple(f"quartz mica {i}" for i in range(6)),
+        classification=Classification.RESTRICTED,
+    )
+    (visible,) = _ingest_facts(tmp_path, bodies=("quartz",))
+    matched_bodies: list[str] = []
+    overlap = lexical.overlap
+
+    def record_overlap(body: str, query: str) -> int:
+        matched_bodies.append(body)
+        return overlap(body, query)
+
+    monkeypatch.setattr(lexical, "overlap", record_overlap)
+    if catalogue.backend == "sqlite":
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+
+    outcome = _retrieve(
+        tmp_path, _command(query="quartz mica", budget=6), index=_ScriptedIndex()
+    )
+
+    assert isinstance(outcome, RetrievalResult)
+    assert [hit.fact_id for hit in outcome.hits] == [visible]
+    assert outcome.budget_consumed == 6
+    assert outcome.budget_exhausted is False
+    assert matched_bodies == ["quartz"]
+
+
+def test_word_matches_respect_historical_as_of(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    (old,) = _ingest_facts(tmp_path, bodies=("quartz old",))
+    later = _NOW + timedelta(seconds=1)
+    _invalidate_fact(tmp_path, old, now=later)
+    (new,) = _ingest_facts(tmp_path, bodies=("quartz new",), now=later)
+    _ingest_facts(tmp_path, bodies=("quartz expired",), valid_to=_NOW)
+    _ingest_facts(
+        tmp_path, bodies=("quartz candidate",), requested_trust=TrustClass.CANDIDATE
+    )
+
+    historic = _retrieve(
+        tmp_path,
+        _command(query="quartz", as_of=_NOW),
+        index=_ScriptedIndex(),
+        now=later,
+    )
+    current = _retrieve(
+        tmp_path, _command(query="quartz"), index=_ScriptedIndex(), now=later
+    )
+
+    assert isinstance(historic, RetrievalResult)
+    assert isinstance(current, RetrievalResult)
+    if catalogue.backend == "postgres":
+        assert [hit.fact_id for hit in historic.hits] == [old]
+        assert historic.hits[0].invalidated_at is None
+        assert [hit.fact_id for hit in current.hits] == [new]
+    else:
+        assert historic.hits == current.hits == ()
+
+
+@pytest.mark.parametrize("keep_lower_grant", [False, True])
+def test_word_matches_use_the_grants_in_disclosure(
+    catalogue: Catalogue, tmp_path: Path, keep_lower_grant: bool
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    if keep_lower_grant:
+        _insert_grant(
+            tmp_path,
+            grant_id=_SECOND_GRANT_ID,
+            operations=frozenset({GrantOperation.RETRIEVE}),
+            read_clearance=Classification.INTERNAL,
+        )
+    _ingest_facts(
+        tmp_path, bodies=("quartz hidden",), classification=Classification.RESTRICTED
+    )
+    (visible,) = _ingest_facts(tmp_path, bodies=("quartz",))
+    index = _HookedIndex()
+    index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+
+    outcome = _authority(tmp_path, index=index).retrieve(
+        _agent_actor(), _command(query="quartz", budget=6), correlation_id=_REQUEST_CID
+    )
+
+    if keep_lower_grant:
+        expected = [visible] if catalogue.backend == "postgres" else []
+        assert _allowed_ids(tmp_path, outcome) == expected
+        (event,) = _events(tmp_path, _REQUEST_CID)
+        assert event.draft.grant_id == _SECOND_GRANT_ID
+        assert isinstance(outcome, RetrievalResult) and not outcome.budget_exhausted
+    else:
+        assert isinstance(outcome, Rejected)
+        assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
+        (event,) = _events(tmp_path, _REQUEST_CID)
+        assert (event.draft.outcome, event.draft.grant_id) == (Outcome.DENY, None)
+
+
+def _postgres_index(
+    store: CatalogueStore, embedding: DeterministicEmbedding
+) -> PostgresIndex:
+    return PostgresIndex(
+        CatalogueTransactions(
+            store,
+            writer_gate=threading.Lock(),
+            clock=lambda: _NOW,
+            uuid_factory=_uuid_seq(next(_UUID_SEEDS)),
+        ),
+        embedding,
+        space=TEST_EMBEDDING_SPACE,
+    )
+
+
+def test_stalled_query_embedding_leaves_words_and_attic_on_postgres(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    (word,), _ = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    (mapped,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("mica",))
+    attic = _ScriptedAttic((evidence_id,))
+    entered, release = threading.Event(), threading.Event()
+
+    class StalledEmbedder(DeterministicEmbedder):
+        async def create_batch(
+            self, input_data_list: list[str], /
+        ) -> list[list[float]]:
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release embedding")
+            return await super().create_batch(input_data_list)
+
+    embedding = DeterministicEmbedding()
+    embedding.query = StalledEmbedder()
+    index = _postgres_index(catalogue_store(tmp_path), embedding)
+    try:
+        started = time.monotonic()
+        outcome = _authority(tmp_path, index=index, attic=attic).retrieve(
+            _agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID
+        )
+        elapsed = time.monotonic() - started
+        assert entered.is_set() and QUERY_SECONDS <= elapsed < QUERY_SECONDS + 2
+    finally:
+        release.set()
+        index.close()
+
+    if catalogue.backend == "postgres":
+        assert _allowed_ids(tmp_path, outcome) == sorted([word, mapped], key=str)
+        assert attic.fetches == [evidence_id]
+    else:
+        assert isinstance(outcome, Rejected)
+        assert outcome.failure.code is FailureCode.DEPENDENCY_UNAVAILABLE
+        assert attic.calls == []
+
+
+def test_query_worker_start_refusal_leaves_words_and_attic_on_postgres(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    (word,), _ = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    (mapped,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("mica",))
+    attic = _ScriptedAttic((evidence_id,))
+    store = catalogue_store(tmp_path)
+    if catalogue.backend == "sqlite":
+        # Exercise the PostgreSQL fallback in the Docker-free case too.
+        monkeypatch.setattr(store, "dialect", "postgres")
+    index = _postgres_index(store, DeterministicEmbedding())
+    metrics, stream = Metrics(), StringIO()
+    start = threading.Thread.start
+    attempts = 0
+
+    def refuse_query_worker(thread: threading.Thread) -> None:
+        nonlocal attempts
+        if thread.name == "cairn-query-embedding":
+            attempts += 1
+            raise RuntimeError("cannot start query worker")
+        start(thread)
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(threading.Thread, "start", refuse_query_worker)
+            outcome = _authority(
+                tmp_path,
+                index=index,
+                attic=attic,
+                metrics=metrics,
+                logger=configure_logging(stream),
+            ).retrieve(
+                _agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID
+            )
+    finally:
+        index.close()
+
+    assert attempts == 1
+    assert _allowed_ids(tmp_path, outcome) == sorted([word, mapped], key=str)
+    assert attic.fetches == [evidence_id]
+    # The degraded-search trace, from the adapter's own code.
+    assert _logged(stream) == [_degraded("query_embedding_unavailable")]
+    assert _degraded_count(1) in metrics.render()[0]
+
+
+def _logged(stream: StringIO) -> list[dict[str, object]]:
+    """Every line's fields, after asserting each has its timestamp."""
+    lines = [json.loads(line) for line in stream.getvalue().splitlines()]
+    for line in lines:
+        assert type(line.pop("time")) is str
+    return lines
+
+
+def _degraded(code: str) -> dict[str, object]:
+    """The whole event: a field added later fails the comparison."""
+    return {
+        "adapter_code": code,
+        "correlation_id": str(_REQUEST_CID),
+        "event": "retrieve_semantic_degraded",
+    }
+
+
+def _degraded_count(count: int) -> bytes:
+    """The unlabelled sample: a label would leave no such line."""
+    return f"cairn_retrieve_semantic_degraded_total {count}.0".encode()
+
+
+class _CodedEmbeddingError(QueryEmbeddingError):
+    def __init__(self, code: object) -> None:
+        super().__init__("private query text")
+        self.code = code
+
+
+def _raising(code: object, before: Callable[[], None] = lambda: None) -> _HookedIndex:
+    index = _HookedIndex()
+
+    def meanwhile() -> None:
+        before()
+        raise _CodedEmbeddingError(code)
+
+    index.meanwhile = meanwhile
+    return index
+
+
+class _KnownLooking(str):
+    """Equal to a closed code, but not exactly a ``str``."""
+
+
+class _Hostile:
+    def _called(self, *_: object) -> NoReturn:
+        raise AssertionError("a code was converted, compared or hashed")
+
+    __str__ = __eq__ = __hash__ = _called
+
+
+def test_an_embedding_error_without_a_code_is_unrecognised() -> None:
+    """``code`` is optional on the protocol's error."""
+    assert (
+        retrieval._embedding_code(QueryEmbeddingError()).value
+        == "query_embedding_unrecognised"
+    )
+
+
+@pytest.mark.parametrize(
+    "code",
+    [None, "private_query_text", _KnownLooking("embedding_key_refused"), _Hostile()],
+    ids=["healthy", "unknown", "str_subclass", "hostile"],
+)
+def test_only_a_closed_code_is_logged_and_a_healthy_retrieve_logs_nothing(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: object
+) -> None:
+    """Any code but an exact closed one is logged as
+    ``query_embedding_unrecognised``, without calling it; a retrieve whose
+    search by meaning finds nothing is not degraded."""
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    (word,) = _ingest_facts(tmp_path, bodies=("quartz",))
+    index = _ScriptedIndex() if code is None else _raising(code)
+    if code is not None and catalogue.backend == "sqlite":
+        # Exercise the PostgreSQL fallback in the Docker-free case too.
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+    metrics, stream = Metrics(), StringIO()
+
+    outcome = _authority(
+        tmp_path, index=index, metrics=metrics, logger=configure_logging(stream)
+    ).retrieve(_agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID)
+
+    words = code is not None or catalogue.backend == "postgres"
+    assert _allowed_ids(tmp_path, outcome) == ([word] if words else [])
+    expected = [] if code is None else [_degraded("query_embedding_unrecognised")]
+    assert _logged(stream) == expected
+    assert _degraded_count(len(expected)) in metrics.render()[0]
+
+
+def test_a_fallback_refused_after_admission_logs_and_counts_nothing(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The grant is revoked while the query fails to embed. On
+    PostgreSQL read D refuses; on SQLite the error itself is refused. Either
+    way there is one DENY and no signal."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    _ingest_facts(tmp_path, bodies=("quartz",))
+    index = _raising(
+        "embedding_unavailable", lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+    )
+    metrics, stream = Metrics(), StringIO()
+
+    outcome = _authority(
+        tmp_path, index=index, metrics=metrics, logger=configure_logging(stream)
+    ).retrieve(_agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID)
+
+    assert isinstance(outcome, Rejected)
+    (event,) = _events(tmp_path, _REQUEST_CID)
+    expected = (
+        (FailureCode.AUTHORISATION_DENIED, "retrieve_grant_not_held")
+        if catalogue.backend == "postgres"
+        else (FailureCode.DEPENDENCY_UNAVAILABLE, "index_unavailable")
+    )
+    assert event.draft.outcome is Outcome.DENY
+    assert (outcome.failure.code, event.draft.reason_code) == expected
+    assert stream.getvalue() == ""
+    assert _degraded_count(0) in metrics.render()[0]
+
+
+class _FailsOnce(StringIO):
+    failed = False
+
+    def write(self, text: str) -> int:
+        if not self.failed:
+            self.failed = True
+            raise OSError("log stream unavailable")
+        return super().write(text)
+
+
+def test_a_failed_log_write_shows_nothing_of_the_embedding_error(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Nothing is signalled until the allow is recorded, and the
+    event is then written with no exception active, so the logging error
+    handler's report cannot carry the embedding error."""
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    (word,) = _ingest_facts(tmp_path, bodies=("quartz",))
+    if catalogue.backend == "sqlite":
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+    metrics, stream = Metrics(), _FailsOnce()
+    authority = _authority(
+        tmp_path,
+        index=_raising("embedding_unavailable"),
+        metrics=metrics,
+        logger=configure_logging(stream),
+    )
+    args = (_agent_actor(), _command(query="quartz"))
+
+    with patch.object(
+        CatalogueTransactions,
+        "append_audit",
+        side_effect=StoreError("audit unavailable"),
+    ):
+        with pytest.raises(StoreError, match="audit unavailable"):
+            authority.retrieve(*args, correlation_id=_REQUEST_CID)
+    assert not stream.failed
+    assert _degraded_count(0) in metrics.render()[0]
+    outcome = authority.retrieve(*args, correlation_id=_REQUEST_CID)
+
+    assert _allowed_ids(tmp_path, outcome) == [word]
+    stderr = capsys.readouterr().err
+    assert "log stream unavailable" in stderr
+    assert "EmbeddingError" not in stderr and "private" not in stderr
+
+
+def test_zero_query_vector_leaves_words_and_attic_on_postgres(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    (word,), _ = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    (mapped,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("mica",))
+    attic = _ScriptedAttic((evidence_id,))
+    store = catalogue_store(tmp_path)
+    if catalogue.backend == "sqlite":
+        # Exercise the PostgreSQL fallback in the Docker-free case too.
+        monkeypatch.setattr(store, "dialect", "postgres")
+    texts: list[str] = []
+
+    async def zero_vectors(batch: list[str], /) -> list[list[float]]:
+        texts.extend(batch)
+        return [[0.0] * EMBEDDING_DIMENSION for _ in batch]
+
+    embedding = DeterministicEmbedding()
+    monkeypatch.setattr(embedding.query, "create_batch", zero_vectors)
+    index = _postgres_index(store, embedding)
+    try:
+        outcome = _authority(tmp_path, index=index, attic=attic).retrieve(
+            _agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID
+        )
+    finally:
+        index.close()
+
+    assert texts == ["quartz"]
+    assert _allowed_ids(tmp_path, outcome) == sorted([word, mapped], key=str)
+    assert attic.fetches == [evidence_id]
+
+
+def test_index_store_failure_still_denies_retrieve_once(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    if catalogue.backend == "sqlite":
+        # SQLite denies on any index error; exercise the PostgreSQL rule here too.
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+    _, evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    attic = _ScriptedAttic((evidence_id,))
+
+    class UnavailableIndexStore(TrackedStore):
+        def read(self) -> NoReturn:
+            raise StoreError("index read failed")
+
+    index = _postgres_index(
+        UnavailableIndexStore(catalogue_store(tmp_path), Scopes()),
+        DeterministicEmbedding(),
+    )
+    metrics, stream = Metrics(), StringIO()
+    try:
+        outcome = _authority(
+            tmp_path,
+            index=index,
+            attic=attic,
+            metrics=metrics,
+            logger=configure_logging(stream),
+        ).retrieve(
+            _agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID
+        )
+    finally:
+        index.close()
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.DEPENDENCY_UNAVAILABLE
+    (event,) = _events(tmp_path, _REQUEST_CID)
+    assert (event.draft.outcome, event.draft.reason_code) == (
+        Outcome.DENY,
+        "index_unavailable",
+    )
+    assert attic.calls == []
+    # A failing store is not a degraded search.
+    assert stream.getvalue() == ""
+    assert _degraded_count(0) in metrics.render()[0]
+
+
+@pytest.mark.parametrize("fault", ["ancestry_statement", "unreadable_body", "bad_id"])
+def test_word_read_failure_denies_once_against_the_disclosure_grant(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    _insert_grant(
+        tmp_path,
+        grant_id=_SECOND_GRANT_ID,
+        operations=frozenset({GrantOperation.RETRIEVE}),
+        read_clearance=Classification.INTERNAL,
+    )
+    (visible,) = _ingest_facts(tmp_path, bodies=("quartz",))
+    (hidden,) = _ingest_facts(
+        tmp_path, bodies=("quartz hidden",), classification=Classification.RESTRICTED
+    )
+    if fault == "unreadable_body":
+        name = catalogue.name_of(tmp_path)
+        assert name is not None
+        with catalogue.tamper(name, "data") as connection:
+            sql = (
+                "UPDATE facts SET body = ? WHERE fact_id = ?"
+                if catalogue.backend == "postgres"
+                else "UPDATE facts SET body = CAST(? AS TEXT) WHERE fact_id = ?"
+            )
+            connection.execute(sql, (b"\xff", str(hidden)))
+    else:
+        ancestry_fact_ids = retrieval._ancestry_fact_ids
+
+        def faulted_fetch(
+            sql: str, parameters: Sequence[object]
+        ) -> tuple[tuple[object, ...], ...]:
+            assert sql.startswith("SELECT fact_id FROM facts WHERE realm_id = ?")
+            if fault == "ancestry_statement":
+                raise StoreError("store_statement_timeout")
+            return (("unparseable fact identity",),)
+
+        def faulted_ancestry(fetch: Fetch, scope: Scope) -> tuple[UUID, ...]:
+            return ancestry_fact_ids(faulted_fetch, scope)
+
+        monkeypatch.setattr(retrieval, "_ancestry_fact_ids", faulted_ancestry)
+
+    if catalogue.backend == "sqlite":
+        # Exercise the word path without PostgreSQL, including a real decode failure.
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+    scopes = Scopes()
+    index = _HookedIndex((visible,), scopes=scopes)
+    index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+    before = len(_audit_rows(tmp_path))
+
+    outcome = _tracked_retrieve(
+        tmp_path, scopes, _command(query="quartz"), index=index, attic=None
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure == StableFailure(
+        FailureCode.DEPENDENCY_UNAVAILABLE,
+        "Dependency unavailable.",
+        _CORRELATION_ID,
+        RetryClass.AFTER_DELAY,
+    )
+    assert len(_audit_rows(tmp_path)) == before + 1
+    event = _last_realm_event(tmp_path).draft
+    assert (event.outcome, event.reason_code, event.grant_id) == (
+        Outcome.DENY,
+        "catalogue_unavailable",
+        _SECOND_GRANT_ID,
+    )
+    assert event.affected_fact_ids == ()
+    assert scopes.opened == 2 and scopes.at_write == [0]
+
+
+@pytest.mark.parametrize("fault", ["runner_cleanup", "representation_assertion"])
+def test_unexpected_query_worker_fault_denies_retrieve_once(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    _, evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    attic = _ScriptedAttic((evidence_id,))
+    if catalogue.backend == "sqlite":
+        # SQLite denies on any index error; exercise the PostgreSQL rule here too.
+        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+    index = _postgres_index(catalogue_store(tmp_path), DeterministicEmbedding())
+    if fault == "runner_cleanup":
+        close_runner = asyncio.Runner.close
+
+        def broken_cleanup(runner: asyncio.Runner) -> None:
+            close_runner(runner)
+            raise RuntimeError("private cleanup detail")
+
+        monkeypatch.setattr(asyncio.Runner, "close", broken_cleanup)
+    else:
+
+        async def broken_representation(text: str) -> list[float]:
+            raise AssertionError("private representation detail")
+
+        monkeypatch.setattr(index._query, "embed_text", broken_representation)
+
+    try:
+        with pytest.raises(PostgresIndexError) as raised:
+            index.search("quartz", 6, (canonical_partition(_REALM, "[]"),))
+        assert type(raised.value) is PostgresIndexError
+        assert raised.value.args == ("query_embedding_failed",)
+        assert raised.value.__cause__ is raised.value.__context__ is None
+
+        outcome = _authority(tmp_path, index=index, attic=attic).retrieve(
+            _agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID
+        )
+    finally:
+        index.close()
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure == StableFailure(
+        FailureCode.DEPENDENCY_UNAVAILABLE,
+        "Dependency unavailable.",
+        _REQUEST_CID,
+        RetryClass.AFTER_DELAY,
+    )
+    (event,) = _events(tmp_path, _REQUEST_CID)
+    assert (event.draft.outcome, event.draft.reason_code, event.draft.grant_id) == (
+        Outcome.DENY,
+        "index_unavailable",
+        _DATA_GRANT_ID,
+    )
+    assert event.draft.affected_fact_ids == () and attic.calls == []

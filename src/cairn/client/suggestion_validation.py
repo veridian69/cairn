@@ -4,10 +4,12 @@ from typing import cast
 from uuid import UUID
 
 from cairn.authority.memory_types import (
+    EARLIER_RELEVANT_POLICIES,
     GRADED_RELEVANT_POLICY,
     RELEVANT_POLICY,
     SEMANTIC_UNAVAILABLE,
 )
+from cairn.authority.recall_pipeline import fused_policies
 from cairn.catalogue.audit import Scope
 from cairn.client.suggestion_types import SuggestedMemory
 from cairn.client.types import freeze_object
@@ -21,6 +23,8 @@ from cairn.client.validation import (
     validate_history,
 )
 
+# Every fused/v1 string recall can produce under relevant_only.
+_FUSED_POLICIES = fused_policies()
 _RESULT_FIELDS = frozenset(
     {"items", "budget_consumed", "budget_exhausted", "semantic_degraded", "policy"}
 )
@@ -135,12 +139,16 @@ def validate_suggestions(
         RELEVANT_POLICY,
         GRADED_RELEVANT_POLICY,
         RELEVANT_POLICY + SEMANTIC_UNAVAILABLE,
+        *EARLIER_RELEVANT_POLICIES,
+        # Suggest recalls with relevant_only, so only that suffix appears.
+        *_FUSED_POLICIES,
     ):
         raise ValueError("invalid_source_policy")
     # Housekeeping accumulates degradation across selected roots, while policy
     # describes the last recall. A healthy last policy cannot clear that flag.
     if (
-        policy == RELEVANT_POLICY + SEMANTIC_UNAVAILABLE
+        policy is not None
+        and policy.endswith(SEMANTIC_UNAVAILABLE)
         and not document["semantic_degraded"]
     ):
         raise ValueError("missing_degradation")

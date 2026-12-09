@@ -24,6 +24,7 @@ from typing import cast
 from uuid import UUID
 
 import pytest
+from support.store import catalogue_store
 
 import cairn.runtime.composition as composition
 from cairn.catalogue.extraction_cache import ExtractionCacheStore
@@ -123,7 +124,9 @@ def test_the_files_reach_the_adapter_and_the_environment(
     config = _config(tmp_path)
     _write(config.paths.credentials, username="falkor-user")
 
-    index, owned = _default_index(config, writer_gate=threading.Lock())
+    index, owned = _default_index(
+        config, store=catalogue_store(config.paths.data), writer_gate=threading.Lock()
+    )
 
     assert len(built) == 1
     # Both names are annotated against the real adapter types and the
@@ -162,7 +165,7 @@ def test_the_writer_gate_reaches_the_extraction_cache_store(
     _write(config.paths.credentials, username="falkor-user")
     gate = threading.Lock()
 
-    _default_index(config, writer_gate=gate)
+    _default_index(config, store=catalogue_store(config.paths.data), writer_gate=gate)
 
     store = built[0].kwargs["extraction_cache"]
     assert isinstance(store, ExtractionCacheStore)
@@ -178,7 +181,12 @@ def test_the_safe_logger_reaches_the_store_and_the_adapter(
     _write(config.paths.credentials, username="falkor-user")
     logger = configure_logging(StringIO())
 
-    _default_index(config, writer_gate=threading.Lock(), safe_logger=logger)
+    _default_index(
+        config,
+        store=catalogue_store(config.paths.data),
+        writer_gate=threading.Lock(),
+        safe_logger=logger,
+    )
 
     store = built[0].kwargs["extraction_cache"]
     assert isinstance(store, ExtractionCacheStore)
@@ -194,7 +202,9 @@ def test_an_absent_username_file_is_a_credential_of_none(
     config = _config(tmp_path)
     _write(config.paths.credentials)
 
-    _default_index(config, writer_gate=threading.Lock())
+    _default_index(
+        config, store=catalogue_store(config.paths.data), writer_gate=threading.Lock()
+    )
 
     assert built[0].kwargs["username"] is None
     assert built[0].kwargs["password"] == PASSWORD_SENTINEL
@@ -208,7 +218,9 @@ def test_an_empty_username_file_is_absence_not_an_empty_name(
     config = _config(tmp_path)
     _write(config.paths.credentials, username="")
 
-    _default_index(config, writer_gate=threading.Lock())
+    _default_index(
+        config, store=catalogue_store(config.paths.data), writer_gate=threading.Lock()
+    )
 
     assert built[0].kwargs["username"] is None
 
@@ -232,7 +244,9 @@ def test_a_value_is_byte_exact_but_for_one_trailing_newline(
     config = _config(tmp_path)
     _write(config.paths.credentials, password=written)
 
-    _default_index(config, writer_gate=threading.Lock())
+    _default_index(
+        config, store=catalogue_store(config.paths.data), writer_gate=threading.Lock()
+    )
 
     assert built[0].kwargs["password"] == expected
 
@@ -255,7 +269,11 @@ def test_a_missing_required_file_refuses_the_start_by_name(
     )
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_missing"
     assert caught.value.credential == missing
@@ -270,7 +288,11 @@ def test_a_missing_credentials_directory_refuses_the_start(
     config = _config(tmp_path)
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_missing"
     assert caught.value.credential == "falkordb-password"
@@ -294,7 +316,11 @@ def test_an_empty_required_file_is_refused_as_missing(
     )
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_missing"
     assert caught.value.credential == empty
@@ -311,7 +337,11 @@ def test_an_unreadable_file_is_its_own_refusal(
     (config.paths.credentials / "falkordb-password").mkdir()
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_unreadable"
     assert caught.value.credential == "falkordb-password"
@@ -329,7 +359,11 @@ def test_a_file_the_runtime_uid_cannot_read_is_refused(
     (config.paths.credentials / "openai-api-key").chmod(0o000)
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_unreadable"
     assert caught.value.credential == "openai-api-key"
@@ -348,7 +382,11 @@ def test_a_refusal_carries_no_other_credential_value(
     _write(config.paths.credentials, username="falkor-user", api_key=None)
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     rendered = f"{caught.value!r} {caught.value!s} {caught.value.args}"
     assert PASSWORD_SENTINEL not in rendered
@@ -373,9 +411,11 @@ def test_a_malformed_value_is_refused_without_quoting_the_value(
 ) -> None:
     """Both required files, both ways a non-empty value can be unusable.
 
-    ``UnicodeDecodeError`` quotes the byte it choked on and its position —
-    part of the secret, in a traceback the operator is meant to read —
-    which is why that path is raised unchained.
+    ``UnicodeDecodeError`` quotes the byte it choked on and its position,
+    and holds the bytes it was given, the file less its one trailing
+    newline, in its ``object`` attribute. The refusal is
+    therefore raised with no cause and no context, from frames that no
+    longer hold the bytes.
     """
     config = _config(tmp_path)
     _write(
@@ -385,13 +425,46 @@ def test_a_malformed_value_is_refused_without_quoting_the_value(
     )
 
     with pytest.raises(AdapterCredentialError) as caught:
-        _default_index(config, writer_gate=threading.Lock())
+        _default_index(
+            config,
+            store=catalogue_store(config.paths.data),
+            writer_gate=threading.Lock(),
+        )
 
     assert caught.value.code == "credential_unreadable"
     assert caught.value.credential == malformed
-    assert caught.value.__cause__ is None
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
     assert "malformed-secret" not in f"{caught.value!r} {caught.value!s}"
+    traceback = caught.value.__traceback__
+    frames = 0
+    while traceback is not None:
+        frame = traceback.tb_frame
+        if frame.f_code.co_filename == composition.__file__:
+            frames += 1
+            assert "malformed-secret" not in repr(frame.f_locals)
+        traceback = traceback.tb_next
+    assert frames
     assert built == []
+
+
+def test_a_refusal_raised_while_another_failure_is_handled_takes_no_context(
+    tmp_path: Path,
+) -> None:
+    """A caller that reads the file itself, fails to decode it and then asks
+    the reader: the refusal must not inherit that ``UnicodeDecodeError``,
+    whose ``object`` is the file's bytes."""
+    directory = tmp_path / "credentials"
+    directory.mkdir()
+    (directory / "openai-api-key").write_bytes(b"\xff\xfe-malformed-secret\n")
+
+    with pytest.raises(AdapterCredentialError) as caught:
+        try:
+            (directory / "openai-api-key").read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            composition._read_credential(directory, "openai-api-key")
+
+    assert caught.value.code == "credential_unreadable"
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 # --- the paths that must not have moved ---------------------------------------
@@ -405,7 +478,9 @@ def test_test_mode_reads_no_credentials_at_all(
     monkeypatch.setenv("OPENAI_API_KEY", "untouched")
 
     index, owned = _default_index(
-        _config(tmp_path, mode="test"), writer_gate=threading.Lock()
+        _config(tmp_path, mode="test"),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
     )
 
     assert isinstance(index, MemoryIndex)
@@ -420,7 +495,9 @@ def test_a_disabled_index_reads_no_credentials_at_all(
     monkeypatch.setenv("OPENAI_API_KEY", "untouched")
 
     index, owned = _default_index(
-        _config(tmp_path, graphiti=False), writer_gate=threading.Lock()
+        _config(tmp_path, graphiti=False),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
     )
 
     assert index is None
@@ -483,8 +560,8 @@ def test_the_serve_command_refuses_before_it_binds_a_port(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The command I-92 exists for. The refusal has to arrive as an exit
-    code and a JSON line, not a traceback out of ``uvicorn.run`` — which
-    is asserted here by making any call to it a failure.
+    code and a JSON line, not a traceback out of uvicorn's server — which
+    is asserted here by making any construction of one a failure.
 
     Two lines reach stderr and both are wanted: the structured start
     failure the log stream carries, and the operator's refusal naming the
@@ -495,7 +572,7 @@ def test_the_serve_command_refuses_before_it_binds_a_port(
     def never(*args: object, **kwargs: object) -> None:
         raise AssertionError("the server was started on a refused credential")
 
-    monkeypatch.setattr("cairn.runtime.cli.uvicorn.run", never)
+    monkeypatch.setattr("cairn.runtime.cli._Server", never)
     config_path = _write_config_file(tmp_path)
 
     exit_code = main(["serve", "--config", str(config_path)])

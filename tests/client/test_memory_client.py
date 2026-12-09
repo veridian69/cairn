@@ -147,7 +147,7 @@ async def test_run_turn_recalls_before_callback_then_batches_host_owned_remember
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         events.append(request.url.path)
-        if request.url.path == "/memory/v1/recall":
+        if request.url.path == "/memory/v2/recall":
             return httpx.Response(200, json=_recall_body())
         return httpx.Response(200, json=_remember_body(fact_count=2))
 
@@ -193,7 +193,7 @@ async def test_run_turn_recalls_before_callback_then_batches_host_owned_remember
             "What do we know?", model, turn_id=TURN_ID, budget=4096
         )
 
-    assert events == ["/memory/v1/recall", "callback", "/memory/v1/remember"]
+    assert events == ["/memory/v2/recall", "callback", "/memory/v2/remember"]
     assert result.response == "A completed synthetic response."
     assert result.persistence.status is PersistenceStatus.COMMITTED
     assert str(result.persistence.idempotency_key) == EXPECTED_KEY
@@ -206,6 +206,9 @@ async def test_run_turn_recalls_before_callback_then_batches_host_owned_remember
         },
         "query": "What do we know?",
         "budget": 4096,
+        "relevant_only": True,
+        # The session builds the query without a model: never refused.
+        "as_given": True,
     }
     remember = json.loads(requests[1].content)
     assert remember == {
@@ -249,7 +252,7 @@ async def test_empty_observation_selection_skips_remember() -> None:
             "Ephemeral request", model, turn_id=TURN_ID
         )
 
-    assert paths == ["/memory/v1/recall"]
+    assert paths == ["/memory/v2/recall"]
     assert result.persistence.status is PersistenceStatus.SKIPPED
     assert result.persistence.idempotency_key is None
 
@@ -273,7 +276,7 @@ async def test_callback_failure_prevents_remember() -> None:
                 "query", model, turn_id=TURN_ID
             )
 
-    assert paths == ["/memory/v1/recall"]
+    assert paths == ["/memory/v2/recall"]
 
 
 @pytest.mark.anyio
@@ -550,7 +553,7 @@ async def test_direct_recall_rejects_invalid_inputs_before_http(
 
 
 @pytest.mark.anyio
-async def test_recall_relevance_is_explicit_strict_opt_in() -> None:
+async def test_recall_relevance_defaults_true_and_is_always_sent() -> None:
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -563,18 +566,20 @@ async def test_recall_relevance_is_explicit_strict_opt_in() -> None:
         memory = _client(http)
         await memory.recall("query")
         await memory.recall("query", relevant_only=True)
+        await memory.recall("query", relevant_only=False)
         with pytest.raises(RecallFailure):
             await memory.recall("query", relevant_only=1)  # type: ignore[arg-type]
-    assert "relevant_only" not in json.loads(requests[0].content)
+    assert json.loads(requests[0].content)["relevant_only"] is True
     assert json.loads(requests[1].content)["relevant_only"] is True
-    assert len(requests) == 2
+    assert json.loads(requests[2].content)["relevant_only"] is False
+    assert len(requests) == 3
 
 
 def _diagnostic_body() -> dict[str, object]:
     return {
         "instance_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "product_version": "0.1.0",
-        "contract_identity": "cairn.memory/v1",
+        "contract_identity": "cairn.memory/v2",
         "contract_digest": "b" * 64,
         "mcp_contract_digest": "c" * 64,
         "principal_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -621,11 +626,11 @@ async def test_diagnose_checks_authenticated_instance_contract_and_expected_iden
 
     assert result.status is ConnectionStatus.READY
     assert result.instance_id == UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-    assert result.contract_identity == "cairn.memory/v1"
+    assert result.contract_identity == "cairn.memory/v2"
     assert result.product_version == "0.1.0"
     assert result.failure is None
     assert requests[0].method == "POST"
-    assert requests[0].url.path == "/memory/v1/diagnose"
+    assert requests[0].url.path == "/memory/v2/diagnose"
     assert requests[0].headers["Authorization"] == "Bearer NEVER-LEAK-THIS"
 
 
@@ -714,7 +719,7 @@ async def test_authenticated_requests_do_not_follow_redirects() -> None:
         with pytest.raises(RecallFailure) as caught:
             await _client(http).recall("query")
 
-    assert paths == ["/memory/v1/recall"]
+    assert paths == ["/memory/v2/recall"]
     assert caught.value.failure.status_code == 307
 
 
@@ -736,7 +741,7 @@ async def test_persistence_failure_preserves_exact_turn_for_one_explicit_retry()
     remember_requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/memory/v1/recall":
+        if request.url.path == "/memory/v2/recall":
             return httpx.Response(200, json=_recall_body())
         remember_requests.append(request)
         if len(remember_requests) == 1:
@@ -790,7 +795,7 @@ async def test_unsuccessful_or_malformed_remember_is_never_reported_as_persisted
     expected_code: str,
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/memory/v1/recall":
+        if request.url.path == "/memory/v2/recall":
             return httpx.Response(200, json=_recall_body())
         return httpx.Response(status, json=body)
 
@@ -910,7 +915,7 @@ async def test_invalid_batch_preserves_the_completed_response_without_writing() 
                 "query", model, turn_id=TURN_ID
             )
 
-    assert paths == ["/memory/v1/recall"]
+    assert paths == ["/memory/v2/recall"]
     assert caught.value.response == "Completed before selection failed."
     assert caught.value.failure.code == "invalid_observations"
     assert caught.value.failure.retry == "never"
@@ -994,7 +999,7 @@ async def test_retry_rejects_injected_http_destination_drift_before_sending() ->
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        if request.url.path == "/memory/v1/recall":
+        if request.url.path == "/memory/v2/recall":
             return httpx.Response(200, json=_recall_body())
         raise httpx.ConnectError("synthetic original failure", request=request)
 
@@ -1088,7 +1093,7 @@ async def test_unencodable_observation_preserves_completed_response() -> None:
                 "query", model, turn_id=TURN_ID
             )
 
-    assert paths == ["/memory/v1/recall"]
+    assert paths == ["/memory/v2/recall"]
     assert caught.value.response == "useful completed response"
     assert caught.value.observations == (DurableObservation("\ud800"),)
     assert caught.value.failure.code == "invalid_observations"

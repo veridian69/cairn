@@ -232,6 +232,11 @@ def target_source(tmp_path: Path, *, extra: bool = True) -> Path:
     (source / "pyproject.toml").write_text(f'[project]\nversion = "{TARGET_VERSION}"\n')
     shutil.copytree(ROOT / "garden/deploy", source / "garden/deploy")
     shutil.copytree(ROOT / "garden/scripts", source / "garden/scripts")
+    # garden-upgrade reads the diagnose path this release's Garden requires.
+    auth = source / "garden/internal/gardenauth"
+    auth.mkdir(parents=True)
+    name = "diagnose_path.txt"
+    shutil.copy2(ROOT / "garden/internal/gardenauth" / name, auth / name)
     if extra:
         (source / "garden/deploy/extra.example.json").write_text("{}\n")
     return source
@@ -465,7 +470,7 @@ def test_old_snippet_refuses_before_the_journal(env: Env) -> None:
 @pytest.mark.parametrize("case", ["unguarded", "flag", "space", "missing"])
 def test_refusals_before_downtime(env: Env, case: str) -> None:
     if case == "unguarded":
-        # An S11 trial hook without the flag check (Sol r1 P1-2).
+        # An S11 trial hook without the flag check.
         with open_context(env.state_root, "system") as ctx:
             script = sudo.stage_root(ctx) / sudo.BACKUP_SCRIPT.lstrip("/")
             text = script.read_bytes().replace(sudo.FLAG.encode(), b"/nonexistent")
@@ -489,6 +494,114 @@ def test_refusals_before_downtime(env: Env, case: str) -> None:
         env.run()
     assert "upgrade" not in env.state()["garden"]
     assert not any(event.startswith("stop ") for event in env.fake.events)
+
+
+GARDEN_JSON = "/etc/garden/garden.json"
+
+
+def _v1_garden_json(env: Env, *, recorded: bool = True) -> tuple[Path, bytes]:
+    """Stage (and, if recorded, install) a garden.json naming the v1 path."""
+    with open_context(env.state_root, "system") as ctx:
+        path = sudo.stage_root(ctx) / GARDEN_JSON.lstrip("/")
+        text = path.read_bytes().replace(b"/memory/v2/diagnose", b"/memory/v1/diagnose")
+        assert b"/memory/v1/diagnose" in text
+        atomic_write(path, text, 0o600)
+        if recorded:
+            # A Garden installed before the memory v2 move, as recorded.
+            digest = hashlib.sha256(text).hexdigest()
+            ctx.state["server"]["installed"][GARDEN_JSON] = digest
+            ctx.state["server"]["staged"][GARDEN_JSON] = digest
+            env.fake.world.files[GARDEN_JSON] = text
+            ctx.save()
+    return path, text
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        None,
+        "recorded",
+        "staged",
+        "checked",
+        "stopped",
+        "copied",
+        "swapped",
+        "started",
+        "verified",
+    ],
+)
+def test_v1_garden_json_is_refused_at_every_forward_phase(
+    env: Env, monkeypatch: pytest.MonkeyPatch, pending: str | None
+) -> None:
+    path, text = _v1_garden_json(env)
+    if pending is not None:
+        # An installer without the check left this journal behind.
+        with monkeypatch.context() as older:
+            older.setattr(upgrade, "_require_memory_surface", lambda *args: None)
+            if pending == "recorded":
+                # run saves the recorded journal, then enters _forward.
+
+                def interrupted(*args: Any) -> None:
+                    raise KeyboardInterrupt("injected after recorded")
+
+                older.setattr(upgrade, "_forward", interrupted)
+            else:
+                env.fake.armed = "phase:" + pending
+            with pytest.raises(KeyboardInterrupt):
+                env.run()
+    before, builds = env.state_path.read_bytes(), env.fake.builds
+    active, enabled = set(env.fake.active), set(env.fake.enabled)
+    env.fake.events.clear()
+    with pytest.raises(InstallError) as error:
+        env.run()
+    assert error.value.code == "memory_cutover_required"
+    assert garden.CUTOVER in str(error.value)
+    assert env.state_path.read_bytes() == before
+    assert path.read_bytes() == text
+    assert env.fake.world.files[GARDEN_JSON] == text
+    assert env.fake.events == [] and env.fake.builds == builds
+    assert env.fake.active == active and env.fake.enabled == enabled
+    if pending is None:
+        assert "upgrade" not in env.state()["garden"]
+        assert env.fake.active == set(sudo.UNITS)
+        return
+    assert env.state()["garden"]["upgrade"]["phase"] == pending
+    assert f"unfinished upgrade is at phase {pending};" in str(error.value)
+    started = env.state()["garden"]["upgrade"]["new_started"]
+    back = "--rollback --restore-data" if started else "--rollback"
+    assert f"garden-upgrade --name system {back} " in str(error.value)
+    result = env.run(rollback=True, restore_data=started)
+    assert result["status"] == "verified"
+    assert env.fake.active == env.fake.enabled == set(sudo.UNITS)
+    assert env.fake.world.files[GARDEN_JSON] == text
+    assert env.state()["garden"]["source"]["version"] != TARGET_VERSION
+
+
+@pytest.mark.parametrize("change", ["staged", "live", "live after journal"])
+def test_unproven_garden_json_is_refused_before_adapter_work(
+    env: Env, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    if change == "staged":
+        _v1_garden_json(env, recorded=False)
+    else:
+        if change == "live after journal":
+            with monkeypatch.context() as older:
+                older.setattr(upgrade, "_require_memory_surface", lambda *args: None)
+                env.fake.armed = "phase:stopped"
+                with pytest.raises(KeyboardInterrupt):
+                    env.run()
+        # A hand edit of the installed file, which the staged copy cannot show.
+        live = env.fake.world.files[GARDEN_JSON]
+        env.fake.world.files[GARDEN_JSON] = live.replace(
+            b"/memory/v2/diagnose", b"/memory/v1/diagnose"
+        )
+    before, builds = env.state_path.read_bytes(), env.fake.builds
+    env.fake.events.clear()
+    with pytest.raises(InstallError, match="changed") as error:
+        env.run()
+    assert error.value.code != "memory_cutover_required"
+    assert env.state_path.read_bytes() == before
+    assert env.fake.events == [] and env.fake.builds == builds
 
 
 def test_running_backup_hook_refuses_after_the_flag(env: Env) -> None:

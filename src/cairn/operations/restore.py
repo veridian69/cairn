@@ -47,7 +47,7 @@ from cairn.catalogue.sqlite import (
 )
 from cairn.catalogue.verification import (
     VerificationReport,
-    _verify_catalogue_locked,
+    verify_store,
 )
 from cairn.evidence.attic import ATTIC_FILENAME
 from cairn.operations.backup import (
@@ -57,7 +57,8 @@ from cairn.operations.backup import (
     BundleMember,
 )
 from cairn.runtime.config import CairnConfig
-from cairn.runtime.lease import _LOCK_NAME, DataDirectoryLease, LeaseError
+from cairn.runtime.lease import _LOCK_NAME, LeaseError
+from cairn.runtime.ownership import open_owner
 
 # The only directory entry a fresh volume legitimately carries (P-66).
 _TOLERATED_ENTRIES = frozenset({"lost+found"})
@@ -113,13 +114,18 @@ def restore_bundle(config: CairnConfig, bundle_path: Path) -> RestoreResult:
     """The P-66 procedure, in its pinned order: manifest and identity,
     empty-directory refusal, lease, digest verification, install,
     verification, boundary report."""
+    # A SQLite bundle into a SQLite data directory: with ``store:`` set
+    # nothing is read from the bundle and nothing under paths.data is
+    # touched.
+    if config.store is not None:
+        raise RestoreError("not_supported_on_postgres")
     manifest = _load_manifest(bundle_path)
     if manifest.instance_id != config.instance_id:
         raise RestoreError("instance_mismatch")
     _require_empty_data_directory(config.paths.data)
 
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
+    owner = open_owner(config)
+    owned = owner.acquire()
     try:
         # The pre-lease refusal cannot be the last word: between it and
         # the lease, anything may have written to the directory, and
@@ -136,7 +142,7 @@ def restore_bundle(config: CairnConfig, bundle_path: Path) -> RestoreResult:
             _fsync_directory(config.paths.data)
         except OSError as error:
             raise RestoreError("install_failed") from error
-        report = _verify_catalogue_locked(config)
+        report = verify_store(owned.store, config.instance_id)
         if _installed_heads(config.paths.data) != manifest.audit_boundary:
             raise RestoreError("audit_boundary_mismatch")
         if any(member.name == ATTIC_FILENAME for member in manifest.members):
@@ -146,12 +152,12 @@ def restore_bundle(config: CairnConfig, bundle_path: Path) -> RestoreResult:
         # carries its own recovery; a release failure on top of it must
         # not replace it with a lease error that carries none.
         try:
-            lease.release()
+            owner.release()
         except LeaseError:
             pass
         raise
     try:
-        lease.release()
+        owner.release()
     except LeaseError as error:
         # Post-install: the members are installed and verified, but the
         # command failed, and a retry would refuse the non-empty
@@ -210,7 +216,7 @@ def _validate_provenance(document: dict[str, object]) -> None:
     a trap: it looks like a guarantee. ``created_at`` must parse as a
     canonical timestamp, and ``catalogue_schema_version`` must be the
     schema this build packages — v0.1 restores a bundle, it does not
-    migrate one. ``_verify_catalogue_locked`` would refuse a foreign
+    migrate one. The verification after install would refuse a foreign
     schema later on its packaged-versus-applied history, but incidentally
     and after the members are installed; refusing here is the deliberate
     check, before anything is written. The strict ``int`` test is not

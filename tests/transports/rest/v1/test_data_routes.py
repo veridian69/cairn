@@ -36,7 +36,7 @@ OUTSIDER_ID = UUID("44444444-4444-4444-8444-444444444444")
 OUTSIDER_CREDENTIAL_ID = UUID("55555555-5555-4555-8555-555555555555")
 NOW = datetime(2026, 8, 7, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-FUTURE_TS = canonical_timestamp(datetime(2027, 1, 1, tzinfo=UTC))
+FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 # See tests/transports/v1/test_auth.py for the provenance of this literal.
 AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"

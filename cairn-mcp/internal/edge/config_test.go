@@ -21,7 +21,7 @@ const validConfig = `{
   "team_domain": "example.cloudflareaccess.com",
   "audience": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "allowed_email": "jon@jclk.ch",
-  "upstream_url": "http://cairn:8000/memory/v1/mcp",
+  "upstream_url": "http://cairn:8000/memory/v2/mcp",
   "allow_http_upstream": true,
   "routes": {"/mcp": "%s", "/chatgpt/mcp": "%s"}
 }`
@@ -50,22 +50,22 @@ func TestLoadConfigRefusals(t *testing.T) {
 	dir := t.TempDir()
 	a := writeFile(t, dir, "claude-ai", "cairn1.a.a\n")
 	cases := map[string]string{
-		"unknown field":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"},"extra":1}`,
-		"no routes":         `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{}}`,
-		"relative route":    `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"mcp":"` + a + `"}}`,
-		"http upstream":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"http://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"scheme in team":    `{"team_domain":"https://t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"bad email":         `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"operator","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"healthz route":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/healthz":"` + a + `"}}`,
-		"empty audience":    `{"team_domain":"t.cloudflareaccess.com","audience":"","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"team suffix trick": `{"team_domain":"example.cloudflareaccess.com.evil.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"team userinfo":     `{"team_domain":"a@example.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"team uppercase":    `{"team_domain":"EXAMPLE.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"team bare suffix":  `{"team_domain":"cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
-		"tiny timeout":      `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"},"read_timeout_seconds":1e-10}`,
-		"trailing garbage":  `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}garbage`,
-		"second object":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}{}`,
-		"empty team":        `{"team_domain":"","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v1/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"unknown field":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"},"extra":1}`,
+		"no routes":         `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{}}`,
+		"relative route":    `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"mcp":"` + a + `"}}`,
+		"http upstream":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"http://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"scheme in team":    `{"team_domain":"https://t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"bad email":         `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"operator","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"healthz route":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/healthz":"` + a + `"}}`,
+		"empty audience":    `{"team_domain":"t.cloudflareaccess.com","audience":"","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"team suffix trick": `{"team_domain":"example.cloudflareaccess.com.evil.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"team userinfo":     `{"team_domain":"a@example.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"team uppercase":    `{"team_domain":"EXAMPLE.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"team bare suffix":  `{"team_domain":"cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
+		"tiny timeout":      `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"},"read_timeout_seconds":1e-10}`,
+		"trailing garbage":  `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}garbage`,
+		"second object":     `{"team_domain":"t.cloudflareaccess.com","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}{}`,
+		"empty team":        `{"team_domain":"","audience":"x","allowed_email":"a@b","upstream_url":"https://c/memory/v2/mcp","routes":{"/mcp":"` + a + `"}}`,
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {

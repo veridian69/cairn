@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
@@ -14,6 +15,7 @@ from cairn.authority.custody import MAX_BATCH_FACTS, CustodyValueError, validate
 from cairn.authority.evidence_window import DEFAULT_BUDGET as WINDOW_BUDGET
 from cairn.authority.evidence_window import MAX_QUERY_BYTES as WINDOW_QUERY_BYTES
 from cairn.authority.evidence_window import MAX_START_BYTE
+from cairn.authority.memory_types import MAX_HIT_BYTES, MIN_HIT_BYTES, RECALL_INTENTS
 from cairn.authority.retrieval import MAX_BUDGET_BYTES, MAX_QUERY_BYTES
 from cairn.catalogue.audit import Classification, Scope
 from cairn.catalogue.sqlite import canonical_timestamp
@@ -136,6 +138,52 @@ async def _bounded_small_response(response: httpx.Response) -> httpx.Response:
     return httpx.Response(response.status_code, content=bytes(body))
 
 
+_SMALL_RESPONSE_LIMIT = 16384
+
+
+def _maximum_remember_lists() -> int:
+    """The bytes a legal remember result can add to the receipt envelope
+    the small limit already covers: at most MAX_BATCH_FACTS new fact IDs,
+    a supersession for each (the call's MAX_BATCH_FACTS targets spread one
+    per fact, the most entries), and an advice entry for each. Measured
+    with spaced separators, the larger rendering."""
+    identity = "00000000-0000-4000-8000-000000000000"
+    return len(
+        json.dumps(
+            {
+                "fact_ids": [identity] * MAX_BATCH_FACTS,
+                "supersessions": [{"fact_id": identity, "supersedes": [identity]}]
+                * MAX_BATCH_FACTS,
+                "advice": [{"fact_id": identity, "codes": ["descriptors_absent"]}]
+                * MAX_BATCH_FACTS,
+            }
+        ).encode()
+    )
+
+
+# A successful remember receipt's read bound; a failure keeps the small one.
+REMEMBER_SUCCESS_LIMIT = _SMALL_RESPONSE_LIMIT + _maximum_remember_lists()
+
+
+async def _bounded_remember_response(response: httpx.Response) -> httpx.Response:
+    """The small limit, raised for a 200 to what the largest legal batch
+    can return (``REMEMBER_SUCCESS_LIMIT``)."""
+    limit = (
+        REMEMBER_SUCCESS_LIMIT if response.status_code == 200 else _SMALL_RESPONSE_LIMIT
+    )
+    if (
+        response.headers.get("Content-Encoding", "identity").strip().lower()
+        != "identity"
+    ):
+        raise ValueError("invalid_response")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > limit:
+            raise ValueError("invalid_response")
+        body.extend(chunk)
+    return httpx.Response(response.status_code, content=bytes(body))
+
+
 def _invalid_response(status_code: int | None = 200) -> FailureMetadata:
     return FailureMetadata(
         code="invalid_response",
@@ -180,7 +228,7 @@ def _validate_base_url(url: httpx.URL) -> None:
 
 
 class MemoryClient:
-    """Calls memory/v1 with credentials owned solely by the injected client."""
+    """Calls memory/v2 with credentials owned solely by the injected client."""
 
     __slots__ = (
         "_base_url",
@@ -531,7 +579,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/diagnose"),
+                self._base_url.join("/memory/v2/diagnose"),
                 json={
                     "scope": self._scope_json,
                     "classification": self._classification.value,
@@ -583,7 +631,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/history"),
+                self._base_url.join("/memory/v2/history"),
                 headers={"Accept-Encoding": "identity"},
                 json={
                     "scope": self._scope_json,
@@ -605,16 +653,49 @@ class MemoryClient:
             raise RecallFailure("history", _invalid_response()) from None
 
     async def recall(
-        self, query: str, *, budget: int = 16384, relevant_only: bool = False
+        self,
+        query: str,
+        *,
+        budget: int = 16384,
+        relevant_only: bool = True,
+        max_hit_bytes: int | None = None,
+        intent: str | None = None,
+        as_given: bool = False,
     ) -> RecalledMemory:
+        """Plain recall. ``max_hit_bytes`` and ``intent`` are sent only when
+        given, ``as_given`` only when true; the decoded packet keeps
+        ``omitted`` and any hit's ``excerpt`` and ``body_bytes`` as the server
+        sent them. A question-shaped query without ``as_given`` raises
+        ``RecallFailure`` with code invalid_request and detail reason
+        question_shaped_query. Callers that build the query without a
+        language model pass ``as_given=True``."""
         from cairn.client.recall_io import read_recall
 
+        if max_hit_bytes is not None and (
+            type(max_hit_bytes) is not int
+            or not MIN_HIT_BYTES <= max_hit_bytes <= MAX_HIT_BYTES
+        ):
+            raise RecallFailure(
+                "recall",
+                _local_failure("invalid_hit_cap", "Recall max_hit_bytes is invalid."),
+            )
+        if intent is not None and (
+            type(intent) is not str or intent not in RECALL_INTENTS
+        ):
+            raise RecallFailure(
+                "recall", _local_failure("invalid_intent", "Recall intent is invalid.")
+            )
         if type(relevant_only) is not bool:
             raise RecallFailure(
                 "recall",
                 _local_failure(
                     "invalid_relevance_filter", "Recall relevance filter is invalid."
                 ),
+            )
+        if type(as_given) is not bool:
+            raise RecallFailure(
+                "recall",
+                _local_failure("invalid_as_given", "Recall as_given is invalid."),
             )
         if type(query) is not str:
             raise RecallFailure(
@@ -643,21 +724,30 @@ class MemoryClient:
             "scope": self._scope_json,
             "query": query,
             "budget": budget,
+            "relevant_only": relevant_only,
         }
-        if relevant_only:
-            request["relevant_only"] = True
+        if max_hit_bytes is not None:
+            request["max_hit_bytes"] = max_hit_bytes
+        if intent is not None:
+            request["intent"] = intent
+        if as_given:
+            request["as_given"] = True
         status_code: int | None = None
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/recall"),
+                self._base_url.join("/memory/v2/recall"),
                 json=request,
                 headers={"Accept-Encoding": "identity"},
                 follow_redirects=False,
             ) as response:
                 status_code = response.status_code
-                document = await read_recall(response, budget=budget)
-            decoded = validate_recall(document, budget=budget)
+                document = await read_recall(
+                    response, budget=budget, page_failures=True
+                )
+            decoded = validate_recall(
+                document, budget=budget, max_hit_bytes=max_hit_bytes, intent=intent
+            )
             return RecalledMemory(freeze_object(decoded))
         except httpx.HTTPError:
             raise RecallFailure("recall", _transport_failure()) from None
@@ -673,11 +763,13 @@ class MemoryClient:
         relevant_only: bool = True,
         budget: int = 16384,
         limit: int = 20,
+        as_given: bool = False,
     ) -> RecalledMemory:
         """Ordered, paged recall; never falls back silently to legacy recall.
 
         Unset optional fields are omitted: ``time_basis`` is sent only when
-        given, and the server refuses it (even null) with relevance order.
+        given, and the server refuses it (even null) with relevance order;
+        ``as_given`` is sent only when true (see ``recall``).
         """
         if (
             type(order) is not str
@@ -702,6 +794,11 @@ class MemoryClient:
                     "invalid_relevance_filter", "Recall relevance filter is invalid."
                 ),
             )
+        if type(as_given) is not bool:
+            raise RecallFailure(
+                "recall-page",
+                _local_failure("invalid_as_given", "Recall as_given is invalid."),
+            )
         query_size = 0
         if type(query) is str:
             try:
@@ -723,6 +820,8 @@ class MemoryClient:
         }
         if time_basis is not None:
             request["time_basis"] = time_basis
+        if as_given:
+            request["as_given"] = True
         expected: dict[str, object] = {
             "order": order,
             "time_basis": None if order == "relevance" else time_basis or "source",
@@ -783,7 +882,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/recall-page"),
+                self._base_url.join("/memory/v2/recall-page"),
                 json=request,
                 headers={"Accept-Encoding": "identity"},
                 follow_redirects=False,
@@ -880,7 +979,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/evidence-window"),
+                self._base_url.join("/memory/v2/evidence-window"),
                 json=request,
                 headers={"Accept-Encoding": "identity"},
                 follow_redirects=False,
@@ -965,7 +1064,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/correct"),
+                self._base_url.join("/memory/v2/correct"),
                 json={
                     "scope": self._scope_json,
                     "fact_ids": [str(identity) for identity in fact_ids],
@@ -1008,11 +1107,45 @@ class MemoryClient:
         idempotency_key: UUID,
         evidence_payload: str | None = None,
         metadata: dict[str, object] | None = None,
+        supersedes: tuple[tuple[UUID, ...], ...] | None = None,
+        descriptors: tuple[dict[str, object] | None, ...] | None = None,
     ) -> PersistenceReceipt:
+        """``supersedes``, when given, holds one entry per observation: the
+        facts that observation replaces, or ``()`` for none. ``descriptors``
+        likewise: ``subject``, ``questions`` and ``identifiers`` for that
+        observation, or None; the server bounds them (PostgreSQL only)."""
         if type(observations) is not tuple or not all(
             type(item) is DurableObservation for item in observations
         ):
             raise TypeError("observations must be a tuple of DurableObservation")
+        if supersedes is not None and (
+            type(supersedes) is not tuple
+            or len(supersedes) != len(observations)
+            or any(
+                type(entry) is not tuple
+                or any(
+                    type(identity) is not UUID or identity.version != 4
+                    for identity in entry
+                )
+                for entry in supersedes
+            )
+        ):
+            raise TypeError("supersedes must hold one tuple of UUIDs per observation")
+        replaced = () if supersedes is None else supersedes
+        if descriptors is not None and (
+            type(descriptors) is not tuple
+            or len(descriptors) != len(observations)
+            or any(
+                entry is not None
+                and (
+                    type(entry) is not dict
+                    or not set(entry) <= {"subject", "questions", "identifiers"}
+                )
+                for entry in descriptors
+            )
+        ):
+            raise TypeError("descriptors must hold one dict or None per observation")
+        described = () if descriptors is None else descriptors
         if not observations:
             return PersistenceReceipt(PersistenceStatus.SKIPPED, None)
         if type(idempotency_key) is not UUID:
@@ -1041,8 +1174,14 @@ class MemoryClient:
                     "body": item.body,
                     "valid_from": _timestamp(item.valid_from),
                     "valid_to": _timestamp(item.valid_to),
+                    **(
+                        {"supersedes": [str(identity) for identity in replaced[index]]}
+                        if replaced and replaced[index]
+                        else {}
+                    ),
+                    **(described[index] or {} if described else {}),
                 }
-                for item in observations
+                for index, item in enumerate(observations)
             ],
         }
         if observed_at is not None:
@@ -1054,7 +1193,7 @@ class MemoryClient:
         try:
             async with self._http.stream(
                 "POST",
-                self._base_url.join("/memory/v1/remember"),
+                self._base_url.join("/memory/v2/remember"),
                 json=request,
                 headers={
                     "Idempotency-Key": str(idempotency_key),
@@ -1062,7 +1201,7 @@ class MemoryClient:
                 },
                 follow_redirects=False,
             ) as streamed:
-                response = await _bounded_small_response(streamed)
+                response = await _bounded_remember_response(streamed)
         except UnicodeError:
             raise RememberFailure(
                 "remember",
@@ -1078,10 +1217,11 @@ class MemoryClient:
             raise RememberFailure("remember", safe_failure(response))
         try:
             envelope = validate_remember_success(
-                _document(response),
+                _document(response, limit=REMEMBER_SUCCESS_LIMIT),
                 fact_count=len(observations),
                 realm=self._scope.realm,
                 evidence_supplied=evidence_payload is not None,
+                supersedes=tuple(entry for entry in replaced if entry),
             )
         except (ValueError, TypeError):
             raise RememberFailure("remember", _invalid_response()) from None

@@ -19,7 +19,9 @@ FROM ${PYTHON_IMAGE} AS runtime
 # (including its independently vendored dependencies) nor its ensurepip wheel.
 RUN python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python*/ensurepip
-RUN apt-get update \
+# --error-on=any here and below: an index that fails to refresh (say,
+# trixie-security) fails the build instead of silently missing its fixes.
+RUN apt-get update --error-on=any \
     && apt-get install --no-install-recommends --only-upgrade -y \
         apt \
         bsdutils \
@@ -33,6 +35,7 @@ RUN apt-get update \
         libsqlite3-0 \
         libssl3t64 \
         libuuid1 \
+        libzstd1 \
         login \
         mount \
         openssl \
@@ -41,7 +44,29 @@ RUN apt-get update \
         util-linux \
         zlib1g \
     && rm -rf /var/lib/apt/lists/*
-ARG VERSION=v0.11.6
+# pg_dump and pg_restore for backup and restore on a PostgreSQL store, at
+# /usr/lib/postgresql/17/bin; callers use those absolute paths, never
+# pg_wrapper or a PATH search. apt installs the pinned client and libpq5
+# (with libpq5's Kerberos and LDAP libraries) so Debian's maintainer scripts
+# run as designed. The step then purges postgresql-client-common, whose Perl
+# pg_wrapper sits behind the /usr/bin links and is never used, and the Perl
+# it alone pulls in, leaving perl-base. That leaves one deliberate unmet
+# dependency, postgresql-client-17 on postgresql-client-common, which
+# scripts/smoke-image asserts is the only one. A derived image that removes
+# the client must reinstall postgresql-client-common first: the client's
+# prerm sources a file from it.
+RUN apt-get update --error-on=any \
+    && apt-get install --no-install-recommends -y \
+        postgresql-client-17=17.12-0+deb13u1 \
+        libpq5=17.12-0+deb13u1 \
+    && dpkg --purge --force-depends \
+        postgresql-client-common \
+        perl \
+        libperl5.40 \
+        perl-modules-5.40 \
+        libgdbm-compat4t64 \
+    && rm -rf /var/lib/apt/lists/*
+ARG VERSION=v2.0.1
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/veridian69/cairn" \
       org.opencontainers.image.documentation="https://github.com/veridian69/cairn" \

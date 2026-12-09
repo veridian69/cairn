@@ -44,6 +44,8 @@ from detect_secrets.plugins.high_entropy_strings import (
 )
 from detect_secrets.plugins.keyword import KeywordDetector
 
+from cairn.screening.keyword import contains_keyword_secret
+
 # A public IPv4 address is not a secret, and rejecting every fact that mentions
 # one would make Cairn useless for operational memory (I-75).
 EXCLUDED_DETECTOR = "IPPublicDetector"
@@ -148,7 +150,20 @@ def _construct(name: str) -> BasePlugin:
     return plugin
 
 
-def _matcher(plugin: BasePlugin) -> Callable[[tuple[str, ...]], bool]:
+def _keyword_matches(lines: tuple[str, ...]) -> bool:
+    return any(contains_keyword_secret(line) for line in lines)
+
+
+def _matcher(name: str, plugin: BasePlugin) -> Callable[[tuple[str, ...]], bool]:
+    if name == "KeywordDetector":
+        # The plugin's own patterns are quadratic in the line; the stand-in
+        # answers the same question in linear time (see cairn.screening.keyword).
+        # It reproduces the default regex family with no exclusion pattern
+        # only, which the filename test and the settings test both pin.
+        if KEYWORD_EXCLUDE is not None:
+            raise RuntimeError("the keyword stand-in does not apply keyword_exclude")
+        return _keyword_matches
+
     def matches(lines: tuple[str, ...]) -> bool:
         # The caller splits once and every plugin shares the lines; the ruling
         # on how to split - real newlines only, never splitlines() - lives at
@@ -171,5 +186,5 @@ _PLUGINS: tuple[tuple[str, BasePlugin], ...] = tuple(
 )
 
 DETECTOR_RULES: tuple[tuple[str, Callable[[tuple[str, ...]], bool]], ...] = tuple(
-    (f"upstream/{name}", _matcher(plugin)) for name, plugin in _PLUGINS
+    (f"upstream/{name}", _matcher(name, plugin)) for name, plugin in _PLUGINS
 )

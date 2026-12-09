@@ -147,7 +147,7 @@ class Api:
             if key is not None:
                 headers["Idempotency-Key"] = key
             response = await self.http.post(
-                f"/memory/v1/{name}", json=body, headers=headers
+                f"/memory/v2/{name}", json=body, headers=headers
             )
             result = response.json()
         else:
@@ -155,7 +155,7 @@ class Api:
             if key is not None:
                 arguments["idempotency_key"] = key
             response = await self.http.post(
-                "/memory/v1/mcp",
+                "/memory/v2/mcp",
                 headers=headers,
                 json={
                     "jsonrpc": "2.0",

@@ -12,8 +12,8 @@ _INSTANCE_LABEL = "app.kubernetes.io/instance"
 _INSTANCE_PLACEHOLDER = "REPLACE_WITH_PER_INSTANCE_UUID"
 _RETAIN_PVCS = {"whenDeleted": "Retain", "whenScaled": "Retain"}
 _SOURCE_DIGESTS = {
-    False: "75231aa27a2fbd22ad498313c803d3249ee68d3a9db4d194146fa13c43ffa68b",
-    True: "4deff2ad4ccedb5adcbb3cc6a912dc8c6202a7d224d5117ce028dd59cb978fe7",
+    False: "b3f1902a270ce6cc1110715be54cb9c8de775133966df11c83fa6119a91ac598",
+    True: "3bc258d0f8da3002c16c9c95a1a8998a793d1d16614b2b78d290cc0cc03ed2de",
 }
 _INVENTORIES = {
     False: {

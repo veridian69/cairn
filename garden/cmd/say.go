@@ -121,7 +121,7 @@ func sayRemote(args []string) error {
 	content := strings.Join(args, " ")
 
 	// The session opens without the call deadline: unlocking a sealed identity waits for the
-	// passphrase, which must not use up the time for the call (Val's review, 8 November 2026).
+	// passphrase, which must not use up the time for the call.
 	// Each gateway request is still bounded by the client's own HTTP timeout.
 	open, stop := context.WithCancel(context.Background())
 	defer stop()

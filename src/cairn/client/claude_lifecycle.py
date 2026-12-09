@@ -498,7 +498,13 @@ async def _recall(
         _memory(
             "recall",
             profile,
-            {"query": query, "budget": RECALL_BUDGET, "relevant_only": True},
+            # Built from the prompt or failure text, with no model to reword it.
+            {
+                "query": query,
+                "budget": RECALL_BUDGET,
+                "relevant_only": True,
+                "as_given": True,
+            },
             transport,
         )
     )

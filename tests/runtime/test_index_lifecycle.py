@@ -26,6 +26,7 @@ from uuid import UUID
 
 import pytest
 from asgi_lifespan import LifespanManager
+from support.store import catalogue_store
 
 import cairn.runtime.composition as composition
 from cairn.authority.memory import CairnMemory
@@ -195,7 +196,11 @@ def test_the_production_adapter_is_returned_as_owned(
 ) -> None:
     """The second element is what composition must close. Only the real
     adapter holds a resource, so only it appears there."""
-    index, owned = _default_index(_config(tmp_path), writer_gate=threading.Lock())
+    index, owned = _default_index(
+        _config(tmp_path),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
+    )
 
     assert len(recorded) == 1
     assert index is recorded[0]
@@ -209,7 +214,9 @@ def test_the_in_memory_adapter_is_owned_by_nobody(tmp_path: Path) -> None:
     """It holds a dictionary and a lock, both of which die with the
     process; there is nothing to close and nothing to leak."""
     index, owned = _default_index(
-        _config(tmp_path, mode="test"), writer_gate=threading.Lock()
+        _config(tmp_path, mode="test"),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
     )
 
     assert isinstance(index, MemoryIndex)
@@ -231,7 +238,9 @@ def test_the_in_memory_adapter_never_sees_an_extraction_cache_store(
     monkeypatch.setattr(composition, "ExtractionCacheStore", fail)
 
     index, owned = _default_index(
-        _config(tmp_path, mode="test"), writer_gate=threading.Lock()
+        _config(tmp_path, mode="test"),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
     )
 
     assert isinstance(index, MemoryIndex)
@@ -240,7 +249,9 @@ def test_the_in_memory_adapter_never_sees_an_extraction_cache_store(
 
 def test_a_disabled_index_owns_nothing(tmp_path: Path) -> None:
     index, owned = _default_index(
-        _config(tmp_path, graphiti=False), writer_gate=threading.Lock()
+        _config(tmp_path, graphiti=False),
+        store=catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
     )
 
     assert index is None

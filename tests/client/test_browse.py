@@ -1981,7 +1981,7 @@ class _WriteClient:
 
     async def _call(self, operation: str) -> Any:
         if self.sent:
-            self.dispatched.add(f"/memory/v1/{operation}")
+            self.dispatched.add(f"/memory/v2/{operation}")
         if self.code is not None:
             raise MemoryOperationFailure(
                 operation, FailureMetadata(self.code, "-", "never", None, None)
@@ -2032,14 +2032,14 @@ ATTEMPTS: dict[str, WriteAttempt] = {
 async def test_backend_classifies_write_failures_as_the_cli_does(
     operation: str, sent: bool, code: str, expected: str
 ) -> None:
-    dispatched = {"/memory/v1/stale"}
+    dispatched = {"/memory/v2/stale"}
     backend = MemoryBrowseBackend(
         _WriteClient(dispatched, sent, code, None),  # type: ignore[arg-type]
         dispatched,
     )
     outcome = await backend.write(ATTEMPTS[operation])
     assert outcome == WriteOutcome(expected, operation, code)  # type: ignore[arg-type]
-    assert "/memory/v1/stale" not in dispatched
+    assert "/memory/v2/stale" not in dispatched
 
 
 @pytest.mark.anyio

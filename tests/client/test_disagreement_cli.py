@@ -98,7 +98,7 @@ async def test_disagree_binds_exact_command_and_detaches_receipt(outcome: str) -
         )
     assert result.status is PersistenceStatus(outcome) and result.idempotency_key == KEY
     assert result.result == {"relationship_id": RELATIONSHIP}
-    assert len(requests) == 1 and requests[0].url.path == "/memory/v1/disagree"
+    assert len(requests) == 1 and requests[0].url.path == "/memory/v2/disagree"
     assert requests[0].headers["Idempotency-Key"] == str(KEY)
     assert requests[0].headers["Accept-Encoding"] == "identity"
     assert json.loads(requests[0].content) == {
@@ -555,11 +555,11 @@ async def test_disagreement_recovery_is_dispatch_bound_and_never_reads_after_suc
         if mode in {"preflight", "wrong-instance"}:
             assert code == (4 if mode == "preflight" else 2)
             assert "recovery" not in diagnostic
-            assert transport.paths == ["/memory/v1/diagnose"]
+            assert transport.paths == ["/memory/v2/diagnose"]
             assert inventory(instance) == before
             return
-        assert transport.paths == ["/memory/v1/diagnose", "/memory/v1/disagree"]
-        assert transport.keys["/memory/v1/disagree"] == [str(KEY)]
+        assert transport.paths == ["/memory/v2/diagnose", "/memory/v2/disagree"]
+        assert transport.keys["/memory/v2/disagree"] == [str(KEY)]
         assert code == (4 if mode == "output" else 3)
         assert diagnostic["last_confirmed_stage"] == (
             "committed" if mode == "output" else "unconfirmed"

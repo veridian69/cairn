@@ -102,7 +102,7 @@ async def test_source_window_fails_closed_on_an_unsupported_server(
         )
     assert result["error"] == {"code": "source_window_unsupported"}
     assert result["status"] == "unconfirmed"
-    assert "/memory/v1/evidence-window" not in paths
+    assert "/memory/v2/evidence-window" not in paths
 
 
 @pytest.mark.anyio

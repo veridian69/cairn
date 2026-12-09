@@ -127,7 +127,7 @@ func TestLegacyImportReadsRetiredOpenCodeProfileWithoutHostBinding(t *testing.T)
 	}
 }
 
-// Profiles and credentials get the import sources' rule (issue #200): no other account may be
+// Profiles and credentials get the import sources' rule: no other account may be
 // able to replace them or a directory above them.
 func TestProfileAndCredentialRefuseReplaceableLocations(t *testing.T) {
 	write := func(t *testing.T, dirMode, fileMode os.FileMode) (string, string) {
@@ -247,7 +247,7 @@ func TestConnectRefusesReplaceableCABeforeDialling(t *testing.T) {
 }
 
 // The parent check walks the cleaned path; the reader follows the spelling. "link/.." must not let
-// a CA in a directory others can write pass as the one beside link (Sol, #200).
+// a CA in a directory others can write pass as the one beside link.
 func TestTrustedCARefusesNonCanonicalPath(t *testing.T) {
 	base := t.TempDir()
 	trusted, wide := filepath.Join(base, "trusted"), filepath.Join(base, "wide")

@@ -8,7 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+
+	"github.com/veridian69/cairn/garden/internal/invite"
 )
 
 // AddIdentityResult reports what AddIdentity did. It holds names and paths only.
@@ -35,7 +36,7 @@ func AddIdentity(dest, name, tokenFile, harness string) (AddIdentityResult, erro
 	if harness == "cli" {
 		return result, errors.New("the cli default belongs to a passphrase-sealed identity; install one with `garden join`")
 	}
-	if harness != "" && !slices.Contains(legacyHarnesses, harness) {
+	if !invite.ValidHarness(harness) {
 		return result, fmt.Errorf("--default: unknown harness %q", harness)
 	}
 	dst, err := filepath.Abs(dest)

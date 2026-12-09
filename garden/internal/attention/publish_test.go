@@ -113,7 +113,7 @@ func TestConcurrentImportsWithDifferentIdentitiesExactlyOneWins(t *testing.T) {
 	}
 }
 
-// TestIdenticalConfigConflictingTokensSerialise is the first Sol ordering: one import publishes
+// TestIdenticalConfigConflictingTokensSerialise is the first racing order: one import publishes
 // garden.json, the other accepts the same configuration with different token bytes. Serialised,
 // the winner's home must stay intact whichever order runs.
 func TestIdenticalConfigConflictingTokensSerialise(t *testing.T) {
@@ -164,7 +164,7 @@ func TestIdenticalImportsBothSucceedUnderLock(t *testing.T) {
 	}
 }
 
-// TestConcurrentConflictingDefaultsSerialise is the second Sol ordering: two add-identity runs
+// TestConcurrentConflictingDefaultsSerialise is the second racing order: two add-identity runs
 // set different defaults for the same harness. Serialised, the second must see the first's
 // default and refuse, and its token must not be installed.
 func TestConcurrentConflictingDefaultsSerialise(t *testing.T) {

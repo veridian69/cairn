@@ -726,7 +726,7 @@ def verify_memory(
         shared.fail("fresh native recall did not retain the correction")
     history = shared.success(
         port,
-        "/memory/v1/history",
+        "/memory/v2/history",
         token,
         {"scope": shared.SCOPE, "fact_id": old_id},
     )
@@ -790,7 +790,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
         )
         disagreement = shared.mutation(
             port,
-            "/memory/v1/disagree",
+            "/memory/v2/disagree",
             token,
             {
                 "scope": shared.SCOPE,
@@ -822,7 +822,7 @@ def run_acceptance(source: Path, work_root: Path, *, seconds: float) -> dict[str
             shared.fail("fresh native recall omitted the disagreement")
         shared.mutation(
             port,
-            "/memory/v1/correct",
+            "/memory/v2/correct",
             token,
             {
                 "scope": shared.SCOPE,

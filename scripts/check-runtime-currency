@@ -3,7 +3,7 @@
 
 The image scan sees only Ubuntu packages: Redis and the FalkorDB module are
 compiled from source and carry no package metadata, so falling behind on them
-never fails a scan (issue 120). Read-only, no credentials: it uses `gh api`
+never fails a scan; this command compares them with upstream. Read-only, no credentials: it uses `gh api`
 when present, otherwise unauthenticated GitHub API calls.
 
 Pins come from `deploy/falkordb/build.sh`, or with `--container` from the

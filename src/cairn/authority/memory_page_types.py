@@ -1,4 +1,4 @@
-"""Ordered, paged recall and bounded evidence windows: memory/v1 additions only.
+"""Ordered, paged recall and bounded evidence windows: memory/v2 additions only.
 
 These values never appear in legacy recall/history packets (I-82 stays frozen).
 """
@@ -6,6 +6,7 @@ These values never appear in legacy recall/history packets (I-82 stays frozen).
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Final
 from uuid import UUID
 
 from cairn.authority.memory_types import (
@@ -104,9 +105,30 @@ class ContinuationUnavailable:
     reason: str = "continuation_unavailable"
 
 
+QUESTION_MESSAGE = "The recall query is worded as a question."
+# Fixed text: it never echoes the query or any part of it.
+QUESTION_REMEDY: Final = (
+    "Reword the query as the statement you expect to find, keeping its names, "
+    "numbers and identifiers but no secret value, or resend it with as_given "
+    "true. The same request is refused again."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionShaped:
+    """recall or a first recall-page refused after authentication and before
+    the query is used: no fact read, no embedding; the transport appends the
+    safe wire-refusal denial event."""
+
+    reason: str = "question_shaped_query"
+    remedy: str = QUESTION_REMEDY
+
+
 @dataclass(frozen=True, slots=True)
 class PageRejected:
-    """An audited refusal whose operation-local detail legacy envelopes cannot carry."""
+    """An audited refusal whose operation-local detail legacy envelopes
+    cannot carry. ``QuestionShaped`` is audited by the transport, with the
+    wire-refusal denial event."""
 
     failure: StableFailure
-    detail: PageBudgetTooSmall | ContinuationUnavailable
+    detail: PageBudgetTooSmall | ContinuationUnavailable | QuestionShaped

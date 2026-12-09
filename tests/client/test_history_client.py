@@ -70,7 +70,7 @@ async def test_history_does_not_follow_redirects_or_accept_malformed_json() -> N
                 await client(http).history(UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
             assert caught.value.operation == "history"
     assert [str(r.url) for r in requests] == [
-        "https://cairn.invalid/memory/v1/history"
+        "https://cairn.invalid/memory/v2/history"
     ] * 2
 
 

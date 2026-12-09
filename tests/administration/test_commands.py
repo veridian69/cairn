@@ -1,15 +1,19 @@
 import hashlib
 import itertools
 import json
-import sqlite3
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
-import cairn.administration.commands as commands_module
+from support import catalogue_rows, catalogue_scan
+from support.catalogue_fixture import Catalogue
+from support.store import catalogue_store
+
 from cairn.administration.commands import (
     Actor,
     CairnAdministration,
@@ -33,8 +37,6 @@ from cairn.authority.credentials import (
 )
 from cairn.authority.grants import ProposedGrant
 from cairn.catalogue.audit import Classification, ScopeSegment
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, _open_write_connection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -43,7 +45,6 @@ from cairn.catalogue.transactions import (
     Rejected,
     Replayed,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.screening import POLICY_VERSION, SecretScreen
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -69,16 +70,6 @@ _IDEMPOTENCY_KEY = UUID("77777777-7777-4777-8777-777777777777")
 _CORRELATION_ID = UUID("88888888-8888-4888-8888-888888888888")
 
 
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 def _uuid_seq(start: int) -> Callable[[], UUID]:
     counter = itertools.count(start)
 
@@ -100,13 +91,13 @@ def _administration(
     entropy: Callable[[int], bytes] | None = None,
 ) -> CairnAdministration:
     transactions = CatalogueTransactions(
-        data_path,
+        catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(0x10000000),
     )
     return CairnAdministration(
-        data_path,
+        catalogue_store(data_path),
         transactions,
         clock=lambda: now,
         uuid_factory=uuid_factory or _uuid_seq(0x20000000),
@@ -116,8 +107,7 @@ def _administration(
 
 
 def _add_realm(data_path: Path, realm_id: str) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (realm_id, _TS)
         )
@@ -127,13 +117,29 @@ def _add_realm(data_path: Path, realm_id: str) -> None:
             "VALUES ('realm', ?, 0, ?)",
             (realm_id, bytes(32)),
         )
-        connection.commit()
 
 
 def _seed_catalogue(data_path: Path, *, realms: tuple[str, ...] = (_REALM,)) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
+    catalogue_rows.create_at(data_path, _INSTANCE_ID, _NOW)
     for realm_id in realms:
         _add_realm(data_path, realm_id)
+
+
+_Write = Callable[[Path], AbstractContextManager[Any]]
+
+
+@contextmanager
+def _store_write(data_path: Path) -> Iterator[Any]:
+    """The competing writer of a race: one write transaction of the
+    catalogue's own store, admitted as the application's are, each
+    statement bound by the store's registry, committed when the block
+    closes. The three statements a race here sends are ones the product
+    registers itself (``create_principal``, ``create_grant`` and
+    ``revoke_grant``), so the test adds none (``Catalogue.extend`` refuses
+    a text already registered)."""
+    with catalogue_store(data_path).write() as connection:
+        yield connection
+        connection.commit()
 
 
 def _insert_principal(
@@ -142,15 +148,14 @@ def _insert_principal(
     *,
     kind: PrincipalKind = PrincipalKind.HUMAN,
     label: str,
+    write: _Write = catalogue_rows.write,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (str(principal_id), kind.value, label, _TS),
         )
-        connection.commit()
 
 
 def _insert_credential(
@@ -160,15 +165,13 @@ def _insert_credential(
     *,
     verifier: bytes = hashlib.sha256(b"fixture-secret").digest(),
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credentials "
             "(credential_id, principal_id, verifier, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, NULL)",
             (str(credential_id), str(principal_id), verifier, _TS),
         )
-        connection.commit()
 
 
 def _segments_json(segments: tuple[ScopeSegment, ...]) -> str:
@@ -204,9 +207,9 @@ def _insert_grant(
     issued_by: UUID | None = None,
     expires_at: str | None = None,
     created_at: str = _TS,
+    write: _Write = catalogue_rows.write,
 ) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write(data_path) as connection:
         connection.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
             "operations, read_clearance, write_classifications, "
@@ -228,29 +231,26 @@ def _insert_grant(
                 created_at,
             ),
         )
-        connection.commit()
 
 
-def _revoke_grant_row(data_path: Path, grant_id: UUID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+def _revoke_grant_row(
+    data_path: Path, grant_id: UUID, *, write: _Write = catalogue_rows.write
+) -> None:
+    with write(data_path) as connection:
         connection.execute(
             "INSERT INTO grant_revocations "
             "(grant_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
             (str(grant_id), _TS, None, "superseded"),
         )
-        connection.commit()
 
 
 def _revoke_credential_row(data_path: Path, credential_id: UUID) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credential_revocations "
             "(credential_id, revoked_at, revoked_by, reason_code) VALUES (?, ?, ?, ?)",
             (str(credential_id), _TS, None, "superseded"),
         )
-        connection.commit()
 
 
 def _seed_manager(data_path: Path, *, realm_id: str = _REALM) -> None:
@@ -302,28 +302,49 @@ def _outsider_actor() -> Actor:
     return Actor(principal_id=_OUTSIDER_ID, credential_id=_OUTSIDER_CREDENTIAL_ID)
 
 
-def _catalogue_bytes(data_path: Path) -> bytes:
-    return b"".join(
-        path.read_bytes()
-        for path in sorted(data_path.iterdir())
-        if path.is_file() and path.name.startswith(CATALOGUE_FILENAME)
-    )
+_LABEL_LOOKUP = "SELECT 1 FROM principals WHERE label = "
+
+
+def _assert_never_stored(
+    catalogue: Catalogue,
+    data_path: Path,
+    sent: catalogue_scan.Sent,
+    secret: bytes,
+    *,
+    looked_up: bool = False,
+) -> None:
+    """The secret is in no committed row of any table and in nothing the
+    store sent while the command ran (``support.catalogue_scan``); on
+    SQLite it is also in no byte of the catalogue file or its journals.
+
+    With ``looked_up``, the one statement that may carry it is the label
+    lookup ``gate.label_exists``, a read the command makes before it
+    screens the label (the placement of Operator's ruling of 7 August 2026, in
+    ``CairnAdministration.create_principal``): it reaches the database as
+    that read's bound value, and in no statement that writes."""
+    assert catalogue_scan.scan(data_path).find(secret) == []
+    if looked_up:
+        carrying = sent.carrying(secret)
+        assert carrying
+        assert all(text.startswith(_LABEL_LOOKUP) for text in carrying), carrying
+    else:
+        assert sent.find(secret) == []
+    if catalogue.backend == "sqlite":
+        assert secret not in catalogue_scan.sqlite_file_bytes(data_path)
 
 
 def _audit_rows(data_path: Path) -> list[tuple[object, ...]]:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    try:
-        return connection.execute(
-            "SELECT outcome, reason_code FROM audit_events ORDER BY sequence"
-        ).fetchall()
-    finally:
-        connection.close()
+    return catalogue_rows.rows(
+        data_path, "SELECT outcome, reason_code FROM audit_events ORDER BY sequence"
+    )
 
 
 # === Step 1: authorisation ===================================================
 
 
-def test_create_principal_denied_without_root_grant_manage(tmp_path: Path) -> None:
+def test_create_principal_denied_without_root_grant_manage(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     admin = _administration(tmp_path)
@@ -340,7 +361,9 @@ def test_create_principal_denied_without_root_grant_manage(tmp_path: Path) -> No
     assert _audit_rows(tmp_path) == [("deny", "grant_manage_not_held")]
 
 
-def test_create_principal_succeeds_for_root_grant_manage_holder(tmp_path: Path) -> None:
+def test_create_principal_succeeds_for_root_grant_manage_holder(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -358,7 +381,7 @@ def test_create_principal_succeeds_for_root_grant_manage_holder(tmp_path: Path) 
     assert outcome.value.kind is PrincipalKind.HUMAN
     assert outcome.value.created_at == _NOW
     assert _audit_rows(tmp_path) == [("allow", "principal_created")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         canonical_event = connection.execute(
             "SELECT canonical_event FROM audit_events"
         ).fetchone()[0]
@@ -366,7 +389,9 @@ def test_create_principal_succeeds_for_root_grant_manage_holder(tmp_path: Path) 
         assert document["grant_id"] == str(_MANAGER_GRANT_ID)
 
 
-def test_create_principal_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_create_principal_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -382,7 +407,9 @@ def test_create_principal_unknown_realm_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_create_principal_duplicate_label_is_invalid_request(tmp_path: Path) -> None:
+def test_create_principal_duplicate_label_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -400,6 +427,7 @@ def test_create_principal_duplicate_label_is_invalid_request(tmp_path: Path) -> 
 
 
 def test_denial_audit_reason_is_precise_while_public_failure_stays_coarse(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -428,7 +456,9 @@ def test_denial_audit_reason_is_precise_while_public_failure_stays_coarse(
     assert reasons == {"grant_manage_not_held", "realm_not_found"}
 
 
-def test_issue_credential_unknown_principal_is_not_found(tmp_path: Path) -> None:
+def test_issue_credential_unknown_principal_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -448,7 +478,9 @@ def test_issue_credential_unknown_principal_is_not_found(tmp_path: Path) -> None
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_issue_credential_denied_without_root_grant_manage(tmp_path: Path) -> None:
+def test_issue_credential_denied_without_root_grant_manage(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -466,6 +498,7 @@ def test_issue_credential_denied_without_root_grant_manage(tmp_path: Path) -> No
 
 
 def test_issue_credential_for_principal_granted_in_uncontrolled_realm_is_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path, realms=(_REALM, _OTHER_REALM))
@@ -494,6 +527,7 @@ def test_issue_credential_for_principal_granted_in_uncontrolled_realm_is_denied(
 
 
 def test_issue_credential_for_principal_granted_only_in_controlled_realm_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -520,6 +554,7 @@ def test_issue_credential_for_principal_granted_only_in_controlled_realm_succeed
 
 
 def test_issue_credential_for_principal_with_no_live_grants_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -537,7 +572,9 @@ def test_issue_credential_for_principal_with_no_live_grants_succeeds(
     assert isinstance(outcome, Committed)
 
 
-def test_revoke_credential_unknown_credential_is_not_found(tmp_path: Path) -> None:
+def test_revoke_credential_unknown_credential_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -557,7 +594,9 @@ def test_revoke_credential_unknown_credential_is_not_found(tmp_path: Path) -> No
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_revoke_credential_denied_without_root_grant_manage(tmp_path: Path) -> None:
+def test_revoke_credential_denied_without_root_grant_manage(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -580,6 +619,7 @@ def test_revoke_credential_denied_without_root_grant_manage(tmp_path: Path) -> N
 
 
 def test_revoke_credential_for_principal_live_only_in_another_realm_is_denied(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path, realms=(_REALM, _OTHER_REALM))
@@ -613,6 +653,7 @@ def test_revoke_credential_for_principal_live_only_in_another_realm_is_denied(
 
 
 def test_revoke_credential_for_principal_live_in_named_realm_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -645,6 +686,7 @@ def test_revoke_credential_for_principal_live_in_named_realm_succeeds(
 
 
 def test_revoke_credential_for_principal_with_no_live_grants_succeeds(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -667,7 +709,9 @@ def test_revoke_credential_for_principal_with_no_live_grants_succeeds(
     assert isinstance(outcome, Committed)
 
 
-def test_create_grant_denied_without_any_grant_manage_grant(tmp_path: Path) -> None:
+def test_create_grant_denied_without_any_grant_manage_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -696,6 +740,7 @@ def test_create_grant_denied_without_any_grant_manage_grant(tmp_path: Path) -> N
 
 
 def test_create_grant_denied_when_manage_grants_envelope_does_not_cover(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -734,7 +779,9 @@ def test_create_grant_denied_when_manage_grants_envelope_does_not_cover(
     assert _audit_rows(tmp_path) == [("deny", "operation_outside_envelope")]
 
 
-def test_create_grant_unknown_principal_is_not_found(tmp_path: Path) -> None:
+def test_create_grant_unknown_principal_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -760,7 +807,9 @@ def test_create_grant_unknown_principal_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_create_grant_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_create_grant_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -786,7 +835,9 @@ def test_create_grant_unknown_realm_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_revoke_grant_unknown_grant_is_not_found(tmp_path: Path) -> None:
+def test_revoke_grant_unknown_grant_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -806,7 +857,9 @@ def test_revoke_grant_unknown_grant_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_revoke_grant_denied_for_non_issuer_non_root_holder(tmp_path: Path) -> None:
+def test_revoke_grant_denied_for_non_issuer_non_root_holder(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -837,7 +890,9 @@ def test_revoke_grant_denied_for_non_issuer_non_root_holder(tmp_path: Path) -> N
 # === Step 2: plaintext custody ===============================================
 
 
-def test_committed_credential_carries_a_single_matching_token(tmp_path: Path) -> None:
+def test_committed_credential_carries_a_single_matching_token(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -858,18 +913,21 @@ def test_committed_credential_carries_a_single_matching_token(tmp_path: Path) ->
     assert TOKEN_PATTERN.fullmatch(outcome.value.plaintext) is not None
 
 
-def test_plaintext_secret_never_touches_stored_bytes(tmp_path: Path) -> None:
+def test_plaintext_secret_never_touches_stored_bytes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
     admin = _administration(tmp_path)
 
-    outcome = admin.issue_credential(
-        _manager_actor(),
-        IssueCredential(realm_id=_REALM, principal_id=_TARGET_ID, expires_at=None),
-        idempotency_key=_IDEMPOTENCY_KEY,
-        correlation_id=_CORRELATION_ID,
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        outcome = admin.issue_credential(
+            _manager_actor(),
+            IssueCredential(realm_id=_REALM, principal_id=_TARGET_ID, expires_at=None),
+            idempotency_key=_IDEMPOTENCY_KEY,
+            correlation_id=_CORRELATION_ID,
+        )
 
     assert isinstance(outcome, Committed)
     assert isinstance(outcome.value, CredentialIssued)
@@ -877,8 +935,7 @@ def test_plaintext_secret_never_touches_stored_bytes(tmp_path: Path) -> None:
     assert isinstance(secret, str)
     secret_component = secret.rsplit(".", 1)[1].encode()
 
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    try:
+    with catalogue_rows.write(tmp_path) as connection:
         result_bytes = connection.execute(
             "SELECT result_bytes FROM idempotency_records"
         ).fetchone()[0]
@@ -886,15 +943,14 @@ def test_plaintext_secret_never_touches_stored_bytes(tmp_path: Path) -> None:
             "SELECT verifier FROM credentials WHERE credential_id = ?",
             (str(outcome.value.credential_id),),
         ).fetchone()[0]
-    finally:
-        connection.close()
 
     assert secret_component not in result_bytes
     assert stored_verifier == hashlib.sha256(secret_component).digest()
-    assert secret_component not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, secret_component)
 
 
 def test_replayed_issue_credential_returns_plaintext_unavailable(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -954,7 +1010,9 @@ def _proposal(
     )
 
 
-def test_grant_01_create_grant_within_envelope_succeeds(tmp_path: Path) -> None:
+def test_grant_01_create_grant_within_envelope_succeeds(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(
@@ -971,7 +1029,7 @@ def test_grant_01_create_grant_within_envelope_succeeds(tmp_path: Path) -> None:
 
     assert isinstance(outcome, Committed)
     assert isinstance(outcome.value, GrantCreated)
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT principal_id, issued_by FROM grants WHERE grant_id = ?",
             (str(outcome.value.grant_id),),
@@ -987,7 +1045,9 @@ def test_grant_01_create_grant_within_envelope_succeeds(tmp_path: Path) -> None:
         assert scope_row == ("repository", "acme-repo")
 
 
-def test_grant_02_scope_widening_is_rejected(tmp_path: Path) -> None:
+def test_grant_02_scope_widening_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_scoped_manager(tmp_path)
     _insert_principal(
@@ -1009,7 +1069,9 @@ def test_grant_02_scope_widening_is_rejected(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("deny", "scope_outside_envelope")]
 
 
-def test_grant_03_operation_widening_is_rejected(tmp_path: Path) -> None:
+def test_grant_03_operation_widening_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_scoped_manager(
         tmp_path, delegable_operations=frozenset({GrantOperation.RETRIEVE})
@@ -1033,7 +1095,9 @@ def test_grant_03_operation_widening_is_rejected(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("deny", "operation_outside_envelope")]
 
 
-def test_grant_04_clearance_widening_is_rejected(tmp_path: Path) -> None:
+def test_grant_04_clearance_widening_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(
@@ -1065,6 +1129,7 @@ def test_grant_04_clearance_widening_is_rejected(tmp_path: Path) -> None:
 
 
 def test_grant_04_clearance_widening_is_rejected_when_only_narrow_manager_exists(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1098,7 +1163,9 @@ def test_grant_04_clearance_widening_is_rejected_when_only_narrow_manager_exists
     assert _audit_rows(tmp_path) == [("deny", "clearance_exceeds_envelope")]
 
 
-def test_grant_05_write_classification_widening_is_rejected(tmp_path: Path) -> None:
+def test_grant_05_write_classification_widening_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _insert_principal(tmp_path, _MANAGER_ID, label="manager")
     _insert_credential(tmp_path, _MANAGER_CREDENTIAL_ID, _MANAGER_ID)
@@ -1130,7 +1197,9 @@ def test_grant_05_write_classification_widening_is_rejected(tmp_path: Path) -> N
     assert _audit_rows(tmp_path) == [("deny", "classification_outside_envelope")]
 
 
-def test_grant_06_later_expiry_is_rejected(tmp_path: Path) -> None:
+def test_grant_06_later_expiry_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _insert_principal(tmp_path, _MANAGER_ID, label="manager")
     _insert_credential(tmp_path, _MANAGER_CREDENTIAL_ID, _MANAGER_ID)
@@ -1163,7 +1232,9 @@ def test_grant_06_later_expiry_is_rejected(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("deny", "expiry_exceeds_envelope")]
 
 
-def test_grant_07_grant_manage_delegation_is_rejected(tmp_path: Path) -> None:
+def test_grant_07_grant_manage_delegation_is_rejected(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(
@@ -1183,7 +1254,9 @@ def test_grant_07_grant_manage_delegation_is_rejected(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("deny", "grant_manage_not_delegable")]
 
 
-def test_grant_08_issuer_may_revoke_its_issued_grant(tmp_path: Path) -> None:
+def test_grant_08_issuer_may_revoke_its_issued_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_grant(
@@ -1211,7 +1284,9 @@ def test_grant_08_issuer_may_revoke_its_issued_grant(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("allow", "grant_revoked")]
 
 
-def test_grant_09_root_manage_holder_may_revoke_any_grant(tmp_path: Path) -> None:
+def test_grant_09_root_manage_holder_may_revoke_any_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -1238,7 +1313,9 @@ def test_grant_09_root_manage_holder_may_revoke_any_grant(tmp_path: Path) -> Non
     assert isinstance(outcome, Committed)
 
 
-def test_grant_10_non_root_holder_may_not_revoke_anothers_grant(tmp_path: Path) -> None:
+def test_grant_10_non_root_holder_may_not_revoke_anothers_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _insert_principal(tmp_path, _MANAGER_ID, label="manager")
     _insert_credential(tmp_path, _MANAGER_CREDENTIAL_ID, _MANAGER_ID)
@@ -1277,6 +1354,7 @@ def test_grant_10_non_root_holder_may_not_revoke_anothers_grant(tmp_path: Path) 
 
 
 def test_revoked_grant_no_longer_authorises_subsequent_evaluation(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1299,6 +1377,7 @@ def test_revoked_grant_no_longer_authorises_subsequent_evaluation(
 
 
 def test_expired_grant_no_longer_authorises_subsequent_evaluation(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1328,6 +1407,7 @@ def test_expired_grant_no_longer_authorises_subsequent_evaluation(
 
 
 def test_grant_replacement_is_create_new_then_revoke_old_both_audited(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1371,7 +1451,9 @@ def test_grant_replacement_is_create_new_then_revoke_old_both_audited(
     ]
 
 
-def test_affected_grant_ids_recorded_for_create_and_revoke(tmp_path: Path) -> None:
+def test_affected_grant_ids_recorded_for_create_and_revoke(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(
@@ -1398,7 +1480,7 @@ def test_affected_grant_ids_recorded_for_create_and_revoke(tmp_path: Path) -> No
     )
     assert isinstance(revoked, Committed)
 
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         rows = connection.execute(
             "SELECT sequence, segment_id FROM audit_scope_index "
             "WHERE role = 'target' ORDER BY sequence"
@@ -1415,6 +1497,7 @@ def test_affected_grant_ids_recorded_for_create_and_revoke(tmp_path: Path) -> No
 
 
 def test_idempotent_replay_of_create_grant_returns_original_result(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1441,13 +1524,14 @@ def test_idempotent_replay_of_create_grant_returns_original_result(
     assert isinstance(first, Committed)
     assert isinstance(second, Replayed)
     assert first.value == second.value
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert (
             connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 2
         )  # manager + new
 
 
 def test_a_create_grant_replay_event_names_the_grant_that_exists(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """``create_grant`` mints its grant identity before ``mutate_idempotent``,
@@ -1481,8 +1565,7 @@ def test_a_create_grant_replay_event_names_the_grant_that_exists(
 
     assert isinstance(first, Committed)
     assert isinstance(second, Replayed)
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    try:
+    with catalogue_rows.write(tmp_path) as connection:
         stored = {row[0] for row in connection.execute("SELECT grant_id FROM grants")}
         events = [
             json.loads(row[0])
@@ -1491,8 +1574,6 @@ def test_a_create_grant_replay_event_names_the_grant_that_exists(
                 "WHERE action_code = 'create-grant' ORDER BY sequence"
             )
         ]
-    finally:
-        connection.close()
     replay = events[-1]
     assert replay["reason_code"] == "idempotent_replay"
     assert replay["affected_grant_ids"] == [str(first.value.grant_id)]
@@ -1500,6 +1581,7 @@ def test_a_create_grant_replay_event_names_the_grant_that_exists(
 
 
 def test_reused_idempotency_key_with_different_command_is_conflict(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1530,6 +1612,7 @@ def test_reused_idempotency_key_with_different_command_is_conflict(
 
 
 def test_a_revoke_grant_conflict_event_claims_no_affected_grant(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """Administration's half of the shared conflict draft, which slice 4
@@ -1580,8 +1663,7 @@ def test_a_revoke_grant_conflict_event_claims_no_affected_grant(
     assert isinstance(revoked, Committed)
     assert isinstance(conflict, Rejected)
     assert conflict.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    try:
+    with catalogue_rows.write(tmp_path) as connection:
         events = [
             json.loads(row[0])
             for row in connection.execute(
@@ -1589,8 +1671,6 @@ def test_a_revoke_grant_conflict_event_claims_no_affected_grant(
                 "WHERE action_code = 'revoke-grant' ORDER BY sequence"
             )
         ]
-    finally:
-        connection.close()
     allowed, refused = events
     # The allow event names the grant, so the empty set below is the conflict
     # draft's doing and not a command that never named one.
@@ -1603,7 +1683,9 @@ def test_a_revoke_grant_conflict_event_claims_no_affected_grant(
 # === and replay for every command (not just issue-credential/create-grant).
 
 
-def test_issue_credential_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_issue_credential_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -1617,14 +1699,16 @@ def test_issue_credential_unknown_realm_is_not_found(tmp_path: Path) -> None:
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.NOT_FOUND
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT chain_kind, chain_identity, reason_code FROM audit_events"
         ).fetchone()
         assert row == ("instance", str(_INSTANCE_ID), "realm_not_found")
 
 
-def test_revoke_credential_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_revoke_credential_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -1644,7 +1728,9 @@ def test_revoke_credential_unknown_realm_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_revoke_credential_already_revoked_is_invalid_request(tmp_path: Path) -> None:
+def test_revoke_credential_already_revoked_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -1668,7 +1754,9 @@ def test_revoke_credential_already_revoked_is_invalid_request(tmp_path: Path) ->
     assert _audit_rows(tmp_path) == [("deny", "credential_already_revoked")]
 
 
-def test_revoke_grant_unknown_realm_is_not_found(tmp_path: Path) -> None:
+def test_revoke_grant_unknown_realm_is_not_found(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -1686,7 +1774,9 @@ def test_revoke_grant_unknown_realm_is_not_found(tmp_path: Path) -> None:
     assert outcome.failure.code is FailureCode.NOT_FOUND
 
 
-def test_revoke_grant_already_revoked_is_invalid_request(tmp_path: Path) -> None:
+def test_revoke_grant_already_revoked_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_outsider(tmp_path)
     _insert_grant(
@@ -1716,6 +1806,7 @@ def test_revoke_grant_already_revoked_is_invalid_request(tmp_path: Path) -> None
 
 
 def test_idempotent_replay_of_create_principal_returns_original_result(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1739,11 +1830,12 @@ def test_idempotent_replay_of_create_principal_returns_original_result(
     assert isinstance(first, Committed)
     assert isinstance(second, Replayed)
     assert first.value == second.value
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert connection.execute("SELECT count(*) FROM principals").fetchone()[0] == 2
 
 
 def test_idempotent_replay_of_revoke_credential_returns_original_result(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1771,7 +1863,7 @@ def test_idempotent_replay_of_revoke_credential_returns_original_result(
     assert isinstance(first, Committed)
     assert isinstance(second, Replayed)
     assert first.value == second.value
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert (
             connection.execute(
                 "SELECT count(*) FROM credential_revocations"
@@ -1781,6 +1873,7 @@ def test_idempotent_replay_of_revoke_credential_returns_original_result(
 
 
 def test_idempotent_replay_of_revoke_grant_returns_original_result(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1815,7 +1908,7 @@ def test_idempotent_replay_of_revoke_grant_returns_original_result(
     assert isinstance(first, Committed)
     assert isinstance(second, Replayed)
     assert first.value == second.value
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert (
             connection.execute("SELECT count(*) FROM grant_revocations").fetchone()[0]
             == 1
@@ -1827,45 +1920,57 @@ def test_idempotent_replay_of_revoke_grant_returns_original_result(
 
 
 def _canonical_event_documents(tmp_path: Path) -> list[dict[str, object]]:
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    try:
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events ORDER BY sequence"
-        ).fetchall()
-    finally:
-        connection.close()
+    rows = catalogue_rows.rows(
+        tmp_path, "SELECT canonical_event FROM audit_events ORDER BY sequence"
+    )
     return [json.loads(row[0]) for row in rows]
 
 
 @contextmanager
 def _read_connection_then(
-    data_path: Path, side_effect: Callable[[], None]
-) -> Iterator[None]:
-    """Patches cairn.administration.commands.read_connection so the given
-    side effect runs immediately after the outer gate's read connection
-    closes — simulating a concurrent writer acting in the window between
-    the outer (unlocked) authorisation read and the write-locked
-    transaction that follows it."""
-    original = commands_module.read_connection  # type: ignore[attr-defined]
-    fired = False
+    catalogue: Catalogue, data_path: Path, side_effect: Callable[[], None]
+) -> Iterator[list[int]]:
+    """Patches the store's ``read`` (where every catalogue read opens, on
+    either backend) so the given side effect runs immediately after the
+    first read transaction to close, the outer gate's, closes: a
+    concurrent writer acting in the window between the outer (unlocked)
+    authorisation read and the write-locked transaction that follows it.
+    The writer goes through the store (``_store_write``).
 
-    @contextmanager
-    def patched(path: Path) -> Iterator[sqlite3.Connection]:
-        nonlocal fired
-        with original(path) as connection:
-            yield connection
-        if not fired:
-            fired = True
-            side_effect()
+    Yields what each firing cost in admissions of the fixture's stores,
+    for ``_raced_once``."""
+    store = type(catalogue_store(data_path))
+    original = store.read
+    started = False
+    fires: list[int] = []
 
-    commands_module.read_connection = patched  # type: ignore[attr-defined,assignment]
-    try:
-        yield
-    finally:
-        commands_module.read_connection = original  # type: ignore[attr-defined]
+    def patched(self: Any, *args: Any, **kwargs: Any) -> Any:
+        @contextmanager
+        def block() -> Iterator[Any]:
+            nonlocal started
+            with original(self, *args, **kwargs) as connection:
+                yield connection
+            if not started:
+                started = True
+                before = catalogue.admissions
+                side_effect()
+                fires.append(catalogue.admissions - before)
+
+        return block()
+
+    with patch.object(store, "read", patched):
+        yield fires
+
+
+def _raced_once(catalogue: Catalogue, fires: list[int]) -> None:
+    """The hook fired exactly once, and its write was one transaction the
+    store admitted: on PostgreSQL the fixture counts every admission of
+    its stores, so exactly one more; on SQLite it counts none."""
+    assert fires == [1 if catalogue.backend == "postgres" else 0]
 
 
 def test_grant_revoked_between_precheck_and_transaction_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1886,8 +1991,10 @@ def test_grant_revoked_between_precheck_and_transaction_fails_closed(
     admin = _administration(tmp_path)
 
     with _read_connection_then(
-        tmp_path, lambda: _revoke_grant_row(tmp_path, first_grant)
-    ):
+        catalogue,
+        tmp_path,
+        lambda: _revoke_grant_row(tmp_path, first_grant, write=_store_write),
+    ) as fires:
         outcome = admin.create_principal(
             _manager_actor(),
             CreatePrincipal(realm_id=_REALM, kind=PrincipalKind.HUMAN, label="new-op"),
@@ -1895,10 +2002,11 @@ def test_grant_revoked_between_precheck_and_transaction_fails_closed(
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert connection.execute("SELECT count(*) FROM principals").fetchone()[0] == 1
         assert (
             connection.execute("SELECT count(*) FROM idempotency_records").fetchone()[0]
@@ -1923,6 +2031,7 @@ def _seed_two_manager_grants(tmp_path: Path) -> tuple[UUID, UUID]:
 
 
 def test_issue_credential_grant_revoked_between_precheck_and_transaction_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1931,8 +2040,10 @@ def test_issue_credential_grant_revoked_between_precheck_and_transaction_fails_c
     admin = _administration(tmp_path)
 
     with _read_connection_then(
-        tmp_path, lambda: _revoke_grant_row(tmp_path, first_grant)
-    ):
+        catalogue,
+        tmp_path,
+        lambda: _revoke_grant_row(tmp_path, first_grant, write=_store_write),
+    ) as fires:
         outcome = admin.issue_credential(
             _manager_actor(),
             IssueCredential(realm_id=_REALM, principal_id=_TARGET_ID, expires_at=None),
@@ -1940,16 +2051,18 @@ def test_issue_credential_grant_revoked_between_precheck_and_transaction_fails_c
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         # 1, not 0: _seed_two_manager_grants already inserted the manager's own
         # credential; no new one was issued for the target by the denied call.
         assert connection.execute("SELECT count(*) FROM credentials").fetchone()[0] == 1
 
 
 def test_issue_credential_cross_realm_grant_created_mid_flight_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Fix round 2, finding 1: the outer gate's live_realms set can only
@@ -1972,9 +2085,10 @@ def test_issue_credential_cross_realm_grant_created_mid_flight_fails_closed(
             realm_id=_OTHER_REALM,
             operations=frozenset({GrantOperation.RETRIEVE}),
             delegable_operations=None,
+            write=_store_write,
         )
 
-    with _read_connection_then(tmp_path, grant_cross_realm_access):
+    with _read_connection_then(catalogue, tmp_path, grant_cross_realm_access) as fires:
         outcome = admin.issue_credential(
             _manager_actor(),
             IssueCredential(realm_id=_REALM, principal_id=_TARGET_ID, expires_at=None),
@@ -1982,14 +2096,16 @@ def test_issue_credential_cross_realm_grant_created_mid_flight_fails_closed(
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "cross_realm_principal")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert connection.execute("SELECT count(*) FROM credentials").fetchone()[0] == 1
 
 
 def test_revoke_credential_grant_revoked_between_precheck_and_transaction_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -1999,8 +2115,10 @@ def test_revoke_credential_grant_revoked_between_precheck_and_transaction_fails_
     admin = _administration(tmp_path)
 
     with _read_connection_then(
-        tmp_path, lambda: _revoke_grant_row(tmp_path, first_grant)
-    ):
+        catalogue,
+        tmp_path,
+        lambda: _revoke_grant_row(tmp_path, first_grant, write=_store_write),
+    ) as fires:
         outcome = admin.revoke_credential(
             _manager_actor(),
             RevokeCredential(
@@ -2012,10 +2130,11 @@ def test_revoke_credential_grant_revoked_between_precheck_and_transaction_fails_
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert (
             connection.execute(
                 "SELECT count(*) FROM credential_revocations"
@@ -2025,6 +2144,7 @@ def test_revoke_credential_grant_revoked_between_precheck_and_transaction_fails_
 
 
 def test_create_grant_grant_revoked_between_precheck_and_transaction_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2035,8 +2155,10 @@ def test_create_grant_grant_revoked_between_precheck_and_transaction_fails_close
     admin = _administration(tmp_path)
 
     with _read_connection_then(
-        tmp_path, lambda: _revoke_grant_row(tmp_path, first_grant)
-    ):
+        catalogue,
+        tmp_path,
+        lambda: _revoke_grant_row(tmp_path, first_grant, write=_store_write),
+    ) as fires:
         outcome = admin.create_grant(
             _manager_actor(),
             CreateGrant(realm_id=_REALM, grant=_proposal()),
@@ -2044,15 +2166,17 @@ def test_create_grant_grant_revoked_between_precheck_and_transaction_fails_close
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         # Only the two seeded manager grants — nothing new was created.
         assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 2
 
 
 def test_revoke_grant_grant_revoked_between_precheck_and_transaction_fails_closed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2070,8 +2194,10 @@ def test_revoke_grant_grant_revoked_between_precheck_and_transaction_fails_close
     admin = _administration(tmp_path)
 
     with _read_connection_then(
-        tmp_path, lambda: _revoke_grant_row(tmp_path, first_grant)
-    ):
+        catalogue,
+        tmp_path,
+        lambda: _revoke_grant_row(tmp_path, first_grant, write=_store_write),
+    ) as fires:
         outcome = admin.revoke_grant(
             _manager_actor(),
             RevokeGrant(
@@ -2081,10 +2207,11 @@ def test_revoke_grant_grant_revoked_between_precheck_and_transaction_fails_close
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         # The side effect itself revoked first_grant (one row); _TARGET_GRANT_ID
         # must not have been revoked by the denied call.
         assert (
@@ -2097,23 +2224,35 @@ def test_revoke_grant_grant_revoked_between_precheck_and_transaction_fails_close
 
 
 def test_create_grant_finds_nothing_precheck_denies_even_if_state_now_allows(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    # The outer gate found no candidate (target principal did not exist
-    # yet). Even if the principal is created in the window before the
-    # transaction runs, the mutation must still deny rather than proceed
-    # with an ALLOW event that cites no authorising grant.
+    # The outer gate finds no target principal. The product decides that
+    # NOT_FOUND inside the outer read and records its denial before the
+    # read closes (CairnAdministration.create_grant, its reject from inside
+    # ``with self._store.read()``): for this outcome there is no window
+    # between the gate and a transaction, so no race. What this proves is
+    # that a principal created once that read has closed neither reverses
+    # the recorded denial nor starts a mutation: the hook sees the denial
+    # already committed, and afterwards the principal exists and no grant
+    # was made for it.
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
     proposal = _proposal(principal_id=_WORKLOAD_ID)
+    seen: list[list[tuple[object, ...]]] = []
 
-    with _read_connection_then(
-        tmp_path,
-        lambda: _insert_principal(
-            tmp_path, _WORKLOAD_ID, kind=PrincipalKind.WORKLOAD, label="worker"
-        ),
-    ):
+    def create_the_principal() -> None:
+        seen.append(_audit_rows(tmp_path))
+        _insert_principal(
+            tmp_path,
+            _WORKLOAD_ID,
+            kind=PrincipalKind.WORKLOAD,
+            label="worker",
+            write=_store_write,
+        )
+
+    with _read_connection_then(catalogue, tmp_path, create_the_principal) as fires:
         outcome = admin.create_grant(
             _manager_actor(),
             CreateGrant(realm_id=_REALM, grant=proposal),
@@ -2121,13 +2260,22 @@ def test_create_grant_finds_nothing_precheck_denies_even_if_state_now_allows(
             correlation_id=_CORRELATION_ID,
         )
 
+    _raced_once(catalogue, fires)
+    assert seen == [[("deny", "principal_not_found")]]
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.NOT_FOUND
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    assert _audit_rows(tmp_path) == [("deny", "principal_not_found")]
+    assert catalogue_rows.rows(
+        tmp_path,
+        "SELECT kind FROM principals WHERE principal_id = ?",
+        (str(_WORKLOAD_ID),),
+    ) == [(PrincipalKind.WORKLOAD.value,)]
+    with catalogue_rows.write(tmp_path) as connection:
         assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 1
 
 
 def test_allow_events_record_the_grant_that_actually_authorised_each_command(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2221,7 +2369,9 @@ def test_allow_events_record_the_grant_that_actually_authorised_each_command(
 # === audited invalid_request, never a raw crash.
 
 
-def test_create_principal_malformed_label_is_invalid_request(tmp_path: Path) -> None:
+def test_create_principal_malformed_label_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -2235,7 +2385,7 @@ def test_create_principal_malformed_label_is_invalid_request(tmp_path: Path) -> 
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT chain_kind, chain_identity, reason_code FROM audit_events"
         ).fetchone()
@@ -2244,7 +2394,9 @@ def test_create_principal_malformed_label_is_invalid_request(tmp_path: Path) -> 
         assert connection.execute("SELECT count(*) FROM principals").fetchone()[0] == 1
 
 
-def test_create_principal_malformed_realm_id_is_invalid_request(tmp_path: Path) -> None:
+def test_create_principal_malformed_realm_id_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -2262,7 +2414,7 @@ def test_create_principal_malformed_realm_id_is_invalid_request(tmp_path: Path) 
     # Fix round 2, finding 2: repeated probes with the same malformed
     # realm_id must correlate via a forensic fingerprint, matching the
     # existing unknown-realm denial's behaviour.
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         canonical_event = connection.execute(
             "SELECT canonical_event FROM audit_events"
         ).fetchone()[0]
@@ -2274,6 +2426,7 @@ def test_create_principal_malformed_realm_id_is_invalid_request(tmp_path: Path) 
 
 
 def test_create_principal_malformed_label_carries_no_fingerprint(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Only the realm_id case fingerprints its input — a malformed label
@@ -2291,7 +2444,7 @@ def test_create_principal_malformed_label_carries_no_fingerprint(
     )
 
     assert isinstance(outcome, Rejected)
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         canonical_event = connection.execute(
             "SELECT canonical_event FROM audit_events"
         ).fetchone()[0]
@@ -2300,6 +2453,7 @@ def test_create_principal_malformed_label_carries_no_fingerprint(
 
 
 def test_revoke_credential_malformed_reason_code_is_invalid_request(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2321,7 +2475,7 @@ def test_revoke_credential_malformed_reason_code_is_invalid_request(
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT chain_kind, reason_code FROM audit_events"
         ).fetchone()
@@ -2334,7 +2488,9 @@ def test_revoke_credential_malformed_reason_code_is_invalid_request(
         )
 
 
-def test_revoke_grant_malformed_reason_code_is_invalid_request(tmp_path: Path) -> None:
+def test_revoke_grant_malformed_reason_code_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -2352,7 +2508,9 @@ def test_revoke_grant_malformed_reason_code_is_invalid_request(tmp_path: Path) -
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
 
 
-def test_create_grant_over_16_segments_is_invalid_request(tmp_path: Path) -> None:
+def test_create_grant_over_16_segments_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(
@@ -2374,7 +2532,7 @@ def test_create_grant_over_16_segments_is_invalid_request(tmp_path: Path) -> Non
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT chain_kind, reason_code FROM audit_events"
         ).fetchone()
@@ -2382,7 +2540,9 @@ def test_create_grant_over_16_segments_is_invalid_request(tmp_path: Path) -> Non
         assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 1
 
 
-def test_issue_credential_naive_expiry_is_invalid_request(tmp_path: Path) -> None:
+def test_issue_credential_naive_expiry_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -2398,7 +2558,7 @@ def test_issue_credential_naive_expiry_is_invalid_request(tmp_path: Path) -> Non
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute(
             "SELECT chain_kind, reason_code FROM audit_events"
         ).fetchone()
@@ -2408,6 +2568,7 @@ def test_issue_credential_naive_expiry_is_invalid_request(tmp_path: Path) -> Non
 
 
 def test_create_grant_naive_expiry_is_invalid_request_not_a_crash(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Before the fix, a naive expires_at reaching delegation_violation's
@@ -2431,12 +2592,13 @@ def test_create_grant_naive_expiry_is_invalid_request_not_a_crash(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert _audit_rows(tmp_path) == [("deny", "invalid_expiry")]
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         row = connection.execute("SELECT chain_kind FROM audit_events").fetchone()
         assert row == ("instance",)  # not the realm chain
 
 
 def test_issue_credential_expiry_with_fixed_offset_timezone_is_accepted(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # tz-aware but not UTC must still be accepted — only naive is rejected.
@@ -2460,6 +2622,7 @@ def test_issue_credential_expiry_with_fixed_offset_timezone_is_accepted(
 
 
 def test_replay_after_authorising_grant_revoked_is_denied_not_replayed(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2486,7 +2649,7 @@ def test_replay_after_authorising_grant_revoked_is_denied_not_replayed(
 
     assert isinstance(replay_attempt, Rejected)
     assert replay_attempt.failure.code is FailureCode.AUTHORISATION_DENIED
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         assert (
             connection.execute("SELECT count(*) FROM idempotency_records").fetchone()[0]
             == 1
@@ -2504,6 +2667,7 @@ def test_replay_after_authorising_grant_revoked_is_denied_not_replayed(
 
 
 def test_replay_after_authorising_grant_revoked_never_calls_the_mutation_body(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2521,7 +2685,7 @@ def test_replay_after_authorising_grant_revoked_never_calls_the_mutation_body(
         correlation_id=_CORRELATION_ID,
     )
     assert isinstance(committed, Committed)
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         grants_after_commit = connection.execute(
             "SELECT count(*) FROM grants"
         ).fetchone()[0]
@@ -2536,7 +2700,7 @@ def test_replay_after_authorising_grant_revoked_never_calls_the_mutation_body(
     )
 
     assert isinstance(replay_attempt, Rejected)
-    with closing(sqlite3.connect(tmp_path / CATALOGUE_FILENAME)) as connection:
+    with catalogue_rows.write(tmp_path) as connection:
         # No new grant row was inserted by a wrongly-permitted replay.
         assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == (
             grants_after_commit
@@ -2547,6 +2711,7 @@ def test_replay_after_authorising_grant_revoked_never_calls_the_mutation_body(
 
 
 def test_issue_credential_pre_epoch_expiry_is_invalid_request_not_a_crash(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Before the fix, a year < 1000 expiry reached _ts()'s unpadded strftime
@@ -2572,6 +2737,7 @@ def test_issue_credential_pre_epoch_expiry_is_invalid_request_not_a_crash(
 
 
 def test_create_grant_pre_epoch_expiry_is_invalid_request_not_a_crash(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Same escape as issue_credential's, via ProposedGrant.expires_at and
@@ -2598,6 +2764,7 @@ def test_create_grant_pre_epoch_expiry_is_invalid_request_not_a_crash(
 
 
 def test_create_grant_unprivileged_actor_denial_does_not_disclose_principal_existence(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # An actor with zero grant-manage grants in the realm must be denied
@@ -2642,6 +2809,7 @@ def test_create_grant_unprivileged_actor_denial_does_not_disclose_principal_exis
 
 
 def test_revoke_grant_unprivileged_actor_denial_does_not_disclose_grant_existence(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     # Same disclosure hazard as create_grant's, but via revoke_grant's
@@ -2703,17 +2871,16 @@ def _admin_rows(data_path: Path) -> dict[str, object]:
     """Every table an administration mutation can write, counted. The
     leak-negative proof is the whole set unchanged, not one table checked and
     the rest assumed."""
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    try:
+    with catalogue_rows.write(data_path) as connection:
         return {
             table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             for table in ("principals", "credentials", "grants", "idempotency_records")
         }
-    finally:
-        connection.close()
 
 
-def test_create_principal_rejects_a_secret_in_the_label(tmp_path: Path) -> None:
+def test_create_principal_rejects_a_secret_in_the_label(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -2735,28 +2902,34 @@ def test_create_principal_rejects_a_secret_in_the_label(tmp_path: Path) -> None:
     assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
 
 
-def test_a_secret_rejected_principal_is_never_written(tmp_path: Path) -> None:
+def test_a_secret_rejected_principal_is_never_written(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     before = _admin_rows(tmp_path)
 
-    assert isinstance(
-        _administration(tmp_path).create_principal(
-            _manager_actor(),
-            CreatePrincipal(
-                realm_id=_REALM, kind=PrincipalKind.WORKLOAD, label=_SECRET_LABEL
+    with catalogue_scan.recording(tmp_path) as sent:
+        assert isinstance(
+            _administration(tmp_path).create_principal(
+                _manager_actor(),
+                CreatePrincipal(
+                    realm_id=_REALM, kind=PrincipalKind.WORKLOAD, label=_SECRET_LABEL
+                ),
+                idempotency_key=_IDEMPOTENCY_KEY,
+                correlation_id=_CORRELATION_ID,
             ),
-            idempotency_key=_IDEMPOTENCY_KEY,
-            correlation_id=_CORRELATION_ID,
-        ),
-        Rejected,
-    )
+            Rejected,
+        )
 
     assert _admin_rows(tmp_path) == before
-    assert _SECRET_LABEL.encode() not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(
+        catalogue, tmp_path, sent, _SECRET_LABEL.encode(), looked_up=True
+    )
 
 
 def test_revoke_credential_rejects_a_secret_in_the_reason_code(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     _seed_catalogue(tmp_path)
@@ -2765,16 +2938,17 @@ def test_revoke_credential_rejects_a_secret_in_the_reason_code(
     _insert_credential(tmp_path, _TARGET_CREDENTIAL_ID, _TARGET_ID)
     admin = _administration(tmp_path)
 
-    outcome = admin.revoke_credential(
-        _manager_actor(),
-        RevokeCredential(
-            realm_id=_REALM,
-            credential_id=_TARGET_CREDENTIAL_ID,
-            reason_code=_SECRET_REASON_CODE,
-        ),
-        idempotency_key=_IDEMPOTENCY_KEY,
-        correlation_id=_CORRELATION_ID,
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        outcome = admin.revoke_credential(
+            _manager_actor(),
+            RevokeCredential(
+                realm_id=_REALM,
+                credential_id=_TARGET_CREDENTIAL_ID,
+                reason_code=_SECRET_REASON_CODE,
+            ),
+            idempotency_key=_IDEMPOTENCY_KEY,
+            correlation_id=_CORRELATION_ID,
+        )
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
@@ -2782,10 +2956,12 @@ def test_revoke_credential_rejects_a_secret_in_the_reason_code(
         policy=POLICY_VERSION, rule=_ENTROPY_RULE, field_path="reason_code"
     )
     assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
-    assert _SECRET_REASON_CODE.encode() not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, _SECRET_REASON_CODE.encode())
 
 
-def test_revoke_grant_rejects_a_secret_in_the_reason_code(tmp_path: Path) -> None:
+def test_revoke_grant_rejects_a_secret_in_the_reason_code(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -2800,16 +2976,17 @@ def test_revoke_grant_rejects_a_secret_in_the_reason_code(tmp_path: Path) -> Non
     )
     admin = _administration(tmp_path)
 
-    outcome = admin.revoke_grant(
-        _manager_actor(),
-        RevokeGrant(
-            realm_id=_REALM,
-            grant_id=_TARGET_GRANT_ID,
-            reason_code=_SECRET_REASON_CODE,
-        ),
-        idempotency_key=_IDEMPOTENCY_KEY,
-        correlation_id=_CORRELATION_ID,
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        outcome = admin.revoke_grant(
+            _manager_actor(),
+            RevokeGrant(
+                realm_id=_REALM,
+                grant_id=_TARGET_GRANT_ID,
+                reason_code=_SECRET_REASON_CODE,
+            ),
+            idempotency_key=_IDEMPOTENCY_KEY,
+            correlation_id=_CORRELATION_ID,
+        )
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
@@ -2817,10 +2994,11 @@ def test_revoke_grant_rejects_a_secret_in_the_reason_code(tmp_path: Path) -> Non
         policy=POLICY_VERSION, rule=_ENTROPY_RULE, field_path="reason_code"
     )
     assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
-    assert _SECRET_REASON_CODE.encode() not in _catalogue_bytes(tmp_path)
+    _assert_never_stored(catalogue, tmp_path, sent, _SECRET_REASON_CODE.encode())
 
 
 def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """P-26's split, on the administration chain as on the realm chain."""
@@ -2845,6 +3023,7 @@ def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
 
 
 def test_a_malformed_label_is_refused_before_the_screen_sees_it(
+    catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
     """I-74 orders the screen after value validation. An upper-case label

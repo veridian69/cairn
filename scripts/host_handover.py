@@ -411,7 +411,7 @@ class LoseRememberResponse(AsyncBaseTransport):
 
     async def handle_async_request(self, request: Request) -> Response:
         response = await self.inner.handle_async_request(request)
-        if self.armed and request.url.path == "/memory/v1/remember":
+        if self.armed and request.url.path == "/memory/v2/remember":
             self.armed = False
             await response.aread()
             await response.aclose()
@@ -689,8 +689,13 @@ async def handover(
             ],
         }
         denied = await val_http.post(
-            "/memory/v1/recall",
-            json={"scope": sibling, "query": "Quartz", "budget": 16384},
+            "/memory/v2/recall",
+            json={
+                "scope": sibling,
+                "query": "Quartz",
+                "budget": 16384,
+                "as_given": True,
+            },
         )
         require(denied.status_code == 403, "sibling_scope_not_denied")
         report["checks"].append("server_denied_sibling_scope")

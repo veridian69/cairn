@@ -23,6 +23,7 @@ from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.prompts.models import Message
 from graphiti_core.utils.maintenance import edge_operations
 from pydantic import BaseModel
+from support.store import catalogue_store
 
 import cairn.projection.graphiti as graphiti_module
 import cairn.projection.graphiti_bulk as graphiti_bulk_module
@@ -551,7 +552,9 @@ async def test_identical_bodies_both_populate_and_both_hit_on_rebuild(
         paths=PathConfig(data=tmp_path, credentials=tmp_path / "credentials"),
     )
     migrate_catalogue(config, lambda: datetime.now(UTC))
-    store = ExtractionCacheStore(tmp_path, writer_gate=threading.Lock())
+    store = ExtractionCacheStore(
+        catalogue_store(tmp_path), writer_gate=threading.Lock()
+    )
 
     recorder = _Recorder()
     monkeypatch.setattr(seam, "extract_nodes_and_edges_bulk", recorder)
