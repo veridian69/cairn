@@ -28,6 +28,8 @@ RUN apt-get update --error-on=any \
         gzip \
         libapt-pkg7.0 \
         libblkid1 \
+        libc-bin \
+        libc6 \
         liblastlog2-2 \
         libmount1 \
         libpcre2-8-0 \

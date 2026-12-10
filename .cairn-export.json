@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "source_revision": "b874eb091c4c54d47fca9b400f31e119e7eb2581",
+  "source_revision": "1c98b0346a51a97c1bfb2808c5d31ca872989586",
   "release_configuration": {
     "files.json": "39b79a6dc48b9eb7959978f42d7be00855c84b1e581dcb41f38a73c77be5657c",
     "export.py": "067c755878fffc3fbf6e71db8b9d0f34d8b76808d2a2ab9c1a7d9ac559c85232",
@@ -66,7 +66,7 @@
       "mode": 420
     },
     "Dockerfile": {
-      "sha256": "b9455ed9d36aee3fbc23d832b723b2dcf330b6b48fa5214a0b56d81668a21a2a",
+      "sha256": "05443062903cd7d047cb930fa88b1407d55402a9679161db58bc557ef4ab2734",
       "mode": 420
     },
     "LICENSE-Apache-2.0.txt": {
