@@ -803,7 +803,8 @@ def test_common_observation_time_accepts_equivalent_instants_across_zones(
         mutations.validate_ingest_payload(
             fixture._agent_actor(),
             command,
-            effective_at=fixture._NOW,
+            # After the observation: one dated ahead is refused (v2.0.2).
+            effective_at=utc + timedelta(days=1),
             exact_evidence_enabled=True,
             screen=SecretScreen(),
             observation_times=(local, utc, west),
@@ -865,7 +866,8 @@ def test_common_observation_time_accepts_representable_utc_boundaries(
         mutations.validate_ingest_payload(
             fixture._agent_actor(),
             command,
-            effective_at=fixture._NOW,
+            # Not before the observation: one dated ahead is refused (v2.0.2).
+            effective_at=max(fixture._NOW, utc),
             exact_evidence_enabled=True,
             screen=SecretScreen(),
             observation_times=(local, utc),

@@ -1523,7 +1523,14 @@ def _seed_writer(path: Path) -> None:
         grant_id=_WRITER_GRANT_ID,
         principal_id=_WRITER_ID,
         segments=(),
-        operations=frozenset({GrantOperation.INGEST, GrantOperation.INVALIDATE}),
+        # promote too: W withdraws validated facts, which needs it (v2.0.2).
+        operations=frozenset(
+            {
+                GrantOperation.INGEST,
+                GrantOperation.INVALIDATE,
+                GrantOperation.PROMOTE,
+            }
+        ),
     )
 
 

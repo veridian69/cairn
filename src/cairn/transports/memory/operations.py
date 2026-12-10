@@ -103,7 +103,14 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "of the body; a SQLite store refuses them. On PostgreSQL every "
             "newly committed result, a plain remember's included, carries "
             "advice: descriptors_absent for each new fact saved without "
-            "questions, [] when none; a replay returns the stored result."
+            "questions, [] when none; a replay returns the stored result. "
+            "The advice is a note, not a fault: the fact is saved and nothing "
+            "needs doing. A body must hold visible text and no terminal "
+            "control or direction-override character, and observed_at may "
+            "not lie more than a day ahead: such a write is invalid_request "
+            "with detail reason invalid_body or invalid_validity. "
+            "A superseded fact that is already withdrawn is refused with "
+            "detail reason fact_already_invalidated."
         ),
         RememberRequest,
         RememberResult,
@@ -122,7 +129,8 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "not rise down the hits. Optional intent (see its field): history "
             "may add facts that the first three ranked hits directly "
             "superseded, each flagged superseded_by; lookup is for identifier "
-            "queries. "
+            "queries. The result's intent names the reading used, given or "
+            "inferred. "
             "Word the query as the statement you expect to find, not as a "
             "question; keep history words and set intent for an identifier "
             "lookup or for history, because rewording can change the intent "
@@ -150,8 +158,9 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "counted. Not returned is not absent: to read further eligible "
             "memories in whole records, call recall-page with the same query, "
             "trust_filters "
-            "and relevant_only (its default is true) and follow next_cursor, "
-            "raising the budget to minimum_budget on page_budget_too_small. "
+            "and relevant_only (its default is true); a continuation sends "
+            "only scope, cursor, budget and limit, never the query. Raise "
+            "the budget to minimum_budget on page_budget_too_small. "
             "selection_complete false means over 4,096 were eligible and only "
             "the first 4,096 can be paged: repeat the first page's request at "
             "the same scope without the cursor, changing only relevant_only to "
@@ -272,7 +281,13 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "still supersede candidate facts you remembered yourself: "
             "superseded_by is then required and must name another live fact "
             "you remembered at the same scope; you must still be allowed to "
-            "write both facts' classifications. Finally read the old fact's history to "
+            "write both facts' classifications. Withdrawing a validated fact "
+            "needs promote authority as well as invalidate. superseded_by "
+            "may not name a fact being corrected, nor one that is itself "
+            "withdrawn. A named fact that is already withdrawn is refused "
+            "with invalid_request and detail reason fact_already_invalidated: "
+            "nothing was written, and its history shows the earlier "
+            "correction. Finally read the old fact's history to "
             "verify the link. Report incomplete steps honestly; do not retry "
             "an uncertain mutation under a new key."
         ),
@@ -359,7 +374,12 @@ OPERATIONS += (
         "propose",
         "post",
         "/memory/v2/propose",
-        "Record a source-scoped proposal; does not publish facts.",
+        (
+            "Record a source-scoped proposal; does not publish facts. "
+            "target_scope must be a strict ancestor of the source scope in "
+            "the same realm: a child, sibling or equal scope is refused with "
+            "invalid_request and detail reason invalid_target."
+        ),
         ProposeRequest,
         ProposalRecordedBody,
         SuccessEnvelope[ProposalRecordedBody],

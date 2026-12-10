@@ -1537,3 +1537,136 @@ def test_a_store_error_is_located_at_its_caller_not_in_the_store(
     assert exception_type == "OperationalError"
     assert location is not None
     assert location.startswith("test_rest_foundation.py:")
+
+
+def _health_application(status: Any, reachable: Any) -> FastAPI:
+    from cairn.transports.rest.app import register_foundation_routes
+
+    application = FastAPI()
+    register_foundation_routes(
+        application, status=status, metrics=Metrics(), reachable=reachable
+    )
+    return application
+
+
+@pytest.mark.anyio
+async def test_ready_is_503_when_the_runtime_began_stopping_during_the_probe() -> None:
+    """Val's finding on v2.0.2: the route reused the snapshot it took before
+    the probe, so a probe that succeeded just as the lease was lost still
+    answered ready."""
+    from cairn.runtime.status import RuntimeStatus
+
+    status = RuntimeStatus()
+    await status.mark_started()
+    await status.mark_ready()
+
+    async def reachable() -> bool:
+        await status.mark_stopping()
+        return True
+
+    application = _health_application(status, reachable)
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        ready = await client.get("/health/ready")
+    assert (ready.status_code, ready.json()) == (503, {"status": "not-ready"})
+
+
+@pytest.mark.anyio
+async def test_the_readiness_probe_answers_with_every_shared_worker_thread_held() -> (
+    None
+):
+    """Requests waiting on the store hold the shared worker threads; the
+    probe must not queue behind them."""
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    probe = composition_module.readiness_probe(lambda within: True)
+    held = int(limiter.total_tokens)
+    borrowers = [object() for _ in range(held)]
+    for borrower in borrowers:
+        await limiter.acquire_on_behalf_of(borrower)
+    try:
+        with anyio.fail_after(2):
+            assert await probe() is True
+    finally:
+        for borrower in borrowers:
+            limiter.release_on_behalf_of(borrower)
+
+
+@pytest.mark.anyio
+async def test_a_readiness_probe_that_does_not_return_is_not_ready_within_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(composition_module, "READY_PROBE_S", 0.2)
+    release = threading.Event()
+    probe = composition_module.readiness_probe(lambda within: release.wait(30))
+    try:
+        with anyio.fail_after(2):
+            assert await probe() is False
+    finally:
+        release.set()
+
+
+@pytest.mark.anyio
+async def test_readiness_never_runs_more_than_one_probe_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Val's finding on v2.0.2: a probe that timed out gave its place up
+    while its thread still ran, so staggered probes piled up."""
+    monkeypatch.setattr(composition_module, "READY_PROBE_S", 0.1)
+    running = 0
+    most = 0
+    guard = threading.Lock()
+    release = threading.Event()
+
+    def reachable(within: float) -> bool:
+        nonlocal running, most
+        with guard:
+            running += 1
+            most = max(most, running)
+        release.wait(5)
+        with guard:
+            running -= 1
+        return True
+
+    probe = composition_module.readiness_probe(reachable)
+    try:
+        for _ in range(3):
+            first, second = await asyncio.gather(probe(), probe())
+            assert (first, second) == (False, False)
+    finally:
+        release.set()
+    assert most == 1
+    # The one probe has ended; the next asks afresh and is answered.
+    with anyio.fail_after(2):
+        while not await probe():  # noqa: ASYNC110
+            await anyio.sleep(0.01)
+
+
+def test_a_readiness_probe_outlives_the_loop_that_started_it() -> None:
+    """Val's finding on v2.0.2: a probe whose loop closed before its worker
+    returned could not be asked again from another loop."""
+    release = threading.Event()
+
+    def reachable(within: float) -> bool:
+        release.wait(5)
+        return True
+
+    async def asked() -> bool:
+        return await probe()
+
+    probe = composition_module.readiness_probe(reachable)
+    original = composition_module.READY_PROBE_S
+    composition_module.READY_PROBE_S = 0.05
+    try:
+        assert asyncio.run(asked()) is False
+    finally:
+        composition_module.READY_PROBE_S = original
+        release.set()
+
+    async def asked_again() -> bool:
+        with anyio.fail_after(2):
+            while not await probe():  # noqa: ASYNC110
+                await anyio.sleep(0.01)
+        return True
+
+    assert asyncio.run(asked_again()) is True

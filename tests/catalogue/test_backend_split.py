@@ -147,7 +147,7 @@ TABLE: dict[str, dict[str, int]] = {
     "test_verification.py": {
         "tamper": 0,
         "sqlite_only": 13,
-        "none": 2,
+        "none": 4,
     },
     "test_session_verification.py": {
         "tamper": 0,

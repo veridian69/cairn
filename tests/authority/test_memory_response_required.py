@@ -69,7 +69,9 @@ def test_each_response_schema_requires_what_the_client_requires() -> None:
     # document carries every field of the model.
     expected = {
         # A fused packet, which is all this server sends: omitted required.
-        "RecallBody": set(validation._RECALL_FIELDS) | {"omitted"},
+        # intent too (v2.0.2); the client accepts an older server's packet
+        # without it.
+        "RecallBody": set(validation._RECALL_FIELDS) | {"omitted", "intent"},
         "OmittedBody": set(validation._OMITTED_FIELDS | validation._OMITTED_SELECTION),
         "RecallFactBody": fact,
         "RecallExcerptHitBody": (fact - {"body"}) | {"excerpt", "body_bytes"},

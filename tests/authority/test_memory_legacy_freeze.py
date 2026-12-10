@@ -191,6 +191,18 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     assert _constraints(omitted) == {"$ref": "#/components/schemas/OmittedBody"}
     packet["properties"]["omitted"] = omitted
     packet["required"] = [*packet["required"], "omitted"]
+    # The seventh (v2.0.2): recall says how it read the query. Always present
+    # from this server; a client accepts its absence from an older one, and
+    # a client validating the closed packet refuses it, so clients upgrade
+    # first (docs/clients.md, as above).
+    assert "intent" not in packet["properties"]
+    intent = schemas["RecallBody"]["properties"]["intent"]
+    assert _constraints(intent) == {
+        "type": "string",
+        "enum": ["current", "history", "lookup"],
+    }
+    packet["properties"]["intent"] = intent
+    packet["required"] = [*packet["required"], "intent"]
     # The fifth adds folded, distinct fact IDs, and subject_capped, both
     # always sent.
     assert _constraints(schemas["OmittedBody"]) == {
@@ -305,6 +317,25 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
             {"$ref": "#/components/schemas/QuestionFailureEnvelope"},
         ]
     }
+    # The eighth (v2.0.2): two data refusals are named to the caller in
+    # packets of their own, beside the legacy envelope, which stays closed.
+    for path, local in (
+        ("/memory/v2/correct", "AlreadyInvalidatedFailureEnvelope"),
+        ("/memory/v2/remember", "AlreadyInvalidatedFailureEnvelope"),
+        ("/memory/v2/propose", "InvalidTargetFailureEnvelope"),
+    ):
+        if path not in frozen["paths"]:
+            continue
+        refusal = frozen["paths"][path]["post"]["responses"]["400"]["content"][
+            "application/json"
+        ]
+        assert refusal["schema"] == {"$ref": "#/components/schemas/FailureEnvelope"}
+        refusal["schema"] = {
+            "oneOf": [
+                {"$ref": "#/components/schemas/FailureEnvelope"},
+                {"$ref": f"#/components/schemas/{local}"},
+            ]
+        }
     for name, schema in frozen["schemas"].items():
         assert current["components"]["schemas"][name] == schema, name
     for path, item in frozen["paths"].items():
@@ -328,6 +359,8 @@ def test_legacy_recall_packet_keys_are_unchanged(
         "semantic_degraded",
         # The one named addition, always present.
         "omitted",
+        # And the second (v2.0.2): how the query was read.
+        "intent",
     }
     assert len(document["hits"]) > 0
     assert set(document["hits"][0]) == _LEGACY_HIT_KEYS

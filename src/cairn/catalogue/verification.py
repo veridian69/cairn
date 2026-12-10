@@ -1,7 +1,7 @@
 import hashlib
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import ModuleType
@@ -169,6 +169,55 @@ class IndexCoverageCheck:
         return "index_consistent"
 
 
+# How many looped fact identities a report names; the counts are exact.
+SUPERSESSION_NAMED = 100
+
+
+@dataclass(frozen=True, slots=True)
+class SupersessionCheck:
+    """Invalidations whose ``superseded_by`` never leads to a replacement:
+    a fact superseded by itself, or facts that supersede each other in a
+    ring. ``correct`` refuses to write either from v2.0.2; rows stored
+    before that are reported here and are never a finding, since the rows
+    are append-only and an instance holding one must still start.
+    ``fact_ids`` names at most ``SUPERSESSION_NAMED`` of them, sorted."""
+
+    outcome: str
+    self_superseded: int
+    looped: int
+    fact_ids: tuple[str, ...]
+
+
+def supersession_check(replaced_by: Mapping[str, str | None]) -> SupersessionCheck:
+    """``replaced_by`` maps each invalidated fact to its ``superseded_by``.
+    Linear: every chain is walked once, and a walk that meets a fact of its
+    own path has found a ring, which is exactly that path's tail."""
+    alone = sorted(fact for fact, by in replaced_by.items() if by == fact)
+    settled: set[str] = set(alone)
+    ringed: set[str] = set()
+    for start in replaced_by:
+        path: list[str] = []
+        position: dict[str, int] = {}
+        current: str | None = start
+        while current is not None and current in replaced_by:
+            if current in settled:
+                break
+            if current in position:
+                ringed.update(path[position[current] :])
+                break
+            position[current] = len(path)
+            path.append(current)
+            current = replaced_by[current]
+        settled.update(path)
+    looped = sorted(ringed)
+    return SupersessionCheck(
+        outcome="supersession_loops" if alone or looped else "supersession_consistent",
+        self_superseded=len(alone),
+        looped=len(looped),
+        fact_ids=tuple(sorted([*alone, *looped])[:SUPERSESSION_NAMED]),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class VerificationReport:
     schema_version: int
@@ -189,6 +238,8 @@ class VerificationReport:
     attic_search: AtticSearchCheck | None = None
     # Only a run of ``verify_catalogue`` with ``semantic:`` sets it.
     index_coverage: IndexCoverageCheck | None = None
+    # Set by every verification; defaulted for reports built elsewhere.
+    supersession: SupersessionCheck | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +247,7 @@ class _CustodyInventory:
     assertion_count: int
     fact_count: int
     invalidation_count: int
+    supersession: SupersessionCheck
     evidence_count: int
     evidence_outbox_depth: int
     projection_outbox_depth: int
@@ -418,6 +470,7 @@ def _verify_connection(
         evidence_count=custody.evidence_count,
         evidence_outbox_depth=custody.evidence_outbox_depth,
         projection_outbox_depth=custody.projection_outbox_depth,
+        supersession=custody.supersession,
     )
 
 
@@ -1136,7 +1189,7 @@ def _verify_custody(
     assertions = _verify_assertions(connection)
     evidence = _verify_evidence_records(connection, assertions)
     facts = _verify_facts(connection, assertions, evidence)
-    invalidations = _verify_invalidations(connection, facts)
+    invalidations, supersession = _verify_invalidations(connection, facts)
     if not engine.DESCRIPTORS_IN_CATALOGUE and descriptor_evidence:
         # A SQLite store refuses descriptors, so no ingest of it can have
         # recorded descriptor evidence.
@@ -1161,6 +1214,7 @@ def _verify_custody(
         assertion_count=len(assertions),
         fact_count=len(facts),
         invalidation_count=invalidations,
+        supersession=supersession,
         evidence_count=len(evidence),
         evidence_outbox_depth=outbox_depth,
         projection_outbox_depth=_verify_projection_outbox(connection, mutations),
@@ -1371,7 +1425,7 @@ def _verify_facts(
 
 def _verify_invalidations(
     connection: StoreConnection, facts: dict[str, _StoredFact]
-) -> int:
+) -> tuple[int, SupersessionCheck]:
     try:
         rows = connection.execute(
             "SELECT fact_id, invalidated_at, principal_id, superseded_by, "
@@ -1398,7 +1452,9 @@ def _verify_invalidations(
         )
         if superseded is not None and superseded.realm_id != fact.realm_id:
             raise VerificationError("custody_reference_invalid")
-    return len(rows)
+    return len(rows), supersession_check(
+        {cast(str, row[0]): cast("str | None", row[3]) for row in rows}
+    )
 
 
 def _collect_descriptor_evidence(

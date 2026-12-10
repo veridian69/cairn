@@ -25,6 +25,8 @@ from cairn.transports.memory.operations import (
 from cairn.transports.memory.page_failures import (
     page_failure_response,
     question_refusal,
+    refusal_envelope,
+    refusal_response,
 )
 from cairn.transports.memory.translation import QuestionShapedQuery
 from cairn.transports.rest.v1.errors import failure_response, wire_rejection_response
@@ -115,6 +117,9 @@ def register_routes(
             if isinstance(result, PageRejected):
                 return page_failure_response(result, request=request)
             if isinstance(result, Rejected):
+                named = refusal_envelope(entry.tool, result.failure)
+                if named is not None:
+                    return refusal_response(named, request=request)
                 return failure_response(result.failure, request=request)
             return JSONResponse(result.model_dump(mode="json"))
 

@@ -71,7 +71,7 @@ def test_every_corpus_entry_matches_its_recorded_verdict(
 
 
 def test_the_corpus_exercises_every_rule_identity() -> None:
-    # I-75: CI fails if any rule identity is unexercised. This covers the six
+    # I-75: CI fails if any rule identity is unexercised. This covers the eight
     # Cairn-owned rules and all twenty-six pinned upstream identities, and
     # fails in both directions - an unexercised rule and a corpus entry naming
     # a rule the policy does not have.
@@ -167,7 +167,7 @@ def test_a_rule_matching_repeatedly_yields_exactly_one_finding() -> None:
 def test_the_cairn_owned_and_upstream_vocabularies_partition_the_policy() -> None:
     assert CAIRN_RULES | UPSTREAM_RULES == ALL_RULES
     assert CAIRN_RULES & UPSTREAM_RULES == frozenset()
-    assert len(CAIRN_RULES) == 6
+    assert len(CAIRN_RULES) == 8
     assert len(UPSTREAM_RULES) == 26
 
 
@@ -723,7 +723,9 @@ _AUDIT_REASON_CODES = {
     "cairn.secret/v1/authorization-header": "secret_authorization_header",
     "cairn.secret/v1/cairn-token": "secret_cairn_token",
     "cairn.secret/v1/contextual-entropy": "secret_contextual_entropy",
+    "cairn.secret/v1/credential-statement": "secret_credential_statement",
     "cairn.secret/v1/credential-uri": "secret_credential_uri",
+    "cairn.secret/v1/payment-card": "secret_payment_card",
     "cairn.secret/v1/pem-block": "secret_pem_block",
     "cairn.secret/v1/provider-token": "secret_provider_token",
     "cairn.secret/v1/upstream/AWSKeyDetector": "secret_upstream_awskeydetector",
@@ -866,13 +868,15 @@ def test_one_inserted_character_defeats_every_literal_rule() -> None:
 def test_contextual_entropy_still_backstops_an_escaped_secret() -> None:
     """Why the entry above calls the backstop real. The escape fractures the
     candidate run, but the tail is still sixteen characters of candidate
-    charset inside the keyword window, so a labelled secret is still caught."""
+    charset inside the keyword window, so a labelled secret is still caught.
+    Since v2.0.2 the labelled value is a stated credential as well."""
     screen = SecretScreen()
 
     findings = screen.screen("facts[0].body", "password=AKIA\\u0049OSFODNN7EXAMPLE")
 
     assert [finding.rule for finding in findings] == [
-        f"{POLICY_VERSION}/contextual-entropy"
+        f"{POLICY_VERSION}/contextual-entropy",
+        f"{POLICY_VERSION}/credential-statement",
     ]
 
 

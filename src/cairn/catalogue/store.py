@@ -41,6 +41,19 @@ class StoreImmutableViolation(StoreConstraintViolation):
     code: str
 
 
+class StoreUnavailable(StoreError):
+    """The store could not be reached: the connection was lost, none
+    could be had, or the server is shutting down.
+
+    Never raised for a COMMIT, whose loss is ``StoreCommitUnknown``: this
+    one means the transaction did not commit, so a retry after a delay is
+    safe and may succeed once the server is back. A ``StoreError`` still,
+    so every caller that catches the general failure catches this. The
+    transports render it as they render contention, with no denial audit
+    event, which could not be appended to an unreachable store.
+    """
+
+
 class StoreContention(Exception):
     """A busy or locked timeout around a write transaction, typed (I-49).
 

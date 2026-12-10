@@ -1,3 +1,6 @@
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+
 from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
 
@@ -12,6 +15,7 @@ def register_foundation_routes(
     *,
     status: RuntimeStatus,
     metrics: Metrics,
+    reachable: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
     @application.get("/health/live", name=Operation.HEALTH_LIVE.value)
     async def health_live() -> Response:
@@ -25,7 +29,18 @@ def register_foundation_routes(
 
     @application.get("/health/ready", name=Operation.HEALTH_READY.value)
     async def health_ready() -> Response:
-        status_code, body = render_ready(await status.snapshot())
+        snapshot = await status.snapshot()
+        # Asked only of a runtime that is otherwise ready: a store that
+        # cannot be reached serves nothing, and the lease's heartbeat
+        # notices that only at its next beat.
+        if snapshot.ready and reachable is not None:
+            answered = await reachable()
+            # Read again: the runtime may have begun stopping meanwhile,
+            # and a probe that succeeded just before does not outrank that.
+            snapshot = await status.snapshot()
+            if not answered:
+                snapshot = replace(snapshot, ready=False)
+        status_code, body = render_ready(snapshot)
         return JSONResponse(body, status_code=status_code)
 
     @application.get("/metrics", name=Operation.METRICS.value)

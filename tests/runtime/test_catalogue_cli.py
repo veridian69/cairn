@@ -146,6 +146,12 @@ def test_verify_outputs_only_safe_inventory(
         "realm_count": 0,
         "schema_version": CURRENT_SCHEMA_VERSION,
         "status": "ok",
+        "supersession": {
+            "fact_ids": [],
+            "looped": 0,
+            "outcome": "supersession_consistent",
+            "self_superseded": 0,
+        },
     }
     assert captured.out.count("\n") == 1
     assert captured.err == ""

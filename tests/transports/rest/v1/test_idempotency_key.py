@@ -77,6 +77,11 @@ def test_a_duplicated_idempotency_key_is_rejected() -> None:
         ),
         pytest.param(b"3fa85f6457174562b3fc2c963f66afa6", id="unhyphenated"),
         pytest.param(b"not-a-uuid", id="not-a-uuid"),
+        # Canonical text, but the variant digit is outside 8, 9, a, b: the
+        # store's key constraint refuses it, so the wire must first.
+        pytest.param(b"3fa85f64-5717-4562-c3fc-2c963f66afa6", id="variant-c"),
+        pytest.param(b"3fa85f64-5717-4562-03fc-2c963f66afa6", id="variant-0"),
+        pytest.param(b"00000000-0000-0000-0000-000000000000", id="nil"),
         pytest.param(b"", id="empty"),
     ],
 )

@@ -17,12 +17,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from cairn.authority.gate import NOT_FOUND_MESSAGE
+from cairn.catalogue.store import StoreFenced, StoreUnavailable
 from cairn.catalogue.transactions import (
     CatalogueContention,
     FailureCode,
     RetryClass,
     StableFailure,
     contention_failure,
+    unavailable_failure,
 )
 from cairn.transports.rest.middleware import OWNED_FAILURE_STATE_KEY
 from cairn.transports.v1.parsing import WireRejection
@@ -141,9 +143,21 @@ def register_boundary_handlers(application: FastAPI) -> None:
             request=request,
         )
 
+    async def catalogue_unavailable(request: Request, exception: Exception) -> Response:
+        # The store unreachable or this process fenced, rendered for the
+        # reasons contention is, above: retryable, owned, no denial event.
+        # Authentication reads the store first, so on both MCP mounts too
+        # this is where most requests of an outage end.
+        return failure_response(
+            unavailable_failure(request.state.correlation_id),
+            request=request,
+        )
+
     application.add_exception_handler(404, not_found)
     application.add_exception_handler(405, method_not_allowed)
     application.add_exception_handler(CatalogueContention, catalogue_contention)
+    application.add_exception_handler(StoreUnavailable, catalogue_unavailable)
+    application.add_exception_handler(StoreFenced, catalogue_unavailable)
 
 
 def _is_v1_path(request: Request) -> bool:

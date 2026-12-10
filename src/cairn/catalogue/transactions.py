@@ -27,6 +27,7 @@ from cairn.catalogue.store import (
     StoreContention,
     StoreError,
     StoreFenced,
+    StoreUnavailable,
     StoreWriteConnection,
 )
 
@@ -49,6 +50,12 @@ CatalogueContention = StoreContention
 
 
 CONTENTION_MESSAGE = "The catalogue is briefly unavailable for writes."
+UNAVAILABLE_MESSAGE = "The catalogue is briefly unavailable."
+
+# The store unreachable, or this process fenced from it: both heal, by the
+# server returning or by the replacement owner serving, so the transports
+# render them as they render contention, with no denial audit event.
+CatalogueUnavailable = (StoreUnavailable, StoreFenced)
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +166,18 @@ def contention_failure(correlation_id: UUID) -> StableFailure:
     return StableFailure(
         code=FailureCode.DEPENDENCY_UNAVAILABLE,
         safe_message=CONTENTION_MESSAGE,
+        correlation_id=correlation_id,
+        retry=RetryClass.AFTER_DELAY,
+    )
+
+
+def unavailable_failure(correlation_id: UUID) -> StableFailure:
+    """The one rendering of ``CatalogueUnavailable`` the transports share:
+    ``contention_failure``'s code and after-delay retry class, with a
+    message that does not say the reads still work."""
+    return StableFailure(
+        code=FailureCode.DEPENDENCY_UNAVAILABLE,
+        safe_message=UNAVAILABLE_MESSAGE,
         correlation_id=correlation_id,
         retry=RetryClass.AFTER_DELAY,
     )

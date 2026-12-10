@@ -203,6 +203,8 @@ class RecallResult:
     resolutions: tuple[MemoryResolution, ...] = ()
     semantic_degraded: bool = False
     omitted: RecallOmitted = RecallOmitted()
+    # How the query was read: the caller's intent, or the one inferred.
+    intent: str = "current"
 
 
 @dataclass(frozen=True, slots=True)

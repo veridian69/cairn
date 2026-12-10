@@ -11,8 +11,10 @@ from cairn.authority.gate import Actor
 from cairn.authority.memory_page_types import PageRejected
 from cairn.catalogue.transactions import (
     CatalogueContention,
+    CatalogueUnavailable,
     Rejected,
     contention_failure,
+    unavailable_failure,
 )
 from cairn.runtime.logging import OutcomeCode
 from cairn.transports.mcp.server import (
@@ -39,6 +41,8 @@ from cairn.transports.memory.operations import (
 from cairn.transports.memory.page_failures import (
     page_failure_result,
     question_refusal,
+    refusal_envelope,
+    refusal_result,
 )
 from cairn.transports.memory.translation import QuestionShapedQuery
 from cairn.transports.rest.middleware import OPERATION_STATE_KEY, OUTCOME_STATE_KEY
@@ -115,7 +119,12 @@ def build_server(
                 if isinstance(value, PageRejected):
                     result = page_failure_result(value)
                 elif isinstance(value, Rejected):
-                    result = failure_result(failure_envelope(value.failure))
+                    named = refusal_envelope(name, value.failure)
+                    result = (
+                        failure_result(failure_envelope(value.failure))
+                        if named is None
+                        else refusal_result(named)
+                    )
                 else:
                     result = success_result(value)
             except QuestionShapedQuery:
@@ -152,6 +161,10 @@ def build_server(
             if signal is not None:
                 signal[OUTCOME_STATE_KEY] = OutcomeCode.UNAVAILABLE
             return failure_result(failure_envelope(contention_failure(cid)))
+        except CatalogueUnavailable:
+            if signal is not None:
+                signal[OUTCOME_STATE_KEY] = OutcomeCode.UNAVAILABLE
+            return failure_result(failure_envelope(unavailable_failure(cid)))
         except Exception:
             if signal is not None:
                 signal[OUTCOME_STATE_KEY] = OutcomeCode.UNAVAILABLE

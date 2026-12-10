@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
+import pytest
 from support import catalogue_rows, catalogue_scan
 from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
@@ -996,7 +997,7 @@ def _proposal(
         {Classification.PUBLIC}
     ),
     delegable_operations: frozenset[GrantOperation] | None = None,
-    expires_at: datetime | None = _NOW,
+    expires_at: datetime | None = _NOW + timedelta(hours=1),
 ) -> ProposedGrant:
     return ProposedGrant(
         principal_id=principal_id,
@@ -3046,3 +3047,141 @@ def test_a_malformed_label_is_refused_before_the_screen_sees_it(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     assert outcome.failure.detail is None
+
+
+# === A grant or credential that could never authorise anything ===============
+
+
+def _seed_grant_target(tmp_path: Path) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_manager(tmp_path)
+    _insert_principal(
+        tmp_path, _WORKLOAD_ID, kind=PrincipalKind.WORKLOAD, label="worker"
+    )
+
+
+@pytest.mark.parametrize("offset", [timedelta(0), timedelta(seconds=-1)])
+def test_create_grant_expiry_not_after_now_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path, offset: timedelta
+) -> None:
+    _seed_grant_target(tmp_path)
+
+    outcome = _administration(tmp_path).create_grant(
+        _manager_actor(),
+        CreateGrant(realm_id=_REALM, grant=_proposal(expires_at=_NOW + offset)),
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _audit_rows(tmp_path) == [("deny", "invalid_expiry")]
+    with catalogue_rows.write(tmp_path) as connection:
+        assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 1
+        assert (
+            connection.execute("SELECT chain_kind FROM audit_events").fetchone()[0]
+            == "instance"
+        )
+
+
+def test_create_grant_with_no_operations_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_grant_target(tmp_path)
+
+    outcome = _administration(tmp_path).create_grant(
+        _manager_actor(),
+        CreateGrant(
+            realm_id=_REALM,
+            grant=_proposal(
+                operations=frozenset(), expires_at=_NOW + timedelta(hours=1)
+            ),
+        ),
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _audit_rows(tmp_path) == [("deny", "invalid_operations")]
+    with catalogue_rows.write(tmp_path) as connection:
+        assert connection.execute("SELECT count(*) FROM grants").fetchone()[0] == 1
+
+
+def test_create_grant_replay_survives_the_expiry_passing(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_grant_target(tmp_path)
+    command = CreateGrant(
+        realm_id=_REALM, grant=_proposal(expires_at=_NOW + timedelta(hours=1))
+    )
+    first = _administration(tmp_path).create_grant(
+        _manager_actor(),
+        command,
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    later = _administration(tmp_path, now=_NOW + timedelta(hours=2))
+    second = later.create_grant(
+        _manager_actor(),
+        command,
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(first, Committed)
+    assert isinstance(second, Replayed)
+    assert second.value == first.value
+
+
+def test_issue_credential_expiry_not_after_now_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_manager(tmp_path)
+    _insert_principal(tmp_path, _TARGET_ID, label="target")
+
+    outcome = _administration(tmp_path).issue_credential(
+        _manager_actor(),
+        IssueCredential(realm_id=_REALM, principal_id=_TARGET_ID, expires_at=_NOW),
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _audit_rows(tmp_path) == [("deny", "invalid_expiry")]
+    with catalogue_rows.write(tmp_path) as connection:
+        # The manager's own credential only.
+        assert connection.execute("SELECT count(*) FROM credentials").fetchone()[0] == 1
+
+
+def test_issue_credential_replay_survives_the_expiry_passing(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_manager(tmp_path)
+    _insert_principal(tmp_path, _TARGET_ID, label="target")
+    command = IssueCredential(
+        realm_id=_REALM,
+        principal_id=_TARGET_ID,
+        expires_at=_NOW + timedelta(hours=1),
+    )
+    first = _administration(tmp_path).issue_credential(
+        _manager_actor(),
+        command,
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    second = _administration(tmp_path, now=_NOW + timedelta(hours=2)).issue_credential(
+        _manager_actor(),
+        command,
+        idempotency_key=_IDEMPOTENCY_KEY,
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(first, Committed)
+    assert isinstance(second, Replayed)
+    assert second.value.credential_id == first.value.credential_id

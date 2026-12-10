@@ -11,8 +11,11 @@ from pydantic.json_schema import JsonSchemaMode, models_json_schema
 from cairn.catalogue.transactions import FailureCode
 from cairn.transports.memory.instructions import TEMPLATE
 from cairn.transports.memory.models import (
+    AlreadyInvalidatedFailureEnvelope,
+    InvalidTargetFailureEnvelope,
     PageFailureEnvelope,
     QuestionFailureEnvelope,
+    UnreadableWriteFailureEnvelope,
 )
 from cairn.transports.memory.operations import OPERATIONS, PROPOSAL_TOOL_NAMES
 from cairn.transports.memory.server import PROPOSAL_KEY_SCHEMA, build_memory_tool
@@ -28,6 +31,12 @@ LOCAL_FAILURES: dict[str, tuple[str, ...]] = {
     "recall": ("QuestionFailureEnvelope",),
     "recall-page": ("PageFailureEnvelope", "QuestionFailureEnvelope"),
     "evidence-window": ("PageFailureEnvelope",),
+    "correct": ("AlreadyInvalidatedFailureEnvelope",),
+    "remember": (
+        "AlreadyInvalidatedFailureEnvelope",
+        "UnreadableWriteFailureEnvelope",
+    ),
+    "propose": ("InvalidTargetFailureEnvelope",),
 }
 
 
@@ -42,6 +51,9 @@ def openapi_document() -> dict[str, Any]:
         (FailureEnvelope, "serialization"),
         (PageFailureEnvelope, "serialization"),
         (QuestionFailureEnvelope, "serialization"),
+        (AlreadyInvalidatedFailureEnvelope, "serialization"),
+        (InvalidTargetFailureEnvelope, "serialization"),
+        (UnreadableWriteFailureEnvelope, "serialization"),
     ]
     for entry in OPERATIONS:
         assert entry.request is not None

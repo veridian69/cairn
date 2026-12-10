@@ -1531,6 +1531,91 @@ def test_an_empty_batch_is_rejected(catalogue: Catalogue, tmp_path: Path) -> Non
     assert _audit_rows(tmp_path) == [("realm", "data", "ingest", "deny", "empty_batch")]
 
 
+# Fresh-write rules (v2.0.2). The rehearsal stored a whitespace-only fact,
+# terminal escape codes and a right-to-left override, and returned each
+# verbatim to the next reader.
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(" \t\n ", id="whitespace"),
+        pytest.param("\u00a0\u2003\u3000", id="unicode-spaces"),
+        pytest.param("\u200b\u200d\ufeff", id="invisible-only"),
+        pytest.param("\x00", id="nul-only"),
+        pytest.param("reboot \x1b[2J\x1b[31m now", id="terminal-escape"),
+        pytest.param("bell \x07", id="c0-control"),
+        pytest.param("csi \u009b31m", id="c1-control"),
+        pytest.param("invoice \u202egnp.exe", id="rtl-override"),
+        pytest.param("left \u202dforced", id="ltr-override"),
+    ],
+)
+def test_a_body_that_cannot_be_read_as_written_is_refused(
+    catalogue: Catalogue, tmp_path: Path, body: str
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+
+    outcome = _ingest(
+        _authority(tmp_path), _command(facts=(_draft(_BODY), _draft(body)))
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _audit_rows(tmp_path) == [
+        ("realm", "data", "ingest", "deny", "invalid_body")
+    ]
+    for table in _CUSTODY_TABLES:
+        assert _rows(tmp_path, f"SELECT count(*) FROM {table}") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("line one\nline two\r\n\tindented", id="tab-and-newlines"),
+        pytest.param("build\x00id", id="embedded-nul"),
+        pytest.param("שלום \u200fworld\u200e \u2067مرحبا\u2069", id="bidi-marks"),
+        pytest.param("café ☕ 日本語", id="unicode-text"),
+        pytest.param("zero\u200bwidth inside words", id="zero-width-inside"),
+    ],
+)
+def test_ordinary_text_is_still_remembered(
+    catalogue: Catalogue, tmp_path: Path, body: str
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+
+    assert isinstance(
+        _ingest(_authority(tmp_path), _command(facts=(_draft(body),))), Committed
+    )
+
+
+@pytest.mark.parametrize(
+    ("ahead", "admitted"),
+    [
+        pytest.param(timedelta(hours=23), True, id="within-a-day"),
+        pytest.param(timedelta(days=1, seconds=1), False, id="past-a-day"),
+        pytest.param(timedelta(days=365 * 7000), False, id="year-9000"),
+        pytest.param(timedelta(days=-400), True, id="long-ago"),
+    ],
+)
+def test_an_observation_cannot_be_dated_far_ahead(
+    catalogue: Catalogue, tmp_path: Path, ahead: timedelta, admitted: bool
+) -> None:
+    """A year-9999 observed_at headed every newest-first ordering for good."""
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+
+    outcome = _ingest(_authority(tmp_path), _command(observed_at=_NOW + ahead))
+
+    if admitted:
+        assert isinstance(outcome, Committed)
+    else:
+        assert isinstance(outcome, Rejected)
+        assert outcome.failure.code is FailureCode.INVALID_REQUEST
+        assert _audit_rows(tmp_path) == [
+            ("realm", "data", "ingest", "deny", "invalid_validity")
+        ]
+
+
 def test_one_oversize_body_rejects_the_whole_batch_with_no_partial_custody(
     catalogue: Catalogue,
     tmp_path: Path,
@@ -4960,6 +5045,13 @@ def test_a_homogeneous_batch_with_different_classification_and_trust_is_accepted
         trust=TrustClass.VALIDATED,
         classification=Classification.RESTRICTED,
     )
+    # The validated fact needs promote as well (v2.0.2); it is not what
+    # this test is about.
+    _insert_grant(
+        tmp_path,
+        grant_id=_PROMOTE_GRANT_ID,
+        operations=frozenset({GrantOperation.PROMOTE}),
+    )
 
     outcome = _invalidate(
         _authority(tmp_path),
@@ -5120,6 +5212,11 @@ def test_an_already_invalidated_fact_is_an_invalid_request(
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    # The caller is told why (v2.0.2): a bare invalid_request on a second
+    # correct of the same fact read as a malformed request.
+    assert outcome.failure.detail == FailureDetail(
+        policy="", rule="fact_already_invalidated", field_path="fact_ids"
+    )
     assert _audit_rows(tmp_path) == [
         ("realm", "data", "invalidate", "deny", "fact_already_invalidated")
     ]
@@ -5156,6 +5253,149 @@ def test_fact_already_invalidated_rejects_the_whole_batch_with_no_partial_custod
         "evidence_outbox",
         "projection_outbox",
     }
+
+
+def test_withdrawing_a_validated_fact_needs_promote_as_well(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Found on the v2.0.1 rehearsal: a workload with ``invalidate`` and no
+    ``promote`` withdrew a fact a reviewer had validated. The refusal is the
+    same public denial as holding no grant at all."""
+    _seed_invalidatable(tmp_path, trust=TrustClass.VALIDATED)
+
+    outcome = _invalidate(_authority(tmp_path), _invalidate_command())
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
+    assert outcome.failure.detail is None
+    assert _rows(tmp_path, "SELECT count(*) FROM fact_invalidations") == [(0,)]
+    assert [row[-1] for row in _audit_rows(tmp_path)] == [
+        "invalidate_validated_needs_promote"
+    ]
+
+
+def test_a_validated_fact_is_withdrawn_with_invalidate_and_promote(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_invalidatable(tmp_path, trust=TrustClass.VALIDATED)
+    _insert_grant(
+        tmp_path,
+        grant_id=_PROMOTE_GRANT_ID,
+        operations=frozenset({GrantOperation.PROMOTE}),
+    )
+
+    outcome = _invalidate(_authority(tmp_path), _invalidate_command())
+
+    assert isinstance(outcome, Committed)
+    assert _rows(tmp_path, "SELECT count(*) FROM fact_invalidations") == [(1,)]
+
+
+@pytest.mark.parametrize("trust", [TrustClass.CANDIDATE, TrustClass.FAILED_APPROACH])
+def test_other_trust_classes_are_withdrawn_with_invalidate_alone(
+    catalogue: Catalogue, tmp_path: Path, trust: TrustClass
+) -> None:
+    _seed_invalidatable(tmp_path, trust=trust)
+
+    assert isinstance(
+        _invalidate(_authority(tmp_path), _invalidate_command()), Committed
+    )
+
+
+def test_a_fact_cannot_be_corrected_as_superseded_by_itself(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Found on the v2.0.1 rehearsal: holding ``invalidate``, a caller that
+    mixed up its IDs withdrew a fact while the record said it was replaced."""
+    _seed_invalidatable(tmp_path)
+
+    outcome = _invalidate(
+        _authority(tmp_path), _invalidate_command(superseded_by=_SOURCE_FACT_ID)
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _rows(tmp_path, "SELECT count(*) FROM fact_invalidations") == [(0,)]
+    assert _audit_rows(tmp_path) == [
+        ("realm", "data", "invalidate", "deny", "superseded_by_self_reference")
+    ]
+
+
+def test_a_withdrawn_fact_is_no_replacement(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """X superseded by Y, then Y superseded by X, left both withdrawn, each
+    pointing at a dead replacement. The second correction is refused."""
+    _seed_invalidatable(tmp_path)
+    _insert_fact_row(tmp_path, _SECOND_FACT_ID, scope=_SOURCE_SCOPE)
+    _invalidate_fact_row(tmp_path, _SECOND_FACT_ID)
+
+    outcome = _invalidate(
+        _authority(tmp_path), _invalidate_command(superseded_by=_SECOND_FACT_ID)
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    assert _rows(tmp_path, "SELECT count(*) FROM fact_invalidations") == [(1,)]
+    assert _audit_rows(tmp_path) == [
+        ("realm", "data", "invalidate", "deny", "superseded_by_invalidated")
+    ]
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_replacement_outside_the_callers_authority_is_not_probed(
+    catalogue: Catalogue, tmp_path: Path, withdrawn: bool
+) -> None:
+    """I-67, from the v2.0.2 security review: naming as replacement a fact
+    the caller holds no invalidate grant over must not tell it whether that
+    fact has been withdrawn. Live or withdrawn, the answer is the same."""
+    _seed_invalidatable(tmp_path)
+    _insert_fact_row(tmp_path, _SECOND_FACT_ID, scope=_SIBLING_SCOPE)
+    if withdrawn:
+        _invalidate_fact_row(tmp_path, _SECOND_FACT_ID)
+
+    outcome = _invalidate(
+        _authority(tmp_path), _invalidate_command(superseded_by=_SECOND_FACT_ID)
+    )
+
+    assert isinstance(outcome, Committed)
+
+
+def test_a_replay_of_a_write_committed_before_the_fresh_write_rules_keeps_its_receipt(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A body the rules now refuse, committed before they existed and
+    retried with the same key, is a replay: the caller must not be told
+    that nothing was stored."""
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+    command = _command(facts=(_draft("reboot \x1b[2J now"),))
+    with monkeypatch.context() as before:
+        before.setattr(mutations, "_unreadable_write_failure", lambda *_: None)
+        first = _ingest(_authority(tmp_path), command)
+    assert isinstance(first, Committed)
+
+    again = _ingest(_authority(tmp_path), command)
+
+    assert isinstance(again, Replayed)
+    assert again.value == first.value
+
+
+def test_a_replay_of_a_self_supersession_committed_before_the_rule_keeps_its_receipt(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v2.0.1 committed a correction naming the fact as its own
+    replacement. Its retry with the same key is a replay, not a refusal."""
+    _seed_invalidatable(tmp_path)
+    command = _invalidate_command(superseded_by=_SOURCE_FACT_ID)
+    with monkeypatch.context() as before:
+        before.setattr(mutations, "_replaces_itself", lambda _: False)
+        first = _invalidate(_authority(tmp_path), command)
+    assert isinstance(first, Committed)
+
+    again = _invalidate(_authority(tmp_path), command)
+
+    assert isinstance(again, Replayed)
+    assert again.value == first.value
 
 
 def test_an_invalidation_replay_returns_the_original_receipt(

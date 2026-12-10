@@ -44,7 +44,7 @@ connect with that object.
 the lifespan, and a ``PostgresStore`` cannot exist before publication. It
 is bound once to the store of one generation, ``close()`` is final, and
 its admission point is the entry of a block: a block obtained before
-``close()`` and entered after it raises ``StoreError("store_not_open")``
+``close()`` and entered after it raises ``StoreUnavailable("store_not_open")``
 before anything reaches the store. Work already admitted follows the
 database's fence.
 
@@ -74,6 +74,7 @@ from cairn.catalogue.store import (
     StoreError,
     StoreIdentity,
     StoreResolveConnection,
+    StoreUnavailable,
     StoreWriteConnection,
 )
 from cairn.runtime.config import (
@@ -646,7 +647,7 @@ class ServingStore:
     """The catalogue store the server's object graph holds (``dialect``
     from config): ``describe``, ``read``, ``write`` and ``resolve`` reach
     the bound store directly. Before ``bind`` and after ``close`` each
-    raises ``StoreError("store_not_open")`` and nothing reaches a store.
+    raises ``StoreUnavailable("store_not_open")`` and nothing reaches a store.
 
     ``bind`` is allowed once per handle and never on a closed one: a
     second is ``LeaseError("data_unavailable")``, so one application
@@ -688,11 +689,29 @@ class ServingStore:
     def _admitted(self) -> CatalogueStore:
         store = self._store
         if store is None:
-            raise StoreError("store_not_open")
+            # Closed for a lost lease or a shutdown: nothing was sent, and
+            # the instance that restarts may serve the retry.
+            raise StoreUnavailable("store_not_open")
         return store
 
     def describe(self) -> StoreIdentity:
         return self._admitted().describe()
+
+    def reachable(self, within: float) -> bool:
+        """For readiness: a bound PostgreSQL store answers within about
+        ``within`` seconds. A SQLite store is a file the process holds, so
+        it is reachable while bound; nothing bound is not."""
+        store = self._store
+        if store is None:
+            return False
+        if self.dialect != "postgres":
+            return True
+        from cairn.catalogue.postgres_store import PostgresStore
+
+        # A test's stand-in of the dialect has no server to ask.
+        if not isinstance(store, PostgresStore):
+            return True
+        return store.reachable(within)
 
     def read(self) -> AbstractContextManager[StoreConnection]:
         return _Admission(self, _forward_read)

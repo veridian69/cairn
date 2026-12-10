@@ -242,6 +242,53 @@ ingested, still require `invalidate`. The allow event names the `ingest` grant
 with reason `own_facts_superseded`. The contract `invalidate` operation is
 unchanged.
 
+From v2.0.2 (Operator's rulings, 9 December 2026):
+
+- Withdrawing a `validated` fact undoes a promotion, so it requires a live
+  `promote` grant covering the fact's stored scope as well as `invalidate`.
+  The refusal is the ordinary `authorisation_denied`; the audit reason is
+  `invalidate_validated_needs_promote`. The grant is looked for at admission
+  and again under the writer lock.
+- `superseded_by` may not name one of the facts being invalidated (audit
+  reason `superseded_by_self_reference`, or `own_supersession_self_reference`
+  under the narrower rule), and it may not name a fact that is itself
+  invalidated by the time the writer lock is held
+  (`superseded_by_invalidated`). Both are `invalid_request`. Outside the
+  narrower rule the second check is made only where the caller also holds
+  `invalidate` over the replacement's stored scope, so that the answer never
+  tells it whether a fact outside its authority has been withdrawn. A
+  principal that holds `invalidate` over both facts when it makes the second
+  correction therefore cannot write two corrections that name each other.
+  A caller without `invalidate` over the first fact by then still can,
+  whether it is a second principal or the same one after its grant over
+  that fact ended: refusing the second would disclose the first
+  fact's withdrawal to a caller with no standing over it (I-67). Rows of
+  either kind, and rows written before the rule, are not refused
+  by start-up verification: `cairn verify` reports them under `supersession`
+  with the fact identities, and exits 0. They cannot be edited; to restore
+  what such a fact said, read its history and remember it again.
+- On the memory surface these data refusals are named to the caller, each in
+  a failure packet of its own beside the legacy envelope, whose `detail`
+  stays closed: `correct`, and `remember` with `supersedes`, answer an already
+  invalidated named fact with `detail.reason` `fact_already_invalidated`;
+  `propose` answers a target that is not a strict ancestor of the source in
+  the same realm with `detail.reason` `invalid_target`; `remember` answers a
+  write refused by the fresh-ingest rules below with `detail.reason`
+  `invalid_body` or `invalid_validity`. Each is decided only
+  after the caller's standing over the fact, or its write grant over the
+  source or the scope, is proven. The `/v1` surface keeps the bare `invalid_request`.
+- A fresh ingest is refused as `invalid_request` when a fact body holds no
+  character other than separators, controls and format characters (audit
+  reason `invalid_body`), when it holds a C0 or C1 control other than tab,
+  line feed, carriage return and U+0000, or U+202D or U+202E (`invalid_body`),
+  or when `observed_at` lies more than one day after the request's evaluation
+  time (`invalid_validity`). U+0000 inside a body is still accepted. Rows
+  stored before the rule still read back and verify.
+- An idempotency key must be an RFC 4122 variant UUID in canonical text; any
+  other variant is `idempotency_key_malformed` on every transport. The store
+  always required the variant, so such a key previously failed as
+  `internal_error`.
+
 The memory surface's `remember` may supersede in the same call. Each item of
 `facts` may carry `supersedes`, the identities (at most 100 in the call, none
 named twice) of facts the new fact replaces, and optionally
@@ -463,9 +510,12 @@ an invalid value is refused as `invalid_request`. Without it, the query is read 
 fixed rules: a query that holds an identifier and at most six distinct
 content tokens, as `cairn.authority.lexical.tokens` computes them, reads as
 `lookup`;
-otherwise one in which `previous`, `earlier`, `before` or `originally` is a
+otherwise one in which `previous`, `earlier` or `originally` is a
 whole word, or `used to` or `changed from` are two adjacent whole words, reads
-as `history`; otherwise as `current`. Identifiers are taken from the query
+as `history`; otherwise as `current`. `before` is not a history word (from
+v2.0.2): "the last Friday before Christmas" asks for no history. The recall
+result's `intent` names the reading used, given or inferred; a server older
+than the field omits it. Identifiers are taken from the query
 and from each fact's body by fixed patterns: dotted numbers (a leading `v`
 ignored), runs of 7 to 40 hexadecimal characters holding a digit and a
 letter, `#n`, `PR n`, `pull request n` and `issue n` (leading zeros

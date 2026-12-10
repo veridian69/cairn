@@ -126,7 +126,10 @@ async def test_promoter_promotes_candidate_and_agent_is_not_offered(
         assert plain["outcome"] == "committed", plain
         instance.clock.now = instance.clock.now.replace(minute=5)
         source = await agent.remember(
-            "The build uses port 8123.\x1b[2J",
+            # U+0000 stands for hostile stored text: a new write may not
+            # carry a terminal escape (v2.0.2), and rows that predate the
+            # rule are rendered by the same sanitiser.
+            "The build uses port 8123.\x00[2J",
             evidence_payload="Port 8123 per build log",
         )
         source_id = source["result"]["fact_ids"][0]
@@ -154,7 +157,7 @@ async def test_promoter_promotes_candidate_and_agent_is_not_offered(
             assert c.view[0]["trust"] == "candidate"
             evidence = c.view[0]["source_evidence_id"]
             assert evidence is not None
-            assert "\\x1b[2J" in c.render()[1].text
+            assert "\\x00[2J" in c.render()[1].text
             await c.handle("j")
             await c.handle("p")
             assert "no source evidence" in c.message and mode(c) == "list"

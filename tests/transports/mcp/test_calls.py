@@ -374,6 +374,15 @@ async def test_an_unknown_argument_is_unknown_field_and_not_jsonschema_prose(
             id="uppercase",
         ),
         pytest.param(
+            lambda arguments: {
+                **arguments,
+                "idempotency_key": "3fa85f64-5717-4562-c3fc-2c963f66afa6",
+            },
+            RULE_IDEMPOTENCY_KEY_MALFORMED,
+            "idempotency_key",
+            id="non-rfc-4122-variant",
+        ),
+        pytest.param(
             lambda arguments: {**arguments, "idempotency_key": 7},
             RULE_IDEMPOTENCY_KEY_MALFORMED,
             "idempotency_key",

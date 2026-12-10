@@ -47,8 +47,10 @@ from cairn.catalogue.transactions import (
 from cairn.catalogue.verification import (
     _CLASSIFICATIONS,
     _GRANT_OPERATIONS,
+    SupersessionCheck,
     VerificationError,
     VerificationReport,
+    supersession_check,
     verify_catalogue,
 )
 from cairn.evidence.adapter import AtticAdapter, PayloadStored
@@ -104,6 +106,9 @@ _CUSTODY_SCOPE = Scope(
 )
 _EVIDENCE_PAYLOAD = b"the build log"
 _EXTERNAL_URI = "https://example.test/evidence/build-log"
+
+
+_NO_LOOPS = SupersessionCheck("supersession_consistent", 0, 0, ())
 
 
 def _config(data_path: Path) -> CairnConfig:
@@ -703,6 +708,7 @@ def test_intact_catalogue_verifies_without_repair(catalogue: Catalogue) -> None:
         evidence_count=0,
         evidence_outbox_depth=0,
         projection_outbox_depth=0,
+        supersession=_NO_LOOPS,
     )
 
 
@@ -725,6 +731,7 @@ def test_populated_catalogue_reports_verified_inventory(
         evidence_count=0,
         evidence_outbox_depth=0,
         projection_outbox_depth=0,
+        supersession=_NO_LOOPS,
     )
 
 
@@ -1203,6 +1210,7 @@ def test_intact_authority_catalogue_reports_verified_inventory(
         evidence_count=0,
         evidence_outbox_depth=0,
         projection_outbox_depth=0,
+        supersession=_NO_LOOPS,
     )
 
 
@@ -1834,6 +1842,7 @@ def test_intact_custody_catalogue_reports_verified_inventory(
         evidence_count=2,
         evidence_outbox_depth=1,
         projection_outbox_depth=3,
+        supersession=_NO_LOOPS,
     )
 
 
@@ -3618,3 +3627,63 @@ def test_a_failure_building_the_reference_schema_is_a_closed_code(
 
     monkeypatch.setattr(sqlite_verifier, "sqlite3", _Unopenable)
     _assert_failure(config, "catalogue_invalid")
+
+
+# --- supersession loops: reported, never a finding (v2.0.2) -------------------
+
+
+def test_supersession_check_names_self_references_and_rings() -> None:
+    a, b, c, d, e, f, g = (str(_extra_id(index)) for index in range(7))
+    check = supersession_check(
+        {
+            a: a,  # superseded by itself
+            b: c,  # a ring of two
+            c: b,
+            d: b,  # leads into the ring, is not of it
+            e: None,  # withdrawn outright
+            f: e,  # a chain that ends at a withdrawn fact
+            g: "live",  # an ordinary supersession
+        }
+    )
+    assert check == SupersessionCheck(
+        "supersession_loops", 1, 2, tuple(sorted([a, b, c]))
+    )
+    assert supersession_check({e: None, f: e, g: "live"}) == _NO_LOOPS
+    assert supersession_check({}) == _NO_LOOPS
+
+
+def test_supersession_check_is_linear_and_bounds_what_it_names() -> None:
+    ids = [str(_extra_id(index)) for index in range(3000)]
+    ring = dict(zip(ids, [*ids[1:], ids[0]], strict=True))
+    check = supersession_check(ring)
+    assert (check.self_superseded, check.looped) == (0, 3000)
+    assert check.fact_ids == tuple(sorted(ids)[:100])
+    chain: dict[str, str | None] = dict(zip(ids, [*ids[1:], None], strict=True))
+    assert supersession_check(chain) == _NO_LOOPS
+
+
+def test_a_stored_self_supersession_is_reported_and_still_verifies(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """A row written before correct refused it: the instance must start,
+    and ``cairn verify`` names the fact."""
+    config = copied_custody_catalogue("self-superseded")
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (
+            _row(
+                "fact_invalidations",
+                _INTACT_INVALIDATION,
+                superseded_by=_INTACT_INVALIDATION["fact_id"],
+            ),
+        ),
+    )
+
+    report = _verify(catalogue, config)
+
+    assert report.supersession == SupersessionCheck(
+        "supersession_loops", 1, 0, (str(_INTACT_INVALIDATION["fact_id"]),)
+    )

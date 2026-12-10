@@ -99,6 +99,7 @@ import re
 import struct
 import sys
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from importlib.resources import files
@@ -149,6 +150,7 @@ from cairn.catalogue.store import (
     StoreIdentity,
     StoreImmutableViolation,
     StoreResolveConnection,
+    StoreUnavailable,
     StoreWriteConnection,
 )
 from cairn.runtime.logging import postgres_pool_name
@@ -230,6 +232,9 @@ _DESCRIBE: Final = (
     "(SELECT marker FROM cairn.store_marker), "
     "(SELECT instance_id FROM cairn.catalogue_metadata)"
 )
+# reachable(): outside any transaction, reading nothing and setting nothing.
+_PROBE: Final = "SELECT 1"
+_PROBE_FLOOR_S: Final = 0.25
 
 # Every statement the store sends that is not a caller's registered one.
 # A static test holds this to the constants the module passes to _own.
@@ -258,6 +263,7 @@ OWN_STATEMENTS: Final = (
     _RELEASE,
     _ROLLBACK_TO,
     _DESCRIBE,
+    _PROBE,
 )
 
 # What the read-back must give, in its column order, and the names of
@@ -284,6 +290,12 @@ _RESET_RESULTS: Final = 2
 _CONSTRAINT_STATES: Final = frozenset({"23505", "23503", "23502", "23514"})
 _TRIGGER_STATE: Final = "23Q01"
 _CONTENTION_STATES: Final = frozenset({"55P03", "57014"})
+# The server unreachable or going away: a connection exception other than
+# 08007 (transaction resolution unknown) and 08P01 (protocol violation),
+# and the three shutdown states. Not 57P04: a dropped database stays gone.
+_UNAVAILABLE_STATES: Final = frozenset(
+    {"08000", "08001", "08003", "08004", "08006", "57P01", "57P02", "57P03"}
+)
 _IMMUTABLE_PREFIX: Final = "immutable_"
 _FROZEN_SUFFIX: Final = "_identity_frozen"
 # A trigger's message is a closed code only if it reads as one.
@@ -350,7 +362,8 @@ def _exchange(
     """Every send. A transport failure, a wait past its bound or anything
     else raised while a statement is in flight leaves the connection in a
     state nobody can know: it is closed, so the pool discards it, and the
-    caller sees ``StoreError``, or ``StoreCommitUnknown`` for a COMMIT."""
+    caller sees ``StoreUnavailable``, or ``StoreCommitUnknown`` for a
+    COMMIT."""
     try:
         return _send(pgconn, text, values, oids, wait)
     except BaseException as error:
@@ -360,7 +373,7 @@ def _exchange(
         discard_driver_traceback(error)
     if committing:
         raise StoreCommitUnknown("store_commit_unknown")
-    raise StoreError("store_connection_lost")
+    raise StoreUnavailable("store_connection_lost")
 
 
 def _own(pgconn: Any, text: str, wait: float, *, committing: bool = False) -> list[Any]:
@@ -403,7 +416,9 @@ def _is_immutable(message: str) -> bool:
     return message.startswith(_IMMUTABLE_PREFIX) or message.endswith(_FROZEN_SUFFIX)
 
 
-def translated(error: psycopg.Error, *, writing: bool = False) -> Exception:
+def translated(
+    error: psycopg.Error, *, writing: bool = False, committing: bool = False
+) -> Exception:
     """The seam's exception for a server error, carrying only closed text.
 
     ``23505``, ``23503``, ``23502`` and ``23514`` are constraint violations
@@ -413,7 +428,10 @@ def translated(error: psycopg.Error, *, writing: bool = False) -> Exception:
     immutable violation and any other a constraint violation named by its
     code; a message that is not a closed code is named ``trigger_refusal``.
     In a write transaction a lock or statement timeout is contention.
-    Everything else is ``StoreError``. Each carries ``sqlstate``.
+    A server that is unreachable or shutting down is ``StoreUnavailable``,
+    except in a COMMIT's result (``committing``), where it is not known
+    that nothing committed. Everything else is ``StoreError``. Each
+    carries ``sqlstate``.
     """
     state = error.sqlstate
     diag = error.diag
@@ -441,6 +459,8 @@ def translated(error: psycopg.Error, *, writing: bool = False) -> Exception:
             result = refused
     elif writing and state in _CONTENTION_STATES:
         result = StoreContention(f"{state} store_contention")
+    elif not committing and state in _UNAVAILABLE_STATES:
+        result = StoreUnavailable(f"{state} store_statement_failed")
     else:
         result = StoreError(
             f"{state} store_statement_failed" if state else "store_statement_failed"
@@ -885,7 +905,9 @@ class _WriteConnection(_Connection):
         for result in results:
             if result.status == _FATAL:
                 # Deferred keys are checked here; the transaction is over.
-                raise translated(_result_error(result), writing=True) from None
+                raise translated(
+                    _result_error(result), writing=True, committing=True
+                ) from None
         if not results or results[-1].command_status != b"COMMIT":
             raise StoreError("the commit did not commit")
 
@@ -1079,7 +1101,11 @@ class PostgresStore:
 
     ``registry`` is the packaged one unless a test extends it through the
     tool. ``statement_timeout_ms``, ``lock_timeout_ms`` and
-    ``pool_timeout`` are shortened by tests only.
+    ``pool_timeout`` are shortened by tests only. ``pool_timeout`` is the
+    wait bound unless given: with the server gone, the pool has no
+    connection to hand out and only retries in the background, so a
+    caller would otherwise wait out the pool's own allowance before
+    hearing ``StoreUnavailable``.
 
     The wait bound is the longer of the statement and lock timeouts plus
     one second. It bounds the client's wait for the server to answer any
@@ -1121,7 +1147,7 @@ class PostgresStore:
         read_idle_timeout_ms: int = DEFAULT_READ_IDLE_TIMEOUT_MS,
         write_idle_timeout_ms: int | None = None,
         max_connections: int = 4,
-        pool_timeout: float = 30.0,
+        pool_timeout: float | None = None,
         statement_log: Path | None = None,
     ) -> None:
         if not isinstance(login, PgLogin):
@@ -1169,7 +1195,7 @@ class PostgresStore:
             *_EXPECTED_SETTINGS,
             _shown(read_idle_ms),
         )
-        self._pool_timeout = pool_timeout
+        self._pool_timeout = self._wait if pool_timeout is None else pool_timeout
         self._texts: dict[str, tuple[tuple[str, ...], bytes]] = {}
         self._login = login
         self._log: _StatementLog | None = None
@@ -1238,7 +1264,7 @@ class PostgresStore:
                 max_size=max_connections,
                 open=True,
                 configure=_configure,
-                timeout=pool_timeout,
+                timeout=self._pool_timeout,
                 num_workers=1,
                 name=postgres_pool_name(),
             )
@@ -1445,7 +1471,7 @@ class PostgresStore:
             return self._pool.getconn(timeout=self._pool_timeout)
         except (PoolTimeout, PoolClosed, psycopg.Error) as error:
             discard_driver_traceback(error)
-        raise StoreError("store_no_connection")
+        raise StoreUnavailable("store_no_connection")
 
     def _checkin(self, raw: psycopg.Connection[Any]) -> None:
         """An uncommitted transaction is rolled back, then RESET ALL, before
@@ -1531,6 +1557,39 @@ class PostgresStore:
         ):
             raise StoreError("store_ownership_unknown")
         return still_held(results[2 : 2 + FENCE_RESULTS])
+
+    def reachable(self, within: float) -> bool:
+        """Whether the server answers one round trip on a pooled
+        connection within about ``within`` seconds, for readiness. A pooled
+        connection is reused; the pool opens one only when it has none.
+        Nothing of Cairn's is read and no transaction is begun, so it says
+        nothing of ownership, which the fence and the lease keep. Never
+        raises: anything short of an answer is False."""
+        deadline = time.monotonic() + within
+        try:
+            raw = self._pool.getconn(timeout=within)
+        except (PoolTimeout, PoolClosed, psycopg.Error) as error:
+            # A pool with nothing to lend for this long is not told apart
+            # from a server that is gone: the pool counts the connections
+            # it is still trying to replace, so its size says nothing.
+            discard_driver_traceback(error)
+            return False
+        try:
+            left = deadline - time.monotonic()
+            if left < _PROBE_FLOOR_S:
+                # Too little left to send anything: a round trip that then
+                # timed out would cost the pool a healthy connection. No
+                # answer was had, so none is claimed.
+                return False
+            results = _own(raw.pgconn, _PROBE, left)
+        except StoreError:
+            # _exchange closed it, so the pool discards it.
+            return False
+        finally:
+            # Returned without _checkin's RESET ALL: the probe changed no
+            # setting, and that round trip would stretch the bound.
+            self._pool.putconn(raw)
+        return len(results) == 1 and results[0].status == pq.ExecStatus.TUPLES_OK
 
     def read(
         self, *, snapshot: str | None = None

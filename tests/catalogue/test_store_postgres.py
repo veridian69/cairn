@@ -35,6 +35,7 @@ from uuid import UUID
 import psycopg
 import pytest
 import test_pg_checks as checks
+from psycopg_pool import PoolTimeout
 from support import pg_catalogue
 from support import pg_statements as tool
 from support.postgres import PostgresDatabase
@@ -62,6 +63,7 @@ from cairn.catalogue.store import (
     StoreError,
     StoreFenced,
     StoreImmutableViolation,
+    StoreUnavailable,
     Utf8Text,
 )
 from cairn.catalogue.transactions import CatalogueTransactionError, _GuardedTransaction
@@ -580,6 +582,74 @@ def test_a_busy_statement_in_a_write_is_contention_where_it_happens(
 def test_a_busy_read_stays_a_general_store_error(state: str) -> None:
     raised = postgres_store.translated(_fake(state, "timeout"))
     assert type(raised) is StoreError
+
+
+@pytest.mark.parametrize("writing", [False, True])
+@pytest.mark.parametrize(
+    "state", ["08000", "08001", "08003", "08004", "08006", "57P01", "57P02", "57P03"]
+)
+def test_a_lost_or_stopping_server_is_unavailable(state: str, writing: bool) -> None:
+    """A connection exception or a server shutting down is the store being
+    unreachable, which heals, not a damaged store: the retryable type,
+    still a ``StoreError`` for every caller that catches that, with the
+    same closed text and none of the server's message."""
+    raised = postgres_store.translated(
+        _fake(state, "terminating connection due to administrator command"),
+        writing=writing,
+    )
+    assert isinstance(raised, StoreUnavailable)
+    assert isinstance(raised, StoreError)
+    assert str(raised) == f"{state} store_statement_failed"
+    assert vars(raised)["sqlstate"] == state
+
+
+@pytest.mark.parametrize("state", ["08006", "57P01"])
+def test_a_lost_server_in_a_commits_result_is_not_called_unavailable(
+    state: str,
+) -> None:
+    """At COMMIT it is not known that nothing was committed, so the
+    retryable type is never given there."""
+    raised = postgres_store.translated(_fake(state, "x"), writing=True, committing=True)
+    assert type(raised) is StoreError
+
+
+@pytest.mark.parametrize(
+    "state",
+    # 08007 is a transaction whose outcome is unknown; 08P01 a protocol
+    # violation, which retrying does not heal.
+    ["08007", "08P01", "XX000", "XX001", "XX002", "57P04", "22021", "42501", "25P03"],
+)
+def test_other_server_errors_stay_general_store_errors(state: str) -> None:
+    for writing in (False, True):
+        raised = postgres_store.translated(_fake(state, "x"), writing=writing)
+        assert type(raised) is StoreError
+
+
+def test_a_transport_failure_is_unavailable_except_at_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*args: object) -> list[Any]:
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(postgres_store, "_send", broken)
+    pgconn = SimpleNamespace(finish=lambda: None)
+    with pytest.raises(StoreUnavailable) as lost:
+        postgres_store._exchange(pgconn, b"SELECT 1", None, None, 1.0)
+    assert lost.value.args == ("store_connection_lost",)
+    with pytest.raises(StoreCommitUnknown):
+        postgres_store._exchange(pgconn, b"COMMIT", None, None, 1.0, committing=True)
+
+
+def test_no_connection_from_the_pool_is_unavailable() -> None:
+    class Exhausted:
+        def getconn(self, timeout: float) -> Any:
+            raise PoolTimeout("couldn't get a connection after 0.10 sec")
+
+    store = object.__new__(PostgresStore)
+    vars(store).update(_pool=Exhausted(), _pool_timeout=0.1)
+    with pytest.raises(StoreUnavailable) as raised:
+        store._checkout()
+    assert raised.value.args == ("store_no_connection",)
 
 
 @PG
@@ -2714,6 +2784,87 @@ def test_a_black_holed_server_releases_the_caller(
 
 
 @PG
+def test_a_server_gone_away_is_unavailable_within_the_wait_bound_by_default(
+    instance: PostgresDatabase, lease: PostgresLease
+) -> None:
+    """Found on the v2.0.1 release candidate, PostgreSQL stopped under a
+    serving process: with no pooled connection left and none to be made,
+    a caller waited out the pool's own 30 seconds. Built as a server
+    builds it, with no pool timeout given, the store's checkout is
+    bounded by its wait bound, and what it raises is the retryable
+    ``StoreUnavailable``."""
+    login = instance.app.login()
+    proxy = _Proxy(login.host, login.port)
+    store: PostgresStore | None = None
+    try:
+        store = PostgresStore(
+            _through(login, proxy),
+            lease=lease,
+            registry=_registry(instance),
+            statement_timeout_ms=1000,
+            lock_timeout_ms=1000,
+        )
+        assert store._pool_timeout == store._wait
+        with store.read():
+            pass
+        proxy.hold_up.set()
+        proxy.hold_down.set()
+        # The pooled connection is lost at admission; then there is none.
+        for code in ("store_connection_lost", "store_no_connection"):
+            started = time.monotonic()
+            with pytest.raises(StoreUnavailable) as raised, store.read():
+                pass
+            assert raised.value.args == (code,)
+            assert time.monotonic() - started < _RELEASED_WITHIN_S
+    finally:
+        proxy.close()
+        if store is not None:
+            store.close()
+
+
+@PG
+def test_reachable_answers_within_its_bound_and_recovers(
+    instance: PostgresDatabase, lease: PostgresLease
+) -> None:
+    """The readiness probe: True on a pooled connection, which it reuses;
+    False within about its bound while the server does not answer, never
+    raising; True again once it does."""
+    login = instance.app.login()
+    proxy = _Proxy(login.host, login.port)
+    store: PostgresStore | None = None
+    try:
+        store = PostgresStore(
+            _through(login, proxy),
+            lease=lease,
+            registry=_registry(instance),
+            statement_timeout_ms=1000,
+            lock_timeout_ms=1000,
+        )
+        with store.read() as connection:
+            pid = cast(Any, connection)._pgconn.backend_pid
+        assert store.reachable(1.0)
+        with store.read() as connection:
+            assert cast(Any, connection)._pgconn.backend_pid == pid
+        proxy.hold_up.set()
+        proxy.hold_down.set()
+        for _ in range(2):
+            started = time.monotonic()
+            assert not store.reachable(1.0)
+            assert time.monotonic() - started < 1.5
+        proxy.hold_up.clear()
+        proxy.hold_down.clear()
+        deadline = time.monotonic() + 30
+        while not store.reachable(1.0):
+            assert time.monotonic() < deadline
+        store.close()
+        assert not store.reachable(1.0)
+    finally:
+        proxy.close()
+        if store is not None:
+            store.close()
+
+
+@PG
 def test_a_reply_lost_after_the_commit_is_commit_unknown_and_committed(
     instance: PostgresDatabase,
     lease: PostgresLease,
@@ -2776,6 +2927,8 @@ def test_each_ended_pooled_connection_fails_one_caller_then_callers_succeed(
                 assert _realms(connection) == ["alpha"]
             succeeded = True
         except StoreError as error:
+            # Retryable: the next caller does get a connection.
+            assert isinstance(error, StoreUnavailable)
             failures.append(str(error))
         assert time.monotonic() - started < store._wait
         if succeeded:
@@ -2787,6 +2940,33 @@ def test_each_ended_pooled_connection_fails_one_caller_then_callers_succeed(
     for _ in range(6):
         with store.read() as connection:
             assert _realms(connection) == ["alpha"]
+
+
+@PG
+def test_a_write_whose_backend_ends_before_commit_is_unavailable(
+    instance: PostgresDatabase, make_store: Make
+) -> None:
+    """A backend ended inside a write transaction, before its COMMIT, as
+    a stopping server ends it: the next statement is ``StoreUnavailable``,
+    retryable, and nothing was committed. A backend ended while pooled
+    fails the next write at admission the same way."""
+    store = make_store(max_connections=1)
+    with store.write() as connection:
+        connection.execute(INSERT_REALM, ("lost", AT))
+        pid = cast(Any, connection)._raw.pgconn.backend_pid
+        assert _end_backends(instance, {pid}) == 1
+        with pytest.raises(StoreUnavailable):
+            connection.execute(INSERT_REALM, ("also-lost", AT))
+    with store.read() as connection:
+        pid = cast(Any, connection)._raw.pgconn.backend_pid
+    assert _end_backends(instance, {pid}) == 1
+    with pytest.raises(StoreUnavailable), store.write() as connection:
+        pytest.fail("admitted")
+    _add_realm(store, "kept")
+    with _admin(instance) as admin:
+        assert admin.execute("SELECT realm_id FROM cairn.realms").fetchall() == [
+            ("kept",)
+        ]
 
 
 @PG

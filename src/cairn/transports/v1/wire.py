@@ -243,7 +243,13 @@ def failure_envelope(failure: StableFailure) -> FailureEnvelope:
                 rule=failure.detail.rule,
                 field_path=failure.detail.field_path,
             )
-        elif failure.code is FailureCode.INVALID_REQUEST:
+        elif (
+            failure.code is FailureCode.INVALID_REQUEST
+            # The memory surface names two data refusals in a packet of its
+            # own (``refusal_envelope``); their rules are not wire rules and
+            # this closed form does not carry them.
+            and failure.detail.rule in WIRE_RULES
+        ):
             detail = InvalidRequestDetail(
                 field_path=failure.detail.field_path,
                 rule=failure.detail.rule,
