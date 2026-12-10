@@ -722,7 +722,7 @@ def test_the_pool_exhausted_at_admission_stops_the_batch(
         transactions = _transactions(store, commit)
         report = _deliver(transactions, PostgresAttic(transactions), logger=events)
     assert report == DeliveryReport(1, 0, 1)
-    assert _failed("StoreError") in events.events
+    assert _failed("StoreUnavailable") in events.events
     assert world.entries() == [_entry(second)]
     assert world.payloads() == [(str(EXACT), PAYLOAD, digest(PAYLOAD))]
 
@@ -874,7 +874,7 @@ def test_the_pool_exhausted_before_the_recorder_stops_the_batch(
         double = Double(PostgresAttic(transactions), before=take_the_pool, answer=None)
         report = _deliver(transactions, double, logger=events)
     assert report == DeliveryReport(0, 0, 2)
-    assert _failed("StoreError") in events.events
+    assert _failed("StoreUnavailable") in events.events
     assert world.entries() == [_entry(work_id), _entry(second)]
     assert double.calls == 1
 
@@ -891,7 +891,7 @@ def test_a_disconnect_at_the_recorders_update_stops_the_batch(world: World) -> N
     # The connection was lost at that send, and only there.
     assert [what for _, _, what in fault.evidence] == ["lost"]
     assert report == DeliveryReport(0, 0, 2)
-    assert _failed("StoreError") in events.events
+    assert _failed("StoreUnavailable") in events.events
     assert world.entries() == [_entry(work_id), _entry(second)]
     assert double.calls == 1
 

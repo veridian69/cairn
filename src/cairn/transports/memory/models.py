@@ -592,6 +592,15 @@ class RecallBody(WireModel):
             "recall-page default is true)."
         )
     )
+    intent: Literal["current", "history", "lookup"] = Field(
+        description=(
+            "How the server read the query: the intent the request gave, or "
+            "the one inferred by the fixed rules. history means predecessors "
+            "of the first hits may be among the hits, each flagged "
+            "superseded_by; if that was not wanted, repeat the request with "
+            "intent current. Absent from a server older than the field."
+        )
+    )
 
 
 class DescriptorsBody(WireModel):
@@ -815,3 +824,69 @@ class QuestionFailureEnvelope(WireModel):
     only the details it can return."""
 
     failure: QuestionFailureBody
+
+
+# Two data refusals named to the caller (Operator's ruling, 9 December 2026). Each
+# is decided only after the caller's standing over the fact, or its write
+# grant over the source, is proven, so the reason tells it nothing it could
+# not read. One envelope per reason, so that each operation's published 400
+# lists only what it can return.
+
+
+class AlreadyInvalidatedDetailBody(WireModel):
+    """correct, or remember with supersedes, named a fact that is already
+    withdrawn: nothing was written. Read its history for the correction."""
+
+    reason: Literal["fact_already_invalidated"]
+
+
+class InvalidTargetDetailBody(WireModel):
+    """propose named a target_scope that is not a strict ancestor of the
+    source scope in the same realm."""
+
+    reason: Literal["invalid_target"]
+
+
+class UnreadableWriteDetailBody(WireModel):
+    """remember refused the write and stored nothing. ``invalid_body``: a
+    fact body is blank, or holds a terminal control character or a text
+    direction override. ``invalid_validity``: ``observed_at`` is more than a
+    day in the future."""
+
+    reason: Literal["invalid_body", "invalid_validity"]
+
+
+class AlreadyInvalidatedFailureBody(WireModel):
+    code: Literal["invalid_request"]
+    message: str
+    retry: Literal["never"]
+    correlation_id: str
+    detail: AlreadyInvalidatedDetailBody
+
+
+class InvalidTargetFailureBody(WireModel):
+    code: Literal["invalid_request"]
+    message: str
+    retry: Literal["never"]
+    correlation_id: str
+    detail: InvalidTargetDetailBody
+
+
+class UnreadableWriteFailureBody(WireModel):
+    code: Literal["invalid_request"]
+    message: str
+    retry: Literal["never"]
+    correlation_id: str
+    detail: UnreadableWriteDetailBody
+
+
+class AlreadyInvalidatedFailureEnvelope(WireModel):
+    failure: AlreadyInvalidatedFailureBody
+
+
+class InvalidTargetFailureEnvelope(WireModel):
+    failure: InvalidTargetFailureBody
+
+
+class UnreadableWriteFailureEnvelope(WireModel):
+    failure: UnreadableWriteFailureBody

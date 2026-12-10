@@ -49,11 +49,12 @@ import uvloop
 import yaml
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient, Response
+from psycopg import sql
 from support import catalogue_rows, served
 from support.catalogue_fixture import Catalogue
 from support.pg_custody import canary_in, diagnostics_probe
 from support.pg_tools import postgres_tools
-from support.postgres import PostgresDatabase, PostgresLogin
+from support.postgres import MAINTENANCE_DB, PostgresDatabase, PostgresLogin
 from support.served import lease_free
 
 import cairn.projection.pg_index as pg_index_module
@@ -223,11 +224,20 @@ def _bootstrap(config: CairnConfig) -> str:
 
 
 def _internal_error(response: Response) -> None:
-    """Foundation's correlated failure for a store that is not open."""
+    """Foundation's correlated failure for an outcome that is not known."""
     body = response.json()
     failure = body["failure"]
     assert failure["code"] == "internal_error", body
     assert failure["retry"] == "never", body
+
+
+def _unavailable(response: Response) -> None:
+    """The correlated failure for a store that is not open (v2.0.2): the
+    instance that restarts may serve the retry."""
+    body = response.json()
+    failure = body["failure"]
+    assert failure["code"] == "dependency_unavailable", body
+    assert failure["retry"] == "after-delay", body
 
 
 # --- PostgreSQL -------------------------------------------------------------------
@@ -385,14 +395,14 @@ async def test_a_lost_lease_closes_the_handle_stops_delivery_and_asks_to_exit(
         refused = await _ingest(client, token)
         framed = await _mcp_ingest(client, token)
     assert ready.status_code == 503
-    assert refused.status_code == 500
-    _internal_error(refused)
+    assert refused.status_code == 503
+    _unavailable(refused)
     assert refused.headers.get("X-Correlation-ID") or refused.json()["failure"].get(
         "correlation_id"
     )
-    # Frame authentication reads the store first: HTTP 500 there too.
-    assert framed.status_code == 500
-    _internal_error(framed)
+    # Frame authentication reads the store first: HTTP 503 there too.
+    assert framed.status_code == 503
+    _unavailable(framed)
     lost = recorded.named("lease_lost")
     assert lost == [
         {
@@ -401,6 +411,71 @@ async def test_a_lost_lease_closes_the_handle_stops_delivery_and_asks_to_exit(
             "time": lost[0]["time"],
         }
     ]
+    _free(database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_readiness_answers_not_ready_while_the_store_cannot_be_reached(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    recorded: Recorded,
+) -> None:
+    """Found on the v2.0.1 release candidate: with the server gone,
+    /health/ready answered 200 until the heartbeat noticed. The store's
+    pooled connections are ended and no new one is let in, while the lease
+    connection is kept, so only the readiness probe can tell: not-ready,
+    with the same body as any other, within the probe's bound; live stays
+    200; once connections are let in again, ready again."""
+    config = _config(tmp_path, database.app)
+    application = composition.build_application(config)
+    allow = sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS {}")
+    name = database.app.login().dbname
+
+    # From another database: a session cannot shut its own database.
+    maintenance = psycopg.connect(
+        database.conninfo(MAINTENANCE_DB).reveal(), autocommit=True
+    )
+
+    def connections(allowed: bool) -> None:
+        maintenance.execute(
+            allow.format(
+                sql.Identifier(name),
+                sql.SQL("true" if allowed else "false"),
+            )
+        )
+
+    try:
+        async with LifespanManager(application), _client(application) as client:
+            assert (await client.get("/health/ready")).status_code == 200
+            lease_pid = _lease_backend(admin)
+            assert lease_pid is not None
+            connections(False)
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> %s AND pid <> pg_backend_pid()",
+                (name, lease_pid),
+            )
+            # The first probe finds a pooled connection ended, the second
+            # finds none and waits for the pool: both within the bound.
+            for _ in range(2):
+                started = time.monotonic()
+                ready = await client.get("/health/ready")
+                assert time.monotonic() - started < 2.5
+                assert ready.status_code == 503
+                assert ready.json() == {"status": "not-ready"}
+            assert (await client.get("/health/live")).status_code == 200
+            assert _lease_backend(admin) == lease_pid
+            connections(True)
+            # The pool reconnects on its own backoff.
+            with anyio.fail_after(30):
+                while (await client.get("/health/ready")).status_code != 200:  # noqa: ASYNC110 - an HTTP answer, not an event
+                    await anyio.sleep(0.2)
+    finally:
+        connections(True)
+        maintenance.close()
+    assert recorded.named("lease_lost") == []
     _free(database)
 
 
@@ -691,10 +766,10 @@ async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure
     monkeypatch: pytest.MonkeyPatch,
     transport: str,
 ) -> None:
-    """C4, recorded and unchanged: StoreError("store_not_open") inside a
-    REST operation is Foundation's correlated HTTP 500 internal_error;
-    inside an MCP tool handler it is an HTTP 200 tool error
-    internal_error; both retry=never."""
+    """C4 as amended by I-104: a store that is not open, inside a REST
+    operation, is a correlated HTTP 503 dependency_unavailable; inside an
+    MCP tool handler it is an HTTP 200 tool error of the same code; both
+    retry=after-delay, as any unreachable store."""
     config = _sqlite_config(tmp_path)
     token = _bootstrap(config)
     monkeypatch.setattr(composition, "ServingStore", _ClosingOnWrite)
@@ -707,15 +782,15 @@ async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure
         else:
             response = await _mcp_ingest(client, token)
     if transport == "rest":
-        assert response.status_code == 500
-        _internal_error(response)
+        assert response.status_code == 503
+        _unavailable(response)
         return
     assert response.status_code == 200
     result = response.json()["result"]
     assert result["isError"] is True
     disclosed = json.loads(result["content"][0]["text"])
-    assert disclosed["failure"]["code"] == "internal_error"
-    assert disclosed["failure"]["retry"] == "never"
+    assert disclosed["failure"]["code"] == "dependency_unavailable"
+    assert disclosed["failure"]["retry"] == "after-delay"
 
 
 @pytest.mark.anyio
@@ -1890,9 +1965,8 @@ async def _read_evidence(
 
 
 async def _until(condition: Any, what: str) -> None:
-    """Poll ``condition`` on a worker thread for up to 25 s: under the
-    pool's own 30 s checkout timeout, so that a stalled schedule fails here
-    and not as a request that timed out in the pool."""
+    """Poll ``condition`` on a worker thread for up to 25 s, so that a
+    stalled schedule fails here with its own name."""
     try:
         with anyio.fail_after(25):
             while not await anyio.to_thread.run_sync(condition):  # noqa: ASYNC110 - rows and counts, not an event

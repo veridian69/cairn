@@ -1,4 +1,4 @@
-"""The ``cairn.secret/v1`` policy and the six Cairn-owned rules of I-75.
+"""The ``cairn.secret/v1`` policy and its eight Cairn-owned rules.
 
 The screen is pure (P-24): text and a field path in, findings out, with no
 clock, no randomness, no storage, no logging and no state carried between
@@ -11,7 +11,10 @@ surrounding context, so a finding cannot leak what it found even when it is
 mishandled downstream. That also collapses repeated matches of one rule into
 a single finding: without an offset, two would be the same value twice.
 
-These six are Cairn's own. The pinned ``detect-secrets`` detectors of I-75
+These eight are Cairn's own: the six I-75 froze, and ``credential-statement``
+and ``payment-card``, added in v2.0.2 on Operator's ruling of 9 December 2026 after
+an adversarial pass stored a stated password, a door code and a card number.
+The pinned ``detect-secrets`` detectors of I-75
 arrive separately and surface as ``cairn.secret/v1/upstream/<PluginClassName>``.
 The two sets are complementary by intent rather than overlapping, which is why
 ``provider-token`` carries the vendors that distribution omits instead of
@@ -62,7 +65,10 @@ Stated residuals, accepted rather than undiscovered:
   single character inserted into the secret: ``AKIA-IOSFODNN7EXAMPLE``,
   ``AKIA IOSFODNN7EXAMPLE`` and ``AKIA\\u0049OSFODNN7EXAMPLE`` all pass where
   the unbroken key does not, and a ``\\u0020`` standing in for the space in a
-  PEM header defeats ``pem-block`` the same way. ``contextual-entropy`` is the
+  PEM header defeats ``pem-block`` the same way. A separator after *every*
+  character (``A K I A 0 1 …``) is closed (v2.0.2): the screen also judges a
+  de-spaced view, below. A separator after some characters but not all, or
+  two spaces instead of one, still evades. ``contextual-entropy`` is the
   backstop and a real one — it still fires on the escaped form when a keyword
   is within the window — but it is only a backstop, because without a nearby
   keyword nothing fires at all.
@@ -100,6 +106,38 @@ Stated residuals, accepted rather than undiscovered:
   characters so that placeholders survive, so a genuinely short token slips it.
 - **Line-wrapped URI passwords.** ``credential-uri`` stops at whitespace, so a
   password broken across a terminal line wrap is not matched.
+- **Credentials stated other ways.** ``credential-statement`` needs the
+  credential noun first, heading its subject, then a copula or separator, then
+  a value with a digit or symbol, or a quoted one. "hunter2 is the root
+  password", "the password Anna uses is hunter2", "use hunter2 to log in", an
+  unquoted digit-free value ("the password is Sunflower") and a value of
+  under four characters all pass, as does any language but English. Accepted:
+  without the noun-copula-value shape the screen cannot tell a password from a
+  word, and widening it refuses ordinary notes about passwords.
+- **Card cost and card residual.** ``payment-card`` refuses any number whose
+  leading digits and length fit a card issuer's range and that passes Luhn,
+  whatever it is: about 2.6% of uniformly random 16-digit numbers, 1.5% at 19
+  digits, 0.2-0.4% at 14, 15, 17 and 18, and none at 13 (so no EAN-13
+  barcode). Grouped runs cost the same per window: a run of random 4-digit
+  groups is refused about 2.3% of the time at four groups, 4.6% at five and
+  11% at eight, because every 4-4-4-4 window is judged; a run of years
+  (19xx, 20xx) never is, since neither prefix is an issuer's.
+  A card written right after an IBAN-shaped reference that happens to pass
+  mod-97 is masked with it: measured at about 2.5% for a random two-letter,
+  two-digit prefix, since every group boundary is a chance, and certain for
+  a writer who picks the check digits. A Unicode dash (U+2010 to U+2015,
+  U+2212) or a middle dot joins groups as a hyphen does, with up to three
+  spaces either side. Not one run, so passing: groups joined by ``_``,
+  ``/``, a comma, colon, pipe or newline, four or more spaces, a doubled
+  separator (``--``), a bullet or a dash outside those ranges (U+2022,
+  U+2043 and the like), a Unicode dash or middle dot after every single
+  digit (the
+  de-spaced view closes up ASCII separators only: widening it joined a
+  spaced card to a neighbouring digit and hid the card), and digits that
+  are not ASCII after folding (Arabic-Indic, Devanagari). Maestro outside the Discover and
+  UnionPay ranges, 13-digit Visa,
+  and a card grouped other than 4-4-4-4, 4-4-4-4-3, 4-6-5 or 4-6-4, or
+  touching a letter, pass.
 - **``sk-proj-`` keys.** The generic ``sk-`` shape requires an unbroken
   alphanumeric run, which ``sk-proj-`` breaks after four characters. Closed
   rather than residual: the upstream ``OpenAIDetector`` keys off the
@@ -125,13 +163,17 @@ CREDENTIAL_URI = f"{POLICY_VERSION}/credential-uri"
 PROVIDER_TOKEN = f"{POLICY_VERSION}/provider-token"
 CONTEXTUAL_ENTROPY = f"{POLICY_VERSION}/contextual-entropy"
 CAIRN_TOKEN = f"{POLICY_VERSION}/cairn-token"
+CREDENTIAL_STATEMENT = f"{POLICY_VERSION}/credential-statement"
+PAYMENT_CARD = f"{POLICY_VERSION}/payment-card"
 
 CAIRN_RULES = frozenset(
     {
         AUTHORIZATION_HEADER,
         CAIRN_TOKEN,
         CONTEXTUAL_ENTROPY,
+        CREDENTIAL_STATEMENT,
         CREDENTIAL_URI,
+        PAYMENT_CARD,
         PEM_BLOCK,
         PROVIDER_TOKEN,
     }
@@ -487,6 +529,318 @@ def _keyword_labels(
     return _ARROW_GAP.fullmatch(text, *gap) is None
 
 
+# v2.0.2 (Operator's ruling, 9 December 2026): a payment card number is refused on
+# its own, expiry and CVV or not. In a maximal run of digits joined by single
+# spaces, dots, hyphens or dashes, every window of consecutive groups whose
+# lengths are
+# a card's grouping (4-4-4-4, 4-4-4-4-3, Amex 4-6-5, Diners 4-6-4) is judged,
+# and so is every single group of 14-19 digits. Windows rather than the whole
+# run, because a card is usually written beside another number - "4111 1111
+# 1111 1111 123", "paid 2026 4111 …", an expiry "… 1111 12/27" - and a
+# whole-run test let all of those through (the security review's P2 on
+# v2.0.2). The groupings are a constant set, so this is one pass over the
+# group starts. Groups are joined by a single dot or hyphen, a tab, or one to
+# three spaces, so a card aligned in a table is still one run. Either way a
+# card must fit an issuer range below - leading digits and length together -
+# and then pass Luhn. The grouping keeps dates and telephone numbers out; the
+# issuer table keeps out every 13-digit number (so EAN-13 barcodes),
+# millisecond timestamps, 00-prefixed numbers and most long invoice numbers.
+#
+# The edge guards belong to each candidate, not to the run (round 2 of the
+# same review): a candidate whose first digit follows a letter, ``_`` or ``+``,
+# or whose last digit precedes a letter or ``_``, is part of an identifier or
+# an E.164 number and is skipped, but "Q3 4111 1111 1111 1111" and "4111 1111
+# 1111 1111 2nd card" are judged on the card's own window.
+#
+# IBANs are skipped by checksum rather than by luck. A window inside an IBAN
+# touches no letter at its own edges, so without a guard only the issuer table
+# and Luhn would keep "FR76 3000 …"-style account numbers out, which is
+# chance. Every span of two capital letters, two digits and 11-30 more capitals
+# or digits, spaces between them allowed, that passes the ISO 13616 mod-97
+# check is masked; the shortest valid prefix ending at a token boundary is
+# taken, so a card written after an IBAN is not swallowed by it. A random span
+# passes mod-97 one time in 97, and each group boundary is a chance, so a
+# card beside an IBAN-shaped reference was missed about 2.5% of the time on
+# random prefixes (v2.0.2 security review, round 3).
+#
+# Visa 13-digit numbers are obsolete and dropped. Maestro (50, 56-58 and most
+# of 6) is left out: its 6 range would cover nearly every 16-digit number
+# starting 6, which is the looseness the table exists to remove. A Maestro
+# card outside the Discover and UnionPay ranges therefore passes.
+#
+# (first prefix, last prefix, shortest, longest), prefixes compared on their
+# own width: Visa, Mastercard (two ranges), American Express (two), Discover
+# (three), JCB, Diners Club (four), UnionPay.
+_CARD_ISSUERS: tuple[tuple[str, str, int, int], ...] = (
+    ("4", "4", 16, 16),
+    ("4", "4", 19, 19),
+    ("51", "55", 16, 16),
+    ("2221", "2720", 16, 16),
+    ("34", "34", 15, 15),
+    ("37", "37", 15, 15),
+    ("6011", "6011", 16, 19),
+    ("644", "649", 16, 19),
+    ("65", "65", 16, 19),
+    ("3528", "3589", 16, 19),
+    ("300", "305", 14, 14),
+    ("36", "36", 14, 14),
+    ("38", "39", 14, 14),
+    ("62", "62", 16, 19),
+)
+# Besides the ASCII hyphen: the Unicode dashes U+2010 to U+2015, the minus
+# sign U+2212 and the middle dot U+00B7, which word processors and phones put
+# in for it, and up to three spaces or tabs either side of one, "4111 - 1111"
+# (v2.0.2). Every alternative ends at a digit, so the scan stays linear.
+_DASH_OR_DOT = r".\-\u2010-\u2015\u2212\u00b7"
+_DIGIT_RUN = re.compile(
+    rf"[0-9]+(?:(?:[ \t]{{0,3}}[{_DASH_OR_DOT}][ \t]{{0,3}}|\t| {{1,3}})[0-9]+)*"
+)
+_DIGIT_GROUP = re.compile(r"[0-9]+")
+_CARD_GROUPINGS = frozenset({(4, 4, 4, 4), (4, 4, 4, 4, 3), (4, 6, 5), (4, 6, 4)})
+_IBAN_SHAPED = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2} ?[0-9]{2}(?: ?[A-Z0-9]){11,30}")
+
+
+def _passes_luhn(digits: str) -> bool:
+    total = 0
+    for index, character in enumerate(reversed(digits)):
+        value = ord(character) - 48
+        if index % 2:
+            value = value * 2 - 9 if value > 4 else value * 2
+        total += value
+    return total % 10 == 0
+
+
+def _issued_by_a_network(digits: str) -> bool:
+    length = len(digits)
+    return any(
+        shortest <= length <= longest and first <= digits[: len(first)] <= last
+        for first, last, shortest, longest in _CARD_ISSUERS
+    )
+
+
+def _card_number(digits: str) -> bool:
+    return _issued_by_a_network(digits) and _passes_luhn(digits)
+
+
+def _passes_mod_97(compact: str) -> bool:
+    remainder = 0
+    for character in compact[4:] + compact[:4]:
+        value = int(character, 36)
+        remainder = (remainder * (100 if value > 9 else 10) + value) % 97
+    return remainder == 1
+
+
+def _iban_spans(text: str) -> tuple[list[int], list[int]]:
+    # Each shaped match costs at most 34 characters times 20 prefix lengths,
+    # and matches do not overlap, so this is linear in the text.
+    starts: list[int] = []
+    ends: list[int] = []
+    for match in _IBAN_SHAPED.finditer(text):
+        compact = ""
+        for position in range(match.start(), match.end()):
+            character = text[position]
+            if character == " ":
+                continue
+            compact += character
+            boundary = position + 1 == len(text) or not text[position + 1].isalnum()
+            if len(compact) >= 15 and boundary and _passes_mod_97(compact):
+                starts.append(match.start())
+                ends.append(position + 1)
+                break
+    return starts, ends
+
+
+def _contains_payment_card(text: str) -> bool:
+    iban_starts: list[int] | None = None
+    iban_ends: list[int] = []
+    for run in _DIGIT_RUN.finditer(text):
+        spans = [
+            group.span()
+            for group in _DIGIT_GROUP.finditer(text, run.start(), run.end())
+        ]
+        lengths = tuple(end - start for start, end in spans)
+        for index in range(len(spans)):
+            stops = [index + 1] if lengths[index] >= 14 else []
+            stops.extend(
+                index + len(grouping)
+                for grouping in _CARD_GROUPINGS
+                if lengths[index : index + len(grouping)] == grouping
+            )
+            for stop in stops:
+                first, last = spans[index][0], spans[stop - 1][1]
+                before = text[first - 1] if first else " "
+                after = text[last] if last < len(text) else " "
+                if (
+                    before.isalnum()
+                    or before in "_+"
+                    or after.isalnum()
+                    or after == "_"
+                ):
+                    continue
+                digits = "".join(text[start:end] for start, end in spans[index:stop])
+                if not _card_number(digits):
+                    continue
+                if iban_starts is None:
+                    iban_starts, iban_ends = _iban_spans(text)
+                inside = bisect_left(iban_starts, last) - 1
+                if inside >= 0 and iban_ends[inside] > first:
+                    continue
+                return True
+    return False
+
+
+# v2.0.2 (Operator's ruling, 9 December 2026): a password, PIN or door code stated
+# as such is refused even when it is an ordinary low-entropy value, which every
+# other rule here lets through. The statement is declarative: a credential
+# noun, an optional ``for``/``of``/... qualifier of up to five words, then a
+# copula (``is``, ``was``, ``is now``, ``is set to``, ``has been changed to``)
+# or a ``:``/``=``/``:=`` separator, then the value. The qualifier admits only a
+# preposition phrase, so the noun must head the subject: "the password for the
+# office is X" states a password, "the password manager is X" and "the password
+# expiry is X" do not. Every repetition is bounded, so each noun costs a
+# constant and the rule is linear in the text whatever the noun density.
+#
+# Bare ``pin`` is a verb and an electronics term, so a PIN or PUK value must be
+# four to twelve digits; ``pin 13``, ``pin = 13`` and ``PIN the tab`` pass.
+# ``building code`` and ``zip code`` are deliberately not credential nouns.
+_STATEMENT_NOUN = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"(?P<pin>pin(?:[ _-]?code)?|puk)"
+    r"|pass(?:word|wd|phrase|code)"
+    r"|(?:door|access|alarm|gate|entry|entrance|keypad|lock|unlock|safe|garage)"
+    r"[ _-]?code"
+    r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_QUALIFIER_WORD = r"[\w@'&/+.-]{0,39}[\w@'&/+-]"
+_STATEMENT_TAIL = re.compile(
+    r"(?:[ \t]{1,4}(?:for|of|to|on|at|in|from)"
+    rf"(?:[ \t]{{1,4}}{_QUALIFIER_WORD}){{1,5}}?)?"
+    r"(?:"
+    r"[*_`\"']{0,3}[ \t]{0,4}(?::=|[:=])[*_`]{0,3}\s{0,4}"
+    r"|[ \t]{1,4}(?:"
+    r"(?:is|was)(?:[ \t]{1,4}(?:now|still|currently|also))?"
+    r"(?:[ \t]{1,4}(?:set|changed|reset|updated)[ \t]{1,4}to)?"
+    r"|(?:has|have)[ \t]{1,4}been[ \t]{1,4}(?:set|changed|reset|updated)[ \t]{1,4}to"
+    r"|(?:set|changed|reset|updated)[ \t]{1,4}to"
+    r")[ \t]{0,4}:?[ \t]{1,4}"
+    r")"
+    r"(?:[\"'`“‘«](?P<quoted>[^\"'`”’»\n]{1,128})[\"'`”’»]|(?P<bare>\S{1,128}))"
+    r"(?:[ \t]{1,4}(?P<next>[A-Za-z]{1,16}))?",
+    re.IGNORECASE,
+)
+# What a value is not. A placeholder or reference (``<redacted>``,
+# ``********``, ``${DB_PASSWORD}``, ``%PASSWORD%``, ``{{ vault }}``), a code
+# expression (``os.environ['X']``, ``getpass()``), a URL or a path names where a
+# credential lives rather than what it is; a date, a time, a percentage or a
+# measure (``12-character``, ``16 characters``) describes one. ``1Password`` is
+# the one product name that collides with the digit test, and is named.
+_PLACEHOLDER_VALUE = re.compile(
+    r"[*•·xX.#?_-]+|<[^<>]*>|\[[^\[\]]*\]|\{\{.*\}\}"
+    r"|\$\{?[A-Z_][A-Z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%"
+)
+_DESCRIPTIVE_VALUE = re.compile(
+    r"[A-Za-z_][\w.]*[\[(].*"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://.*"
+    r"|(?:~|\.{1,2})?/.*"
+    r"|1password.*"
+    r"|\d{4}-\d{2}-\d{2}(?:[T ].*)?"
+    r"|\d{1,2}[./]\d{1,2}[./]\d{2,4}"
+    r"|\d{1,2}:\d{2}(?::\d{2})?"
+    r"|\d+(?:[.,]\d+)?%"
+    r"|\d+-[A-Za-z]+",
+    re.IGNORECASE,
+)
+_NUMERIC_VALUE = re.compile(r"[0-9][0-9.,'-]*\+?")
+_MEASURE_WORDS = frozenset(
+    {
+        "char",
+        "chars",
+        "character",
+        "characters",
+        "digit",
+        "digits",
+        "letter",
+        "letters",
+        "symbol",
+        "symbols",
+        "word",
+        "words",
+        "byte",
+        "bytes",
+        "bit",
+        "bits",
+        "second",
+        "seconds",
+        "minute",
+        "minutes",
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "time",
+        "times",
+        "attempt",
+        "attempts",
+        "try",
+        "tries",
+        "long",
+        "old",
+    }
+)
+_PIN_VALUE = re.compile(r"[0-9]{4,12}")
+_LEADING_WRAP = "([{"
+_TRAILING_WRAP = ".,;:!?)]}\"'"
+
+
+def _states_a_value(statement: re.Match[str], pin: bool) -> bool:
+    quoted = statement.group("quoted")
+    if quoted is not None:
+        value = quoted.strip()
+        if _PLACEHOLDER_VALUE.fullmatch(value) is not None:
+            return False
+        if pin:
+            return _PIN_VALUE.fullmatch(value) is not None
+        return len(value) >= 4
+    raw = statement.group("bare")
+    if _PLACEHOLDER_VALUE.fullmatch(raw) is not None:
+        return False
+    value = raw.lstrip(_LEADING_WRAP).rstrip(_TRAILING_WRAP)
+    if len(value) < 4:
+        return False
+    if pin:
+        return _PIN_VALUE.fullmatch(value) is not None
+    if _DESCRIPTIVE_VALUE.fullmatch(value) is not None:
+        return False
+    following = statement.group("next")
+    if (
+        following is not None
+        and following.lower() in _MEASURE_WORDS
+        and _NUMERIC_VALUE.fullmatch(value) is not None
+    ):
+        return False
+    return any(
+        character.isdigit() or not (character.isalnum() or character in ".'_-")
+        for character in value
+    )
+
+
+def _contains_credential_statement(text: str) -> bool:
+    for noun in _STATEMENT_NOUN.finditer(text):
+        statement = _STATEMENT_TAIL.match(text, noun.end())
+        if statement is not None and _states_a_value(
+            statement, noun.group("pin") is not None
+        ):
+            return True
+    return False
+
+
 def _contains_contextual_entropy(text: str) -> bool:
     # Candidates are found across the whole text and then filtered by position,
     # rather than by slicing the window out first. Slicing truncates any
@@ -556,7 +910,9 @@ _TEXT_RULES: tuple[tuple[str, Callable[[str], bool]], ...] = (
     (AUTHORIZATION_HEADER, _contains_authorization_header),
     (CAIRN_TOKEN, _contains_cairn_token),
     (CONTEXTUAL_ENTROPY, _contains_contextual_entropy),
+    (CREDENTIAL_STATEMENT, _contains_credential_statement),
     (CREDENTIAL_URI, _contains_credential_uri),
+    (PAYMENT_CARD, _contains_payment_card),
     (PEM_BLOCK, _contains_pem_block),
     (PROVIDER_TOKEN, _contains_provider_token),
 )
@@ -635,6 +991,30 @@ def normalise_for_screening(text: str) -> str:
     return unicodedata.normalize("NFKC", text.translate(_FORMAT_CHARACTERS))
 
 
+# v2.0.2 (Operator's ruling, 9 December 2026): ``A K I A 0 1 2 …`` is the unbroken
+# key with a separator after every character, and every literal rule missed it.
+# Rather than a pattern per rule, the screen also judges a de-spaced view: each
+# run of at least four single characters, each standing alone between single
+# spaces, dots or hyphens, is closed up, and every rule runs over that view as
+# well as the folded text. A finding therefore names the rule that recognises
+# the secret, exactly as for the unbroken form. Only single characters are
+# joined, so ordinary words are never run together; ``AKIA IOSFODNN7EXAMPLE``
+# (one separator inside the key) is untouched and stays the residual stated
+# above. The view is built from the fold, so it inherits the zero-width and
+# fullwidth handling. The run is one left-to-right pass with no nested
+# repetition, so building it is linear.
+_SPACED_CHARACTER = r"[A-Za-z0-9_+/=]"
+_SPACED_RUN = re.compile(
+    rf"(?<!{_SPACED_CHARACTER}){_SPACED_CHARACTER}"
+    rf"(?:[ .\-]{_SPACED_CHARACTER}(?!{_SPACED_CHARACTER})){{3,}}"
+)
+_SPACED_SEPARATOR = re.compile(r"[ .\-]")
+
+
+def _close_up_spaced_runs(text: str) -> str:
+    return _SPACED_RUN.sub(lambda run: _SPACED_SEPARATOR.sub("", run.group()), text)
+
+
 @dataclass(frozen=True, slots=True)
 class SecretFinding:
     rule: str
@@ -662,6 +1042,12 @@ class SecretScreen:
             else frozenset[str]()
         )
         candidate = normalise_for_screening(text)
+        # The de-spaced view is judged only when it differs: most text has no
+        # spaced run, and then the screen does exactly what it did before.
+        views = [candidate]
+        closed_up = _close_up_spaced_runs(candidate)
+        if closed_up != candidate:
+            views.append(closed_up)
         # split("\n"), never splitlines(). splitlines() also breaks on \v, \f,
         # \x1c-\x1e, \x85, U+2028 and U+2029, every one of which regex ``\s``
         # matches - so a detector whose pattern tolerates whitespace between a
@@ -669,18 +1055,18 @@ class SecretScreen:
         # already cut the line in two. One invisible byte would have smuggled a
         # password past KeywordDetector. Splitting on real newlines only keeps
         # more text in front of each pattern, never less.
-        lines = tuple(candidate.split("\n"))
+        line_views = [tuple(view.split("\n")) for view in views]
         # Already in the documented (field_path, rule) order: the field path is
         # this call's single argument, and the rule groups are sorted at build.
         findings = [
             SecretFinding(rule=rule, field_path=field_path)
             for rule, matches in _TEXT_RULES
-            if rule not in exempt and matches(candidate)
+            if rule not in exempt and any(matches(view) for view in views)
         ]
         findings.extend(
             SecretFinding(rule=rule, field_path=field_path)
             for rule, matches in _LINE_RULES
-            if rule not in exempt and matches(lines)
+            if rule not in exempt and any(matches(lines) for lines in line_views)
         )
         return tuple(findings)
 
@@ -714,7 +1100,7 @@ def audit_reason_code(rule: str) -> str:
     reopening I-54 is out of scope, so P-26 carries the rule in the denial
     event's ``reason_code`` instead. Derived rather than tabulated: a
     hand-written mapping would be a second copy of the rule vocabulary and
-    could drift from it silently. The full 32-entry enumeration is asserted
+    could drift from it silently. The full 34-entry enumeration is asserted
     literally in ``tests/screening/test_policy.py``, which is where drift has
     to fail — the same shape as the P-25 detector parity check.
 

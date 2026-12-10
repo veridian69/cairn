@@ -70,6 +70,7 @@ from cairn.catalogue.store import (
     StoreConstraintViolation,
     StoreError,
     StoreWriteConnection,
+    Utf8Text,
 )
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
@@ -1623,13 +1624,19 @@ def test_predecessor_lookup_bounds_rows_in_sql_and_batches_the_page(
     assert len(lookups) == 1 and set(lookups[0]) == set(replacements)
 
     replacement = replacements[0]
-    legacy = _authority(tmp_path).invalidate(
-        _agent_actor(),
-        InvalidateFacts((replacement,), "old self-reference", replacement),
-        idempotency_key=uuid4(),
-        correlation_id=_CORRELATION_ID,
-    )
-    assert isinstance(legacy, Committed)
+    # A self-reference stored before correct refused one (v2.0.2): written
+    # as a row, since no command produces it any more. Reads still bound it.
+    with catalogue_store(tmp_path).write() as connection:
+        connection.execute(
+            h._WITHDRAW,
+            (
+                str(replacement),
+                canonical_timestamp(now),
+                str(_agent_actor().principal_id),
+                str(replacement),
+                Utf8Text("old self-reference"),
+            ),
+        )
     with catalogue_store(tmp_path).read() as connection:
         assert memory._superseded(
             fetch_from(connection),

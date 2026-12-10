@@ -78,7 +78,11 @@ async def test_recall_excerpts_only_when_asked_and_always_reports_omitted(
         }
 
         cut = await api.call("recall", _query(max_hit_bytes=256, intent="lookup"))
-        assert cut == await rest.call("recall", _query(max_hit_bytes=256))
+        # The hint changes only the reading the result names (v2.0.2).
+        assert cut == {
+            **await rest.call("recall", _query(max_hit_bytes=256)),
+            "intent": "lookup",
+        }
         long_hit, short_hit = cut["hits"]
         assert set(short_hit) == _HIT_KEYS
         assert set(long_hit) == (_HIT_KEYS - {"body"}) | {"excerpt", "body_bytes"}
@@ -345,6 +349,7 @@ def test_the_published_hit_forms_are_closed_and_exclusive() -> None:
         "policy": "p",
         "semantic_degraded": False,
         "omitted": {**_omitted(0, 0, False), "folded": [], "subject_capped": 0},
+        "intent": "current",
     }
     for hit in (
         {**fact, "body": "crane"},

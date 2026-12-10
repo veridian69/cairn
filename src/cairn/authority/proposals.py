@@ -68,6 +68,7 @@ from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CompoundTransaction,
     FailureCode,
+    FailureDetail,
     MutationOutcome,
     MutationRejection,
     Rejected,
@@ -151,6 +152,7 @@ class CairnProposals:
         correlation_id: UUID,
         code: FailureCode = FailureCode.AUTHORISATION_DENIED,
         reason: str = "proposal_authorisation_denied",
+        detail: FailureDetail | None = None,
     ) -> MutationRejection:
         # Unknown, hidden, wrong-source and denied identities have identical
         # public failures and instance audit metadata. No fingerprint of input.
@@ -161,7 +163,9 @@ class CairnProposals:
             FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
         }
         return MutationRejection(
-            StableFailure(code, messages[code], correlation_id, RetryClass.NEVER),
+            StableFailure(
+                code, messages[code], correlation_id, RetryClass.NEVER, detail
+            ),
             instance_denial_draft(
                 instance_id(fetch),
                 actor,
@@ -292,6 +296,14 @@ class CairnProposals:
                         correlation_id,
                         FailureCode.INVALID_REQUEST,
                         "invalid_target",
+                        # Named to the caller: the write grant over the
+                        # source is proven, and the rule is a function of
+                        # the two scopes it sent and can read.
+                        FailureDetail(
+                            policy="",
+                            rule="invalid_target",
+                            field_path="target_scope",
+                        ),
                     )
             elif isinstance(command, AcceptProposal):
                 if (

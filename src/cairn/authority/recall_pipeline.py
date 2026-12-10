@@ -168,7 +168,9 @@ class Ranked:
 # ---------------------------------------------------------------- query
 
 _RAW_WORD = re.compile(r"\w+")
-_HISTORY_WORDS = frozenset({"previous", "earlier", "before", "originally"})
+# "before" is not a cue: "the last Friday before Christmas" asks for no
+# history, and office language says it often (v2.0.2).
+_HISTORY_WORDS = frozenset({"previous", "earlier", "originally"})
 _HISTORY_PAIRS = frozenset({("used", "to"), ("changed", "from")})
 
 

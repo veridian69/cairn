@@ -5,6 +5,7 @@ import json
 import random
 import re
 import time
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
@@ -143,9 +144,13 @@ def test_intent_is_validated_and_changes_nothing(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     _store(tmp_path)
-    plain = _bytes(_ok(_recall(tmp_path, budget=1200)))
+    unhinted = _ok(_recall(tmp_path, budget=1200))
+    plain = _bytes(unhinted)
     for intent in ("current", "history", "lookup"):
-        assert _bytes(_ok(_recall(tmp_path, budget=1200, intent=intent))) == plain
+        hinted = _ok(_recall(tmp_path, budget=1200, intent=intent))
+        # The result names the reading used (v2.0.2); nothing else differs.
+        assert hinted.intent == intent
+        assert _bytes(replace(hinted, intent=unhinted.intent)) == plain
     for invalid in ("Current", "", "past"):
         result = _recall(tmp_path, intent=invalid)
         assert isinstance(result, Rejected)

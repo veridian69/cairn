@@ -28,7 +28,13 @@ from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue.audit import Classification
 from cairn.catalogue.sqlite import _open_write_connection
-from cairn.catalogue.transactions import Committed, FailureCode, Rejected, Replayed
+from cairn.catalogue.transactions import (
+    Committed,
+    FailureCode,
+    FailureDetail,
+    Rejected,
+    Replayed,
+)
 from cairn.screening import SecretScreen
 
 
@@ -415,9 +421,15 @@ def test_proposal_target_must_be_legal_ancestor(
     catalogue: Catalogue, tmp_path: Path, target: Any
 ) -> None:
     seed(tmp_path)
-    assert isinstance(
-        invoke(service(tmp_path), "propose", replace(proposal(), target_scope=target)),
-        Rejected,
+    refused = invoke(
+        service(tmp_path), "propose", replace(proposal(), target_scope=target)
+    )
+    assert isinstance(refused, Rejected)
+    # Named to the caller (v2.0.2): a bare invalid_request for a child
+    # target gave an agent nothing to correct.
+    assert refused.failure.code is FailureCode.INVALID_REQUEST
+    assert refused.failure.detail == FailureDetail(
+        policy="", rule="invalid_target", field_path="target_scope"
     )
     assert h._rows(tmp_path, "SELECT count(*) FROM memory_proposals") == [(0,)]
 

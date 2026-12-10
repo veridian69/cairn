@@ -1590,6 +1590,7 @@ class CairnMemory:
                         named_folded,
                         len(fused.subject_capped),
                     ),
+                    fused.intent,
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
             # A fact returned as an excerpt was disclosed in part and is

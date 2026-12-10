@@ -531,9 +531,16 @@ def validate_recall(
     reported = type(value) is dict and "omitted" in value
     if fused and not reported:
         raise ValueError("invalid_omitted")
-    document = _object(
-        value, _RECALL_FIELDS | {"omitted"} if reported else _RECALL_FIELDS
-    )
+    # ``intent`` (how the server read the query) is checked when present and
+    # accepted when absent, from a server older than the field.
+    read = type(value) is dict and "intent" in value
+    fields = _RECALL_FIELDS | {"omitted"} if reported else _RECALL_FIELDS
+    document = _object(value, fields | {"intent"} if read else fields)
+    if read and (
+        document["intent"] not in ("current", "history", "lookup")
+        or (intent is not None and document["intent"] != intent)
+    ):
+        raise ValueError("invalid_intent")
     _validate_packet(
         document,
         budget=budget,

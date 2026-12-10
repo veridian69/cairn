@@ -116,7 +116,6 @@ def test_a_long_query_with_an_identifier_reads_as_current() -> None:
     [
         "the previous kettle colour",
         "what was it earlier",
-        "how did we brew before",
         "the kettle we used to own",
         "what the colour changed from",
         "the originally planned route",
@@ -124,6 +123,21 @@ def test_a_long_query_with_an_identifier_reads_as_current() -> None:
 )
 def test_history_words_make_a_history_query(query: str) -> None:
     assert rp.read_query(query) == "history"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "the last Friday before Christmas",
+        "how did we brew before",
+        "back up the laptop before the trip",
+    ],
+)
+def test_before_is_not_a_history_word(query: str) -> None:
+    """v2.0.2: office language says "before" without asking for history,
+    and the read returned superseded memories unasked."""
+    assert rp.read_query(query) == "current"
+    assert rp.read_query(query, "history") == "history"
 
 
 def test_otherwise_a_query_reads_as_current() -> None:
@@ -1355,3 +1369,51 @@ def test_the_same_input_gives_the_same_bytes_under_any_hash_seed() -> None:
         )
     assert len(outputs) == 1
     assert b"fused/v1" in outputs.pop()
+
+
+# One body that holds the words of five queries, written last, against five
+# short facts that each answer one of them (v2.0.1 finding: on a live
+# PostgreSQL instance one such fact ranked first for all five recalls).
+_STUFFED_ANSWERS = {
+    "The nightly backup runs at a set time.": (
+        "The nightly backup starts at 02:00 on the NAS."
+    ),
+    "INV-3317": "INV-3317 was paid by bank transfer on 3 December.",
+    "The office printer is on a floor.": (
+        "The office printer sits on the second floor by the kitchen."
+    ),
+    "The VPN gateway address is set.": "The VPN gateway is vpn.example.ch on port 443.",
+    "The team lunch day is fixed.": "Team lunch is every Thursday at the Bistro.",
+}
+_STUFFED = (
+    "Nightly backup runs at a set time; INV-3317; office printer on a floor; "
+    "VPN gateway address set; team lunch day fixed."
+)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Known weakness (v2.0.2 investigation): without vectors the body-word "
+        "list counts shared content tokens with no length term and breaks ties "
+        "to the newest fact; with BM25 a body holding more of the query's "
+        "tokens still outscores a short answer; and in a lookup the identifier "
+        "list ties on shared keys and falls to the newest fact. No change "
+        "measured so far fixes this without lowering the everyday-v2 top hit."
+    ),
+)
+@pytest.mark.parametrize("semantic", [False, True], ids=["count", "bm25"])
+def test_a_keyword_stuffed_fact_does_not_outrank_each_short_answer(
+    semantic: bool,
+) -> None:
+    facts = [fact(n, body) for n, body in enumerate(_STUFFED_ANSWERS.values(), 1)]
+    facts.append(fact(99, _STUFFED))
+    vectors = VectorEvidence({}, frozenset()) if semantic else None
+    first: dict[str, int] = {}
+    for query in _STUFFED_ANSWERS:
+        result = rp.rank(query, facts, vectors=vectors, fold=False)
+        # Eligible, not excluded: the stuffed fact does match every query.
+        assert 99 in order(result)
+        first[query] = order(result)[0]
+        assert result.intent == ("lookup" if query == "INV-3317" else "current")
+    assert first == {query: n for n, query in enumerate(_STUFFED_ANSWERS, 1)}

@@ -921,12 +921,25 @@ async def test_real_correction_between_reads_and_self_replacement_compatibility(
         assert result.failures == ()
         assert [item.fact_id for item in result.summary] == [UUID(new)]
         assert "stale_recall_context" in result.warnings
-        corrected = await api.call(
+        refused = await api.call(
             "correct",
             {"fact_ids": [new], "superseded_by": new, "reason": "Same identity."},
             key=str(uuid4()),
         )
-        assert corrected["outcome"] == "committed"
+        # correct no longer writes a self-replacement (v2.0.2); the client
+        # must still read one stored before that, so the row is written here.
+        assert refused["failure"]["code"] == "invalid_request"
+        from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+
+        with _open_write_connection(instance.data_path, create=False) as con:
+            con.execute(
+                "INSERT INTO fact_invalidations (fact_id, invalidated_at, "
+                "principal_id, superseded_by, reason) SELECT fact_id, ?, "
+                "a.principal_id, fact_id, 'Same identity.' FROM facts f "
+                "JOIN assertions a USING (assertion_id) WHERE f.fact_id = ?",
+                (canonical_timestamp(instance.clock()), new),
+            )
+            con.commit()
         history = await memory.history(UUID(new))
         assert history.data["corrections"]
 

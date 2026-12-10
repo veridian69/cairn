@@ -560,6 +560,12 @@ every connection.
 - `serve` exits 3 when it loses its lease, printing
   `{"code": "lease_lost", "status": "error"}`, so a supervisor that restarts on failure starts
   a new process, which takes the lease again or is refused.
+- While the database cannot be reached, a request fails within the store's
+  wait bound (six seconds with the default timeouts) with `503`
+  `dependency_unavailable`, and `/health/ready` answers `503` with status
+  `not-ready` within two seconds, using a pooled connection
+  when one is left; it answers `200` again once the store does.
+  `/health/live` is unaffected.
 - psycopg's wheel bundles its own libpq and OpenSSL, which the operating
   system's updates and `pip-audit` do not see, until a later release settles
   the packaging.

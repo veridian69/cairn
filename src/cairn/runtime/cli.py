@@ -1145,6 +1145,16 @@ def _verification_payload(report: VerificationReport) -> dict[str, object]:
         "evidence_outbox_depth": report.evidence_outbox_depth,
         "projection_outbox_depth": report.projection_outbox_depth,
     }
+    loops = report.supersession
+    if loops is not None:
+        # Never a finding and never another exit status: the rows are
+        # append-only, and correct refuses to write new ones (v2.0.2).
+        payload["supersession"] = {
+            "outcome": loops.outcome,
+            "self_superseded": loops.self_superseded,
+            "looped": loops.looped,
+            "fact_ids": list(loops.fact_ids),
+        }
     search = report.attic_search
     if search is not None:
         payload["attic_search"] = {

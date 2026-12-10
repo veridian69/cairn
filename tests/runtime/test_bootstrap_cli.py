@@ -35,7 +35,11 @@ from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CommitAmbiguity,
 )
-from cairn.catalogue.verification import VerificationReport, verify_catalogue
+from cairn.catalogue.verification import (
+    SupersessionCheck,
+    VerificationReport,
+    verify_catalogue,
+)
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.lease import DataDirectoryLease
 
@@ -252,6 +256,7 @@ def test_bootstrap_realm_output_verifies_cleanly(tmp_path: Path) -> None:
         evidence_count=0,
         evidence_outbox_depth=0,
         projection_outbox_depth=0,
+        supersession=SupersessionCheck("supersession_consistent", 0, 0, ()),
     )
 
 

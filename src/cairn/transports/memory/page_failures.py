@@ -21,13 +21,22 @@ from cairn.authority.memory_page_types import (
 from cairn.catalogue.transactions import FailureCode, RetryClass, StableFailure
 from cairn.transports.mcp.server import _canonical_json
 from cairn.transports.memory.models import (
+    AlreadyInvalidatedDetailBody,
+    AlreadyInvalidatedFailureBody,
+    AlreadyInvalidatedFailureEnvelope,
     ContinuationDetailBody,
+    InvalidTargetDetailBody,
+    InvalidTargetFailureBody,
+    InvalidTargetFailureEnvelope,
     PageBudgetDetailBody,
     PageFailureBody,
     PageFailureEnvelope,
     QuestionFailureBody,
     QuestionFailureEnvelope,
     QuestionShapedDetailBody,
+    UnreadableWriteDetailBody,
+    UnreadableWriteFailureBody,
+    UnreadableWriteFailureEnvelope,
 )
 from cairn.transports.rest.middleware import OWNED_FAILURE_STATE_KEY
 from cairn.transports.rest.v1.errors import (
@@ -113,6 +122,94 @@ def page_failure_result(value: PageRejected) -> CallToolResult:
                         mode="json", exclude_none=True
                     )
                 ),
+            )
+        ],
+        structuredContent=None,
+        isError=True,
+    )
+
+
+# The tools whose refusal may be named, and the reasons each can carry.
+# The authority puts the reason in ``StableFailure.detail.rule``; the legacy
+# envelope drops it (it is no wire rule), and any other tool keeps that
+# envelope even if a reason arrives.
+REFUSAL_REASONS: dict[str, tuple[str, ...]] = {
+    "correct": ("fact_already_invalidated",),
+    "remember": ("fact_already_invalidated", "invalid_body", "invalid_validity"),
+    "propose": ("invalid_target",),
+}
+
+RefusalEnvelope = (
+    AlreadyInvalidatedFailureEnvelope
+    | InvalidTargetFailureEnvelope
+    | UnreadableWriteFailureEnvelope
+)
+
+
+def refusal_envelope(tool: str, failure: StableFailure) -> RefusalEnvelope | None:
+    """The named data refusal ``tool`` may return for ``failure``, if it is
+    one: invalid_request, never retried, carrying one of that tool's
+    reasons."""
+    if (
+        failure.detail is None
+        or failure.detail.rule not in REFUSAL_REASONS.get(tool, ())
+        or (failure.code, failure.retry)
+        != (FailureCode.INVALID_REQUEST, RetryClass.NEVER)
+    ):
+        return None
+    reason = failure.detail.rule
+    message = failure.safe_message
+    correlation_id = str(failure.correlation_id)
+    if reason == "invalid_target":
+        return InvalidTargetFailureEnvelope(
+            failure=InvalidTargetFailureBody(
+                code="invalid_request",
+                message=message,
+                retry="never",
+                correlation_id=correlation_id,
+                detail=InvalidTargetDetailBody(reason="invalid_target"),
+            )
+        )
+    if reason in ("invalid_body", "invalid_validity"):
+        return UnreadableWriteFailureEnvelope(
+            failure=UnreadableWriteFailureBody(
+                code="invalid_request",
+                message=message,
+                retry="never",
+                correlation_id=correlation_id,
+                detail=UnreadableWriteDetailBody.model_validate({"reason": reason}),
+            )
+        )
+    return AlreadyInvalidatedFailureEnvelope(
+        failure=AlreadyInvalidatedFailureBody(
+            code="invalid_request",
+            message=message,
+            retry="never",
+            correlation_id=correlation_id,
+            detail=AlreadyInvalidatedDetailBody(reason="fact_already_invalidated"),
+        )
+    )
+
+
+def refusal_response(
+    envelope: RefusalEnvelope,
+    *,
+    request: Request,
+) -> JSONResponse:
+    request.scope.setdefault("state", {})[OWNED_FAILURE_STATE_KEY] = True
+    return JSONResponse(
+        envelope.model_dump(mode="json"),
+        status_code=STATUS_BY_FAILURE_CODE[FailureCode.INVALID_REQUEST],
+    )
+
+
+def refusal_result(
+    envelope: RefusalEnvelope,
+) -> CallToolResult:
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text", text=_canonical_json(envelope.model_dump(mode="json"))
             )
         ],
         structuredContent=None,

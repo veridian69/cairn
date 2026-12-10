@@ -28,6 +28,8 @@ RUN apt-get update --error-on=any \
         gzip \
         libapt-pkg7.0 \
         libblkid1 \
+        libc-bin \
+        libc6 \
         liblastlog2-2 \
         libmount1 \
         libpcre2-8-0 \
@@ -66,7 +68,7 @@ RUN apt-get update --error-on=any \
         perl-modules-5.40 \
         libgdbm-compat4t64 \
     && rm -rf /var/lib/apt/lists/*
-ARG VERSION=v2.0.1
+ARG VERSION=v2.0.2
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/veridian69/cairn" \
       org.opencontainers.image.documentation="https://github.com/veridian69/cairn" \

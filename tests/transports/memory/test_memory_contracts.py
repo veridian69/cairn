@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from cairn.authority.memory_page_types import QUESTION_REMEDY
 from cairn.transports.memory.contracts import (
+    LOCAL_FAILURES,
     MANIFEST_NAME,
     OPENAPI_NAME,
     manifest_document,
@@ -65,7 +66,20 @@ def test_i27_schema_specialisation_does_not_mutate_shared_v1_keys() -> None:
             "proposal-accept",
             "proposal-reject",
         }:
-            assert document["paths"][entry.path] == _path_item(entry)
+            path = document["paths"][entry.path]
+            if entry.tool in LOCAL_FAILURES:
+                # The named data refusal sits beside the shared envelope.
+                refusal = path["post"]["responses"]["400"]["content"]
+                assert refusal["application/json"]["schema"] == {
+                    "oneOf": [
+                        {"$ref": f"#/components/schemas/{name}"}
+                        for name in ("FailureEnvelope", *LOCAL_FAILURES[entry.tool])
+                    ]
+                }
+                path = json.loads(json.dumps(path))
+                legacy = json.loads(json.dumps(_path_item(entry)))
+                path["post"]["responses"]["400"] = legacy["post"]["responses"]["400"]
+            assert path == _path_item(entry)
             expected = build_tool(entry).inputSchema
             expected["properties"]["scope"]["description"] = SCOPE_DESCRIPTION
             assert tools[entry.tool]["inputSchema"] == expected

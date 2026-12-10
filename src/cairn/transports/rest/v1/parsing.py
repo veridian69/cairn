@@ -7,7 +7,7 @@ no transport-neutral counterpart. Everything else that used to live here —
 — moved to ``cairn.transports.v1.parsing``, which both transports call.
 """
 
-from uuid import UUID
+from uuid import RFC_4122, UUID
 
 from starlette.datastructures import Headers
 
@@ -40,7 +40,9 @@ def require_idempotency_key(headers: Headers) -> UUID:
     submitted = values[0]
     try:
         parsed = UUID(submitted)
-        if str(parsed) != submitted:
+        # The store's key constraint also pins the RFC 4122 variant; a key
+        # that reaches it without one fails there as an internal error.
+        if str(parsed) != submitted or parsed.variant != RFC_4122:
             raise ValueError
     except ValueError:
         raise WireRejection(

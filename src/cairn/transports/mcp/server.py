@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
-from uuid import UUID
+from uuid import RFC_4122, UUID
 
 import anyio
 import anyio.to_thread
@@ -66,12 +66,14 @@ from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueContention,
     CatalogueTransactions,
+    CatalogueUnavailable,
     FailureCode,
     MutationOutcome,
     Rejected,
     RetryClass,
     StableFailure,
     contention_failure,
+    unavailable_failure,
 )
 from cairn.runtime.logging import Operation, OutcomeCode
 from cairn.screening import SecretScreen
@@ -559,7 +561,9 @@ def _idempotency_key(arguments: dict[str, object]) -> tuple[UUID, dict[str, obje
         )
     try:
         parsed = UUID(submitted)
-        if str(parsed) != submitted:
+        # The store's key constraint also pins the RFC 4122 variant; a key
+        # that reaches it without one fails there as an internal error.
+        if str(parsed) != submitted or parsed.variant != RFC_4122:
             raise ValueError
     except ValueError:
         raise WireRejection(
@@ -1122,6 +1126,13 @@ def register_calls(
             if signal is not None:
                 signal[OUTCOME_STATE_KEY] = OutcomeCode.UNAVAILABLE
             return failure_result(failure_envelope(contention_failure(correlation_id)))
+        except CatalogueUnavailable:
+            # The store unreachable or this process fenced: retryable for
+            # the same reason and on the same terms as contention, REST's
+            # owned 503 included, and no denial event, the store being gone.
+            if signal is not None:
+                signal[OUTCOME_STATE_KEY] = OutcomeCode.UNAVAILABLE
+            return failure_result(failure_envelope(unavailable_failure(correlation_id)))
         except Exception:
             # P-55's totality rule. Deliberately bare: an exception this
             # adapter did not anticipate is exactly the one whose text

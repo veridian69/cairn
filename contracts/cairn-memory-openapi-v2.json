@@ -123,6 +123,70 @@
         "title": "AdviceBody",
         "type": "object"
       },
+      "AlreadyInvalidatedDetailBody": {
+        "additionalProperties": false,
+        "description": "correct, or remember with supersedes, named a fact that is already\nwithdrawn: nothing was written. Read its history for the correction.",
+        "properties": {
+          "reason": {
+            "const": "fact_already_invalidated",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "AlreadyInvalidatedDetailBody",
+        "type": "object"
+      },
+      "AlreadyInvalidatedFailureBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "invalid_request",
+            "title": "Code",
+            "type": "string"
+          },
+          "correlation_id": {
+            "title": "Correlation Id",
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/AlreadyInvalidatedDetailBody"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retry": {
+            "const": "never",
+            "title": "Retry",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retry",
+          "correlation_id",
+          "detail"
+        ],
+        "title": "AlreadyInvalidatedFailureBody",
+        "type": "object"
+      },
+      "AlreadyInvalidatedFailureEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/AlreadyInvalidatedFailureBody"
+          }
+        },
+        "required": [
+          "failure"
+        ],
+        "title": "AlreadyInvalidatedFailureEnvelope",
+        "type": "object"
+      },
       "AuditReceiptBody": {
         "additionalProperties": false,
         "properties": {
@@ -1032,6 +1096,70 @@
           "rule"
         ],
         "title": "InvalidRequestDetail",
+        "type": "object"
+      },
+      "InvalidTargetDetailBody": {
+        "additionalProperties": false,
+        "description": "propose named a target_scope that is not a strict ancestor of the\nsource scope in the same realm.",
+        "properties": {
+          "reason": {
+            "const": "invalid_target",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "InvalidTargetDetailBody",
+        "type": "object"
+      },
+      "InvalidTargetFailureBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "invalid_request",
+            "title": "Code",
+            "type": "string"
+          },
+          "correlation_id": {
+            "title": "Correlation Id",
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/InvalidTargetDetailBody"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retry": {
+            "const": "never",
+            "title": "Retry",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retry",
+          "correlation_id",
+          "detail"
+        ],
+        "title": "InvalidTargetFailureBody",
+        "type": "object"
+      },
+      "InvalidTargetFailureEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/InvalidTargetFailureBody"
+          }
+        },
+        "required": [
+          "failure"
+        ],
+        "title": "InvalidTargetFailureEnvelope",
         "type": "object"
       },
       "InvalidateResult": {
@@ -2348,6 +2476,16 @@
             "title": "Hits",
             "type": "array"
           },
+          "intent": {
+            "description": "How the server read the query: the intent the request gave, or the one inferred by the fixed rules. history means predecessors of the first hits may be among the hits, each flagged superseded_by; if that was not wanted, repeat the request with intent current. Absent from a server older than the field.",
+            "enum": [
+              "current",
+              "history",
+              "lookup"
+            ],
+            "title": "Intent",
+            "type": "string"
+          },
           "omitted": {
             "$ref": "#/components/schemas/OmittedBody",
             "description": "Always present. An eligible fact not returned is not absent from memory: raise the budget, or read further eligible facts in whole records with recall-page under the same query, trust_filters and relevant_only (whose recall-page default is true)."
@@ -2376,7 +2514,8 @@
           "budget_exhausted",
           "policy",
           "semantic_degraded",
-          "omitted"
+          "omitted",
+          "intent"
         ],
         "title": "RecallBody",
         "type": "object"
@@ -4145,6 +4284,73 @@
         "title": "TurnRequest",
         "type": "object"
       },
+      "UnreadableWriteDetailBody": {
+        "additionalProperties": false,
+        "description": "remember refused the write and stored nothing. ``invalid_body``: a\nfact body is blank, or holds a terminal control character or a text\ndirection override. ``invalid_validity``: ``observed_at`` is more than a\nday in the future.",
+        "properties": {
+          "reason": {
+            "enum": [
+              "invalid_body",
+              "invalid_validity"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "UnreadableWriteDetailBody",
+        "type": "object"
+      },
+      "UnreadableWriteFailureBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "invalid_request",
+            "title": "Code",
+            "type": "string"
+          },
+          "correlation_id": {
+            "title": "Correlation Id",
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/UnreadableWriteDetailBody"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retry": {
+            "const": "never",
+            "title": "Retry",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retry",
+          "correlation_id",
+          "detail"
+        ],
+        "title": "UnreadableWriteFailureBody",
+        "type": "object"
+      },
+      "UnreadableWriteFailureEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/UnreadableWriteFailureBody"
+          }
+        },
+        "required": [
+          "failure"
+        ],
+        "title": "UnreadableWriteFailureEnvelope",
+        "type": "object"
+      },
       "WireOutcome": {
         "enum": [
           "committed",
@@ -4226,7 +4432,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AlreadyInvalidatedFailureEnvelope"
+                    }
+                  ]
                 }
               }
             },
@@ -4425,7 +4638,7 @@
             }
           }
         },
-        "summary": "Invalidate whole facts with current authority, retaining history. This does NOT edit selected words or create a replacement. To save a replacement and supersede the old fact in one step, use remember with supersedes instead. Otherwise, for a correction with a replacement: read the old fact's exact body; remember the replacement with source evidence; verify the new ID/body by history; then set superseded_by to that verified new fact ID here. If the old fact is compound, preserve ALL still-valid details in the replacement or separately committed facts BEFORE invalidating it. Never drop date, time or venue when changing only capacity. Omitting superseded_by or setting null means withdrawal WITHOUT a replacement link; use that only for an intentional withdrawal. Without invalidate authority you may still supersede candidate facts you remembered yourself: superseded_by is then required and must name another live fact you remembered at the same scope; you must still be allowed to write both facts' classifications. Finally read the old fact's history to verify the link. Report incomplete steps honestly; do not retry an uncertain mutation under a new key."
+        "summary": "Invalidate whole facts with current authority, retaining history. This does NOT edit selected words or create a replacement. To save a replacement and supersede the old fact in one step, use remember with supersedes instead. Otherwise, for a correction with a replacement: read the old fact's exact body; remember the replacement with source evidence; verify the new ID/body by history; then set superseded_by to that verified new fact ID here. If the old fact is compound, preserve ALL still-valid details in the replacement or separately committed facts BEFORE invalidating it. Never drop date, time or venue when changing only capacity. Omitting superseded_by or setting null means withdrawal WITHOUT a replacement link; use that only for an intentional withdrawal. Without invalidate authority you may still supersede candidate facts you remembered yourself: superseded_by is then required and must name another live fact you remembered at the same scope; you must still be allowed to write both facts' classifications. Withdrawing a validated fact needs promote authority as well as invalidate. superseded_by may not name a fact being corrected, nor one that is itself withdrawn. A named fact that is already withdrawn is refused with invalid_request and detail reason fact_already_invalidated: nothing was written, and its history shows the earlier correction. Finally read the old fact's history to verify the link. Report incomplete steps honestly; do not retry an uncertain mutation under a new key."
       }
     },
     "/memory/v2/diagnose": {
@@ -6549,7 +6762,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidTargetFailureEnvelope"
+                    }
+                  ]
                 }
               }
             },
@@ -6748,7 +6968,7 @@
             }
           }
         },
-        "summary": "Record a source-scoped proposal; does not publish facts."
+        "summary": "Record a source-scoped proposal; does not publish facts. target_scope must be a strict ancestor of the source scope in the same realm: a child, sibling or equal scope is refused with invalid_request and detail reason invalid_target."
       }
     },
     "/memory/v2/recall": {
@@ -7007,7 +7227,7 @@
             }
           }
         },
-        "summary": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true) and follow next_cursor, raising the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
+        "summary": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. The result's intent names the reading used, given or inferred. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true); a continuation sends only scope, cursor, budget and limit, never the query. Raise the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
       }
     },
     "/memory/v2/recall-page": {
@@ -7331,7 +7551,17 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FailureEnvelope"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AlreadyInvalidatedFailureEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UnreadableWriteFailureEnvelope"
+                    }
+                  ]
                 }
               }
             },
@@ -7530,7 +7760,7 @@
             }
           }
         },
-        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. Prefer one fact per call when referring to individual facts later. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome with mutation_receipt and audit_receipt confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. Returned fact_ids are an unordered set, NOT aligned with input order. Call history for the saved IDs and match each returned fact_id with its body before reporting labels or using an ID in a correction. If read-back is missing, report the mapping as unverified; never guess or write again to obtain another ID. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. The result's supersessions then pairs each new fact_id with the IDs it superseded, so no read-back is needed for that link. On a PostgreSQL store each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body; a SQLite store refuses them. On PostgreSQL every newly committed result, a plain remember's included, carries advice: descriptors_absent for each new fact saved without questions, [] when none; a replay returns the stored result."
+        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. Prefer one fact per call when referring to individual facts later. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome with mutation_receipt and audit_receipt confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. Returned fact_ids are an unordered set, NOT aligned with input order. Call history for the saved IDs and match each returned fact_id with its body before reporting labels or using an ID in a correction. If read-back is missing, report the mapping as unverified; never guess or write again to obtain another ID. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. The result's supersessions then pairs each new fact_id with the IDs it superseded, so no read-back is needed for that link. On a PostgreSQL store each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body; a SQLite store refuses them. On PostgreSQL every newly committed result, a plain remember's included, carries advice: descriptors_absent for each new fact saved without questions, [] when none; a replay returns the stored result. The advice is a note, not a fault: the fact is saved and nothing needs doing. A body must hold visible text and no terminal control or direction-override character, and observed_at may not lie more than a day ahead: such a write is invalid_request with detail reason invalid_body or invalid_validity. A superseded fact that is already withdrawn is refused with detail reason fact_already_invalidated."
       }
     },
     "/memory/v2/resolve": {

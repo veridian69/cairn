@@ -204,6 +204,13 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         _RECORDS,
         "a36213d8570de3d0",
     ),
+    _catalogue("postgres_store.py", "PostgresStore.reachable", 2): (
+        "leaves",
+        "the try holds at most one SELECT 1 outside any transaction; the "
+        "exchange has closed a connection that failed, the finally returns "
+        "it to the pool, which discards it, and the probe answers False",
+        "b5aac2d44f79743d",
+    ),
     _catalogue("postgres_store.py", "PostgresStore._checkin"): (
         "leaves",
         "the handler clears any driver traceback and closes the connection, "
@@ -719,7 +726,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 2, "leaves": 15, "propagates": 45, "row_decode": 2}
+    assert counts == {"attempt": 2, "leaves": 16, "propagates": 45, "row_decode": 2}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 

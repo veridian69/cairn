@@ -433,6 +433,66 @@ def postgres_index(
 # seconds. Read at each beat, so that a test can shorten it.
 HEARTBEAT_INTERVAL_S: float = 5.0
 
+# The bound on /health/ready's round trip to the PostgreSQL store, in
+# seconds: inside the Compose healthcheck's 2 s request, so that an
+# unreachable store answers not-ready rather than a request that times out.
+# A Kubernetes probe left at its default 1 s reads a slower answer as a
+# failure, which is the same verdict. A pool with no free connection for
+# this long also answers not-ready: nothing restarts on that, routing stops.
+READY_PROBE_S: float = 1.5
+_READY_POLL_S: float = 0.01
+
+
+def readiness_probe(
+    reachable: Callable[[float], bool],
+) -> Callable[[], Awaitable[bool]]:
+    """``reachable`` as /health/ready asks it. One probe runs at a time, on
+    a worker thread of its own, so that requests holding every shared thread
+    cannot keep readiness from answering; requests arriving meanwhile share
+    its answer. Each waits no longer than the bound, and a probe still
+    running then is left to end by itself: nothing starts another before it
+    has, so there is never more than the one.
+
+    A waiter polls the worker's own flag. Nothing is bound to an event loop
+    and nothing is left on the flight by a waiter that gives up, so the
+    probe serves whichever loop asks next."""
+    worker = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="cairn-ready"
+    )
+    flight: tuple[threading.Event, list[bool]] | None = None
+    # Starting a flight and reading the current one are one step, whatever
+    # thread asks. Never held across an await.
+    starting = threading.Lock()
+
+    def current() -> tuple[threading.Event, list[bool]]:
+        nonlocal flight
+        with starting:
+            if flight is None or flight[0].is_set():
+                finished = threading.Event()
+                verdict = [False]
+
+                def ask() -> None:
+                    try:
+                        verdict[0] = bool(reachable(READY_PROBE_S))
+                    except Exception:
+                        verdict[0] = False
+                    finally:
+                        finished.set()
+
+                worker.submit(ask)
+                flight = (finished, verdict)
+            return flight
+
+    async def probe() -> bool:
+        done, answer = current()
+        with anyio.move_on_after(READY_PROBE_S + 0.25):
+            while not done.is_set():  # noqa: ASYNC110
+                await anyio.sleep(_READY_POLL_S)
+            return answer[0]
+        return False
+
+    return probe
+
 
 def build_application(
     config: CairnConfig,
@@ -512,7 +572,7 @@ def build_application(
     # below is handed this handle and never the data directory, except
     # SQLite's Attic, which is files of its own. The lifespan binds it to
     # the store it acquires; before that and after it every call is refused
-    # with StoreError("store_not_open") before anything reaches a store.
+    # with StoreUnavailable("store_not_open") before anything reaches a store.
     handle = ServingStore(owner.dialect)
     store: CatalogueStore = handle
     transactions = CatalogueTransactions(
@@ -1185,7 +1245,15 @@ def build_application(
         logger=logger,
         metrics=metrics,
     )
-    register_foundation_routes(application, status=status, metrics=metrics)
+
+    register_foundation_routes(
+        application,
+        status=status,
+        metrics=metrics,
+        reachable=(
+            readiness_probe(handle.reachable) if owner.dialect == "postgres" else None
+        ),
+    )
     # I-70's out-of-route boundary: an unknown path and a wrong method
     # answer in the I-26 envelope rather than Starlette's default body.
     register_boundary_handlers(application)

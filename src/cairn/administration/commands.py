@@ -455,6 +455,16 @@ class CairnAdministration:
 
         def mutation(transaction: _MutationTransaction) -> CredentialIssued:
             fetch = transaction.query
+            expired = _expired_on_arrival(
+                fetch,
+                actor,
+                "issue-credential",
+                command.expires_at,
+                now,
+                correlation_id,
+            )
+            if expired is not None:
+                raise expired
             _reverify_root_manage(
                 fetch,
                 actor,
@@ -718,6 +728,11 @@ class CairnAdministration:
             _validate_realm_id(command.realm_id)
             or _validate_segments(proposal.segments)
             or _validate_expiry(proposal.expires_at)
+            # In the shape gate, not the mutation: a grant of nothing is
+            # refused before any lookup, on the instance chain, whatever
+            # else the request names. The retry of one made before v2.0.2
+            # is refused too; it authorised nothing.
+            or ("invalid_operations" if not proposal.operations else None)
         )
         if shape_error is not None:
             return self._reject_shape(
@@ -804,6 +819,16 @@ class CairnAdministration:
 
         def mutation(transaction: _MutationTransaction) -> GrantCreated:
             fetch = transaction.query
+            expired = _expired_on_arrival(
+                fetch,
+                actor,
+                "create-grant",
+                proposal.expires_at,
+                now,
+                correlation_id,
+            )
+            if expired is not None:
+                raise expired
             current, current_reason = _delegating_grant(
                 fetch, actor.principal_id, command.realm_id, proposal, kind, now
             )
@@ -1155,6 +1180,43 @@ class CairnAdministration:
             correlation_id=correlation_id,
         )
         return self._reject(draft, code, message, correlation_id)
+
+
+# --- an expiry that has already passed -------------------------------------
+
+
+def _expired_on_arrival(
+    fetch: _Fetch,
+    actor: Actor,
+    action_code: str,
+    expires_at: datetime | None,
+    now: datetime,
+    correlation_id: UUID,
+) -> MutationRejection | None:
+    """A grant or credential whose expiry is not after ``now`` could never
+    authorise anything. It is refused like any other invalid expiry (an
+    ``invalid_request`` on the instance chain), but from inside the mutation
+    callback rather than the outer shape gate: ``mutate_idempotent`` skips the
+    callback for a replay, so a request that was valid when first made still
+    returns its original receipt after the expiry has passed.
+    """
+    if expires_at is None or expires_at > now:
+        return None
+    draft = _instance_denial_draft(
+        _instance_id(fetch),
+        actor,
+        action_code,
+        "invalid_expiry",
+        correlation_id,
+        action_kind=ActionKind.ADMINISTRATION,
+    )
+    failure = StableFailure(
+        code=FailureCode.INVALID_REQUEST,
+        safe_message=_INVALID_REQUEST_MESSAGE,
+        correlation_id=correlation_id,
+        retry=RetryClass.NEVER,
+    )
+    return MutationRejection(failure, draft)
 
 
 # --- the custody secret denial (I-74, P-26) ----------------------------------

@@ -333,7 +333,11 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
     # The request's explicit current or lookup intent admits no predecessor.
     for intent in ("current", "lookup"):
         with pytest.raises(ValueError, match="^invalid_superseded_by$"):
-            validate_recall(packet, budget=16384, intent=intent)
+            validate_recall({**packet, "intent": intent}, budget=16384, intent=intent)
+        # And a packet cannot name another reading than the one asked for.
+        if "intent" in packet:
+            with pytest.raises(ValueError, match="^invalid_intent$"):
+                validate_recall(packet, budget=16384, intent=intent)
     # A legacy packet carries none of the new fields.
     for edit in (
         lambda p: p["hits"][0].update(superseded_by=p["hits"][1]["fact_id"]),

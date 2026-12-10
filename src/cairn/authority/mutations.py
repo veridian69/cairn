@@ -33,9 +33,10 @@ remain available when it is false; only payload-bearing ingest is refused.
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
@@ -612,6 +613,32 @@ class CairnAuthority:
             # command, so nothing can change under the scan; the cost is the
             # scan running under the writer gate, bounded by I-30's request
             # ceiling at roughly a second.
+            # The fresh-write rules, here for the screen's first reason: a
+            # replay never runs this callback, so the retry of a write
+            # committed before the rules existed is served from its record.
+            unreadable = _unreadable_write_failure(command, effective_at)
+            if unreadable is not None:
+                raise _denial(
+                    FailureCode.INVALID_REQUEST,
+                    _INVALID_REQUEST_MESSAGE,
+                    correlation_id,
+                    realm_id=scope.realm,
+                    actor=actor,
+                    grant_id=grant_id,
+                    action_kind=ActionKind.DATA,
+                    action_code=_INGEST,
+                    requested_scope=scope,
+                    reason_code=unreadable,
+                    # The reason restates the caller's own request, and is
+                    # reached only after its write grant held.
+                    detail=FailureDetail(
+                        policy="",
+                        rule=unreadable,
+                        field_path=(
+                            "facts" if unreadable == "invalid_body" else "observed_at"
+                        ),
+                    ),
+                )
             finding = _screen_ingest_payload(command, self._screen, descriptors)
             if finding is not None:
                 raise _secret_denial(
@@ -2219,6 +2246,9 @@ class _Standing:
     shared_scope: Scope
     grant: GrantRecord
     own_supersession: bool
+    # A named fact is validated: ``promote`` is required as well, and is
+    # looked for again under the writer lock. Trust never changes on a row.
+    validated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2297,7 +2327,15 @@ def _invalidation_standing(
     # grant, and to share one stored scope — so naming the realm discloses
     # nothing the actor could not already learn.
     shared_scope = sources[command.fact_ids[0]].scope
-    standing = _Standing(shared_scope, visibility, own_supersession)
+    standing = _Standing(
+        shared_scope,
+        visibility,
+        own_supersession,
+        any(
+            sources[fact_id].trust is TrustClass.VALIDATED
+            for fact_id in command.fact_ids
+        ),
+    )
     if replacement is not None:
         refusal = _replacement_refusal(
             fetch, actor, replacement, standing, effective_at
@@ -2427,9 +2465,32 @@ def _invalidate_visibility(
         )
         if authorising is None:
             return "invalidate_grant_not_held"
+        if source.trust is TrustClass.VALIDATED and not _holds_promote(
+            grants, source.scope, effective_at
+        ):
+            return _VALIDATED_NEEDS_PROMOTE
     # fact_ids is non-empty: _invalidate_limit_failure has already run.
     assert authorising is not None
     return authorising
+
+
+# Withdrawing a validated fact undoes a promotion, so it takes the authority
+# that makes one (Operator's ruling, 9 December 2026): a workload holding
+# ``invalidate`` but not ``promote`` cannot remove what a reviewer validated.
+_VALIDATED_NEEDS_PROMOTE = "invalidate_validated_needs_promote"
+
+
+def _holds_promote(grants: _GrantCache, scope: Scope, at: datetime) -> bool:
+    return (
+        find_authorising_grant(
+            grants.for_realm(scope.realm),
+            realm_id=scope.realm,
+            segments=scope.segments,
+            operation=GrantOperation.PROMOTE,
+            at=at,
+        )
+        is not None
+    )
 
 
 def _superseded_by_failure(
@@ -2716,6 +2777,19 @@ def _revalidate_invalidate_grant(
         if not standing.own_supersession
         else "own_supersession_ingest_not_held",
     )
+    if (
+        reason is None
+        and standing.validated
+        and find_authorising_grant(
+            available,
+            realm_id=shared_scope.realm,
+            segments=shared_scope.segments,
+            operation=GrantOperation.PROMOTE,
+            at=effective_at,
+        )
+        is None
+    ):
+        reason = _VALIDATED_NEEDS_PROMOTE
     if reason is not None:
         raise _denial(
             FailureCode.AUTHORISATION_DENIED,
@@ -2729,6 +2803,41 @@ def _revalidate_invalidate_grant(
             requested_scope=shared_scope,
             reason_code=reason,
         )
+
+
+def _holds_invalidate_over(
+    fetch: _Fetch,
+    actor: Actor,
+    fact_id: UUID,
+    at: datetime,
+    grants: _GrantCache | None,
+) -> bool:
+    """Whether a live ``invalidate`` grant covers the fact's stored scope:
+    the standing under which the actor may learn that it is withdrawn, as
+    it would by trying to withdraw it. A fact that is absent, or whose row
+    or grants do not decode, gives none."""
+    try:
+        source = _load_sources(fetch, (fact_id,)).get(fact_id)
+        if source is None:
+            return False
+        if grants is None:
+            grants = _GrantCache(fetch, actor.principal_id)
+        return (
+            find_authorising_grant(
+                grants.for_realm(source.scope.realm),
+                realm_id=source.scope.realm,
+                segments=source.scope.segments,
+                operation=GrantOperation.INVALIDATE,
+                at=at,
+            )
+            is not None
+        )
+    except (AuditValueError, CustodyValueError):
+        return False
+
+
+def _replaces_itself(command: InvalidateFacts) -> bool:
+    return command.superseded_by in command.fact_ids
 
 
 def _revalidate_invalidate(
@@ -2751,7 +2860,46 @@ def _revalidate_invalidate(
         )
     fact_ids = command.fact_ids
     shared_scope = standing.shared_scope
-    own_replacement = command.superseded_by if standing.own_supersession else None
+    if _replaces_itself(command):
+        # Own supersession refused this before standing; here the actor
+        # holds invalidate over the fact it names twice, so the refusal is
+        # an ordinary data one. Without it the fact is withdrawn and the
+        # record says it was replaced, by itself. A fresh-write rule, so
+        # the replay of one committed before v2.0.2 keeps its receipt.
+        raise _denial(
+            FailureCode.INVALID_REQUEST,
+            _INVALID_REQUEST_MESSAGE,
+            correlation_id,
+            realm_id=shared_scope.realm,
+            actor=actor,
+            grant_id=standing.grant.grant_id,
+            action_kind=ActionKind.DATA,
+            action_code=_INVALIDATE,
+            requested_scope=shared_scope,
+            reason_code="superseded_by_self_reference",
+        )
+    # A withdrawn fact is no replacement. Checked here, under the writer
+    # lock, so two corrections naming each other cannot both commit and
+    # leave each fact pointing at a dead one. Outside own supersession the
+    # check is made only where the actor has standing over the replacement
+    # too (I-67): otherwise the answer would tell it whether a fact it
+    # cannot see has been withdrawn. An actor with standing over both
+    # members when it writes the second correction therefore cannot close
+    # a ring; one without standing over the first by then still can (a
+    # second principal, or the same one after a grant ended), and
+    # ``cairn verify`` reports it.
+    replacement = command.superseded_by
+    if (
+        replacement is not None
+        and not standing.own_supersession
+        # At the instant the named facts' standing is judged: the lock's
+        # when that is re-read under it, so a grant over the replacement
+        # that ended in the queue confers no answer about it.
+        and not _holds_invalidate_over(
+            fetch, actor, replacement, locked_at or effective_at, grants
+        )
+    ):
+        replacement = None
     placeholders = ",".join("?" * len(fact_ids))
     if fetch(
         f"SELECT 1 FROM fact_invalidations WHERE fact_id IN ({placeholders})",
@@ -2768,9 +2916,14 @@ def _revalidate_invalidate(
             action_code=_INVALIDATE,
             requested_scope=shared_scope,
             reason_code="fact_already_invalidated",
+            # Named to the caller: standing over every fact is proven by
+            # here, so this says only what history would show it.
+            detail=FailureDetail(
+                policy="", rule="fact_already_invalidated", field_path="fact_ids"
+            ),
         )
-    if own_replacement is not None and fetch(
-        "SELECT 1 FROM fact_invalidations WHERE fact_id = ?", (str(own_replacement),)
+    if replacement is not None and fetch(
+        "SELECT 1 FROM fact_invalidations WHERE fact_id = ?", (str(replacement),)
     ):
         raise _denial(
             FailureCode.INVALID_REQUEST,
@@ -3456,6 +3609,9 @@ def validate_ingest_payload(
     # Record identity is irrelevant to value validation. These placeholders
     # never leave this function, consume no UUID factory and cannot be stored.
     placeholder = UUID("00000000-0000-4000-8000-000000000000")
+    unreadable = _unreadable_write_failure(command, effective_at)
+    if unreadable is not None:
+        raise CustodyValueError(unreadable)
     _ingest_records(
         actor,
         command,
@@ -3509,6 +3665,52 @@ def _ingest_records(
             for fact_id, draft in zip(fact_ids, command.facts, strict=True)
         ),
     )
+
+
+# A day's grace for a wrong clock or time zone. Past it, an observation
+# dated in the future would head every newest-first ordering for good.
+_OBSERVED_AT_GRACE = timedelta(days=1)
+# C0 and C1 controls a fact has no use for; tab, line feed and carriage
+# return are ordinary text. U+0000 is kept: stores are built to hold it
+# (Operator's ruling, 9 December 2026). U+202D and U+202E override the direction
+# of the text after them, so a reader sees other than what is stored; the
+# marks, embeddings and isolates mixed-direction text needs are not refused.
+_UNREADABLE = re.compile(
+    "[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202d\u202e]"
+)
+
+
+# Separators, controls and format characters: what a body must not consist
+# of alone. A private-use glyph or an unassigned code point may be text.
+_BLANK_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cc", "Cf"})
+
+
+def _unreadable_write_failure(
+    command: IngestAssertion, effective_at: datetime
+) -> str | None:
+    """Fresh-write rules a stored row is not held to (v2.0.2): a body must
+    say something and carry no terminal control or direction override, and
+    an observation cannot be dated more than a day ahead. They are not in
+    ``FactRecord`` because records are rebuilt from stored rows, and a fact
+    stored before the rule must still read back; and ingest applies them
+    inside its mutation callback, which a replay never enters, so the retry
+    of a write committed before the rule still returns its receipt."""
+    for draft in command.facts:
+        body = draft.body
+        if type(body) is str and (
+            _UNREADABLE.search(body) is not None
+            or all(
+                unicodedata.category(character) in _BLANK_CATEGORIES
+                for character in body
+            )
+        ):
+            return "invalid_body"
+    observed_at = _observation_instant(command.observed_at)
+    # A difference of two instants cannot overflow; a sum near the last
+    # representable one can.
+    if observed_at is not None and observed_at - effective_at > _OBSERVED_AT_GRACE:
+        return "invalid_validity"
+    return None
 
 
 def _assertion_record(

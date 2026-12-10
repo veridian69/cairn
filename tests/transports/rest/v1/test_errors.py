@@ -157,15 +157,26 @@ def test_a_secret_rejection_renders_the_three_field_detail() -> None:
 
 
 def test_an_invalid_request_detail_omits_the_policy_field() -> None:
-    detail = FailureDetail(policy="", rule="some_rule", field_path="metadata")
+    detail = FailureDetail(policy="", rule="invalid_value", field_path="metadata")
     failure = make_failure(FailureCode.INVALID_REQUEST, detail=detail)
     body = body_of(failure_response(failure))
     failure_body = body["failure"]
     assert type(failure_body) is dict
     assert failure_body["detail"] == {
         "field_path": "metadata",
-        "rule": "some_rule",
+        "rule": "invalid_value",
     }
+
+
+@pytest.mark.parametrize("rule", ["fact_already_invalidated", "invalid_target"])
+def test_a_rule_outside_the_wire_vocabulary_is_not_rendered(rule: str) -> None:
+    """The memory surface names these two data refusals in packets of its
+    own; the legacy envelope's published rule enumeration stays closed."""
+    detail = FailureDetail(policy="", rule=rule, field_path="fact_ids")
+    failure = make_failure(FailureCode.INVALID_REQUEST, detail=detail)
+    failure_body = body_of(failure_response(failure))["failure"]
+    assert type(failure_body) is dict
+    assert "detail" not in failure_body
 
 
 def test_a_detail_on_an_unlicensed_code_is_not_rendered() -> None:
