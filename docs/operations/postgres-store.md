@@ -547,9 +547,28 @@ every connection.
 
 ## Commands
 
-- Not supported on PostgreSQL yet, and refused with
-  `not_supported_on_postgres` (exit 4) before the store is opened: `backup`,
-  `restore` and `migrate`.
+- `backup` and `restore` run on PostgreSQL. `backup` needs
+  `--backup-password-file` (the `cairn_backup` role's password) and runs
+  beside a serving instance; `restore` needs `--owner-password-file` (the
+  `cairn_owner` role's password) and `--attest-trusted-source`, and loads
+  only a dedicated empty database. A command-line error (a missing
+  `--output` or `--bundle`, an unknown option) exits 2 with
+  `invalid_arguments` before the configuration is read; then the
+  configuration is read, and a configuration refusal exits 2 with its own
+  code, as for `verify`; then, with `store:` set, a missing password file
+  exits 2 with `invalid_arguments`. None of these carries `recovery`, and
+  nothing but the configuration file has been read. Every later line is an
+  engine refusal (for `restore` with the `recovery` to follow) or one of the
+  command's own codes: `internal_error`, `backup_interrupted`,
+  `restore_interrupted`, `backup_report_failed` and `restore_report_failed`
+  (the operation succeeded; only its result line was lost). The
+  procedure, the refusal codes and the recovery for each are in
+  [PostgreSQL backup and restore](backup-restore.md#postgresql-backup-and-restore).
+  Stop the original instance before starting Cairn on a restored database:
+  both carry the same instance ID, and each database has its own lease.
+- Not supported on PostgreSQL, and refused with `not_supported_on_postgres`
+  (exit 4) before the store is opened: `migrate` (on PostgreSQL the schema is
+  migrated by `cairn store migrate`).
 - `rebuild-index` and `repair-index` run on PostgreSQL with Cairn stopped.
   Under the instance lease they only stage durable work and never call the
   embedding provider; the serving instance embeds it once Cairn starts.

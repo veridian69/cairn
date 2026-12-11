@@ -33,18 +33,19 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
-from io import FileIO
+from io import FileIO, UnsupportedOperation
 from logging.handlers import BufferingHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
 from traceback import clear_frames
-from types import SimpleNamespace, TracebackType
+from types import ModuleType, SimpleNamespace, TracebackType
 from typing import Any, BinaryIO, Literal, NoReturn, TextIO, cast
 from uuid import UUID, uuid4
 
 import anyio
 import psycopg
 import pytest
+import yaml
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
@@ -54,7 +55,21 @@ from psycopg.waiting import WAIT_R
 from support.pg_relay import Relay
 from support.pg_tools import postgres_tools, use_container_runner
 from support.postgres import EmptyDatabase, PostgresDatabase, PostgresLogin
+from support.served import lease_free
 from support.store import catalogue_store
+from test_serving import (
+    _GRADED_POLICY,
+    FACT,
+    MEMORY_SCOPE,
+    _call,
+    _client,
+    _fused,
+    _indexed,
+    _ingest_evidence,
+    _read_evidence,
+    _remember,
+    _until,
+)
 
 import cairn.catalogue.sqlite_store as store_module
 import cairn.operations.backup as backup_module
@@ -95,6 +110,7 @@ from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
 from cairn.evidence.delivery import deliver_evidence_outbox
+from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations import pg_backup, pg_restore, pg_tools
 from cairn.operations.backup import (
     MANIFEST_FILENAME,
@@ -104,7 +120,12 @@ from cairn.operations.backup import (
 from cairn.operations.move_inventory import TARGET_TABLES
 from cairn.operations.pg_backup import PgBackupError, PgBackupResult, create_pg_backup
 from cairn.operations.restore import RestoreError, restore_bundle
-from cairn.runtime import cli, composition, ownership
+from cairn.projection.embedding import EmbeddingError
+from cairn.projection.pg_index import (
+    DeterministicEmbedding,
+    build_deterministic_embedding,
+)
+from cairn.runtime import cli, composition, delivery, ownership
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import (
     AtticConfig,
@@ -2083,27 +2104,810 @@ def test_pg_backup_full_tmpfs_does_not_publish(
         assert not any(next(output.iterdir()).iterdir())
 
 
+# --- The PostgreSQL backup and restore commands (slice 8, PR 8.7) ------------------
+
+# Paths opened by this process while a test records them (an audit hook
+# cannot be removed, so it records only while armed).
+_OPENED: list[str] = []
+_RECORDING_OPENS: list[bool] = []
+
+
+def _audit_opens(event: str, arguments: tuple[object, ...]) -> None:
+    if _RECORDING_OPENS and event == "open" and isinstance(arguments[0], (str, Path)):
+        _OPENED.append(str(arguments[0]))
+
+
+sys.addaudithook(_audit_opens)
+
+
+@contextmanager
+def _recording_opens() -> Iterator[list[str]]:
+    _OPENED.clear()
+    _RECORDING_OPENS.append(True)
+    try:
+        yield _OPENED
+    finally:
+        _RECORDING_OPENS.clear()
+
+
+def _engines_called(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every engine replaced by a recorder, and any connection refused."""
+    called: list[str] = []
+
+    def record(name: str) -> Callable[..., NoReturn]:
+        def engine(*args: object, **kwargs: object) -> NoReturn:
+            called.append(name)
+            raise AssertionError(f"{name} was called")
+
+        return engine
+
+    monkeypatch.setattr(pg_backup, "create_pg_backup", record("create_pg_backup"))
+    monkeypatch.setattr(pg_restore, "restore_pg_bundle", record("restore_pg_bundle"))
+    monkeypatch.setattr(cli, "create_backup", record("create_backup"))
+    monkeypatch.setattr(cli, "restore_bundle", record("restore_bundle"))
+    monkeypatch.setattr(psycopg, "connect", record("psycopg.connect"))
+    return called
+
+
 @pytest.mark.parametrize(
-    ("command", "option"), [("backup", "--output"), ("restore", "--bundle")]
+    ("store", "arguments"),
+    [
+        # With store: and no password file.
+        (True, ["backup", "--output", "OUT"]),
+        (True, ["restore", "--bundle", "BUNDLE"]),
+        (True, ["restore", "--bundle", "BUNDLE", "--attest-trusted-source"]),
+        # Without store:, any PostgreSQL option.
+        (False, ["backup", "--output", "OUT", "--backup-password-file", "PASSWORD"]),
+        (False, ["restore", "--bundle", "BUNDLE", "--attest-trusted-source"]),
+        (False, ["restore", "--bundle", "BUNDLE", "--owner-password-file", "PASSWORD"]),
+        (
+            False,
+            [
+                "restore",
+                "--bundle",
+                "BUNDLE",
+                "--owner-password-file",
+                "PASSWORD",
+                "--attest-trusted-source",
+            ],
+        ),
+    ],
 )
-def test_pg_backup_and_restore_cli_still_refuse_postgres(
+def test_pg_backup_and_restore_cli_refuse_misplaced_options_before_any_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    store: bool,
+    arguments: list[str],
+) -> None:
+    """Decision 3 of PR 8.7: with ``store:`` the password file is required;
+    without it each PostgreSQL option is refused. Either refusal is
+    ``invalid_arguments``, exit 2, before an engine runs, a connection is
+    made, the bundle is opened or anything is created under the output."""
+    config = _pg_backup_config(tmp_path)[0] if store else make_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    called = _engines_called(monkeypatch)
+    output = tmp_path / "backups"
+    bundle = tmp_path / "bundle"
+    _restore_bundle_fixture(bundle)
+    password = tmp_path / "password"
+    password.write_text("unused\n")
+    values = {"OUT": str(output), "BUNDLE": str(bundle), "PASSWORD": str(password)}
+    with _recording_opens() as opened:
+        result = cli.main([values.get(argument, argument) for argument in arguments])
+    assert result == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == '{"code": "invalid_arguments", "status": "error"}\n'
+    assert called == []
+    assert not output.exists()
+    assert [path for path in opened if path.startswith(str(tmp_path))] == []
+    assert list(config.paths.data.iterdir()) == []
+
+
+def _cli_payload(captured: tuple[str, str], stream: str) -> dict[str, Any]:
+    """The one JSON line on ``stream``, after checking the other is empty
+    and the line is printed with sorted keys."""
+    out, err = captured
+    text, other = (out, err) if stream == "out" else (err, out)
+    assert other == ""
+    payload: dict[str, Any] = json.loads(text)
+    assert text == json.dumps(payload, sort_keys=True) + "\n"
+    return payload
+
+
+def test_pg_backup_cli_reports_the_published_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_pg_backup(monkeypatch)
+    config, password = _pg_backup_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    output = tmp_path / "backups"
+    argv = ["backup", "--output", str(output), "--backup-password-file", str(password)]
+    assert cli.main(argv) == 0
+    payload = _cli_payload(capsys.readouterr(), "out")
+    (bundle,) = output.iterdir()
+    manifest = read_manifest(bundle)
+    assert payload == {
+        "status": "ok",
+        "operation": "backup",
+        "store": "postgres",
+        "instance_id": str(INSTANCE_ID),
+        "bundle": str(bundle),
+        "members": manifest["members"],
+        "audit_boundary": manifest["audit_boundary"],
+    }
+    assert member_digests_verify(bundle, manifest)
+
+
+@pytest.mark.parametrize(
+    ("failure", "exit_code", "expected"),
+    [
+        (PgBackupError("instance_mismatch"), 4, {"code": "instance_mismatch"}),
+        (PgBackupError("bundle_exists"), 4, {"code": "bundle_exists"}),
+        (PgBackupError("member_copy_failed"), 4, {"code": "member_copy_failed"}),
+        (PgBackupError("tool_unavailable"), 4, {"code": "tool_unavailable"}),
+        (PgBackupError("data_unavailable"), 3, {"code": "data_unavailable"}),
+        (PgBackupError("tool_failed"), 3, {"code": "tool_failed"}),
+        (PgBackupError("tool_timeout"), 3, {"code": "tool_timeout"}),
+        (KeyboardInterrupt(), 3, {"code": "backup_interrupted"}),
+        (RuntimeError(_PG_CANARY.decode()), 3, {"code": "internal_error"}),
+    ],
+)
+def test_pg_backup_cli_reports_a_closed_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException,
+    exit_code: int,
+    expected: dict[str, str],
+) -> None:
+    config, password = _pg_backup_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    seen: list[tuple[object, ...]] = []
+
+    def refuse(
+        config: CairnConfig,
+        output: Path,
+        *,
+        backup_password_file: Path,
+        clock: Callable[[], datetime],
+    ) -> NoReturn:
+        seen.append((output, backup_password_file))
+        raise failure
+
+    monkeypatch.setattr(pg_backup, "create_pg_backup", refuse)
+    output = tmp_path / "backups"
+    argv = ["backup", "--output", str(output), "--backup-password-file", str(password)]
+    assert cli.main(argv) == exit_code
+    assert seen == [(output, password)]
+    captured = capsys.readouterr()
+    assert _cli_payload(captured, "err") == {"status": "error", **expected}
+    assert _PG_CANARY.decode() not in captured.err
+
+
+def test_pg_backup_cli_shows_only_the_version_detail_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_pg_backup(monkeypatch, version=160004)
+    config, password = _pg_backup_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    output = tmp_path / "backups"
+    argv = ["backup", "--output", str(output), "--backup-password-file", str(password)]
+    assert cli.main(argv) == 4
+    assert _cli_payload(capsys.readouterr(), "err") == {
+        "status": "error",
+        "code": "postgres_version_unsupported",
+        "detail": "server_version_num=160004, pg_dump=17, pg_restore=17",
+    }
+    assert not output.exists()
+
+
+# Every closed code of PostgreSQL restore: the exit status and the recovery
+# ``cairn restore`` prints for it (docs/operations/backup-restore.md).
+_RESTORE_CLI_TABLE: dict[str, tuple[int, str]] = {
+    # Refused before the load: this run created nothing in the target.
+    "archive_invalid": (4, "fix_and_retry"),
+    "bundle_incompatible": (4, "fix_and_retry"),
+    "bundle_unreadable": (4, "fix_and_retry"),
+    "credentials_unavailable": (4, "fix_and_retry"),
+    "digest_mismatch": (4, "fix_and_retry"),
+    "load_failed": (4, "fix_and_retry"),
+    "manifest_invalid": (4, "fix_and_retry"),
+    "postgres_version_unsupported": (4, "fix_and_retry"),
+    "provenance_unattested": (4, "fix_and_retry"),
+    "restore_called_while_handling_error": (4, "fix_and_retry"),
+    "stage_failed": (4, "fix_and_retry"),
+    "tool_archive_stream_invalid": (4, "fix_and_retry"),
+    "tool_conninfo_invalid": (4, "fix_and_retry"),
+    "tool_failed": (3, "fix_and_retry"),
+    "tool_options_invalid": (4, "fix_and_retry"),
+    "tool_passfile_unavailable": (4, "fix_and_retry"),
+    "tool_password_invalid": (4, "fix_and_retry"),
+    "tool_timeout": (3, "fix_and_retry"),
+    "tool_unavailable": (4, "fix_and_retry"),
+    # Raised only once the load has committed.
+    "activation_failed": (4, "restore_target_dirty"),
+    "audit_boundary_mismatch": (4, "restore_target_dirty"),
+    "catalogue_definition_mismatch": (4, "restore_target_dirty"),
+    "catalogue_history_mismatch": (4, "restore_target_dirty"),
+    "catalogue_identity_mismatch": (4, "restore_target_dirty"),
+    "catalogue_not_migrated": (4, "restore_target_dirty"),
+    "post_load_failed": (4, "restore_target_dirty"),
+    "post_load_outcome_unknown": (3, "restore_target_dirty"),
+    "store_default_privileges": (4, "restore_target_dirty"),
+    "store_durability_invalid": (4, "restore_target_dirty"),
+    "store_not_activated": (4, "restore_target_dirty"),
+    "store_public_create": (4, "restore_target_dirty"),
+    "store_role_defaults": (4, "restore_target_dirty"),
+    "target_in_use": (4, "restore_target_dirty"),
+    "verification_failed": (4, "restore_target_dirty"),
+    "verification_superseded": (4, "restore_target_dirty"),
+    # Another activation receipt is present.
+    "activation_receipt_conflict": (4, "preserve_target"),
+    # Raised before and after the load, or the outcome is unknown.
+    "activation_outcome_unknown": (3, "owner_check_required"),
+    "catalogue_in_use": (4, "owner_check_required"),
+    "client_encoding_not_utf8": (4, "owner_check_required"),
+    "data_unavailable": (3, "owner_check_required"),
+    "instance_mismatch": (4, "owner_check_required"),
+    "load_outcome_unknown": (3, "owner_check_required"),
+    "packaged_migrations_invalid": (4, "owner_check_required"),
+    "server_encoding_not_utf8": (4, "owner_check_required"),
+    "store_extension_invalid": (4, "owner_check_required"),
+    "store_role_invalid": (4, "owner_check_required"),
+    "store_role_mismatch": (4, "owner_check_required"),
+    "store_environment_override": (4, "owner_check_required"),
+    "store_value_invalid": (4, "owner_check_required"),
+    "target_not_empty": (4, "owner_check_required"),
+    "target_privileges_invalid": (4, "owner_check_required"),
+}
+_EVIDENCE = "run_id=44444444-4444-4444-8444-444444444444 archive_sha256=" + "ab" * 32
+
+
+def test_pg_restore_cli_table_covers_every_engine_code() -> None:
+    assert set(_RESTORE_CLI_TABLE) == set(pg_restore._RESTORE_CODES)
+
+
+def _stub_restore(
+    monkeypatch: pytest.MonkeyPatch, outcome: BaseException | pg_restore.PgRestoreResult
+) -> list[tuple[object, ...]]:
+    seen: list[tuple[object, ...]] = []
+
+    def restore(
+        config: CairnConfig,
+        bundle_path: Path,
+        *,
+        owner_password_file: Path,
+        attest_trusted_source: bool,
+    ) -> pg_restore.PgRestoreResult:
+        seen.append((bundle_path, owner_password_file, attest_trusted_source))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(pg_restore, "restore_pg_bundle", restore)
+    return seen
+
+
+def _restore_argv(bundle: Path, password: Path, *, attested: bool = True) -> list[str]:
+    return [
+        "restore",
+        "--bundle",
+        str(bundle),
+        "--owner-password-file",
+        str(password),
+        *(["--attest-trusted-source"] if attested else []),
+    ]
+
+
+@pytest.mark.parametrize("attested", [True, False])
+def test_pg_restore_cli_reports_the_activated_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attested: bool,
+) -> None:
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    run_id = uuid4()
+    seen = _stub_restore(monkeypatch, pg_restore.PgRestoreResult(run_id, 2))
+    bundle = tmp_path / "bundle"
+    assert cli.main(_restore_argv(bundle, password, attested=attested)) == 0
+    # The flag is passed on; without it the engine refuses in its own order.
+    assert seen == [(bundle, password, attested)]
+    assert _cli_payload(capsys.readouterr(), "out") == {
+        "status": "ok",
+        "operation": "restore",
+        "store": "postgres",
+        "instance_id": str(INSTANCE_ID),
+        "bundle": str(bundle),
+        "run_id": str(run_id),
+        "pending_projection": 2,
+    }
+
+
+@pytest.mark.parametrize("code", sorted(_RESTORE_CLI_TABLE))
+def test_pg_restore_cli_reports_each_code_with_its_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+) -> None:
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    detail = {
+        "postgres_version_unsupported": "server_version_num=170012, pg_dump=16, "
+        "pg_restore=17",
+        "activation_outcome_unknown": _EVIDENCE,
+    }.get(code, "")
+    _stub_restore(
+        monkeypatch, pg_restore.PgRestoreError(cast(Any, code), detail or "ignored")
+    )
+    exit_code, recovery = _RESTORE_CLI_TABLE[code]
+    assert cli.main(_restore_argv(tmp_path / "bundle", password)) == exit_code
+    expected = {"status": "error", "code": code, "recovery": recovery}
+    if detail:
+        expected["detail"] = detail
+    assert _cli_payload(capsys.readouterr(), "err") == expected
+
+
+def _noted(error: BaseException, *notes: str) -> BaseException:
+    for note in notes:
+        error.add_note(note)
+    return error
+
+
+@pytest.mark.parametrize(
+    ("failure", "exit_code", "expected"),
+    [
+        # The verdict of the last commit decides over the code.
+        (
+            _noted(
+                pg_restore.PgRestoreError("data_unavailable"), "target is activated"
+            ),
+            3,
+            {"code": "data_unavailable", "recovery": "preserve_target"},
+        ),
+        (
+            _noted(KeyboardInterrupt(), "target is activated"),
+            3,
+            {"code": "restore_interrupted", "recovery": "preserve_target"},
+        ),
+        (
+            _noted(KeyboardInterrupt(), "activation_receipt_conflict"),
+            3,
+            {"code": "restore_interrupted", "recovery": "preserve_target"},
+        ),
+        *(
+            (
+                _noted(KeyboardInterrupt(), note),
+                3,
+                {"code": "restore_interrupted", "recovery": "restore_target_dirty"},
+            )
+            for note in (
+                "post_load_committed",
+                "post_load_failed",
+                "post_load_outcome_unknown",
+                "activation_failed",
+            )
+        ),
+        (
+            _noted(KeyboardInterrupt(), f"activation_outcome_unknown: {_EVIDENCE}"),
+            3,
+            {
+                "code": "restore_interrupted",
+                "recovery": "owner_check_required",
+                "detail": _EVIDENCE,
+            },
+        ),
+        # No verdict: the interrupt may have come during the load.
+        (
+            KeyboardInterrupt(),
+            3,
+            {"code": "restore_interrupted", "recovery": "owner_check_required"},
+        ),
+        # Only closed notes are read, and none is echoed.
+        (
+            _noted(KeyboardInterrupt(), _PG_CANARY.decode()),
+            3,
+            {"code": "restore_interrupted", "recovery": "owner_check_required"},
+        ),
+        (
+            _noted(
+                KeyboardInterrupt(),
+                f"activation_outcome_unknown: {_PG_CANARY.decode()}",
+            ),
+            3,
+            {"code": "restore_interrupted", "recovery": "owner_check_required"},
+        ),
+        (
+            _noted(KeyboardInterrupt(), "target is activated", "activation_failed"),
+            3,
+            {"code": "restore_interrupted", "recovery": "owner_check_required"},
+        ),
+        (
+            RuntimeError(_PG_CANARY.decode()),
+            3,
+            {"code": "internal_error", "recovery": "owner_check_required"},
+        ),
+    ],
+)
+def test_pg_restore_cli_reads_the_settlement_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException,
+    exit_code: int,
+    expected: dict[str, str],
+) -> None:
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    _stub_restore(monkeypatch, failure)
+    assert cli.main(_restore_argv(tmp_path / "bundle", password)) == exit_code
+    captured = capsys.readouterr()
+    assert _cli_payload(captured, "err") == {"status": "error", **expected}
+    assert _PG_CANARY.decode() not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("unattested", "provenance_unattested"),
+        ("wrong_instance", "instance_mismatch"),
+        ("wrong_instance_unattested", "instance_mismatch"),
+        ("sqlite_bundle", "manifest_invalid"),
+    ],
+)
+def test_pg_restore_cli_refuses_a_bundle_before_any_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    code: str,
+) -> None:
+    """The real engine through the command: the identity, then the
+    attestation, then nothing but the manifest has been read. A SQLite v1
+    bundle is refused by the PostgreSQL restore in the same way."""
+    config, password = _restore_config(tmp_path)
+    if case.startswith("wrong_instance"):
+        config = config.model_copy(update={"instance_id": OTHER_INSTANCE_ID})
+    bundle = tmp_path / "bundle"
+    if case == "sqlite_bundle":
+        (tmp_path / "sqlite").mkdir()
+        source = make_config(tmp_path / "sqlite", attic=False)
+        migrate_catalogue(source, lambda: NOW)
+        bundle = create_backup(
+            source, tmp_path / "backups", clock=lambda: NOW
+        ).bundle_path
+    else:
+        _restore_bundle_fixture(bundle)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    connected: list[object] = []
+    monkeypatch.setattr(psycopg, "connect", lambda **_: connected.append(True))
+    monkeypatch.setattr(
+        pg_restore._RestoreConnection, "connect", lambda **_: connected.append(True)
+    )
+    staged: list[str] = []
+    monkeypatch.setattr(pg_restore, "mkdtemp", lambda **_: staged.append("stage"))
+    attested = case not in {"unattested", "wrong_instance_unattested"}
+    with _recording_opens() as opened:
+        result = cli.main(_restore_argv(bundle, password, attested=attested))
+    assert result == 4
+    assert _cli_payload(capsys.readouterr(), "err") == {
+        "status": "error",
+        "code": code,
+        "recovery": _RESTORE_CLI_TABLE[code][1],
+    }
+    assert connected == staged == []
+    # Every file of the test, the owner's and the application's password
+    # files included, is under tmp_path: only the manifest was opened.
+    assert config.store is not None
+    assert password.is_relative_to(tmp_path)
+    assert config.store.password_file.is_relative_to(tmp_path)
+    assert [path for path in opened if path.startswith(str(tmp_path))] == [
+        str(bundle / MANIFEST_FILENAME)
+    ]
+
+
+_DRIVER_LOG_SCRIPT = """
+import logging
+import sys
+
+from cairn.operations import pg_backup
+
+
+def interrupted(*args, **kwargs):
+    # What psycopg logs when Ctrl-C's query cancellation cannot connect.
+    logging.getLogger("psycopg").warning("query cancellation failed: %s", sys.argv[1])
+    raise KeyboardInterrupt
+
+
+pg_backup.create_pg_backup = interrupted
+from cairn.runtime import cli
+
+sys.exit(cli.main(sys.argv[2:]))
+"""
+
+
+def test_pg_backup_cli_withholds_the_driver_log_on_an_interrupt(tmp_path: Path) -> None:
+    """In a process of its own, where an unconfigured logger's warning
+    would reach stderr through logging's last-resort handler."""
+    config, password = _pg_backup_config(tmp_path)
+    config_file = _config_file(tmp_path / "config.yaml", config)
+    canary = 'connection to server at "192.0.2.1", port 5999 failed'
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _DRIVER_LOG_SCRIPT,
+            canary,
+            "backup",
+            "--config",
+            str(config_file),
+            "--output",
+            str(tmp_path / "backups"),
+            "--backup-password-file",
+            str(password),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (3, "")
+    assert done.stderr == '{"code": "backup_interrupted", "status": "error"}\n'
+
+
+@pytest.mark.parametrize("failure", [ImportError, KeyboardInterrupt])
+@pytest.mark.parametrize("command", ["backup", "restore"])
+def test_pg_cli_reports_an_engine_import_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command: str,
-    option: str,
+    failure: type[BaseException],
 ) -> None:
-    config, _ = _pg_backup_config(tmp_path)
+    config, password = _restore_config(tmp_path)
     monkeypatch.setattr(cli, "load_config", lambda _: config)
-    output = tmp_path / "backups"
-    assert cli.main([command, option, str(output)]) == 4
+
+    class Broken(ModuleType):
+        def __getattr__(self, name: str) -> NoReturn:
+            raise failure(_PG_CANARY.decode())
+
+    module = f"cairn.operations.pg_{command}"
+    monkeypatch.setitem(sys.modules, module, Broken(module))
+    if command == "backup":
+        argv = [
+            "backup",
+            "--output",
+            str(tmp_path / "backups"),
+            "--backup-password-file",
+            str(password),
+        ]
+    else:
+        argv = _restore_argv(tmp_path / "bundle", password)
+    assert cli.main(argv) == 3
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert json.loads(captured.err) == {
+    code = "internal_error" if failure is ImportError else f"{command}_interrupted"
+    expected = {"status": "error", "code": code}
+    if command == "restore":
+        # The engine never ran.
+        expected["recovery"] = "fix_and_retry"
+    assert _cli_payload(captured, "err") == expected
+    assert _PG_CANARY.decode() not in captured.err
+
+
+class _BrokenStdout:
+    def fileno(self) -> int:
+        raise UnsupportedOperation
+
+    def write(self, text: str) -> int:
+        raise OSError(errno.EPIPE, _PG_CANARY.decode())
+
+
+def _engine_argv(command: str, tmp_path: Path, password: Path) -> list[str]:
+    if command == "restore":
+        return _restore_argv(tmp_path / "bundle", password)
+    output = str(tmp_path / "backups")
+    return ["backup", "--output", output, "--backup-password-file", str(password)]
+
+
+@pytest.mark.parametrize("broken", ["stdout", "both"])
+@pytest.mark.parametrize("command", ["backup", "restore"])
+def test_pg_cli_reports_a_lost_success_line_as_a_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    broken: str,
+) -> None:
+    """The engine succeeded; only the report on stdout failed. That is said
+    on stderr, exit 3, and for restore the activated target is kept. If
+    stderr fails too, the closed line stays with the exit status."""
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    bundle = tmp_path / "bundle"
+    run_id = uuid4()
+    if command == "backup":
+        monkeypatch.setattr(
+            pg_backup,
+            "create_pg_backup",
+            lambda *args, **kwargs: PgBackupResult(INSTANCE_ID, bundle, NOW, (), ()),
+        )
+        expected = {"code": "backup_report_failed", "bundle": str(bundle)}
+    else:
+        _stub_restore(monkeypatch, pg_restore.PgRestoreResult(run_id, 0))
+        expected = {
+            "code": "restore_report_failed",
+            "recovery": "preserve_target",
+            "run_id": str(run_id),
+        }
+    monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+    if broken == "both":
+        monkeypatch.setattr(sys, "stderr", _BrokenStdout())
+    status = cli.main(_engine_argv(command, tmp_path, password))
+    assert status == 3
+    if broken == "both":
+        assert isinstance(status, cli._MoveExit)
+        assert status.diagnostic == {"status": "error", **expected}
+        return
+    err = capsys.readouterr().err
+    assert _cli_payload(("", err), "err") == {"status": "error", **expected}
+    assert _PG_CANARY.decode() not in err
+
+
+def _send_sigint() -> None:
+    """A real Ctrl-C to this process, handled at its next check."""
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def _recorded_signals(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Every handler change made through ``signal.signal``, by signal."""
+    changed: list[int] = []
+    real = signal.signal
+
+    def record(signum: int, handler: Any) -> Any:
+        changed.append(signum)
+        return real(signum, handler)
+
+    monkeypatch.setattr(signal, "signal", record)
+    return changed
+
+
+@pytest.mark.parametrize("command", ["backup", "restore"])
+def test_pg_cli_reports_a_ctrl_c_during_the_engine_as_interrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    assert threading.current_thread() is threading.main_thread()
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+
+    def engine(*args: object, **kwargs: object) -> NoReturn:
+        _send_sigint()
+        time.sleep(5)
+        raise AssertionError("the Ctrl-C did not reach the engine")
+
+    monkeypatch.setattr(pg_backup, "create_pg_backup", engine)
+    monkeypatch.setattr(pg_restore, "restore_pg_bundle", engine)
+    changed = _recorded_signals(monkeypatch)
+    handler = signal.getsignal(signal.SIGINT)
+    assert cli.main(_engine_argv(command, tmp_path, password)) == 3
+    assert signal.getsignal(signal.SIGINT) is handler
+    assert signal.SIGINT in changed and signal.SIGTERM not in changed
+    expected = {"status": "error", "code": f"{command}_interrupted"}
+    if command == "restore":
+        expected["recovery"] = "owner_check_required"
+    assert _cli_payload(capsys.readouterr(), "err") == expected
+
+
+class _InterruptingBackup:
+    """A backup result whose first read during reporting meets a Ctrl-C."""
+
+    members: tuple[object, ...] = ()
+    audit_boundary: tuple[object, ...] = ()
+
+    def __init__(self, bundle_path: Path) -> None:
+        self.bundle_path = bundle_path
+
+    @property
+    def instance_id(self) -> UUID:
+        _send_sigint()
+        return INSTANCE_ID
+
+
+class _InterruptingRestore:
+    pending_projection = 0
+
+    def __init__(self, run_id: UUID) -> None:
+        self._run_id = run_id
+
+    @property
+    def run_id(self) -> UUID:
+        _send_sigint()
+        return self._run_id
+
+
+class _InterruptingNotes(list[str]):
+    """Notes whose first inspection meets a second Ctrl-C."""
+
+    def __len__(self) -> int:
+        _send_sigint()
+        return super().__len__()
+
+
+@pytest.mark.parametrize(
+    "point", ["backup_report", "restore_report", "restore_refusal"]
+)
+def test_pg_cli_ignores_a_ctrl_c_once_the_engine_has_finished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    point: str,
+) -> None:
+    """A real Ctrl-C after the engine has returned, while the success line is
+    built, or while a refusal's recovery is mapped, is ignored: the one JSON
+    line and the exit status are unchanged. SIGINT's previous handler is
+    restored afterwards, and SIGTERM's is never touched."""
+    assert threading.current_thread() is threading.main_thread()
+    config, password = _restore_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    bundle = tmp_path / "bundle"
+    run_id = uuid4()
+    if point == "backup_report":
+        monkeypatch.setattr(
+            pg_backup, "create_pg_backup", lambda *a, **k: _InterruptingBackup(bundle)
+        )
+    else:
+        refusal = pg_restore.PgRestoreError("data_unavailable")
+        refusal.__notes__ = _InterruptingNotes(["target is activated"])
+        _stub_restore(
+            monkeypatch,
+            cast(Any, _InterruptingRestore(run_id))
+            if point == "restore_report"
+            else refusal,
+        )
+    changed = _recorded_signals(monkeypatch)
+    handler = signal.getsignal(signal.SIGINT)
+    command = point.split("_")[0]
+    try:
+        status: int | None = cli.main(_engine_argv(command, tmp_path, password))
+    except KeyboardInterrupt:
+        status = None
+    assert signal.getsignal(signal.SIGINT) is handler
+    assert signal.SIGINT in changed and signal.SIGTERM not in changed
+    captured = capsys.readouterr()
+    if point == "backup_report":
+        assert status == 0
+        assert _cli_payload(captured, "out")["bundle"] == str(bundle)
+    elif point == "restore_report":
+        assert status == 0
+        assert _cli_payload(captured, "out")["run_id"] == str(run_id)
+    else:
+        assert status == 3
+        assert _cli_payload(captured, "err") == {
+            "status": "error",
+            "code": "data_unavailable",
+            "recovery": "preserve_target",
+        }
+
+
+def test_sqlite_restore_cli_refuses_a_postgres_bundle_without_touching_its_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    bundle = tmp_path / "bundle"
+    _restore_bundle_fixture(bundle)
+    assert cli.main(["restore", "--bundle", str(bundle)]) == 4
+    assert _cli_payload(capsys.readouterr(), "err") == {
         "status": "error",
-        "code": "not_supported_on_postgres",
+        "code": "manifest_invalid",
     }
-    assert not output.exists()
+    assert list(config.paths.data.iterdir()) == []
 
 
 @pytest.mark.postgres
@@ -6711,3 +7515,550 @@ def test_pg_restore_live_checks_manifest_heads_on_the_custody_snapshot(
     else:
         assert case.run().pending_projection == 1
     assert seen == [True]
+
+
+# --- End to end through the command (slice 8, PR 8.7) ------------------------------
+
+
+def _config_file(path: Path, config: CairnConfig) -> Path:
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")), encoding="utf-8")
+    return path
+
+
+@dataclass
+class _CliRestore:
+    source: PostgresDatabase
+    target: PostgresDatabase
+    source_config: CairnConfig
+    target_config: CairnConfig
+    backup_password: Path
+    owner_password: Path
+    root: Path
+
+    def configs(self, **update: Any) -> tuple[Path, Path]:
+        """Both configurations written as files, ``update`` applied to each."""
+        return (
+            _config_file(
+                self.root / "source.yaml", self.source_config.model_copy(update=update)
+            ),
+            _config_file(
+                self.root / "target.yaml", self.target_config.model_copy(update=update)
+            ),
+        )
+
+    def backup_argv(self, config_file: Path) -> list[str]:
+        return [
+            "backup",
+            "--config",
+            str(config_file),
+            "--output",
+            str(self.root / "backups"),
+            "--backup-password-file",
+            str(self.backup_password),
+        ]
+
+    def restore_argv(self, config_file: Path, bundle: str) -> list[str]:
+        return [
+            "restore",
+            "--config",
+            str(config_file),
+            "--bundle",
+            bundle,
+            "--owner-password-file",
+            str(self.owner_password),
+            "--attest-trusted-source",
+        ]
+
+
+@pytest.fixture
+def cli_restore(
+    tmp_path: Path,
+    pytestconfig: pytest.Config,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_database: PostgresDatabase,
+    postgres_empty_database: PostgresDatabase,
+) -> _CliRestore:
+    """An initialised source and a provisioned empty target on the test
+    server, with the pinned tools run in its container."""
+    tools = postgres_tools(pytestconfig)
+    use_container_runner(monkeypatch, tools.docker, tools.container, tmp_path)
+    (tmp_path / "source").mkdir()
+    (tmp_path / "target").mkdir()
+    source_config, backup_password = _pg_backup_config(
+        tmp_path / "source", postgres_database
+    )
+    target_config, owner_password = _restore_config(
+        tmp_path / "target", postgres_empty_database
+    )
+    cadence = source_config.delivery.model_copy(update={"interval_seconds": 1})
+    initialise_instance(postgres_database.owner.login(), INSTANCE_ID, NOW)
+    return _CliRestore(
+        postgres_database,
+        postgres_empty_database,
+        source_config.model_copy(update={"delivery": cadence}),
+        target_config.model_copy(update={"delivery": cadence}),
+        backup_password,
+        owner_password,
+        tmp_path,
+    )
+
+
+def _token(config: CairnConfig) -> str:
+    return bootstrap_realm(
+        config,
+        realm_id=REALM,
+        label=REALM,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        entropy=os.urandom,
+    ).token
+
+
+def _facts(login: PostgresLogin | PostgresDatabase) -> set[str]:
+    with psycopg.connect(login.conninfo().reveal(), autocommit=True) as raw:
+        return {str(row[0]) for row in raw.execute("SELECT fact_id FROM cairn.facts")}
+
+
+def _dump_waits_on(database: PostgresDatabase, blocker: int) -> bool:
+    """A ``cairn_backup`` backend waits on ``blocker``'s lock. The backup's
+    control session only reads the catalogue before pg_dump starts, so the
+    waiting backend is pg_dump's."""
+    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as observer:
+        return observer.execute(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity "
+            "WHERE datname = pg_catalog.current_database() "
+            "AND usename = 'cairn_backup' "
+            "AND wait_event_type = 'Lock' "
+            "AND %s = ANY(pg_catalog.pg_blocking_pids(pid)))",
+            (blocker,),
+        ).fetchone() == (True,)
+
+
+def _assert_no_password(passwords: set[str], *texts: str) -> None:
+    for text in texts:
+        assert not any(password in text for password in passwords)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+def test_pg_backup_and_restore_through_the_command_while_serving(
+    cli_restore: _CliRestore,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    transport: str,
+) -> None:
+    """Back up through ``cli.main`` beside a served instance, with a write
+    committed while pg_dump is running (held on a lock of a table the write
+    does not touch, as the engine's snapshot test holds it), restore
+    through ``cli.main`` into a provisioned empty database, then serve the
+    restored store: same identity, audit heads equal to the bundle's
+    boundary, the write made during the dump absent, the Attic search rows
+    rebuilt across a restart in the middle of their repair, the Attic
+    payloads and the facts readable, recall by words without ``semantic:``
+    (the plan's 8.8), and a new write. No password reaches either
+    command's output."""
+    case = cli_restore
+    source_file, target_file = case.configs()
+    token = _token(case.source_config)
+    payloads = ["First Attic payload", "Second Attic payload"]
+    passwords = {
+        case.source.app.password,
+        case.source.backup.password,
+        case.target.owner.password,
+    }
+
+    async def serve_and_back_up() -> tuple[str, list[str], str]:
+        application = build_application(case.source_config)
+        async with LifespanManager(application), _client(application) as client:
+            (before,) = await _remember(
+                client, token, transport, "Staging runs PostgreSQL 17."
+            )
+            evidence = [
+                await _ingest_evidence(client, transport, token, text)
+                for text in payloads
+            ]
+            await _until(
+                lambda: (
+                    _pg_single(
+                        case.source, "SELECT count(*) FROM cairn.evidence_outbox"
+                    )
+                    == 0
+                ),
+                "the Attic delivery",
+            )
+            status: list[int] = []
+
+            async def back_up() -> None:
+                status.append(
+                    await anyio.to_thread.run_sync(
+                        cli.main, case.backup_argv(source_file)
+                    )
+                )
+
+            blocker = psycopg.connect(case.source.conninfo().reveal())
+            try:
+                blocker.execute(
+                    "LOCK TABLE cairn.projection_embedding_cache "
+                    "IN ACCESS EXCLUSIVE MODE NOWAIT"
+                )
+                async with anyio.create_task_group() as group:
+                    group.start_soon(back_up)
+                    try:
+                        pid = blocker.info.backend_pid
+                        await _until(
+                            lambda: _dump_waits_on(case.source, pid),
+                            "pg_dump waiting on the lock",
+                        )
+                        with anyio.fail_after(30):
+                            (during,) = await _remember(
+                                client, token, transport, "Written during the dump."
+                            )
+                        assert status == [], "the backup ended before the write"
+                    finally:
+                        blocker.rollback()
+            finally:
+                blocker.close()
+        assert status == [0]
+        return before, evidence, during
+
+    before, evidence, during = anyio.run(serve_and_back_up)
+    captured = capsys.readouterr()
+    _assert_no_password(passwords, captured.out, captured.err)
+    backup = json.loads(captured.out)
+    bundle = Path(backup["bundle"])
+    manifest = read_manifest(bundle)
+    assert backup == {
+        "status": "ok",
+        "operation": "backup",
+        "store": "postgres",
+        "instance_id": str(INSTANCE_ID),
+        "bundle": str(bundle),
+        "members": manifest["members"],
+        "audit_boundary": manifest["audit_boundary"],
+    }
+    assert {before, during} <= _facts(case.source)
+
+    assert cli.main(case.restore_argv(target_file, str(bundle))) == 0
+    captured = capsys.readouterr()
+    _assert_no_password(passwords, captured.out, captured.err)
+    assert captured.out.count("\n") == 1
+    restore = json.loads(captured.out)
+    assert set(restore) == {
+        "status",
+        "operation",
+        "store",
+        "instance_id",
+        "bundle",
+        "run_id",
+        "pending_projection",
+    }
+    assert (restore["status"], restore["operation"], restore["store"]) == (
+        "ok",
+        "restore",
+        "postgres",
+    )
+    assert (restore["instance_id"], restore["bundle"]) == (
+        str(INSTANCE_ID),
+        str(bundle),
+    )
+    with _settled_test_session(case.target) as admin:
+        assert admin.execute(
+            "SELECT instance_id FROM cairn.catalogue_metadata"
+        ).fetchall() == [(str(INSTANCE_ID),)]
+        assert [asdict(head) for head in pg_backup._audit_boundary(admin)] == manifest[
+            "audit_boundary"
+        ]
+        assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == [
+            (restore["run_id"], bytes.fromhex(manifest["members"][0]["sha256"]))
+        ]
+        assert admin.execute(
+            "SELECT count(*) FROM cairn.projection_outbox"
+        ).fetchone() == (restore["pending_projection"],)
+        assert admin.execute(
+            "SELECT count(*) FROM cairn_index.attic_search"
+        ).fetchone() == (0,)
+        restored_facts = {
+            str(row[0]) for row in admin.execute("SELECT fact_id FROM cairn.facts")
+        }
+    # The snapshot was taken before the write made during the dump.
+    assert before in restored_facts and during not in restored_facts
+    assert restored_facts < _facts(case.source)
+
+    def search_rows() -> int:
+        return cast(
+            int,
+            _pg_single(case.target, "SELECT count(*) FROM cairn_index.attic_search"),
+        )
+
+    # The first start builds one Attic search row, then stops in the middle
+    # of the repair.
+    real_index = PostgresAttic._index
+    indexed: list[int] = []
+
+    def one_row(attic: PostgresAttic, payload_id: int, payload: bytes) -> Any:
+        indexed.append(payload_id)
+        if len(indexed) == 1:
+            return real_index(attic, payload_id, payload)
+        return "unadmitted", None
+
+    async def interrupted_repair() -> None:
+        async with LifespanManager(build_application(case.target_config)):
+            await _until(lambda: search_rows() == 1, "the first Attic search row")
+
+    monkeypatch.setattr(PostgresAttic, "_index", one_row)
+    anyio.run(interrupted_repair)
+    monkeypatch.setattr(PostgresAttic, "_index", real_index)
+    assert search_rows() == 1
+
+    async def serve_restored() -> None:
+        application = build_application(case.target_config)
+        async with LifespanManager(application), _client(application) as client:
+            await _until(lambda: search_rows() == 2, "the Attic search repair")
+            for evidence_id, text in zip(evidence, payloads, strict=True):
+                read = await _read_evidence(client, transport, token, evidence_id)
+                assert read.get("payload") == text, read
+            recalled = await _call(
+                client,
+                token,
+                transport,
+                "recall",
+                {"scope": MEMORY_SCOPE, "query": "staging PostgreSQL"},
+            )
+            assert "Staging runs PostgreSQL 17." in [
+                hit["body"] for hit in recalled["hits"]
+            ], recalled
+            await _remember(client, token, transport, "Written after the restore.")
+
+    anyio.run(serve_restored)
+    assert len(_facts(case.target)) == len(restored_facts) + 1
+    lease_free(case.target)
+    capsys.readouterr()
+    assert cli.main(["verify", "--config", str(target_file)]) == 0
+    search = json.loads(capsys.readouterr().out)["attic_search"]
+    assert (search["outcome"], search["missing"], search["mismatched"]) == (
+        "search_consistent",
+        0,
+        0,
+    )
+    assert search["searchable"] + search["unsearchable"] == 2
+
+
+def _pg_single(database: PostgresDatabase, statement: str) -> object:
+    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as raw:
+        row = raw.execute(statement).fetchone()
+    assert row is not None
+    return row[0]
+
+
+@pytest.mark.postgres
+def test_pg_restore_through_the_command_spends_only_on_inherited_work(
+    cli_restore: _CliRestore,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """With ``semantic:`` and the test embedder: restore embeds nothing; the
+    first start drains the projection row the source still had pending and
+    queues none of the facts the bundle carries without a row, since they
+    are above ``repair_cap`` (``projection_repair_over_cap``); with the cap
+    above them the index completes. Recall then reaches a fact that shares
+    no word with the query (``color`` for ``colour``, the test embedder's
+    trigrams) first in the vector list alone, with ``semantic_degraded``
+    false; when the query cannot be embedded at all it answers by words
+    with it true. The store holds an Attic payload too: one offline
+    ``verify`` reports both the vector and the Attic counts complete, and
+    ``repair-index --dry-run`` reports nothing owed."""
+    case = cli_restore
+    semantic = SemanticConfig(enabled=True)
+    embedded: list[str] = []
+    queries_fail = False
+
+    def counting(mode: str) -> DeterministicEmbedding:
+        embedding = build_deterministic_embedding(mode)
+        create = embedding.projection.create_batch
+
+        async def counted(texts: list[str], /) -> list[list[float]]:
+            embedded.extend(texts)
+            return await create(texts)
+
+        setattr(embedding.projection, "create_batch", counted)  # noqa: B010
+        query = embedding.query.create_batch
+
+        async def failing(texts: list[str], /) -> list[list[float]]:
+            if queries_fail:
+                raise EmbeddingError("embedding_unavailable")
+            return await query(texts)
+
+        setattr(embedding.query, "create_batch", failing)  # noqa: B010
+        return embedding
+
+    monkeypatch.setattr(composition, "build_deterministic_embedding", counting)
+    source = case.source_config.model_copy(update={"semantic": semantic})
+    token = _token(source)
+    indexed_bodies = ["Indexed fact about kaniko.", "Indexed fact about colour."]
+    pending_body = "Pending fact about tekton."
+    payload_text = "Attic payload beside the vectors"
+    real_drain = delivery._drain_once
+
+    async def write_source() -> None:
+        application = build_application(source)
+        async with LifespanManager(application), _client(application) as client:
+            await _remember(client, token, "rest", *indexed_bodies)
+            # Its fact is FACT, indexed too; its payload goes to the Attic.
+            await _ingest_evidence(client, "rest", token, payload_text)
+            await _until(
+                lambda: (
+                    len(_source_indexed(case.source)) == 3
+                    and _pg_single(
+                        case.source, "SELECT count(*) FROM cairn.evidence_outbox"
+                    )
+                    == 0
+                ),
+                "source indexing and Attic delivery",
+            )
+
+        async def hold(*args: Any, **kwargs: Any) -> tuple[int, int]:
+            await anyio.sleep_forever()
+            raise AssertionError("delivery drain resumed")
+
+        monkeypatch.setattr(delivery, "_drain_once", hold)
+        application = build_application(source)
+        async with LifespanManager(application), _client(application) as client:
+            await _remember(client, token, "rest", pending_body)
+        monkeypatch.setattr(delivery, "_drain_once", real_drain)
+
+    anyio.run(write_source)
+    assert _pg_single(case.source, "SELECT count(*) FROM cairn.projection_outbox") == 1
+
+    capped = case.target_config.delivery.model_copy(update={"repair_cap": 1})
+    source_file, target_file = case.configs(semantic=semantic, delivery=capped)
+    assert cli.main(case.backup_argv(source_file)) == 0
+    bundle = json.loads(capfd.readouterr().out)["bundle"]
+    embedded.clear()
+    assert cli.main(case.restore_argv(target_file, bundle)) == 0
+    assert json.loads(capfd.readouterr().out)["pending_projection"] == 1
+    assert embedded == []
+
+    def bodies() -> list[str]:
+        return sorted(
+            body
+            for body in (*indexed_bodies, FACT, pending_body)
+            if any(body in text for text in embedded)
+        )
+
+    async def start(config: CairnConfig, expected: int) -> None:
+        application = build_application(config)
+        async with LifespanManager(application):
+            await _until(
+                lambda: (
+                    len(_source_indexed(case.target)) == expected
+                    and _pg_single(
+                        case.target, "SELECT count(*) FROM cairn.projection_outbox"
+                    )
+                    == 0
+                ),
+                f"{expected} indexed facts",
+            )
+
+    target = case.target_config.model_copy(
+        update={"semantic": semantic, "delivery": capped}
+    )
+    anyio.run(start, target, 1)
+    assert bodies() == [pending_body]
+    events = [
+        json.loads(line)
+        for line in capfd.readouterr().err.splitlines()
+        if line.startswith("{")
+    ]
+    assert [
+        event["remaining"]
+        for event in events
+        if event.get("event") == "projection_repair_over_cap"
+    ] == [3]
+
+    raised = case.target_config.delivery.model_copy(update={"repair_cap": 10})
+
+    async def complete_then_recall() -> tuple[dict[str, Any], dict[str, Any]]:
+        nonlocal queries_fail
+        application = build_application(
+            case.target_config.model_copy(
+                update={"semantic": semantic, "delivery": raised}
+            )
+        )
+        async with LifespanManager(application), _client(application) as client:
+            await _until(
+                lambda: (
+                    len(_source_indexed(case.target)) == 4
+                    and _pg_single(
+                        case.target, "SELECT count(*) FROM cairn.projection_outbox"
+                    )
+                    == 0
+                    and _pg_single(
+                        case.target, "SELECT count(*) FROM cairn_index.attic_search"
+                    )
+                    == 1
+                ),
+                "4 indexed facts and the Attic search row",
+            )
+            # No word of "color" is in any fact: only the vector list can
+            # rank the colour fact.
+            graded = await _call(
+                client,
+                token,
+                "rest",
+                "recall",
+                {"scope": MEMORY_SCOPE, "query": "color"},
+            )
+            # A whole attempt fails: the query cannot be embedded at all.
+            queries_fail = True
+            degraded = await _call(
+                client,
+                token,
+                "rest",
+                "recall",
+                {"scope": MEMORY_SCOPE, "query": "colour"},
+            )
+        return graded, degraded
+
+    graded, degraded = anyio.run(complete_then_recall)
+    colour = "Indexed fact about colour."
+    assert graded["semantic_degraded"] is False, graded
+    assert graded["policy"] == _GRADED_POLICY, graded
+    # First in the vector list alone: no word overlap contributed. Without
+    # the vector leg there is no hit at all, with the flag still false.
+    assert graded["hits"], graded
+    assert graded["hits"][0]["body"] == colour, graded
+    assert graded["hits"][0]["relevance_score"] == _fused(1), graded
+    assert degraded["semantic_degraded"] is True, degraded
+    assert colour in [hit["body"] for hit in degraded["hits"]], degraded
+    assert bodies() == sorted([*indexed_bodies, FACT, pending_body])
+    _, target_file = case.configs(semantic=semantic, delivery=raised)
+    lease_free(case.target)
+    capfd.readouterr()
+    assert cli.main(["verify", "--config", str(target_file)]) == 0
+    verified = json.loads(capfd.readouterr().out)
+    assert verified["semantic_index"] == {
+        "outcome": "index_consistent",
+        "indexed": 4,
+        "missing": 0,
+        "defective": 0,
+    }
+    search = verified["attic_search"]
+    assert (search["outcome"], search["missing"], search["mismatched"]) == (
+        "search_consistent",
+        0,
+        0,
+    )
+    assert search["searchable"] + search["unsearchable"] == 1
+    assert verified["projection_outbox_depth"] == 0
+    assert cli.main(["repair-index", "--dry-run", "--config", str(target_file)]) == 0
+    repaired = json.loads(capfd.readouterr().out)
+    assert (repaired["status"], repaired["affected"], repaired["unrepairable"]) == (
+        "ok",
+        0,
+        0,
+    )
+
+
+def _source_indexed(database: PostgresDatabase) -> set[str]:
+    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as raw:
+        return _indexed(raw)
