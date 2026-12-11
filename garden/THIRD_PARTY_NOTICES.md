@@ -31,7 +31,7 @@ module.
 | `github.com/dustin/go-humanize` | `v1.0.1` | MIT |
 | `github.com/google/jsonschema-go` | `v0.4.3` | MIT |
 | `github.com/google/uuid` | `v1.6.0` | BSD-3-Clause |
-| `github.com/klauspost/compress` | `v1.18.7` | BSD-3-Clause |
+| `github.com/klauspost/compress` | `v1.20.5` | BSD-3-Clause |
 | `github.com/lucasb-eyer/go-colorful` | `v1.2.0` | MIT |
 | `github.com/mattn/go-isatty` | `v0.0.20` | MIT |
 | `github.com/mattn/go-runewidth` | `v0.0.16` | MIT |
@@ -72,7 +72,7 @@ Supplemental source files included in the bundle:
   texts for the Go standard library and runtime. The licence check compares the
   active Go 1.25-or-newer toolchain to these exact bytes; the binary's actual
   compiler version remains part of per-artefact `go version -m` evidence.
-- `github.com/klauspost/compress@v1.18.7/LICENSE-s2` for the linked `s2`
+- `github.com/klauspost/compress@v1.20.5/LICENSE-s2` for the linked `s2`
   package.
 - `gopkg.in/yaml.v3@v3.0.1/NOTICE` from the module root.
 - `modernc.org/libc@v1.70.0/LICENSE-3RD-PARTY.md` for code incorporated from
