@@ -1738,7 +1738,10 @@ def test_commands_without_postgres_support_refuse_before_touching_anything(
 ) -> None:
     """The index commands run on PostgreSQL since slice 6 (PR 6.4b2), but
     only with ``semantic:``: without it they refuse as Graphiti's do when
-    it is disabled, before any lease is asked for."""
+    it is disabled, before any lease is asked for. ``backup`` and
+    ``restore`` run on PostgreSQL since slice 8 (PR 8.7), but only with
+    their role's password file: without it they are ``invalid_arguments``,
+    exit 2, before anything is read or created."""
     cli = importlib.import_module("cairn.runtime.cli")
     config_path, data = _store_config_file(tmp_path)
     bundle = tmp_path / "bundle"
@@ -1754,12 +1757,13 @@ def test_commands_without_postgres_support_refuse_before_touching_anything(
         result = cli.main([*argv, "--config", str(config_path)])
     finally:
         _COUNTING.clear()
-    assert result == 4
-    index = arguments[0] in {"rebuild-index", "repair-index"}
-    assert json.loads(capsys.readouterr().err) == {
-        "status": "error",
-        "code": "retrieval_index_disabled" if index else "not_supported_on_postgres",
-    }
+    code, exit_code = {
+        "backup": ("invalid_arguments", 2),
+        "restore": ("invalid_arguments", 2),
+        "migrate": ("not_supported_on_postgres", 4),
+    }.get(arguments[0], ("retrieval_index_disabled", 4))
+    assert result == exit_code
+    assert json.loads(capsys.readouterr().err) == {"status": "error", "code": code}
     assert list(data.iterdir()) == []
     assert not output.exists()
     assert list(bundle.iterdir()) == []

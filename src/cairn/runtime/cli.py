@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import signal
 import sys
@@ -11,7 +12,7 @@ from datetime import UTC, datetime
 from io import UnsupportedOperation
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, NoReturn, cast, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, cast, get_args
 from uuid import UUID, uuid4
 
 import uvicorn
@@ -103,10 +104,11 @@ UVICORN_LOGGING_CONFIG: dict[str, object] = {
 # uvicorn's exit status for a server whose start-up failed (uvicorn.main).
 _UVICORN_STARTUP_FAILURE = 3
 
-# Commands with no PostgreSQL implementation yet (plan slice 4, PR D,
-# Step 5): with ``store:`` set each is refused before dispatch, so none
-# reads the bundle or opens or creates anything under ``paths.data``.
-_NOT_ON_POSTGRES = frozenset({"backup", "restore", "migrate"})
+# Commands with no PostgreSQL implementation (plan slice 4, PR D, Step 5):
+# with ``store:`` set each is refused before dispatch, so none opens or
+# creates anything under ``paths.data``. ``backup`` and ``restore`` route
+# to the PostgreSQL engines since slice 8, PR 8.7.
+_NOT_ON_POSTGRES = frozenset({"migrate"})
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -138,10 +140,17 @@ def _parser() -> argparse.ArgumentParser:
     backup_parser = commands.add_parser("backup", allow_abbrev=False)
     backup_parser.add_argument("--config", type=Path)
     backup_parser.add_argument("--output", type=Path, required=True)
+    # PostgreSQL only: the cairn_backup role's password file.
+    backup_parser.add_argument("--backup-password-file", type=Path)
 
     restore_parser = commands.add_parser("restore", allow_abbrev=False)
     restore_parser.add_argument("--config", type=Path)
     restore_parser.add_argument("--bundle", type=Path, required=True)
+    # PostgreSQL only: the cairn_owner role's password file, and the
+    # operator's statement that the bundle comes from this instance's own
+    # backup chain and stayed in their custody (D10).
+    restore_parser.add_argument("--owner-password-file", type=Path)
+    restore_parser.add_argument("--attest-trusted-source", action="store_true")
 
     bootstrap_parser = commands.add_parser("bootstrap", allow_abbrev=False)
     bootstrap_parser.add_argument("--config", type=Path)
@@ -250,8 +259,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command == "repair-index":
         return _run_repair_index(config, dry_run=cast(bool, arguments.dry_run))
     if command == "backup":
+        password = cast(Path | None, arguments.backup_password_file)
+        if config.store is not None:
+            return _run_pg_backup(config, cast(Path, arguments.output), password)
+        if password is not None:
+            return _emit_error("invalid_arguments", 2)
         return _run_backup(config, cast(Path, arguments.output))
     if command == "restore":
+        password = cast(Path | None, arguments.owner_password_file)
+        attested = cast(bool, arguments.attest_trusted_source)
+        if config.store is not None:
+            return _run_pg_restore(
+                config, cast(Path, arguments.bundle), password, attested=attested
+            )
+        if password is not None or attested:
+            return _emit_error("invalid_arguments", 2)
         return _run_restore(config, cast(Path, arguments.bundle))
     if command in {"bootstrap", "recover"}:
         return _run_bootstrap_command(command, config, arguments)
@@ -1018,6 +1040,285 @@ def _restore_payload(result: RestoreResult) -> dict[str, object]:
             for head in result.audit_boundary
         ],
     }
+
+
+# PostgreSQL backup and restore (plan slice 8, PR 8.7). Exit 3 for an
+# unavailable dependency, a timeout, an interrupt or an unknown outcome;
+# exit 4 for every other closed refusal, as ``_run_store_move`` splits them.
+_PG_BACKUP_EXIT_3 = frozenset({"data_unavailable", "tool_failed", "tool_timeout"})
+_PG_RESTORE_EXIT_3 = _PG_BACKUP_EXIT_3 | {
+    "restore_interrupted",
+    "load_outcome_unknown",
+    "post_load_outcome_unknown",
+    "activation_outcome_unknown",
+}
+
+# What restore guarantees about its target for each code, as ``recovery``
+# (the vocabulary of ``store move``). ``restore_pg_bundle`` does not say
+# which step refused, so a code raised both before and after the load
+# carries the weaker guarantee, ``owner_check_required``, the default.
+# Refused before the load started: no Cairn schema was created by this run,
+# and the same target can be used again once the cause is fixed. Every
+# ``tool_`` code is here too: a tool failure during the load itself is
+# reported as ``load_failed`` or ``load_outcome_unknown``.
+_RESTORE_TARGET_UNTOUCHED = frozenset(
+    {
+        "archive_invalid",
+        "bundle_incompatible",
+        "bundle_unreadable",
+        "credentials_unavailable",
+        "digest_mismatch",
+        # A known rollback: no Cairn schema and no load session remain.
+        "load_failed",
+        "manifest_invalid",
+        "postgres_version_unsupported",
+        "provenance_unattested",
+        "restore_called_while_handling_error",
+        "stage_failed",
+    }
+)
+# Raised only after the load committed: the target holds this run's data,
+# has no activation receipt, and start-up refuses it (store_not_activated).
+# Restore cannot continue on it; recreate it empty and restore again.
+_RESTORE_TARGET_LOADED = frozenset(
+    {
+        "activation_failed",
+        "audit_boundary_mismatch",
+        "catalogue_definition_mismatch",
+        "catalogue_history_mismatch",
+        "catalogue_identity_mismatch",
+        "catalogue_not_migrated",
+        "post_load_failed",
+        "post_load_outcome_unknown",
+        "store_default_privileges",
+        "store_durability_invalid",
+        "store_not_activated",
+        "store_public_create",
+        "store_role_defaults",
+        "target_in_use",
+        "verification_failed",
+        "verification_superseded",
+    }
+)
+# The verdict restore records for its last commit reaches the caller as the
+# refusal's only note when it differs from the refusal (Operator's ruling 5 for
+# PR 8.5). It decides the recovery over the code.
+_RESTORE_SETTLEMENT_RECOVERY = {
+    "post_load_committed": "restore_target_dirty",
+    "post_load_failed": "restore_target_dirty",
+    "post_load_outcome_unknown": "restore_target_dirty",
+    "activation_failed": "restore_target_dirty",
+    "target is activated": "preserve_target",
+    "activation_receipt_conflict": "preserve_target",
+}
+_ACTIVATION_UNKNOWN_NOTE = "activation_outcome_unknown: "
+
+
+def _emit_pg_error(code: str, exit_code: int, **fields: str) -> int:
+    """One closed line on stderr. If stderr itself fails, the line stays
+    with the exit status (``_MoveExit``) and no traceback is printed."""
+    return _emit_move_error({"status": "error", "code": code, **fields}, exit_code)
+
+
+def _sigint_handler() -> object | None:
+    """SIGINT's handler, or None where this thread cannot change it."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    return signal.getsignal(signal.SIGINT)
+
+
+def _ignore_sigint(previous: object | None) -> None:
+    """Once the engine has finished, Ctrl-C is ignored until the one
+    report line is written: a reader that stopped reading is ended by
+    SIGTERM, which is left alone."""
+    if previous is not None:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _restore_sigint(previous: object | None) -> None:
+    if previous is not None:
+        signal.signal(signal.SIGINT, cast(Any, previous))
+
+
+def _report_pg_success(payload: dict[str, object], failure: dict[str, str]) -> int:
+    """The success line on stdout, written once. The operation has already
+    succeeded, so if the stream is closed or broken, ``failure``'s closed
+    fields say so on stderr with exit 3 (as ``store move`` does)."""
+    try:
+        _write_move_line(sys.stdout, json.dumps(payload, sort_keys=True))
+    except (OSError, ValueError):
+        return _emit_move_error({"status": "error", **failure}, 3)
+    return 0
+
+
+def _run_pg_backup(config: CairnConfig, output: Path, password: Path | None) -> int:
+    """A PostgreSQL bundle from one exported snapshot, beside a live
+    ``serve`` (I-17 as amended for PostgreSQL): no lease and no barrier.
+    Nothing is read or created before the password file is known. The
+    driver's own log lines (a failed query cancellation on Ctrl-C names
+    the server's address) are filtered as restore filters them."""
+    if password is None:
+        return _emit_error("invalid_arguments", 2)
+    try:
+        from cairn.operations.pg_backup import PgBackupError, create_pg_backup
+    except KeyboardInterrupt:
+        return _emit_pg_error("backup_interrupted", 3)
+    except Exception:
+        return _emit_pg_error("internal_error", 3)
+    previous = _sigint_handler()
+    try:
+        try:
+            with quiet_postgres_driver():
+                result = create_pg_backup(
+                    config,
+                    output,
+                    backup_password_file=password,
+                    clock=lambda: datetime.now(UTC),
+                )
+                _ignore_sigint(previous)
+        except PgBackupError as error:
+            _ignore_sigint(previous)
+            exit_code = 3 if error.code in _PG_BACKUP_EXIT_3 else 4
+            if error.detail:
+                return _emit_pg_error(error.code, exit_code, detail=error.detail)
+            return _emit_pg_error(error.code, exit_code)
+        except KeyboardInterrupt:
+            _ignore_sigint(previous)
+            return _emit_pg_error("backup_interrupted", 3)
+        except Exception:
+            _ignore_sigint(previous)
+            return _emit_pg_error("internal_error", 3)
+        bundle = str(result.bundle_path)
+        return _report_pg_success(
+            {
+                "status": "ok",
+                "operation": "backup",
+                "store": "postgres",
+                "instance_id": str(result.instance_id),
+                "bundle": bundle,
+                "members": [
+                    {
+                        "name": member.name,
+                        "bytes": member.byte_count,
+                        "sha256": member.sha256,
+                    }
+                    for member in result.members
+                ],
+                "audit_boundary": [
+                    {
+                        "chain_kind": head.chain_kind,
+                        "chain_identity": head.chain_identity,
+                        "sequence": head.sequence,
+                        "head_digest": head.head_digest,
+                    }
+                    for head in result.audit_boundary
+                ],
+            },
+            {"code": "backup_report_failed", "bundle": bundle},
+        )
+    finally:
+        _restore_sigint(previous)
+
+
+def _restore_recovery(
+    code: str, notes: object, evidence_pattern: re.Pattern[str]
+) -> tuple[str, str | None]:
+    """The recovery for a refusal or an interrupt, and the activation
+    evidence (run ID and staged archive digest) when the verdict of the
+    activation commit is unknown. Only closed notes are read."""
+    if isinstance(notes, list) and len(notes) == 1 and type(notes[0]) is str:
+        note: str = notes[0]
+        if note in _RESTORE_SETTLEMENT_RECOVERY:
+            return _RESTORE_SETTLEMENT_RECOVERY[note], None
+        evidence = note.removeprefix(_ACTIVATION_UNKNOWN_NOTE)
+        if evidence != note and evidence_pattern.fullmatch(evidence):
+            return "owner_check_required", evidence
+    if code == "activation_receipt_conflict":
+        return "preserve_target", None
+    if code in _RESTORE_TARGET_UNTOUCHED or code.startswith("tool_"):
+        return "fix_and_retry", None
+    if code in _RESTORE_TARGET_LOADED:
+        return "restore_target_dirty", None
+    return "owner_check_required", None
+
+
+def _emit_restore_refusal(
+    code: str, notes: object, detail: str, evidence_pattern: re.Pattern[str]
+) -> int:
+    recovery, evidence = _restore_recovery(code, notes, evidence_pattern)
+    fields = {"recovery": recovery}
+    if detail:
+        fields["detail"] = detail
+    elif evidence is not None:
+        fields["detail"] = evidence
+    return _emit_pg_error(code, 3 if code in _PG_RESTORE_EXIT_3 else 4, **fields)
+
+
+def _run_pg_restore(
+    config: CairnConfig, bundle: Path, password: Path | None, *, attested: bool
+) -> int:
+    """Load an attested PostgreSQL bundle into a dedicated empty database,
+    verify it and activate it. Nothing is read or opened before the owner's
+    password file is known; a missing ``--attest-trusted-source`` is the
+    engine's own refusal, in its own order."""
+    if password is None:
+        return _emit_error("invalid_arguments", 2)
+    try:
+        from cairn.operations.pg_restore import (
+            _ACTIVATION_EVIDENCE,
+            PgRestoreError,
+            restore_pg_bundle,
+        )
+    except KeyboardInterrupt:
+        # The engine never ran: the target is untouched.
+        return _emit_pg_error("restore_interrupted", 3, recovery="fix_and_retry")
+    except Exception:
+        return _emit_pg_error("internal_error", 3, recovery="fix_and_retry")
+    previous = _sigint_handler()
+    try:
+        try:
+            result = restore_pg_bundle(
+                config,
+                bundle,
+                owner_password_file=password,
+                attest_trusted_source=attested,
+            )
+            _ignore_sigint(previous)
+        except PgRestoreError as error:
+            _ignore_sigint(previous)
+            notes = getattr(error, "__notes__", None)
+            return _emit_restore_refusal(
+                error.code, notes, error.detail, _ACTIVATION_EVIDENCE
+            )
+        except KeyboardInterrupt as error:
+            _ignore_sigint(previous)
+            notes = getattr(error, "__notes__", None)
+            return _emit_restore_refusal(
+                "restore_interrupted", notes, "", _ACTIVATION_EVIDENCE
+            )
+        except Exception:
+            _ignore_sigint(previous)
+            return _emit_pg_error("internal_error", 3, recovery="owner_check_required")
+        run_id = str(result.run_id)
+        return _report_pg_success(
+            {
+                "status": "ok",
+                "operation": "restore",
+                "store": "postgres",
+                "instance_id": str(config.instance_id),
+                "bundle": str(bundle),
+                "run_id": run_id,
+                "pending_projection": result.pending_projection,
+            },
+            # The target is activated; only this report was lost.
+            {
+                "code": "restore_report_failed",
+                "recovery": "preserve_target",
+                "run_id": run_id,
+            },
+        )
+    finally:
+        _restore_sigint(previous)
 
 
 def _run_bootstrap_command(
