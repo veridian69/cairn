@@ -680,9 +680,10 @@ messages queued for delivery to the identity stay pending at the gateway while
 the stream retains them. (An addressed message whose attention the gateway's
 loop guard suppressed for this identity is not queued: it appears in history
 but is never delivered.) If
-retention overtakes the identity's inbox cursor, a
-later push session (Claude Code or OpenCode) on that identity gets
-`retention_gap` instead of the messages. The client sees them by calling
+retention overtakes the identity's inbox cursor, the messages it removed are
+never delivered: a later push session (Claude Code or OpenCode) on that
+identity resumes at the oldest retained message. The client sees queued
+messages by calling
 `read_messages`, which returns Garden history with each message's recipients.
 Without arguments it starts at the oldest retained message, 50 per page (at
 most 100 with `limit`); page on by passing the returned `generation` and
