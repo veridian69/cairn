@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -253,6 +254,66 @@ func TestPendingRetentionGapAndStreamReset(t *testing.T) {
 				want = "stream_reset"
 			}
 			requireCode(t, err, want)
+		})
+	}
+}
+
+// An inbox that retention has overtaken resumes at the oldest retained message. Before, every
+// later poll failed with retention_gap and nothing could move the position.
+func TestInboxOvertakenByRetentionResumes(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%v", keep), func(t *testing.T) {
+			f := newFixture(t)
+			a, b := f.client("alice"), f.client("bob")
+			ctx := context.Background()
+			owner := uuid.NewString()
+			lost, err := a.Send(ctx, SendArgs{Content: "expires unread", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept, err := a.Send(ctx, SendArgs{Content: "second", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			js, err := jetstream.New(f.stream.NATSConn())
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := js.Stream(ctx, transport.StreamName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Deleting from the head moves the stream's first sequence, as expiry by age does.
+			if err = st.DeleteMsg(ctx, lost.Sequence); err != nil {
+				t.Fatal(err)
+			}
+			if !keep {
+				if err = st.DeleteMsg(ctx, kept.Sequence); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, err := b.Poll(ctx, PollArgs{ConsumerID: owner})
+			if err != nil {
+				t.Fatalf("overtaken inbox refused: %v", err)
+			}
+			if keep {
+				if p.Message == nil || p.Message.ID != kept.ID {
+					t.Fatalf("want the retained message, got %+v", p.Message)
+				}
+				if err = b.Acknowledge(ctx, AckArgs{ConsumerID: owner, Receipt: p.Receipt}); err != nil {
+					t.Fatal(err)
+				}
+			} else if p.Message != nil {
+				t.Fatalf("delivered from an empty stream: %+v", p.Message)
+			}
+			next, err := a.Send(ctx, SendArgs{Content: "after the gap", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err = b.Poll(ctx, PollArgs{ConsumerID: owner})
+			if err != nil || p.Message == nil || p.Message.ID != next.ID {
+				t.Fatalf("inbox did not resume: %+v %v", p, err)
+			}
 		})
 	}
 }

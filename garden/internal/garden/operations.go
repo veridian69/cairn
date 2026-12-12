@@ -472,7 +472,10 @@ func (s *Server) pollOnce(ctx context.Context, principal, consumer string) (Poll
 			return out, failure("stream_reset", "Inbox position is beyond stream tail")
 		}
 		if b.cursor+1 < p.First {
-			return out, failure("retention_gap", "Inbox position precedes retained messages")
+			// Retention removed messages this inbox never leased. They can no longer be delivered,
+			// and the position only moves here, so refusing would refuse every later poll as well:
+			// the inbox resumes at the oldest retained message. History shows what is retained.
+			b.cursor = p.First - 1
 		}
 		for scanned, seq := 0, b.cursor+1; seq <= p.Last && scanned < 256; seq, scanned = seq+1, scanned+1 {
 			m, e := s.exact(ctx, seq)
