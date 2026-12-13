@@ -317,6 +317,82 @@ func TestInboxOvertakenByRetentionResumes(t *testing.T) {
 		})
 	}
 }
+
+// A poll reads the stream's positions once and then each message. Retention can remove the head
+// of the stream between the two: the poll then resumes at the new head instead of refusing. A
+// message missing from inside the retained range is still refused.
+func TestPollRacingRetention(t *testing.T) {
+	for _, head := range []bool{true, false} {
+		t.Run(fmt.Sprintf("head=%v", head), func(t *testing.T) {
+			f := newFixture(t)
+			a, b := f.client("alice"), f.client("bob")
+			ctx := context.Background()
+			owner := uuid.NewString()
+			first, err := a.Send(ctx, SendArgs{Content: "not for bob"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := a.Send(ctx, SendArgs{Content: "second", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			third, err := a.Send(ctx, SendArgs{Content: "third", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			js, err := jetstream.New(f.stream.NATSConn())
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := js.Stream(ctx, transport.StreamName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The poll reads its clock after the positions and before the first message, so a
+			// deletion made from the clock lands exactly inside the window.
+			clock := f.srv.now
+			var once sync.Once
+			var deleteErr error
+			f.srv.now = func() time.Time {
+				once.Do(func() {
+					if head {
+						if deleteErr = st.DeleteMsg(ctx, first.Sequence); deleteErr == nil {
+							deleteErr = st.DeleteMsg(ctx, second.Sequence)
+						}
+					} else {
+						deleteErr = st.DeleteMsg(ctx, second.Sequence)
+					}
+				})
+				return clock()
+			}
+			p, err := b.Poll(ctx, PollArgs{ConsumerID: owner})
+			if deleteErr != nil {
+				t.Fatal(deleteErr)
+			}
+			if !head {
+				requireCode(t, err, "retention_gap")
+				return
+			}
+			if err != nil {
+				t.Fatalf("poll racing retention refused: %v", err)
+			}
+			if p.Message == nil || p.Message.ID != third.ID {
+				t.Fatalf("want the new head of the stream, got %+v", p.Message)
+			}
+			if err = b.Acknowledge(ctx, AckArgs{ConsumerID: owner, Receipt: p.Receipt}); err != nil {
+				t.Fatal(err)
+			}
+			next, err := a.Send(ctx, SendArgs{Content: "after the race", Recipients: []string{"bob"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err = b.Poll(ctx, PollArgs{ConsumerID: owner})
+			if err != nil || p.Message == nil || p.Message.ID != next.ID {
+				t.Fatalf("inbox did not carry on: %+v %v", p, err)
+			}
+		})
+	}
+}
 func TestDelayedPollRechecksRevocation(t *testing.T) {
 	f := newFixture(t)
 	a, b := f.client("alice"), f.client("bob")

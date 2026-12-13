@@ -67,11 +67,16 @@ func messageNames(m model.Message, key string) ([]string, error) {
 	}
 	return names, nil
 }
+
+// errNotRetained is exact's answer for a sequence the stream no longer holds. It is one shared
+// value so that a poll can tell it from a malformed message, which carries the same code.
+var errNotRetained = failure("retention_gap", "Garden message is no longer retained; operator recovery required")
+
 func (s *Server) exact(ctx context.Context, seq uint64) (model.Message, error) {
 	m, err := s.stream.Exact(ctx, seq)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			return m, failure("retention_gap", "Garden message is no longer retained; operator recovery required")
+			return m, errNotRetained
 		}
 		return m, failure("unavailable", "Garden message unavailable or malformed")
 	}
@@ -479,6 +484,26 @@ func (s *Server) pollOnce(ctx context.Context, principal, consumer string) (Poll
 		}
 		for scanned, seq := 0, b.cursor+1; seq <= p.Last && scanned < 256; seq, scanned = seq+1, scanned+1 {
 			m, e := s.exact(ctx, seq)
+			if e == errNotRetained {
+				// The positions were read before this message: retention may have removed it since.
+				// Fresh positions decide. A first sequence past this one means the head of the stream
+				// moved, and the inbox resumes there as above; otherwise the message is missing from
+				// inside the retained range and the refusal stands.
+				fresh, pe := s.probe(ctx)
+				if pe != nil {
+					return out, failure("unavailable", "Garden stream unavailable")
+				}
+				if fresh.Created.UTC().Format(time.RFC3339Nano) != b.generation {
+					return out, failure("stream_reset", "Garden stream generation changed; operator recovery required")
+				}
+				if fresh.First <= seq {
+					return out, e
+				}
+				p = fresh
+				b.cursor = p.First - 1
+				seq = b.cursor
+				continue
+			}
 			if e != nil {
 				return out, e
 			}
