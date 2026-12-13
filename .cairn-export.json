@@ -1,12 +1,12 @@
 {
   "format": 1,
-  "source_revision": "65c459bae31094c8c9a7d1a7c34b10c9ff218676",
+  "source_revision": "7d1d25c91d355e230ea85f25484a0d617ebe486c",
   "release_configuration": {
-    "files.json": "4db8f258045bdc2b1bdf8055ea8950d5023f8f225544403ff0098b19ddd7934a",
+    "files.json": "a74fe50796d32964f9bc0cbe2e9943cb58aaedb096f5184b87771db96e6368b7",
     "export.py": "067c755878fffc3fbf6e71db8b9d0f34d8b76808d2a2ab9c1a7d9ac559c85232",
     "public_tests.py": "160e2793eed5ac64891bedefa3b036e13e23c8a8d8aef9d8bbc215faf79e84b4",
     "sanitise.py": "4bade28d5f637cf55c898d26d2705039a0892d089ca45f8d783395e7ae429ceb",
-    "overlay_set_sha256": "1bc7709f6fec22c97c5871058c14666e58af455936915753db8f600713f14977"
+    "overlay_set_sha256": "c0c949964149b8816b29a80aa77fc83ed0df488a5cae7727512e4c706eae2aa8"
   },
   "files": {
     ".dockerignore": {
@@ -66,7 +66,7 @@
       "mode": 420
     },
     "Dockerfile": {
-      "sha256": "083ed0600bedf971f69a0179239809c54162490d9edbe6f916e9bb430effc43b",
+      "sha256": "ae6e921a62ce7772b17485b92c8823466b4338493a228685adeb6f589266541d",
       "mode": 420
     },
     "LICENSE-Apache-2.0.txt": {
@@ -86,11 +86,11 @@
       "mode": 420
     },
     "README.md": {
-      "sha256": "fae6632d99e204d6f2bbe8f90766052a2047f4e488783eaed8df872167dabc78",
+      "sha256": "5208a511529878e2815967a28365013d674818612fedf076dbd13e45a279ba3c",
       "mode": 420
     },
     "SECURITY.md": {
-      "sha256": "3e7df1ba0f411317189eae09977e14b8ce43881f5eba5dcebb26532049c4e6b5",
+      "sha256": "45ee83057eb1c89937a76d8549667ab1cac231f76112024fadad2be7b3a41bb8",
       "mode": 420
     },
     "cairn-install": {
@@ -354,7 +354,7 @@
       "mode": 420
     },
     "deploy/compose/README.md": {
-      "sha256": "67421e269bc6c2fd12426fbc7a1ba424036146cddf0f6a0ccb2759c7e9f973ae",
+      "sha256": "444b5a2674624e3082f7ac8d34780295a69c0ff9d91582f08d11345826318218",
       "mode": 420
     },
     "deploy/compose/compose.edge.yaml": {
@@ -442,7 +442,7 @@
       "mode": 493
     },
     "deploy/images.lock": {
-      "sha256": "4b1b00827e53ba9ad10e087d317d3750a2c3950682bcf2fe85e38b8d08a895b1",
+      "sha256": "54cac12f23a0463a59485c87bbfbe42478d4d4e21b92eb491d853b584e88300e",
       "mode": 420
     },
     "deploy/kustomize/base/README.md": {
@@ -470,7 +470,7 @@
       "mode": 420
     },
     "deploy/kustomize/base/statefulset.yaml": {
-      "sha256": "b6cf9e9ebfa76e423e06864e9873076351573aad99055b76764075f25ef749da",
+      "sha256": "ccd085f1853625d2ab64b029a353143ed5f8959b081b338567a41737f106a68f",
       "mode": 420
     },
     "deploy/kustomize/components/falkordb/README.md": {
@@ -590,11 +590,11 @@
       "mode": 420
     },
     "deploy/kustomize/rendered/base.yaml": {
-      "sha256": "858caebb5f584f00a88df9cb4a17e01a42d4310d51b2fa2d1b680d3416b63b2b",
+      "sha256": "9a72e10a26dff89985ce78515531f1e385195ff883553e78ed50e5393831df63",
       "mode": 420
     },
     "deploy/kustomize/rendered/base.yaml.sha256": {
-      "sha256": "5ceeb61d36f54de973a8f19d683253f5cfab67d3ec7bc6c0bcf7f2295ce24b85",
+      "sha256": "7f9557cb4891d853d4e84ab3710ec3b4e9014bc80349af844e8fbbbc619b93f8",
       "mode": 420
     },
     "deploy/kustomize/rendered/egress-gateway-reference.yaml": {
@@ -614,35 +614,35 @@
       "mode": 420
     },
     "deploy/kustomize/rendered/kind.yaml": {
-      "sha256": "21b90bc6cffb4782e8e3565efa9395267d4d2a666bfa36a6368ff4137caed9a5",
+      "sha256": "89b261b3d9d146813507b413ca514b1b9e676668d03fc0701ba4920e9682a7be",
       "mode": 420
     },
     "deploy/kustomize/rendered/kind.yaml.sha256": {
-      "sha256": "32ba2275c7dd470fabdf40ab56e5edf12d7829299124230b972d0c13d44a563d",
+      "sha256": "5620c8066253319941e141d8af8a488bc8bbba78bc3feff7e8739d5d2293a7e4",
       "mode": 420
     },
     "deploy/kustomize/rendered/kubernetes-retrieval.yaml": {
-      "sha256": "58e0881f714d008a38a42f3a8f3ab0038d8502792ecbd23f835bb49858c75589",
+      "sha256": "b13ac9a098585ea9690e85510b254caeebaaa5d0cff6d9724be2af60283a7656",
       "mode": 420
     },
     "deploy/kustomize/rendered/kubernetes-retrieval.yaml.sha256": {
-      "sha256": "49c4926e9a4c16bfea3ad31fe0fab0488a5b65557aa4ccecdcef98763890f43d",
+      "sha256": "8aaa3ff17b306b57425104eb614d822f29320676fda3f0ed0b98b649059bc2c7",
       "mode": 420
     },
     "deploy/kustomize/rendered/kubernetes.yaml": {
-      "sha256": "69f354ca9c54b3bcc0b4cd61c737147c3e076f26ade1d38f79005a88a0fa84f2",
+      "sha256": "65b5078dfdeae72940502972d4bf5fd387157ddfe33de1486b582a70f71306f2",
       "mode": 420
     },
     "deploy/kustomize/rendered/kubernetes.yaml.sha256": {
-      "sha256": "f89fac742e04959a301f6625edea7a588d30464b30e09a29e5c04a0c7c47c00f",
+      "sha256": "ec9de38e0a08afd04c0e8efbde2aade1f83a145ae67cddf32adc1d1f3ce577a1",
       "mode": 420
     },
     "deploy/kustomize/rendered/openshift.yaml": {
-      "sha256": "858caebb5f584f00a88df9cb4a17e01a42d4310d51b2fa2d1b680d3416b63b2b",
+      "sha256": "9a72e10a26dff89985ce78515531f1e385195ff883553e78ed50e5393831df63",
       "mode": 420
     },
     "deploy/kustomize/rendered/openshift.yaml.sha256": {
-      "sha256": "9722dbbab2f4aa1d7c3f6b8ac2e8f743a7d2d888ee43b9cd86a1e7504188dd9a",
+      "sha256": "865abb5c3fa15e0600b102ece99ef2548046feeb3b48a024de048e9cf39f0b77",
       "mode": 420
     },
     "docs/assets/cairn-attic-garden-correction-demo.gif": {
@@ -758,7 +758,7 @@
       "mode": 420
     },
     "docs/evidence/release/v0.5.0-inventory.md": {
-      "sha256": "9b918b6a3adeb73496742f5842258922f2a312c41e60c3cc63f045ae16cda9ed",
+      "sha256": "06eaca213bd04cf77ae7218bfcef1c211bb0655dc44c50687f7a190ed3cc1dcc",
       "mode": 420
     },
     "docs/evidence/release/v0.5.0-security.md": {
@@ -810,7 +810,7 @@
       "mode": 420
     },
     "docs/operations/deployment.md": {
-      "sha256": "d4f4873a36af8ae99da65fc00a421028e1779d76b397a6819d5246673b292757",
+      "sha256": "fb9fbf2475994db9ed18d2647c9e8038a8eecb31d438bddbcd71d0d34d72da68",
       "mode": 420
     },
     "docs/operations/docker-firewalld.md": {
@@ -834,7 +834,7 @@
       "mode": 420
     },
     "docs/operations/kubernetes-site.md": {
-      "sha256": "2c00d71c75b227333617d631ee5cfa0e06dd5c63f2c46ad9788c1de653d6c8d2",
+      "sha256": "4fc0cd0eba757e0b4d431683e79ab304687e8415ae4b6dd2675fd88884bb208f",
       "mode": 420
     },
     "docs/operations/macos-foreground.md": {
@@ -854,7 +854,7 @@
       "mode": 420
     },
     "docs/operations/migration.md": {
-      "sha256": "72dbb343518cfeedc7c304e4e556ac060c10f46ef18a57cb8d108d4ce1134485",
+      "sha256": "0de52aa0ba2d62e7b90245152b44f6805a68f86e42815303646056d347c70b87",
       "mode": 420
     },
     "docs/operations/native-installation.md": {
@@ -1051,6 +1051,10 @@
     },
     "docs/releases/v2.0.4.md": {
       "sha256": "8c79cf4a4fa31f183c8e60db171ec58c14e200c7e06c5d380ea1f58251773021",
+      "mode": 420
+    },
+    "docs/releases/v2.0.5.md": {
+      "sha256": "2058c49948e8e94e7f02c7c7efb1b4de676324d92f9dd5ac95dc5523ad811684",
       "mode": 420
     },
     "docs/runbooks/runbook-reference-task11a-posture.md": {
@@ -1950,7 +1954,7 @@
       "mode": 420
     },
     "garden/internal/garden/garden_test.go": {
-      "sha256": "663a2a6933a5e06fadccc0715991ae6205354d2d36ea47d1f6b0f6155df9fdc7",
+      "sha256": "02a73c7c36d2b29d32cb4641cb67c4f06f5e6e4d3bccf557fa9260a74ea8cb7e",
       "mode": 420
     },
     "garden/internal/garden/host.go": {
@@ -1970,7 +1974,7 @@
       "mode": 420
     },
     "garden/internal/garden/operations.go": {
-      "sha256": "c75c1fcaabd8d414af93e04a7875d9ef4a749350f6da99c37d825e310be45450",
+      "sha256": "b1626e2743c9a896ef4b71da42bf76dffceb2d05c87cd44fac3b11bc7b53c498",
       "mode": 420
     },
     "garden/internal/garden/public_endpoint.go": {
@@ -2442,7 +2446,7 @@
       "mode": 420
     },
     "pyproject.toml": {
-      "sha256": "23ae203ffe3acc4ffcb140c5736ecabdf9ba60137c8151074deb422be6e13074",
+      "sha256": "b51e935ef7af09bd33769bfe78bab7ebd1d6c274ab649843ae383dcf75f7025b",
       "mode": 420
     },
     "scripts/backup/backup_common.py": {
@@ -2622,7 +2626,7 @@
       "mode": 493
     },
     "scripts/reference-posture-acceptance": {
-      "sha256": "71429e58755a6524fb19d30eb0a477903461ef0f9ad4ff16c83419f7ab5bdd7f",
+      "sha256": "326ce41af2f2ddfc3815e1fef7a043f6aa9612dd7b8cfa4f4d76f306db2f8c96",
       "mode": 493
     },
     "scripts/reference-posture-launch": {
@@ -3606,7 +3610,7 @@
       "mode": 420
     },
     "src/cairn_install/kubernetes_assets.py": {
-      "sha256": "6ec1ccfb4681efc9cb4cec07f93610a3a783ef647f5dc050a07adf6965502590",
+      "sha256": "08e0a4132170552a43691ec46cb6f4f794d277d202b79f93e8ed2355ab5468ce",
       "mode": 420
     },
     "src/cairn_install/kubernetes_endpoint.py": {
@@ -3770,11 +3774,11 @@
       "mode": 420
     },
     "tests/acceptance/reference/task11a-listener-pod.yaml": {
-      "sha256": "4e4710d8e3264564c7d813e72059ef26ef16c2cd0264e97e54d7c5caedd0bdc9",
+      "sha256": "7358ad1112150eb321769023c1d6c99e933ff95743e53e2a020194dddfd84d9f",
       "mode": 420
     },
     "tests/acceptance/reference/task11a-probe-pod.yaml": {
-      "sha256": "3d2741be338528825710fd4140185a24f89f215bdf17f11bd472a3c8c5a62f67",
+      "sha256": "f707d666a09037a15a23d688b6686a69c43571ffc86ba84e801ceac1af1e2ead",
       "mode": 420
     },
     "tests/administration/test_audit_read.py": {
@@ -4554,7 +4558,7 @@
       "mode": 420
     },
     "tests/deploy/test_compose_acceptance.py": {
-      "sha256": "279a174b810afe99ea22a9de6c1c64d1693e2d099aced427d5d9721f29088615",
+      "sha256": "3517aa7b4011e068ea15097564130bc78756196966d0a84a38d7472b87b78302",
       "mode": 420
     },
     "tests/deploy/test_compose_postgres.py": {
@@ -5434,7 +5438,7 @@
       "mode": 420
     },
     "uv.lock": {
-      "sha256": "34fd672912e0f8ac748a40264c1911a4909f168f8011ff15bc5786acd2905697",
+      "sha256": "6f2f8eac871b48411b1dfdfd40ac6f5371f6e306ded65c16e84ab4ab1e6ca489",
       "mode": 420
     }
   }
