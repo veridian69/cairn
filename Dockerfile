@@ -39,9 +39,11 @@ RUN apt-get update --error-on=any \
         libuuid1 \
         libzstd1 \
         login \
+        login.defs \
         mount \
         openssl \
         openssl-provider-legacy \
+        passwd \
         perl-base \
         util-linux \
         zlib1g \

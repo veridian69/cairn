@@ -2,7 +2,7 @@ module github.com/veridian69/cairn/garden
 
 go 1.25.0
 
-toolchain go1.26.10
+toolchain go1.26.12
 
 require (
 	github.com/charmbracelet/bubbles v0.21.0

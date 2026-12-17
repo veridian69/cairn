@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "source_revision": "4c8b5402d496299acec3ce2d97a6a2b332e24dc9",
+  "source_revision": "6a3d573a386a7ff6216cae1e2e1e84ee82510daa",
   "release_configuration": {
     "files.json": "efa93e233ebea474932d1c4af9677b2c977e614e93ac7e6201e4c578ccf218b1",
     "export.py": "067c755878fffc3fbf6e71db8b9d0f34d8b76808d2a2ab9c1a7d9ac559c85232",
@@ -66,7 +66,7 @@
       "mode": 420
     },
     "Dockerfile": {
-      "sha256": "0b537ab09c860ab299895188e168b6a5764126118f2d83ea200b556de389d4c1",
+      "sha256": "1560ceee7d4c3029b63abecc8e3215687229a56e290c84b173a92b7155088a4c",
       "mode": 420
     },
     "LICENSE-Apache-2.0.txt": {
@@ -102,7 +102,7 @@
       "mode": 420
     },
     "cairn-mcp/Dockerfile.edge": {
-      "sha256": "7140ee6792192b829f95639d6011b0b0071408a199a118e5ce8ff79640467c16",
+      "sha256": "b727b2d847e5b3d83756737ee0e29770a11d43bc9e5493f9a5e654fb02190be4",
       "mode": 420
     },
     "cairn-mcp/README.md": {
@@ -150,7 +150,7 @@
       "mode": 420
     },
     "cairn-mcp/go.mod": {
-      "sha256": "26b5f229e8386927f74f509e1abdae2ecc86ddd28b7a106d330c4df0e389e960",
+      "sha256": "58a7f5cb809d53ca32420c6ace32f1aae963d28aa6738900986d656d39d1bca1",
       "mode": 420
     },
     "cairn-mcp/go.sum": {
@@ -782,7 +782,7 @@
       "mode": 420
     },
     "docs/install.md": {
-      "sha256": "21ca8189902416eeddd6d070cae9dd2f020a0c382dffd722cac6eb5f3660ddc3",
+      "sha256": "3695fa6f69eca6dbe151a3bdc9be02a0acd80d742b001e31d64e7ee5ffdab10b",
       "mode": 420
     },
     "docs/memory-connection-profiles.md": {
@@ -1058,7 +1058,7 @@
       "mode": 420
     },
     "docs/releases/v2.0.6.md": {
-      "sha256": "7d693d3aebd81ccf752328e7843afefcfe0a5682f4c3816d214166fa40a1bec2",
+      "sha256": "90ca0b181536ecfaeff70b222262fb2215d7a26cd0330a938a96e391a9714fdc",
       "mode": 420
     },
     "docs/runbooks/runbook-reference-task11a-posture.md": {
@@ -1086,7 +1086,7 @@
       "mode": 420
     },
     "garden/Dockerfile": {
-      "sha256": "720f209512e71a9f12dcfeb6ca7aa1c2117fe2f01c248a21e35c9766490b9b32",
+      "sha256": "0d661d8c9871c34f3280de79cae7752a0ecc25c6958932bef6b236649efac511",
       "mode": 420
     },
     "garden/Dockerfile.dockerignore": {
@@ -1594,7 +1594,7 @@
       "mode": 420
     },
     "garden/go.mod": {
-      "sha256": "2e621f22107faaaa87b433b4f5858312f43e5420963b74048c83163fa246711f",
+      "sha256": "5ee37aa1f079bbf825ba95321c19663181ce6402e8727b66930cc7abce0127cd",
       "mode": 420
     },
     "garden/go.sum": {
