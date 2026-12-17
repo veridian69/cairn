@@ -1,9 +1,10 @@
 """Own supersession: a principal without ``invalidate`` may supersede its own candidates.
 
 The narrow grant needs every named fact to be a candidate the actor ingested
-itself under a scope its live ``ingest`` grant still covers, and a replacement
-the actor also ingested at that same scope. Anything else is the ordinary
-``authorisation_denied`` and writes nothing.
+itself under a scope its live ``ingest`` grant still covers. A replacement is
+optional (I-106); one that is named must be a fact the actor also ingested at
+that same scope. Anything else is the ordinary ``authorisation_denied`` and
+writes nothing.
 """
 
 import threading
@@ -223,15 +224,103 @@ def test_invalidate_holder_keeps_the_ordinary_path(
     assert event["grant_id"] == str(h._INVALIDATE_GRANT_ID)
 
 
-def test_withdrawal_without_replacement_is_denied(
+@pytest.mark.parametrize("scope", [h._SOURCE_SCOPE, None])
+def test_agent_withdraws_its_own_candidate_without_a_replacement(
+    catalogue: Catalogue, tmp_path: Path, scope: Scope | None
+) -> None:
+    """I-106: the same standing as own supersession, with no replacement."""
+    seed(tmp_path)
+    authority = h._authority(tmp_path)
+    result = supersede(authority, replacement=None, scope=scope)
+    assert isinstance(result, Committed)
+    assert _invalidations(tmp_path) == [(str(h._SOURCE_FACT_ID), None)]
+    event = h._allow_event(tmp_path)
+    assert event["reason_code"] == "own_facts_withdrawn"
+    assert event["grant_id"] == str(h._INGEST_GRANT_ID)
+    assert event["action_code"] == "invalidate"
+    replay = supersede(authority, replacement=None, scope=scope)
+    assert isinstance(replay, Replayed) and replay.value == result.value
+    assert len(_invalidations(tmp_path)) == 1
+
+
+def test_contract_invalidate_surface_gains_no_withdrawal(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     seed(tmp_path)
     _assert_denied(
         tmp_path,
-        supersede(h._authority(tmp_path), replacement=None),
-        "own_supersession_needs_replacement",
+        supersede(h._authority(tmp_path), replacement=None, allow=False),
+        "invalidate_grant_not_held",
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ({"target_owner": h._OUTSIDER_ID}, "own_supersession_not_source"),
+        ({"trust": TrustClass.VALIDATED}, "own_supersession_not_candidate"),
+        ({"trust": TrustClass.FAILED_APPROACH}, "own_supersession_not_candidate"),
+        ({"ingest_segments": (h._SIBLING_JOB,)}, "own_supersession_ingest_not_held"),
+        (
+            {"write_classifications": frozenset({Classification.PUBLIC})},
+            "own_supersession_ingest_not_held",
+        ),
+    ],
+)
+def test_withdrawal_keeps_every_condition_on_the_named_fact(
+    catalogue: Catalogue, tmp_path: Path, case: dict[str, Any], reason: str
+) -> None:
+    """Dropping the replacement drops no condition on the fact withdrawn."""
+    seed(tmp_path, **case)
+    _assert_denied(
+        tmp_path,
+        supersede(h._authority(tmp_path), replacement=None, scope=None),
+        reason,
+    )
+
+
+def test_withdrawing_an_already_withdrawn_own_fact_is_a_data_refusal(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    seed(tmp_path)
+    authority = h._authority(tmp_path)
+    assert isinstance(supersede(authority, replacement=None), Committed)
+    again = supersede(authority, replacement=None, key=uuid4())
+    assert isinstance(again, Rejected)
+    assert again.failure.code is FailureCode.INVALID_REQUEST
+    assert h._audit_rows(tmp_path)[-1][-1] == "fact_already_invalidated"
+    assert len(_invalidations(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_ingest_revocation_inside_the_writer_window_refuses_a_withdrawal(
+    catalogue: Catalogue, tmp_path: Path, replay: bool
+) -> None:
+    catalogue.extend(_RACES, _SITE)
+    seed(tmp_path)
+    if replay:
+        assert isinstance(
+            supersede(h._authority(tmp_path), replacement=None), Committed
+        )
+    fires: list[int] = []
+    revoke = _racing(
+        catalogue, _REVOKE, (str(h._INGEST_GRANT_ID), h._TS, "superseded"), fires
+    )
+    transactions = h._GrantRaceTransactions(
+        catalogue_store(tmp_path),
+        writer_gate=threading.Lock(),
+        clock=lambda: h._NOW,
+        uuid_factory=uuid4,
+        interfere=revoke,
+        data_path=tmp_path,
+    )
+    result = supersede(
+        h._authority(tmp_path, transactions=transactions), replacement=None
+    )
+    assert fires == _one_write(catalogue)
+    assert isinstance(result, Rejected)
+    assert result.failure.code is FailureCode.AUTHORISATION_DENIED
+    assert len(_invalidations(tmp_path)) == int(replay)
 
 
 def test_fact_cannot_supersede_itself(catalogue: Catalogue, tmp_path: Path) -> None:
@@ -277,8 +366,9 @@ def test_another_principals_replacement_is_refused(
     )
 
 
+@pytest.mark.parametrize("replacement", [_REPLACEMENT_ID, None])
 def test_promoted_fact_is_not_the_promoters_own(
-    catalogue: Catalogue, tmp_path: Path
+    catalogue: Catalogue, tmp_path: Path, replacement: UUID | None
 ) -> None:
     """A promoted fact carries no assertion of its own, so the promoting
     principal is not its source. The candidate trust is planted to isolate
@@ -302,7 +392,9 @@ def test_promoted_fact_is_not_the_promoters_own(
         )
     _assert_denied(
         tmp_path,
-        supersede(h._authority(tmp_path), fact_ids=(promoted,)),
+        supersede(
+            h._authority(tmp_path), fact_ids=(promoted,), replacement=replacement
+        ),
         "own_supersession_not_source",
     )
 
@@ -445,30 +537,44 @@ def test_replacement_invalidated_inside_the_writer_window_is_refused(
 
 def test_denials_are_publicly_identical(catalogue: Catalogue, tmp_path: Path) -> None:
     """Foreign, validated, unscoped and unknown-replacement refusals share one
-    public failure; only the audit reason tells them apart."""
+    public failure, with a replacement and without one (I-106); only the
+    audit reason tells them apart."""
     failures: set[object] = set()
-    cases: tuple[dict[str, Any], ...] = (
+    named: tuple[dict[str, Any], ...] = (
         {"target_owner": h._OUTSIDER_ID},
         {"trust": TrustClass.VALIDATED},
         {"ingest_segments": (h._SIBLING_JOB,)},
+    )
+    replaced: tuple[dict[str, Any], ...] = (
         {"replacement_owner": h._OUTSIDER_ID},
         {"replacement_scope": h._SIBLING_SCOPE},
     )
-    for index, case in enumerate(cases):
+    cases = [
+        *((case, _REPLACEMENT_ID) for case in named + replaced),
+        *((case, None) for case in named),
+    ]
+    for index, (case, replacement) in enumerate(cases):
         path = tmp_path / str(index)
         path.mkdir()
         seed(path, **case)
-        result = supersede(h._authority(path), scope=None)
+        result = supersede(h._authority(path), replacement=replacement, scope=None)
         assert isinstance(result, Rejected)
+        assert _invalidations(path) == []
         failures.add(
-            (result.failure.code, result.failure.safe_message, result.failure.retry)
+            (
+                result.failure.code,
+                result.failure.safe_message,
+                result.failure.retry,
+                result.failure.detail,
+            )
         )
     assert len(failures) == 1
 
 
+@pytest.mark.parametrize("replacement", [_REPLACEMENT_ID, None])
 @pytest.mark.parametrize("second", ["unknown", "foreign", "future", "malformed"])
 def test_later_fact_without_standing_is_refused_alike(
-    catalogue: Catalogue, tmp_path: Path, second: str
+    catalogue: Catalogue, tmp_path: Path, second: str, replacement: UUID | None
 ) -> None:
     """The ordinary check stops at the first fact lacking ``invalidate``, so
     the fallback is the first to look at the rest. An unknown, a foreign, a
@@ -489,7 +595,10 @@ def test_later_fact_without_standing_is_refused_alike(
             changes.setattr(h, "_TS", stamp)
             h._insert_fact_row(tmp_path, identity, assertion_id=assertion)
     result = supersede(
-        h._authority(tmp_path), fact_ids=(h._SOURCE_FACT_ID, identity), scope=None
+        h._authority(tmp_path),
+        fact_ids=(h._SOURCE_FACT_ID, identity),
+        replacement=replacement,
+        scope=None,
     )
     _assert_denied(
         tmp_path,

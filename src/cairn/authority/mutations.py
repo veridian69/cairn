@@ -1132,10 +1132,11 @@ class CairnAuthority:
 
         ``allow_own_supersession`` admits the narrow own-notes grant, and only
         the memory surface's ``correct`` sets it. When the actor lacks an
-        ``invalidate`` grant over the named facts, it may still supersede them
-        if every one is a candidate it ingested itself under a scope its live
-        ``ingest`` grant still covers, and ``superseded_by`` names a live fact
-        it also ingested at that same scope. See ``_own_supersession_grant``.
+        ``invalidate`` grant over the named facts, it may still supersede or
+        withdraw them if every one is a candidate it ingested itself under a
+        scope its live ``ingest`` grant still covers, and ``superseded_by``,
+        when given, names a live fact it also ingested at that same scope.
+        See ``_own_supersession_grant``.
 
         Batch shape is settled first, exactly as for promotion: it is pure
         command shape, needs no read connection, and its refusals go on the
@@ -1209,7 +1210,11 @@ class CairnAuthority:
             invalidated_at=effective_at,
         )
         draft = _invalidation_allow_draft(
-            actor, standing, correlation_id, receipt.fact_ids
+            actor,
+            standing,
+            correlation_id,
+            receipt.fact_ids,
+            withdrawal=command.superseded_by is None,
         )
         locked_at: datetime | None = None
         locked_grants: _GrantCache | None = None
@@ -2350,6 +2355,8 @@ def _invalidation_allow_draft(
     standing: _Standing,
     correlation_id: UUID,
     fact_ids: tuple[UUID, ...],
+    *,
+    withdrawal: bool = False,
 ) -> AuditDraft:
     return _realm_draft(
         realm_id=standing.shared_scope.realm,
@@ -2360,10 +2367,15 @@ def _invalidation_allow_draft(
         requested_scope=standing.shared_scope,
         outcome=Outcome.ALLOW,
         # The own-supersession allow event names the ingest grant, so its
-        # reason has to say which rule admitted it.
-        reason_code="own_facts_superseded"
-        if standing.own_supersession
-        else "facts_invalidated",
+        # reason has to say which rule admitted it, and whether the actor
+        # replaced its own facts or withdrew them (I-106).
+        reason_code=(
+            "facts_invalidated"
+            if not standing.own_supersession
+            else "own_facts_withdrawn"
+            if withdrawal
+            else "own_facts_superseded"
+        ),
         correlation_id=correlation_id,
         affected_fact_ids=fact_ids,
         # P-16: invalidate carries neither evidence field. Left absent.
@@ -2575,15 +2587,13 @@ def _own_supersession_grant(
     on whether the others exist or where they live. Every refusal is the same
     public ``authorisation_denied``; the reasons differ only in audit.
 
-    The rule admits no withdrawal (a replacement is required), nothing
-    validated or failed-approach, nothing promoted and nothing another
-    principal ingested. Clearance needs no separate check: the actor wrote
-    each body itself, and the current grant must still permit writing its
-    classification. The replacement is checked after homogeneity, by
-    ``_own_replacement_failure``.
+    The rule admits nothing validated or failed-approach, nothing promoted
+    and nothing another principal ingested. Clearance needs no separate
+    check: the actor wrote each body itself, and the current grant must
+    still permit writing its classification. A replacement is optional
+    (I-106): without one the actor withdraws its own candidates. One that is
+    named is checked after homogeneity, by ``_own_replacement_failure``.
     """
-    if command.superseded_by is None:
-        return "own_supersession_needs_replacement"
     if command.superseded_by in command.fact_ids:
         return "own_supersession_self_reference"
     owners = _ingesting_principals(fetch, command.fact_ids)

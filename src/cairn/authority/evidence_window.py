@@ -327,6 +327,7 @@ def evidence_window(
         metrics=metrics,
         logger=logger,
         admit=admit,
+        hide_realm=True,
     )
     if isinstance(verified, Rejected):
         return verified

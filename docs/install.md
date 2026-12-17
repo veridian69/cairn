@@ -15,6 +15,27 @@ Passing developer tests is separate from following these instructions as a new
 user. The Kubernetes path installs Cairn into an existing cluster; creating or
 repairing the cluster is separate work.
 
+## Deprecated: SQLite, Graphiti and FalkorDB
+
+The v2.0 line is the last to run on anything but PostgreSQL. Cairn v3.0.0
+removes, with no compatibility period:
+
+- **The SQLite catalogue.** A configuration without a `store:` block, which
+  today means SQLite under `paths.data`, will be refused. PostgreSQL with
+  pgvector becomes the only store ([Cairn on PostgreSQL](operations/postgres-store.md)).
+- **The Graphiti index and its FalkorDB service.** The `graphiti:` settings,
+  `compose.graphiti.yaml` and the FalkorDB component go. Semantic search is
+  served from PostgreSQL.
+- **Reading SQLite at all**, including by the migration tooling. v3.0.0 cannot
+  open a SQLite catalogue to move it.
+
+An instance still on SQLite must therefore move to PostgreSQL **while on
+v2.0.x**, with `cairn store-move`, and be verified there before upgrading.
+There is no path from a SQLite catalogue straight to v3.0.0. Keep the last
+v2.0.x SQLite backup; v3.0.0 cannot restore it.
+
+Garden's own state database is not affected.
+
 ## Quick install with the guided installer
 
 Most people should start here. `cairn-install` runs from a
@@ -531,7 +552,7 @@ explained in the [full round-trip procedure](operations/evidence-verification.md
 
 This path is for changing or validating Cairn, not a prerequisite for using it.
 It requires the native tools above, Python 3.12–3.14 (the repository defaults to
-3.14), uv 0.12.14, Go 1.26.10+, Node.js 22.18+ (OpenCode plugin tests), make,
+3.14), uv 0.12.14, Go 1.26.12+, Node.js 22.18+ (OpenCode plugin tests), make,
 a C compiler for Go race tests, Docker with the Compose plugin, and curl for the
 pinned kubectl that `make check` fetches and verifies on demand. Bubblewrap at
 `/usr/bin/bwrap` (verified with 0.9.0),

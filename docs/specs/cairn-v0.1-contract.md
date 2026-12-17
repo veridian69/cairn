@@ -236,11 +236,17 @@ principal without it: the principal may supersede facts it ingested itself,
 already recorded at the request's evaluation time and still `candidate`, when its live `ingest` grant covers their scope
 and permits writing their classification, and `superseded_by` names a live
 fact, not one of those named and already recorded, that it also ingested at
-exactly that scope in a classification the same grant permits writing. Withdrawal without a replacement,
-validated, failed-approach and promoted facts, and facts another principal
+exactly that scope in a classification the same grant permits writing.
+Validated, failed-approach and promoted facts, and facts another principal
 ingested, still require `invalidate`. The allow event names the `ingest` grant
 with reason `own_facts_superseded`. The contract `invalidate` operation is
 unchanged.
+
+Under the same rule the principal may also withdraw those facts without a
+replacement (Operator's ruling, 16 December 2026, I-106): `superseded_by` is
+optional, and every condition on the named facts is unchanged. The allow
+event then carries the reason `own_facts_withdrawn`. Before this ruling a
+withdrawal without a replacement required `invalidate`.
 
 From v2.0.2 (Operator's rulings, 9 December 2026):
 
@@ -271,8 +277,10 @@ From v2.0.2 (Operator's rulings, 9 December 2026):
   a failure packet of its own beside the legacy envelope, whose `detail`
   stays closed: `correct`, and `remember` with `supersedes`, answer an already
   invalidated named fact with `detail.reason` `fact_already_invalidated`;
-  `propose` answers a target that is not a strict ancestor of the source in
-  the same realm with `detail.reason` `invalid_target`; `remember` answers a
+  `propose` answers a target that is neither the source scope nor an
+  ancestor of it in the same realm with `detail.reason` `invalid_target` (a
+  target equal to the source scope is accepted: accepting such a proposal
+  validates the fact where it is); `remember` answers a
   write refused by the fresh-ingest rules below with `detail.reason`
   `invalid_body` or `invalid_validity`. Each is decided only
   after the caller's standing over the fact, or its write grant over the

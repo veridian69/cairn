@@ -943,3 +943,63 @@ def test_the_exemption_is_the_evidence_payload_path_alone() -> None:
             _rule_identities(SecretScreen().screen(field_path, _ENTROPY_ONLY_TEXT))
             == _STATISTICAL_RULES
         ), field_path
+
+
+@pytest.mark.parametrize(
+    ("refused", "reworded"),
+    [
+        (
+            "token rotation: relay-credential-alpha-host restarted",
+            "relay-credential-alpha-host restarted after token rotation",
+        ),
+        (
+            "password file: /opt/cairn-pg/instance/secrets/app-role",
+            "/opt/cairn-pg/instance/secrets/app-role is the password file",
+        ),
+        (
+            "secret name: BUILD_PIPELINE_SIGNING_BUNDLE_PATH",
+            "BUILD_PIPELINE_SIGNING_BUNDLE_PATH is the secret name",
+        ),
+    ],
+)
+def test_the_remedy_remember_names_for_a_labelled_identifier_holds(
+    refused: str, reworded: str
+) -> None:
+    """The ``remember`` tool description tells a caller refused by
+    ``contextual-entropy`` over an identifier to put the identifier before
+    the credential word. Both halves are pinned for these examples: the
+    first wording is refused by that rule alone, and the reworded one passes
+    every rule. It does not hold for every identifier: see the next test."""
+    screen = SecretScreen()
+    assert [finding.rule for finding in screen.screen(_FIELD_PATH, refused)] == [
+        policy.CONTEXTUAL_ENTROPY
+    ]
+    assert screen.screen(_FIELD_PATH, reworded) == ()
+
+
+def test_what_the_remember_remedy_warns_about_holds() -> None:
+    """Two limits the ``remember`` description states (security review of
+    the remedy, 17 December 2026). The failure names one rule, the first by
+    identity, when several matched: a random value after ``password is``
+    trips ``contextual-entropy`` and ``credential-statement``, is reported
+    as the former, and passes every rule once the value is written first,
+    so the rule name alone never proves a false positive. And an
+    identifier that starts with a credential word is refused in any order,
+    which is why a second refusal means stop."""
+    screen = SecretScreen()
+    value = "q7Rv2LmX9cTe4HbN0sWy"
+    labelled = f"The staging database password is {value} for now"
+    assert {finding.rule for finding in screen.screen(_FIELD_PATH, labelled)} == {
+        policy.CONTEXTUAL_ENTROPY,
+        policy.CREDENTIAL_STATEMENT,
+    }
+    first = first_finding(screen, ((_FIELD_PATH, labelled),))
+    assert first is not None and first.rule == policy.CONTEXTUAL_ENTROPY
+    assert screen.screen(_FIELD_PATH, f"{value} is the staging database password") == ()
+    for wording in (
+        "token-build-runner-service restarted",
+        "the service token-build-runner-service restarted after rotation",
+    ):
+        assert [finding.rule for finding in screen.screen(_FIELD_PATH, wording)] == [
+            policy.CONTEXTUAL_ENTROPY
+        ]

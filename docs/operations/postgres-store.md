@@ -4,6 +4,11 @@ This runbook covers running the server and the offline commands against a
 PostgreSQL catalogue, configured by the optional `store:` block. Without that
 block nothing here applies: the catalogue is SQLite's under `paths.data`.
 
+> From v3.0.0 PostgreSQL is the only store and the `store:` block is
+> required: see
+> [Deprecated: SQLite, Graphiti and FalkorDB](../install.md#deprecated-sqlite-graphiti-and-falkordb).
+> Move a SQLite instance with `cairn store-move` while on v2.0.x.
+
 ## The `store:` block
 
 ```yaml

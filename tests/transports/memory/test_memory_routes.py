@@ -201,7 +201,9 @@ async def test_secrets_and_authority_fields_are_refused(
             "recall", {"scope": SCOPE, "query": "safe"}, key=str(uuid4())
         )
         assert refused["failure"]["detail"]["rule"] == "idempotency_key_forbidden"
-        first = await api.remember("A candidate.")
+        # Another principal's candidate: its own it may withdraw (I-106).
+        _, other = instance.add_actor(operations=["ingest", "retrieve"], label="other")
+        first = await Api(http, other, transport).remember("A candidate.")
         refused = await api.call(
             "correct",
             {

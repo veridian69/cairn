@@ -149,6 +149,37 @@ A later `run_turn` can name that turn as `replaces_turn_id`, with fresh turn and
 attempt IDs. Abandonment fences late preparation; it is not deletion of history
 and is not a command for closing a visit.
 
+### The turn's ingest key is reserved
+
+`turn-commit` saves a prepared turn's observations under a key derived from
+the session and the turn: the UUID version 5 of `"<session_id>:<turn_id>"` in
+the namespace `4e14ee38-0e14-5069-8d36-502c18b1c324`. That key shares one
+space with the keys a principal chooses for its own `remember` calls. The
+sharing is deliberate: `MemorySession` saves a turn with `remember` under the
+same key, and a commit of the same command then replays that save instead of
+storing the facts twice.
+
+Do not use that key for anything else. If the same principal has already
+used it for a different `remember`, the turn cannot be committed:
+
+- `turn-commit` answers `idempotency_conflict`, whatever operation key it is
+  given, and stores nothing.
+- The turn stays `prepared`. It cannot be abandoned, because prepared output
+  never can be, and it reaches no terminal state.
+- A turn prepared with no observations is not affected: it never ingests, and
+  commits as `skipped`.
+- Later turns of the same session begin, prepare and commit as usual.
+- Offline verification, backup and restore accept this state. It is a valid
+  resting state, not corruption.
+
+Only the principal that owns the session can cause this, and only for its own
+turn. To keep the observations, save them with an ordinary `remember` under a
+fresh key; they are still readable from the prepared turn through
+`session-read`. Operator ruled on 16 December 2026 to document the
+reserved key and leave the behaviour as it is: letting such a turn be
+abandoned would need a schema change on both stores for a fault a principal
+can only do to itself.
+
 ## Arrival is not acknowledgement
 
 ```python
