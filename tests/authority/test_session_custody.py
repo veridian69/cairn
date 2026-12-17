@@ -37,7 +37,7 @@ from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.mutations import IngestAssertion
 from cairn.authority.sessions import CairnSessions
 from cairn.catalogue.audit import Classification
-from cairn.catalogue.transactions import Committed, Rejected, Replayed
+from cairn.catalogue.transactions import Committed, FailureCode, Rejected, Replayed
 
 # The revocation a writer makes in its own transaction, or a race makes
 # through the store: the test's own statement, registered for it
@@ -865,6 +865,16 @@ def test_rejected_normal_ingest_cannot_become_terminal(
     assert _read(service, sid, tid).state == "prepared"
     assert _facts(tmp_path) == before
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_terminals") == [(0,)]
+    # The documented resting state: no key commits the turn, it
+    # cannot be abandoned, and the session's later turns are unaffected.
+    again = _commit(service, sid, tid, uuid4())
+    assert isinstance(again, Rejected)
+    assert again.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
+    abandoned = _call(service, "abandon", api.AbandonTurn(f._SCOPE, sid, tid, "wedged"))
+    assert isinstance(abandoned, Rejected)
+    assert _read(service, sid, tid).state == "prepared"
+    later = _commit(service, sid, _another_prepared(service, sid))
+    assert isinstance(later, Committed) and later.value.state == "committed"
 
 
 def test_commit_uses_canonical_times_and_normal_candidate_provenance(

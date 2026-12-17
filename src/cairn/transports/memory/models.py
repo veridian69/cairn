@@ -841,8 +841,8 @@ class AlreadyInvalidatedDetailBody(WireModel):
 
 
 class InvalidTargetDetailBody(WireModel):
-    """propose named a target_scope that is not a strict ancestor of the
-    source scope in the same realm."""
+    """propose named a target_scope that is neither the source scope nor an
+    ancestor of it in the same realm."""
 
     reason: Literal["invalid_target"]
 

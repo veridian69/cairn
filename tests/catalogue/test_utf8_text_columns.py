@@ -92,7 +92,7 @@ from cairn.catalogue.audit import (  # noqa: E402
     TrustClass,
 )
 from cairn.catalogue.sqlite import CATALOGUE_FILENAME  # noqa: E402
-from cairn.catalogue.store import CatalogueStore, StoreError  # noqa: E402
+from cairn.catalogue.store import CatalogueStore  # noqa: E402
 from cairn.catalogue.transactions import (  # noqa: E402
     CatalogueTransactions,
     Committed,
@@ -740,16 +740,11 @@ def _bootstrap(catalogue: Catalogue, realm_id: str, label: str) -> None:
 
 
 def _bootstrap_realm_id(catalogue: Catalogue) -> object:
-    # bootstrap_realm does not validate realm_id itself. On SQLite the
-    # genesis audit draft's Scope does, after the realms INSERT, and the
-    # rollback undoes it. PostgreSQL cannot hold U+0000 in text at all: the
-    # INSERT itself is refused by the database (22021), before the draft is
-    # built, so what is proved there is the database's refusal.
-    if catalogue.backend == "postgres":
-        with pytest.raises(StoreError) as unstorable:
-            _bootstrap(catalogue, "acme\x00", "operator")
-        return str(unstorable.value)
-    with pytest.raises(AuditValueError) as refused:
+    # bootstrap_realm validates realm_id before its first statement, so both
+    # backends give the same closed code. Before that validation
+    # SQLite refused through the audit draft's Scope after the realms INSERT,
+    # and PostgreSQL through the database's own 22021 on that INSERT.
+    with pytest.raises(BootstrapError) as refused:
         _bootstrap(catalogue, "acme\x00", "operator")
     return refused.value.code
 
@@ -907,7 +902,7 @@ def test_nul_is_refused(
     [
         pytest.param(
             _bootstrap_realm_id,
-            {"sqlite": "invalid_realm", "postgres": "22021 store_statement_failed"},
+            {"sqlite": "invalid_realm", "postgres": "invalid_realm"},
             id="realms.realm_id-boot",
         ),
         pytest.param(

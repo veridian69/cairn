@@ -260,8 +260,9 @@ Correction normally needs `invalidate`. A profile with only `retrieve` and
 `ingest` may still supersede candidate facts it remembered itself, provided
 `superseded_by` names a different live fact it also remembered at the same
 scope, both facts are already recorded, and its `ingest` grant still permits
-writing both classifications. It
-cannot withdraw a fact without a replacement or correct anyone else's.
+writing both classifications. It may also withdraw such a fact without a
+replacement. It cannot correct anyone else's fact, nor a promoted, validated
+or failed-approach one: those need `invalidate`.
 Correction does not require a session ID. If its acknowledgement is lost or an
 `internal_error` leaves the mutation unconfirmed (exit 3), resubmit the IDENTICAL
 correction with the SAME explicit `idempotency_key` and all original fields,

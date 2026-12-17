@@ -121,6 +121,7 @@ def _admit_read(
     clock: Callable[[], datetime],
     enabled: bool,
     admit: Callable[[], tuple[str, FailureCode] | None] | None,
+    hide_realm: bool,
 ) -> _Refused | _Admitted:
     """Every catalogue decision of an evidence read, in one read: scope
     shape, realm, covering grants, evidence identity, the caller's
@@ -140,7 +141,16 @@ def _admit_read(
         if shape_failure is not None:
             return unchained(shape_failure)
         if not realm_exists(fetch, scope.realm):
-            return unchained("realm_not_found", FailureCode.NOT_FOUND)
+            # I-105: on the memory surface a realm that does not exist answers
+            # as one the caller holds no grant in, so realm names cannot be
+            # enumerated. The audit reason still says which it was. The frozen
+            # /v1 read keeps not_found.
+            return unchained(
+                "realm_not_found",
+                FailureCode.AUTHORISATION_DENIED
+                if hide_realm
+                else FailureCode.NOT_FOUND,
+            )
         covering = _covering_retrieve_grants(
             _sorted_grants(fetch, actor.principal_id, scope.realm), scope, clock()
         )
@@ -236,6 +246,7 @@ def _read_verified(
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
     admit: Callable[[], tuple[str, FailureCode] | None] | None = None,
+    hide_realm: bool = False,
 ) -> _Verified | Rejected:
     """Catalogue-first verified fetch shared by evidence readers.
 
@@ -291,7 +302,14 @@ def _read_verified(
         )
 
     admitted = _admit_read(
-        store, actor, scope, evidence_id, clock=clock, enabled=enabled, admit=admit
+        store,
+        actor,
+        scope,
+        evidence_id,
+        clock=clock,
+        enabled=enabled,
+        admit=admit,
+        hide_realm=hide_realm,
     )
     if isinstance(admitted, _Refused):
         return reject(admitted)

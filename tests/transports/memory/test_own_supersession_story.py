@@ -43,7 +43,8 @@ async def test_agent_supersedes_own_stale_note_but_nothing_else(
             )
 
         refusals: tuple[tuple[Api, dict[str, Any]], ...] = (
-            (spike, {"fact_ids": [stale]}),
+            (spike, {"fact_ids": [theirs]}),
+            (val, {"fact_ids": [stale]}),
             (spike, {"fact_ids": [theirs], "superseded_by": current}),
             (spike, {"fact_ids": [stale], "superseded_by": theirs}),
             (val, {"fact_ids": [stale], "superseded_by": theirs}),
@@ -54,11 +55,18 @@ async def test_agent_supersedes_own_stale_note_but_nothing_else(
 
         changed = await correct(spike, {"fact_ids": [stale], "superseded_by": current})
         assert changed["outcome"] == "committed"
+        # I-106: its own mistaken candidate, withdrawn with no replacement.
+        mistake = await remember(spike, "Progress: deployed to the wrong host.")
+        withdrawn = await correct(spike, {"fact_ids": [mistake]})
+        assert withdrawn["outcome"] == "committed"
         recalled = await val.call(
             "recall",
             {"scope": SCOPE, "query": "deployed", "trust_filters": ["candidate"]},
         )
         live = {hit["fact_id"] for hit in recalled["hits"]}
         assert stale not in live and current in live
+        assert mistake not in live
+        retained = await val.call("history", {"scope": SCOPE, "fact_id": mistake})
+        assert retained["corrections"][0]["superseded_by"] is None
         history = await val.call("history", {"scope": SCOPE, "fact_id": current})
         assert {fact["fact_id"] for fact in history["facts"]} >= {stale, current}

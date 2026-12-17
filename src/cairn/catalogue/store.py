@@ -1,7 +1,7 @@
 """The catalogue seam: what the rest of Cairn may ask of its store.
 
-Nothing here names a database engine. ``sqlite_store`` is the only
-implementation today; a second one will sit beside it. Callers hold a
+Nothing here names a database engine. ``sqlite_store`` and
+``postgres_store`` implement it side by side. Callers hold a
 ``CatalogueStore`` and never a path or a driver connection.
 """
 

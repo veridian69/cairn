@@ -39,7 +39,7 @@ from uuid import UUID
 
 from cairn.authority.credentials import DATA_OPERATIONS, GrantOperation, PrincipalKind
 from cairn.authority.credentials import mint_token as _mint_token
-from cairn.authority.gate import validate_label
+from cairn.authority.gate import validate_label, validate_realm_id
 from cairn.catalogue.audit import (
     ZERO_HASH,
     ActionKind,
@@ -97,6 +97,11 @@ def bootstrap_realm(
     uuid_factory: Callable[[], UUID],
     entropy: Callable[[int], bytes],
 ) -> BootstrapResult:
+    # Refused here, before any statement: the audit draft's Scope would also
+    # refuse it, but only after the realms INSERT, and PostgreSQL answers
+    # U+0000 in that INSERT with a store failure instead.
+    if validate_realm_id(realm_id) is not None:
+        raise BootstrapError("invalid_realm")
     if validate_label(label) is not None:
         raise BootstrapError("invalid_label")
 
@@ -218,6 +223,8 @@ def recover_realm(
     uuid_factory: Callable[[], UUID],
     entropy: Callable[[int], bytes],
 ) -> RecoveryResult:
+    if validate_realm_id(realm_id) is not None:
+        raise BootstrapError("invalid_realm")
     if (principal_id is None) == (label is None):
         raise BootstrapError("invalid_selector")
     if label is not None and validate_label(label) is not None:

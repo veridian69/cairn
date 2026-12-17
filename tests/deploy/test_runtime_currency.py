@@ -1,4 +1,4 @@
-"""The currency check sees the self-built Redis and FalkorDB pins fall behind."""
+"""The currency check sees runtime pins fall behind: Redis and FalkorDB, PostgreSQL and pgvector."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import ModuleType
 
@@ -200,3 +201,133 @@ def test_unlabelled_container_fails_and_says_so_in_status(tmp_path: Path) -> Non
     assert written["result"] == "failed"
     assert written["lines"] == []
     assert "image labels carry no Redis and FalkorDB pins" in written["error"]
+
+
+def _fake_postgres_docker(
+    tmp_path: Path, entries: list[str], control: str | None
+) -> tuple[dict[str, str], Path]:
+    """A docker that answers `inspect` with `entries` and `cp` with a tar of `control`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    entries_file = tmp_path / "entries.json"
+    entries_file.write_text(json.dumps(entries))
+    archive = tmp_path / "control.tar"
+    with tarfile.open(archive, "w") as tar:
+        if control is not None:
+            data = control.encode()
+            member = tarfile.TarInfo("vector.control")
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+    calls = tmp_path / "calls"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+        'case "$1" in\n'
+        f"  inspect) cat '{entries_file}' ;;\n"
+        f"  cp) cat '{archive}' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    docker.chmod(0o755)
+    return {"PATH": f"{bin_dir}:/usr/bin:/bin"}, calls
+
+
+def _check_postgres(
+    tmp_path: Path, entries: list[str], control: str | None, *extra: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    path, calls = _fake_postgres_docker(tmp_path, entries, control)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(CHECKER),
+            "--postgres-container",
+            "cairn-pg-postgres-1",
+            "--fixtures",
+            str(FIXTURES),
+            *extra,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=path,
+    )
+    return result, calls
+
+
+def _pg(version: str) -> list[str]:
+    return ["PG_MAJOR=" + version.split(".")[0], f"PG_VERSION={version}-1.pgdg12+1"]
+
+
+CONTROL = "comment = 'vector data type'\ndefault_version = '{}'\nrelocatable = true\n"
+
+
+def test_postgres_runtime_on_newest_patches_is_current(tmp_path: Path) -> None:
+    # Tags recorded on 14 December 2026: REL_17_12 and pgvector v0.8.7 are the
+    # newest patches on their lines; PostgreSQL 18 and 19 and pgvector 1.0 are
+    # newer lines.
+    result, calls = _check_postgres(tmp_path, _pg("17.12"), CONTROL.format("0.8.7"))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "postgresql 17.12: newer-line-available; "
+        "newer lines (information only): 18.7, 19.0",
+        "pgvector 0.8.7: newer-line-available; newer lines (information only): 1.0.0",
+    ]
+    # Read-only: the container is inspected and one file copied out; nothing runs in it.
+    assert calls.read_text().splitlines() == [
+        "inspect --format {{json .Config.Env}} cairn-pg-postgres-1",
+        "cp cairn-pg-postgres-1:/usr/share/postgresql/17/extension/vector.control -",
+    ]
+
+
+def test_postgres_runtime_behind_patch_is_exit_1(tmp_path: Path) -> None:
+    status = tmp_path / "status.json"
+    result, _ = _check_postgres(
+        tmp_path, _pg("17.10"), CONTROL.format("0.8.5"), "--status", str(status)
+    )
+    assert result.returncode == 1, result.stderr
+    postgres, vector = result.stdout.splitlines()
+    assert postgres.startswith("postgresql 17.10: behind-patch; 17.12 available;")
+    assert vector.startswith("pgvector 0.8.5: behind-patch; 0.8.7 available;")
+    written = json.loads(status.read_text())
+    assert written["result"] == "behind-patch"
+    assert written["lines"] == [postgres, vector]
+
+
+def test_postgres_version_without_a_release_tag_fails(tmp_path: Path) -> None:
+    # REL_17_BETA1 and REL_17_RC1 are in the recorded tags and are not releases.
+    result, _ = _check_postgres(tmp_path, _pg("17.99"), CONTROL.format("0.8.7"))
+    assert result.returncode == 2
+    assert "postgresql 17.99: not an upstream release" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("entries", "control", "message"),
+    [
+        (["PG_MAJOR=17"], CONTROL.format("0.8.7"), "name no PostgreSQL release"),
+        (
+            ["PG_MAJOR=16", "PG_VERSION=17.12-1.pgdg12+1"],
+            CONTROL.format("0.8.7"),
+            "name no PostgreSQL release",
+        ),
+        (_pg("17.12"), "comment = 'vector'\n", "names no default_version"),
+        (_pg("17.12"), None, "is not a file"),
+        # Non-ASCII digits never reach the copied path.
+        (
+            ["PG_MAJOR=١٧", "PG_VERSION=١٧.١٢-1"],
+            CONTROL.format("0.8.7"),
+            "name no PostgreSQL release",
+        ),
+        (_pg("17.12"), "x" * (70 * 1024), "is larger than 65536 bytes"),
+    ],
+)
+def test_unreadable_postgres_runtime_fails_and_says_so(
+    tmp_path: Path, entries: list[str], control: str | None, message: str
+) -> None:
+    status = tmp_path / "status.json"
+    result, _ = _check_postgres(tmp_path, entries, control, "--status", str(status))
+    assert result.returncode == 2
+    written = json.loads(status.read_text())
+    assert written["result"] == "failed"
+    assert written["lines"] == []
+    assert message in written["error"]

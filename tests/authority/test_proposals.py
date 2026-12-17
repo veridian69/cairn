@@ -434,6 +434,18 @@ def test_proposal_target_must_be_legal_ancestor(
     assert h._rows(tmp_path, "SELECT count(*) FROM memory_proposals") == [(0,)]
 
 
+def test_proposal_target_may_be_the_source_scope_itself(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # Ruled 16 December 2026: a target equal to the source scope
+    # is accepted. Browse validates a fact in place this way.
+    seed(tmp_path)
+    p, s = replace(proposal(), target_scope=h._SOURCE_SCOPE), service(tmp_path)
+    assert isinstance(invoke(s, "propose", p), Committed)
+    stored = read(s, p)
+    assert stored.state == "pending" and stored.target_scope == h._SOURCE_SCOPE
+
+
 @pytest.mark.parametrize(
     "reason",
     ["", "é" * 2049, "-----BEGIN RSA PRIVATE KEY-----"],

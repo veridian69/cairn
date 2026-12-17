@@ -475,6 +475,40 @@ def test_recover_with_label_creates_new_principal_and_credential(
     assert _count(config.paths.data, "credentials") == 2
 
 
+@pytest.mark.parametrize("realm_id", ["acme\x00", "Acme", "", "a" * 64])
+def test_bootstrap_and_recover_refuse_an_invalid_realm_id_before_the_store(
+    tmp_path: Path, realm_id: str
+) -> None:
+    # The configuration names a data directory that does not exist: reaching
+    # the store would fail differently, so invalid_realm proves the order.
+    config = _config(tmp_path / "absent")
+
+    with pytest.raises(BootstrapError) as bootstrapped:
+        bootstrap_realm(
+            config,
+            realm_id=realm_id,
+            label="operator",
+            clock=lambda: NOW,
+            uuid_factory=_uuid_seq(0x30000000),
+            entropy=_fixed_entropy(),
+        )
+    with pytest.raises(BootstrapError) as recovered:
+        recover_realm(
+            config,
+            realm_id=realm_id,
+            principal_id=None,
+            label="operator",
+            clock=lambda: NOW,
+            uuid_factory=_uuid_seq(0x30000000),
+            entropy=_fixed_entropy(),
+        )
+
+    assert (bootstrapped.value.code, recovered.value.code) == (
+        "invalid_realm",
+        "invalid_realm",
+    )
+
+
 def test_recover_refuses_unknown_realm(tmp_path: Path) -> None:
     config = _migrated(tmp_path)
 

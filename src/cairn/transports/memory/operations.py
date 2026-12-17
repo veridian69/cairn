@@ -110,7 +110,20 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "not lie more than a day ahead: such a write is invalid_request "
             "with detail reason invalid_body or invalid_validity. "
             "A superseded fact that is already withdrawn is refused with "
-            "detail reason fact_already_invalidated."
+            "detail reason fact_already_invalidated. A write the secret "
+            "screen refuses is secret_rejected, retry never, and stores "
+            "nothing; detail names one rule and the field, never the text, "
+            "and other rules may also have matched. If the refused text "
+            "holds a credential or any random-looking value (a key, a "
+            "token or password value, a digest, an encoded string), do not "
+            "store it in any wording: name it by a safe label or leave it "
+            "out. Only if the rule is cairn.secret/v1/contextual-entropy "
+            "and the long run is a readable identifier made of words, such "
+            "as a path, a host name or a variable name, may you write it "
+            "again with the identifier before the credential word (token, "
+            "secret, password, credential and similar), as a new call with "
+            "a fresh idempotency_key. If that is refused too, stop and "
+            "report it."
         ),
         RememberRequest,
         RememberResult,
@@ -278,11 +291,15 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "only capacity. Omitting superseded_by or setting null means "
             "withdrawal WITHOUT a replacement link; use that only for an "
             "intentional withdrawal. Without invalidate authority you may "
-            "still supersede candidate facts you remembered yourself: "
-            "superseded_by is then required and must name another live fact "
-            "you remembered at the same scope; you must still be allowed to "
-            "write both facts' classifications. Withdrawing a validated fact "
-            "needs promote authority as well as invalidate. superseded_by "
+            "still withdraw or supersede candidate facts you remembered "
+            "yourself, while you are still allowed to write their "
+            "classification at their scope: superseded_by, if given, must "
+            "name another live fact you remembered at the same scope, in a "
+            "classification you are still allowed to write. Any "
+            "other fact (another principal's, promoted, validated or "
+            "failed-approach) is refused with authorisation_denied unless "
+            "you hold invalidate authority over it. Withdrawing a validated "
+            "fact needs promote authority as well as invalidate. superseded_by "
             "may not name a fact being corrected, nor one that is itself "
             "withdrawn. A named fact that is already withdrawn is refused "
             "with invalid_request and detail reason fact_already_invalidated: "
@@ -376,8 +393,8 @@ OPERATIONS += (
         "/memory/v2/propose",
         (
             "Record a source-scoped proposal; does not publish facts. "
-            "target_scope must be a strict ancestor of the source scope in "
-            "the same realm: a child, sibling or equal scope is refused with "
+            "target_scope must be the source scope or an ancestor of it in "
+            "the same realm: a child or sibling scope is refused with "
             "invalid_request and detail reason invalid_target."
         ),
         ProposeRequest,

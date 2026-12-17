@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -486,6 +487,22 @@ def test_budget_too_small_uses_page_rejection(
         _SCOPE, evidence, budget=expected.minimum_budget, query="deterministic"
     )
     assert isinstance(_call(tmp_path, fits), EvidenceWindowResult)
+
+
+def test_a_realm_that_does_not_exist_answers_as_one_without_a_grant(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # I-105: the memory surface does not say whether a realm
+    # exists; the audit event still does.
+    evidence = _seeded(tmp_path)
+    attic = _ScriptedAttic()
+    nowhere = replace(_SCOPE, realm="nowhere")
+    refused = _call(tmp_path, EvidenceWindow(nowhere, evidence, query="x"), attic)
+    assert isinstance(refused, Rejected)
+    assert refused.failure.code is FailureCode.AUTHORISATION_DENIED
+    assert attic.fetches == []
+    codes = [r[0] for r in _rows(tmp_path, "SELECT reason_code FROM audit_events")]
+    assert "realm_not_found" in codes
 
 
 def test_unknown_evidence_is_not_found(catalogue: Catalogue, tmp_path: Path) -> None:
