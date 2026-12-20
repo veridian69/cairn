@@ -1,8 +1,7 @@
-"""Shared integrity, SQLite snapshot and retention operations (no dependencies)."""
+"""Shared integrity and retention operations (no dependencies)."""
 import hashlib
 import os
 import re
-import sqlite3
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -37,19 +36,6 @@ def verify_checksums(root):
     actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.name!='SHA256SUMS'}
     if not seen or actual!=seen: raise ValueError('checksum coverage mismatch')
     return seen
-
-def sqlite_backup(source,dest):
-    source=Path(source).resolve(); dest=Path(dest)
-    if not source.is_file(): raise ValueError(f'missing database: {source}')
-    src=sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=20)
-    dst=sqlite3.connect(dest)
-    try:
-        src.backup(dst)
-        dst.execute('PRAGMA journal_mode=DELETE')
-        result=dst.execute('PRAGMA integrity_check').fetchall()
-        if result!=[('ok',)]: raise ValueError('SQLite integrity check failed')
-    finally: dst.close(); src.close()
-    os.chmod(dest,0o600)
 
 def retained_names(names,daily=30,weekly=8,monthly=6):
     ordered=sorted((n for n in names if SET_NAME.fullmatch(n)),reverse=True)

@@ -6,7 +6,7 @@ receive one today must be stored as bytes there and bound as ``Utf8Text``
 
 * ``test_nul_reaches_column`` stores a value carrying raw U+0000 through the
   lowest public authority entry point that admits it, and reads it back from
-  SQLite byte for byte. Each id names one column (and the path, where a
+  the catalogue byte for byte. Each id names one column (and the path, where a
   column has more than one).
 * ``test_nul_reaches_column_over_transport`` repeats facts.body and the two
   relationship reasons over the real REST and MCP memory transports, so
@@ -14,24 +14,15 @@ receive one today must be stored as bytes there and bound as ``Utf8Text``
 * ``test_nul_is_refused`` shows, for every other column that takes caller
   text directly, where the NUL is stopped and with which code.
 
-The schema is not a second line of defence: SQLite's ``length()`` and
-``GLOB`` stop at the first NUL, so the identifier CHECKs pass a value with a
-NUL suffix (``test_sqlite_identifier_checks_stop_at_nul``). Python
-validation is the only thing keeping U+0000 out of those columns.
-
-Every test that asks for ``catalogue`` runs on both backends unless it is
-marked: seeding goes through a store connection, with the same rows the
-authority and administration tests' raw-SQL fixtures write, and the services
-are built here over ``catalogue.store``. On PostgreSQL the read-back of the
-seven columns is ``cairn.octets(...)`` and the store's own decoding.
+The tests seed through a store connection and build the services over
+``catalogue.store``. They check both the stored bytes with
+``cairn.octets(...)`` and the store's decoding.
 """
 
 import hashlib
-import sqlite3
 import sys
 import threading
 from collections.abc import Callable
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -91,7 +82,6 @@ from cairn.catalogue.audit import (  # noqa: E402
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME  # noqa: E402
 from cairn.catalogue.store import CatalogueStore  # noqa: E402
 from cairn.catalogue.transactions import (  # noqa: E402
     CatalogueTransactions,
@@ -110,8 +100,8 @@ NUL_TEXT = "\x00synthetic\x00nul value\x00"
 
 # The tests' own statements, which a PostgreSQL store accepts through the
 # fixture's extended registry, besides the shared seeds' (``v.TEST_SHAPES``).
-# Each read-back is registered in its SQLite form; ``octets()`` gives the
-# same text on SQLite and ``cairn.octets(...)`` on PostgreSQL.
+# Register the native PostgreSQL form of the read-backs that use
+# ``StoreConnection.octets()`` when they execute.
 _READ_BACK = (
     ("facts", "body", " WHERE fact_id = ?"),
     ("facts", "body", ""),
@@ -128,11 +118,11 @@ TEST_SHAPES = (
         text
         for table, column, where in _READ_BACK
         for text in (
-            f"SELECT CAST({column} AS BLOB) FROM {table}{where}",
+            f"SELECT cairn.octets({column}) FROM {table}{where}",
             f"SELECT {column} FROM {table}{where}",
         )
     ),
-    "SELECT CAST(metadata AS BLOB) FROM assertions",
+    "SELECT cairn.octets(metadata) FROM assertions",
     "SELECT reason_code FROM audit_events WHERE outcome = 'deny'",
     "SELECT count(*) FROM evidence_records",
     "SELECT count(*) FROM assertions",
@@ -310,14 +300,6 @@ def _seed_manager(catalogue: Catalogue) -> CatalogueStore:
 
 
 # --- reading back ------------------------------------------------------------
-
-
-def _stored_text(path: Path, sql: str) -> list[str]:
-    connection = sqlite3.connect(path / CATALOGUE_FILENAME)
-    try:
-        return [str(row[0]) for row in connection.execute(sql).fetchall()]
-    finally:
-        connection.close()
 
 
 def _assert_stored(
@@ -601,14 +583,10 @@ def anyio_backend() -> str:
 async def test_nul_reaches_column_over_transport(
     catalogue: Catalogue, transport: str
 ) -> None:
-    """The remembered fact carries an evidence payload, which the
-    resolution then cites, so the server is composed with the Attic: on the
-    fixture's catalogue (``support.served``), SQLite's file beside it or,
-    with ``store:``, PostgresAttic in its database. The calls are the
-    test's (``served.driving``); on PostgreSQL nothing is opened under the
-    data path meanwhile (``served.nothing_opened_under``). httpx sends U+0000 as the JSON escape
-    \\u0000, the only way JSON can carry it; the transport decodes it to a
-    raw NUL and nothing refuses it."""
+    """The remembered fact carries an evidence payload, which the resolution
+    cites. The application uses the fixture's catalogue and its Attic, without
+    opening anything under the data path. HTTP carries NUL as a JSON escape,
+    and both transports decode it back to a raw NUL."""
     store = _create(catalogue)
     credential_id = uuid4()
     minted = mint_token(credential_id, lambda count: bytes(range(count)))
@@ -624,13 +602,8 @@ async def test_nul_reaches_column_over_transport(
         catalogue, "c", lambda: build_application(config, clock=lambda: f._NOW)
     )
     await anyio.to_thread.run_sync(catalogue.hand_over, "c")
-    guarded = (
-        served.nothing_opened_under(config.paths.data)
-        if catalogue.backend == "postgres"
-        else nullcontext()
-    )
     try:
-        with guarded:
+        with served.nothing_opened_under(config.paths.data):
             async with (
                 LifespanManager(application),
                 AsyncClient(
@@ -740,10 +713,7 @@ def _bootstrap(catalogue: Catalogue, realm_id: str, label: str) -> None:
 
 
 def _bootstrap_realm_id(catalogue: Catalogue) -> object:
-    # bootstrap_realm validates realm_id before its first statement, so both
-    # backends give the same closed code. Before that validation
-    # SQLite refused through the audit draft's Scope after the realms INSERT,
-    # and PostgreSQL through the database's own 22021 on that INSERT.
+    # Bootstrap validates the realm ID before its first statement.
     with pytest.raises(BootstrapError) as refused:
         _bootstrap(catalogue, "acme\x00", "operator")
     return refused.value.code
@@ -902,12 +872,12 @@ def test_nul_is_refused(
     [
         pytest.param(
             _bootstrap_realm_id,
-            {"sqlite": "invalid_realm", "postgres": "invalid_realm"},
+            "invalid_realm",
             id="realms.realm_id-boot",
         ),
         pytest.param(
             _bootstrap_label,
-            {"sqlite": "invalid_label", "postgres": "invalid_label"},
+            "invalid_label",
             id="principals.label-boot",
         ),
     ],
@@ -915,9 +885,9 @@ def test_nul_is_refused(
 def test_nul_is_refused_by_bootstrap(
     catalogue: Catalogue,
     refuse: Callable[[Catalogue], object],
-    code: dict[str, str],
+    code: str,
 ) -> None:
-    assert refuse(catalogue) == code[catalogue.backend]
+    assert refuse(catalogue) == code
 
 
 def test_escaped_nul_in_metadata_is_stored_as_the_escape(
@@ -936,18 +906,3 @@ def test_escaped_nul_in_metadata_is_stored_as_the_escape(
             ).fetchall()
         ]
     assert stored == [escaped.encode("utf-8")]
-
-
-@pytest.mark.sqlite_only
-def test_sqlite_identifier_checks_stop_at_nul(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    # SQLite's own length() and GLOB: a test of the engine. The catalogue
-    # fixture is asked for only so that the marker keeps the SQLite case.
-    # Not a public path: evidence that the schema is no backstop. length()
-    # and GLOB read up to the first NUL, so ck_principals_label passes a
-    # label whose visible prefix is lawful and whose tail is not.
-    f._seed_catalogue(tmp_path)
-    smuggled = "agent\x00NOT A LABEL"
-    f._insert_principal(tmp_path, uuid4(), label=smuggled)
-    assert _stored_text(tmp_path, "SELECT label FROM principals") == [smuggled]

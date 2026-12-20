@@ -1,9 +1,8 @@
-"""Bounded synthetic evaluation truth and scoring; never proof of provider use.
+"""Bounded synthetic evaluation truth; never proof of provider use.
 
 The live runner owns instance isolation, projection and provider provenance.
 This module performs no I/O and makes no semantic-evidence claim. Expected
-labels remain outside provider inputs. A successful score is necessary, not
-sufficient, for accepting a real semantic run.
+labels remain outside provider inputs.
 """
 
 import copy
@@ -184,65 +183,3 @@ def seed_events(corpus: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(
         events, key=lambda event: (event["recorded_at"], event["kind"] != "fact")
     )
-
-
-def measure(returned: list[str], relevant: list[str], *, top_k: int) -> dict[str, Any]:
-    """Unique true positives; duplicate positions never inflate precision."""
-    _require(type(top_k) is int and top_k > 0)
-    truth, selected = set(relevant), returned[:top_k]
-    true_positives = len(set(selected) & truth)
-    first = next((i for i, label in enumerate(selected, 1) if label in truth), None)
-    return {
-        "precision_at_k": true_positives / len(selected) if selected else None,
-        "recall_at_k": true_positives / len(truth) if truth else None,
-        "reciprocal_rank_at_k": (1 / first if first else 0) if truth else None,
-        "returned_count": len(returned),
-        "irrelevant_at_k": sum(label not in truth for label in selected),
-        "irrelevant_returned": sum(label not in truth for label in returned),
-        "duplicate_returned": len(returned) - len(set(returned)),
-    }
-
-
-def assess_query(
-    corpus: dict[str, Any],
-    query: dict[str, Any],
-    returned: list[str],
-    *,
-    projection_complete: bool,
-    semantic_degraded: bool,
-) -> dict[str, Any]:
-    """Assess supplied observations; this cannot authenticate their provenance."""
-    _require(
-        isinstance(returned, list)
-        and len(returned) <= 128
-        and all(isinstance(label, str) for label in returned)
-    )
-    known = {fact["label"]: fact for fact in corpus["facts"]}
-    metrics = measure(returned, query["relevant"], top_k=query["top_k"])
-    failures: list[str] = []
-    checks = {
-        "projection_incomplete": projection_complete is True,
-        "semantic_degraded": semantic_degraded is False,
-        "unknown_label": all(label in known for label in returned),
-        "hidden_scope": all(
-            known[label]["scope"] == "job" for label in returned if label in known
-        ),
-        "duplicate_result": metrics["duplicate_returned"] == 0,
-        "forbidden_fact": not set(returned) & set(query.get("forbidden", [])),
-        "superseded_fact": not set(returned)
-        & {correction["source"] for correction in corpus["corrections"]},
-    }
-    if query["relevant"]:
-        checks["recall"] = metrics["recall_at_k"] >= query["minimum_recall"]
-    if "require_top_one" in query:
-        checks["top_one"] = bool(returned) and returned[0] == query["require_top_one"]
-    if "maximum_irrelevant" in query:
-        checks["irrelevant_clutter"] = (
-            metrics["irrelevant_returned"] <= query["maximum_irrelevant"]
-        )
-    failures.extend(name for name, passed in checks.items() if not passed)
-    return {
-        "metrics": metrics,
-        "expectations_met": not failures,
-        "failed_expectations": failures,
-    }

@@ -1,6 +1,7 @@
 """Opt-in subscribed CLI handover against disposable, in-process Cairn.
 
-No productive Cairn configuration is loaded. See docs/host-handover.md.
+Self-test and run require local Docker and the pinned PostgreSQL image from
+deploy/images.lock. See docs/host-handover.md for the provider prerequisites.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import shutil
 import signal
 import sys
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
+from contextlib import AbstractContextManager, AsyncExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,7 +36,6 @@ from httpx import (
 
 from cairn.bootstrap.procedures import bootstrap_realm
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.verification import verify_catalogue
 from cairn.client import (
     DurableObservation,
@@ -47,7 +47,7 @@ from cairn.client import (
     TurnInput,
 )
 from cairn.runtime.composition import build_application
-from cairn.runtime.config import AtticConfig, CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import AtticConfig, CairnConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 1024 * 1024
@@ -420,20 +420,10 @@ class LoseRememberResponse(AsyncBaseTransport):
 
 
 async def handover(
-    root: Path, ask: Ask, report: dict[str, Any] | None = None
+    config: CairnConfig, ask: Ask, report: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     now = datetime.now(UTC)
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=uuid4(),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=root / "data", credentials=root / "credentials"),
-        attic=AtticConfig(enabled=True),
-    )
-    config.paths.data.mkdir()
-    config.paths.credentials.mkdir()
-    migrate_catalogue(config, lambda: now)
+    config = config.model_copy(update={"attic": AtticConfig(enabled=True)})
     boot = bootstrap_realm(
         config,
         realm_id="synthetic",
@@ -704,6 +694,12 @@ async def handover(
     return report
 
 
+def provision() -> AbstractContextManager[CairnConfig]:
+    from demo_postgres import disposable_postgres
+
+    return disposable_postgres()
+
+
 async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     locations = preflight() if args.mode != "self-test" else {}
     if args.mode == "preflight":
@@ -733,8 +729,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         return await fixture_ask(provider, task, context)
 
     try:
-        with TemporaryDirectory(prefix="cairn-host-handover-") as directory:
-            await handover(Path(directory), callback, report)
+        with provision() as config:
+            await handover(config, callback, report)
         report["status"] = "passed"
     except HostFailure as failure:
         report.update(status="failed", code=str(failure))

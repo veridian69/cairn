@@ -84,11 +84,8 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
 )
-from cairn.catalogue.sqlite import (
-    canonical_timestamp,
-    parse_timestamp,
-)
 from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,

@@ -272,7 +272,7 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     # a predecessor shown in history intent; history, recall-page and suggest
     # keep MemoryFactBody, so their schemas stay as frozen. A client that
     # validates the closed hit schema refuses such a hit, and one that
-    # validates suggest's closed policy set refuses the fused/v1 strings, so
+    # validates suggest's closed policy set refuses the fused strings, so
     # clients upgrade first (docs/clients.md, as above).
     # Both recall hit forms bound relevance_score to [0, 1] and publish
     # superseded_by as a UUID; MemoryFactBody keeps its unbounded score.
@@ -304,7 +304,8 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     )
     assert summary.startswith(
         "Recall authorised, attributed memories, ranked deterministically; "
-        "policy names the ranking (fused/v1) "
+        "policy names the ranking (fused/v2 when PostgreSQL's staged "
+        "semantic source answered, else fused/v1) "
     )
     legacy["summary"] = summary
     # The sixth again: recall's 400 may also be the question packet, and only

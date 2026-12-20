@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from cairn_install import core
 from cairn_install.core import MAX_OUTPUT, Context, InstallError, open_context
 
 
@@ -32,7 +33,8 @@ def create(tmp_path: Path) -> Context:
         tmp_path / "state",
         "demo",
         create={
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 18000,
             "semantic": False,
             "source": str(tmp_path),
@@ -207,44 +209,6 @@ def test_quiet_commands_keep_diagnostics_in_plain_log(
         )
         assert "diagnostic-detail" not in capsys.readouterr().out
         assert "diagnostic-detail" in (ctx.directory / "commands.log").read_text()
-
-
-def test_quiet_kubectl_reads_stay_in_the_transcript(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    kubectl = tmp_path / "kubectl"
-    kubectl.write_text("#!/bin/sh\nprintf 'synthetic pod inventory\\n'\n")
-    kubectl.chmod(0o755)
-    with create(tmp_path) as ctx:
-        assert "synthetic pod inventory" in ctx.command(
-            [str(kubectl), "--context", "test", "get", "pods", "-o", "json"]
-        )
-        assert capsys.readouterr().out == ""
-        log = (ctx.directory / "commands.log").read_text()
-        assert "kubectl --context test get pods -o json" in log
-        assert "synthetic pod inventory" in log
-
-
-def test_kubectl_context_named_like_read_does_not_hide_mutation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    kubectl = tmp_path / "kubectl"
-    kubectl.write_text("#!/bin/sh\nprintf 'deleted synthetic resource\\n'\n")
-    kubectl.chmod(0o755)
-    with create(tmp_path) as ctx:
-        ctx.command(
-            [
-                str(kubectl),
-                "--context",
-                "get",
-                "--namespace",
-                "wait",
-                "delete",
-                "pod/demo",
-            ]
-        )
-        output = capsys.readouterr().out
-        assert "delete pod/demo" in output
 
 
 def test_verbose_output_still_redacts_secrets(
@@ -834,3 +798,88 @@ def test_adoption_makes_rename_durable_before_clearing_journal(
             assert resumed.replace_file(path, "new") is True
     assert events[0] == f"fsync:{path.parent}"
     assert events[1] == "save:"
+
+
+# Moved from test_native_foreground.py when the disposable and native modes
+# were removed: they exercise Context.command's own process-group handling.
+def test_command_signal_after_reap_never_signals_reused_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_wait = subprocess.Popen.wait
+
+    def wait(child: subprocess.Popen[bytes], *args: Any, **kwargs: Any) -> int:
+        result = real_wait(child, *args, **kwargs)
+        if child.args == [sys.executable, "-c", "pass"]:
+            os.kill(os.getpid(), signal.SIGINT)
+        return result
+
+    def unsafe_stop(child: subprocess.Popen[bytes]) -> None:
+        pytest.fail("A reaped child's process group cannot be signalled")
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    monkeypatch.setattr(core, "stop_command_group", unsafe_stop)
+    with create(tmp_path) as ctx:
+        with pytest.raises(InstallError, match="interrupted at completion") as caught:
+            ctx.command([sys.executable, "-c", "pass"])
+        assert caught.value.code == "interrupted"
+
+
+def test_command_signal_during_observation_cleans_unreaped_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    real_stop = core.stop_command_group
+
+    def observe(child: subprocess.Popen[bytes]) -> bool:
+        children.append(child)
+        assert child.returncode is None
+        raise KeyboardInterrupt
+
+    def stop(child: subprocess.Popen[bytes]) -> None:
+        assert child.returncode is None
+        real_stop(child)
+
+    monkeypatch.setattr(core, "owned_child_running", observe)
+    monkeypatch.setattr(core, "stop_command_group", stop)
+    with create(tmp_path) as ctx:
+        with pytest.raises(InstallError, match="interrupted or timed out"):
+            ctx.command([sys.executable, "-c", "import time;time.sleep(60)"])
+    assert children[0].returncode is not None
+
+
+@pytest.mark.parametrize("denied_signal", [signal.SIGTERM, signal.SIGKILL])
+def test_denied_group_signal_is_never_read_as_a_stopped_group(
+    denied_signal: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Converted from the Darwin permission test: on Linux, EPERM leaves the
+    # group's fate unknown, so cleanup fails rather than assuming it stopped.
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time;time.sleep(60)"], start_new_session=True
+    )
+    real_killpg = os.killpg
+    calls: list[int] = []
+
+    def deny(group: int, number: int) -> None:
+        assert group == child.pid
+        calls.append(number)
+        if number == denied_signal:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", deny)
+    try:
+        with pytest.raises(InstallError) as error:
+            core._signal_command_group(child.pid, denied_signal)
+        assert error.value.code == "cleanup_failed"
+        assert calls == [denied_signal]
+        assert child.returncode is None
+    finally:
+        real_killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+
+
+def test_vanished_group_counts_as_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    def vanished(group: int, number: int) -> None:
+        raise ProcessLookupError(3, "No such process")
+
+    monkeypatch.setattr(os, "killpg", vanished)
+    core._signal_command_group(2**22, signal.SIGTERM)

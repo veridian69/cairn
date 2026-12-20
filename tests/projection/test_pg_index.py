@@ -31,7 +31,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -44,7 +44,7 @@ import pytest
 
 import cairn.authority.memory as memory_module
 import cairn.projection.pg_index as pg_index
-from cairn.authority import recall_pipeline, semantic_ranking
+from cairn.authority import descriptor_cache, recall_pipeline, semantic_ranking
 from cairn.authority.gate import Actor
 from cairn.authority.housekeeping import suggest
 from cairn.authority.housekeeping_types import Suggest
@@ -65,20 +65,30 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.descriptors import canonical_bytes, document
+from cairn.catalogue.descriptors import canonical_bytes, document, parse_stored
 from cairn.catalogue.pg_migration import initialise_instance
 from cairn.catalogue.pg_statements import load_document
 from cairn.catalogue.postgres_store import SEARCH_PATH, PostgresStore
 from cairn.catalogue.sql_scan import normalise
-from cairn.catalogue.store import CatalogueStore, StoreError
-from cairn.catalogue.transactions import CatalogueTransactions
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreConstraintViolation,
+    StoreError,
+    StoreWriteConnection,
+)
+from cairn.catalogue.timestamps import canonical_timestamp
+from cairn.catalogue.transactions import (
+    CatalogueTransactionError,
+    CatalogueTransactions,
+    CommitAmbiguity,
+)
 from cairn.projection.adapter import (
     FactProjected,
     ProjectedFactState,
     ProjectionFailed,
     QueryEmbeddingError,
 )
-from cairn.projection.delivery import deliver_projection_outbox
+from cairn.projection.delivery import DeliveryReport, deliver_projection_outbox
 from cairn.projection.embedding import (
     EMBEDDING_CANARIES,
     QUERY_SECONDS,
@@ -230,8 +240,6 @@ class Recording:
     """The store, recording every write statement with its write block and
     whether the writer gate was held, counting reads, and raising
     ``StoreError`` at the first statement starting with ``fail``."""
-
-    dialect = "postgres"
 
     def __init__(
         self, store: PostgresStore, gate: Any, fail: str | None = None
@@ -1062,6 +1070,232 @@ def test_the_formatter_sends_float32_text_and_refuses_what_cannot_be_stored() ->
 # --- Ruling 8: repair (design note 2b, decision 3) -----------------------------
 
 
+def test_staged_rebuild_replaces_work_before_clear_and_drains_in_order(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pair = Pair()
+    index = world.index(pair)
+    facts = {
+        number: world.fact(f"rebuild sample {number}", number=number)
+        for number in (5, 1, 4, 2, 3)
+    }
+    later = canonical_timestamp(NOW + timedelta(minutes=1))
+    world.admin(
+        "UPDATE facts SET recorded_at = ? WHERE fact_id = ?", later, str(facts[1])
+    )
+    world.admin(
+        "INSERT INTO projection_outbox "
+        "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
+        "VALUES (?, 'fact-ingested', ?, ?, ?, 2)",
+        str(uuid4()),
+        str(facts[5]),
+        str(uuid4()),
+        AT,
+    )
+    stale = world.fact("stale projection")
+    assert index.project(state(stale, "stale projection")) == FactProjected()
+    world.admin("DELETE FROM facts WHERE fact_id = ?", str(stale))
+    calls = pair.projection.calls
+    order = (2, 3, 4, 5, 1)
+    expected = [
+        (str(facts[number]), "fact-rebuild", None, later if number == 1 else AT, 0)
+        for number in order
+    ]
+    clear = index.clear
+    project = index.project
+    observed: list[tuple[Any, ...]] = []
+    projected: list[UUID] = []
+
+    def clear_after_staging(partitions: tuple[str, ...] | None) -> None:
+        assert partitions is None
+        assert not world.gate.locked()
+        # The admin connection can see the entire replacement before clear.
+        observed.extend(
+            world.admin(
+                "SELECT fact_id, kind, mutation_id, created_at, attempts "
+                "FROM projection_outbox ORDER BY sequence"
+            )
+        )
+        clear(partitions)
+
+    def record_project(state: ProjectedFactState) -> FactProjected | ProjectionFailed:
+        projected.append(state.fact_id)
+        return project(state)
+
+    monkeypatch.setattr(index, "clear", clear_after_staging)
+    monkeypatch.setattr(index, "project", record_project)
+    recording = Recording(world.store, world.gate)
+    tx = world.transactions(recording)
+    assert stage_rebuild(tx.store, tx, index, uuid_factory=uuid4) == (1, 5)
+    assert observed == expected
+    assert pair.projection.calls == calls
+    assert projected == []
+    assert world.held(stale) == ((), ())
+    assert all(world.held(fact) == ((), ()) for fact in facts.values())
+    # Pin the plans against the actual producer SQL on a small fixture.
+    # Suppress sequential scans so the index access paths can be checked
+    # without a volume-dependent cost comparison.
+    ((scan, bind),) = recording.bound
+    work_id = world.admin(
+        "SELECT work_id FROM projection_outbox ORDER BY sequence LIMIT 1"
+    )[0][0]
+    assert deliver_projection_outbox(tx, index, clock=lambda: NOW, limit=2) == (
+        DeliveryReport(delivered=2, failed=0, remaining=3)
+    )
+    (fetch,) = [
+        sql for _, sql, _ in recording.sent if sql.startswith("SELECT p.work_id")
+    ]
+    confirms = [
+        sql
+        for _, sql, _ in recording.sent
+        if sql.startswith("DELETE FROM projection_outbox WHERE")
+    ]
+    assert len(confirms) == 2
+    plans: tuple[tuple[str, tuple[object, ...], str], ...] = (
+        (scan, bind, "ix_facts_recorded_fact"),
+        (fetch, (2,), "projection_outbox_pkey"),
+        (confirms[0], (work_id, 0), "projection_outbox_work_id_key"),
+    )
+    world.admin("SET enable_seqscan = off")
+    try:
+        for sql, parameters, expected_index in plans:
+            plan = "\n".join(
+                row[0] for row in world.admin("EXPLAIN " + sql, *parameters)
+            )
+            assert expected_index in plan, plan
+            assert "Sort Key" not in plan, plan
+    finally:
+        world.admin("RESET enable_seqscan")
+    assert deliver_projection_outbox(tx, index, clock=lambda: NOW, limit=2) == (
+        DeliveryReport(delivered=2, failed=0, remaining=1)
+    )
+    assert deliver_projection_outbox(tx, index, clock=lambda: NOW, limit=2) == (
+        DeliveryReport(delivered=1, failed=0, remaining=0)
+    )
+    assert projected == [facts[number] for number in order]
+    assert set(index.coverage_audit(key()).present) == {
+        str(fact) for fact in facts.values()
+    }
+
+
+def test_a_failed_rebuild_enqueue_rolls_back_before_clear(world: World) -> None:
+    pair = Pair()
+    index = world.index(pair)
+    first = world.fact("previously indexed")
+    second = world.fact("pending indexing")
+    assert index.project(state(first, "previously indexed")) == FactProjected()
+    world.enqueue(second)
+    rows = world.admin("SELECT * FROM projection_outbox")
+    held = world.held(first)
+    # The second INSERT violates the work-id uniqueness constraint, after
+    # deleting the old work and inserting the first row in the same write.
+    duplicate = uuid4()
+    with pytest.raises(StoreConstraintViolation) as error:
+        stage_rebuild(
+            world.store, world.transactions(), index, uuid_factory=lambda: duplicate
+        )
+    assert error.value.name == "projection_outbox_work_id_key"
+    assert world.admin("SELECT * FROM projection_outbox") == rows
+    assert world.held(first) == held
+    assert stage_rebuild(
+        world.store, world.transactions(), index, uuid_factory=uuid4
+    ) == (1, 2)
+    assert deliver(world, index) == DeliveryReport(delivered=2, failed=0, remaining=0)
+    assert world.held(first) == held
+
+
+@pytest.mark.parametrize("persisted", [False, True], ids=["rolled_back", "persisted"])
+def test_staged_rebuild_delivery_retries_after_a_lost_confirmation(
+    world: World,
+    persisted: bool,
+) -> None:
+    pair = Pair()
+    index = world.index(pair)
+    bodies = ("rebuild first", "rebuild second", "rebuild third")
+    first, second, third = (world.fact(body) for body in bodies)
+    assert stage_rebuild(
+        world.store, world.transactions(), index, uuid_factory=uuid4
+    ) == (0, 3)
+    other_work = str(uuid4())
+    world.admin(
+        "INSERT INTO projection_outbox "
+        "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
+        "VALUES (?, 'fact-ingested', ?, ?, ?, 2)",
+        other_work,
+        str(second),
+        str(uuid4()),
+        AT,
+    )
+    other = world.admin("SELECT * FROM projection_outbox WHERE work_id = ?", other_work)
+
+    commits = 0
+
+    def lose_second_confirmation(connection: StoreWriteConnection) -> None:
+        nonlocal commits
+        commits += 1
+        # Fetch has one commit, then each fact's confirmation has its own.
+        if commits == 3:
+            if persisted:
+                connection.commit()
+            raise CommitAmbiguity
+        connection.commit()
+
+    transactions = CatalogueTransactions(
+        world.store,
+        writer_gate=world.gate,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        commit=lose_second_confirmation,
+    )
+    with pytest.raises(CatalogueTransactionError) as error:
+        deliver_projection_outbox(
+            transactions, index, clock=lambda: NOW, chunk_size=3, limit=3
+        )
+    assert error.value.code == "commit_outcome_unknown"
+    remaining = [third] if persisted else [second, third]
+    assert world.outbox() == [(str(fact), 0, None) for fact in remaining] + [
+        (str(second), 2, None)
+    ]
+    assert (
+        world.admin("SELECT * FROM projection_outbox WHERE work_id = ?", other_work)
+        == other
+    )
+    # The successful first confirmation committed independently. The
+    # worker can resume normal delivery without another rebuild or clear.
+    before = {fact: world.held(fact) for fact in (first, second)}
+    assert all(row != ((), ()) for row in before.values())
+    resumed = world.index()
+    assert deliver(world, resumed) == DeliveryReport(
+        delivered=len(remaining) + 1, failed=0, remaining=0
+    )
+    assert {fact: world.held(fact) for fact in before} == before
+    assert index.coverage_audit(key()).present == {str(first), str(second), str(third)}
+
+
+def test_staged_rebuild_retains_failed_and_unreadable_work(world: World) -> None:
+    pair = Pair()
+    pair.projection.fail = "refused body"
+    index = world.index(pair)
+    good = world.fact("readable body")
+    refused = world.fact("refused body")
+    corrupt = world.fact("unreadable scope", scope='[{"id":1,"kind":7}]')
+    assert stage_rebuild(
+        world.store, world.transactions(), index, uuid_factory=uuid4
+    ) == (0, 3)
+    assert deliver(world, index) == DeliveryReport(delivered=1, failed=1, remaining=2)
+    assert world.outbox() == [
+        (str(refused), 1, "embedding_unavailable"),
+        (str(corrupt), 0, None),
+    ]
+    assert world.held(good) != ((), ())
+    assert "unreadable scope" not in pair.projection.texts
+
+    pair.projection.fail = None
+    assert deliver(world, index) == DeliveryReport(delivered=1, failed=0, remaining=1)
+    assert world.outbox() == [(str(corrupt), 0, None)]
+    assert index.coverage_audit(key()).present == {str(good), str(refused)}
+
+
 def test_a_missing_chunk_is_queued_re_embedded_restored_and_drained(
     world: World,
 ) -> None:
@@ -1216,6 +1450,16 @@ def test_recall_unions_bound_pooled_hits_with_unchanged_grades(
                 (FactGrade(good, key(), local_body_fingerprint(graded_body), 0.8),),
             ),
         )
+        # The bound pooled hits carry their pooled grades, in candidate
+        # order; the stale one carries none.
+        fingerprints = {
+            good: local_body_fingerprint(graded_body),
+            pooled: local_body_fingerprint(pooled_body),
+        }
+        assert evidence.pooled == tuple(
+            FactGrade(fact, key(), fingerprints[fact], 0.8)
+            for fact in evidence.candidate_ids
+        )
     else:
         recording.fail = "SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, " + (
             "CASE WHEN s.identity = ? THEN " if failure == "chunk" else "(2 - CASE WHEN"
@@ -1246,13 +1490,13 @@ def test_recall_unions_bound_pooled_hits_with_unchanged_grades(
             lookup_tier=False,
             relevant_only=True,
             degraded=False,
+            convex=True,
         )
         assert not recalled.semantic_degraded
-        # fused/v1 over two lists, 10^6 * 61 / 2 / (60 + r) rounded half up:
-        # lexical is first in body words only, good first in body vectors
-        # only, and the ungraded pooled member shares vector rank G + 1 = 2.
-        assert scores == {lexical: 0.5, good: 0.5, pooled: 0.491935}
-        assert scores[pooled] * 1_000_000 == 491_935
+        # fused/v2, words 3 to vectors 2: lexical is best in body words
+        # only (3/5); good and pooled share the best pooled grade, the only
+        # one, so each scores in full on vectors only (2/5).
+        assert scores == {lexical: 0.6, good: 0.4, pooled: 0.4}
     else:
         assert recalled.semantic_degraded
         assert set(scores) == {lexical}
@@ -1303,9 +1547,11 @@ def test_recall_restricted_pooled_hits_cannot_use_visible_slots(
         correlation_id=uuid4(),
     )
     assert isinstance(result, RecallResult) and not result.semantic_degraded
+    # fused/v2: the visible fact holds the only admitted pooled grade, so it
+    # is best on vectors, the one list that scores here.
     assert [
         (hit.fact.fact_id, hit.relevance_score * 1_000_000) for hit in result.hits
-    ] == [(visible, 500_000)]
+    ] == [(visible, 1_000_000)]
 
 
 _EXCLUSIONS = ["clearance", "trust", "future", "expired", "invalidated", "recorded"]
@@ -1441,11 +1687,11 @@ def test_excluded_grades_cannot_displace_a_readable_grade_from_a_saturated_pool(
         assert [s.match_basis for s in alone[4].items] == ["retrieval_candidate"]
     first = alone[0]
     assert isinstance(first, RecallResult) and not first.semantic_degraded
-    # fused/v1: "orbital" is a content token no body shares, so two lists
-    # are active and the readable fact's vector rank 1 alone scores
-    # 10^6 * 61 / 2 / 61 = 500,000 units.
+    # fused/v2: "orbital" is a content token no body shares, and the
+    # readable fact has no pooled grade (a zero pooled vector), so its
+    # chunk grade makes it a member, eligible, and scores nothing.
     assert [(h.fact.fact_id, h.relevance_score) for h in first.hits] == [
-        (readable, 0.5)
+        (readable, 0.0)
     ]
     # The two recalls with a budget of one byte disclose nothing.
     assert [ids for *_, ids in audited].count([]) == 2
@@ -1465,6 +1711,500 @@ def test_excluded_grades_cannot_displace_a_readable_grade_from_a_saturated_pool(
     assert crowded_audit == audited
 
 
+@pytest.mark.parametrize("crowd", [GRADE_LIMIT, 600])
+@pytest.mark.parametrize("exclusion", _EXCLUSIONS)
+def test_excluded_pooled_grades_and_words_move_no_visible_score_or_order(
+    world: World, recall_actor: Actor, exclusion: str, crowd: int
+) -> None:
+    """fused/v2's pooled list and BM25 statistics over admitted facts only:
+    ``crowd`` excluded facts with a better pooled grade and a stronger word
+    match than every readable fact leave recall, recall-page, suggest, their
+    counters and the audit exactly as they are without them."""
+    index = _fixed(world)
+    readable = []
+    # Different word scores (two words, then each alone, whose weights
+    # differ once the population's document frequencies differ), so that
+    # contaminated BM25 statistics would show after normalisation.
+    for body, cosine in (
+        ("orbital satellite", 0.6),
+        ("orbital note", 0.4),
+        ("satellite note", 0.2),
+    ):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(cosine))
+        readable.append(fact)
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    scope, query = Scope(REALM, ()), "orbital satellite"
+    trust = frozenset({TrustClass.VALIDATED})
+    cid = UUID(int=538, version=4)
+    excluded: list[UUID] = []
+
+    def answers() -> tuple[str, list[Any]]:
+        (since,) = world.admin("SELECT coalesce(max(sequence), 0) FROM audit_events")[0]
+        found: list[Any] = []
+        for relevant_only in (True, False):
+            for budget in (16384, 1):
+                found.append(
+                    memory.recall(
+                        recall_actor,
+                        Recall(
+                            scope, query, budget=budget, trust_filters=trust,
+                            relevant_only=relevant_only,
+                        ),
+                        correlation_id=cid,
+                    )
+                )  # fmt: skip
+            found.append(
+                CairnMemoryPages(memory, SnapshotStore()).recall_page(
+                    recall_actor,
+                    RecallPage(
+                        scope, query, relevant_only=relevant_only, trust_filters=trust
+                    ),
+                    correlation_id=cid,
+                )
+            )
+        if exclusion != "trust":  # suggest takes no trust filter
+            found.append(
+                suggest(memory, recall_actor, Suggest(scope, query), correlation_id=cid)
+            )
+        return repr(found), _disclosed(world, since, [*readable, *excluded])
+
+    alone, audited = answers()
+    first = memory.recall(
+        recall_actor, Recall(scope, query, trust_filters=trust), correlation_id=cid
+    )
+    assert isinstance(first, RecallResult) and not first.semantic_degraded
+    assert first.policy.startswith("fused/v2: ")
+    # Three pooled grades, so the scores show the pooled list's floor; the
+    # fact holding both words and the best pooled grade leads.
+    assert {h.fact.fact_id for h in first.hits} == set(readable)
+    assert first.hits[0].fact.fact_id == readable[0]
+    for _ in range(crowd):
+        fact = _excluded(world, "orbital orbital orbital", exclusion)
+        world.rows(index, fact, "orbital orbital orbital", E0, pooled=E0)
+        excluded.append(fact)
+    # Unfiltered, the excluded facts take every pooled place.
+    unfiltered = index.search_with_evidence(query, 256, (key(),), everyone())
+    assert {g.fact_id for g in unfiltered.pooled} <= set(excluded)
+    crowded, crowded_audit = answers()
+    assert crowded == alone
+    assert crowded_audit == audited
+
+
+def _described_with_rows(
+    world: World,
+    index: PostgresIndex,
+    fact: UUID,
+    subject: str,
+    questions: tuple[str, ...],
+    vector: list[float],
+    identifiers: tuple[str, ...] = (),
+) -> None:
+    """An author descriptor written past the authority, and one question
+    row per question, each ``vector``, under the index's question recipe."""
+    world.admin(
+        "INSERT INTO fact_descriptors (fact_id, descriptor, recorded_at) "
+        "VALUES (?, ?, ?)",
+        str(fact), canonical_bytes(document(subject, questions, identifiers)), AT,
+    )  # fmt: skip
+    stamp = question_fingerprint(
+        index.question_representation_sha256, "author", questions
+    )
+    for ordinal in range(len(questions)):
+        world.admin(
+            "INSERT INTO fact_question (fact_id, source, ordinal, space, identity, "
+            "fingerprint, embedding) VALUES (?, 'author', ?, ?, ?, ?, ?::vector)",
+            str(fact), ordinal, index.space, index.question_identity, stamp,
+            literal(vector),
+        )  # fmt: skip
+
+
+def _derived_row(
+    world: World,
+    fact: UUID,
+    recipe: str,
+    subject: str,
+    questions: tuple[str, ...],
+    identifiers: tuple[str, ...] = (),
+) -> None:
+    """A derived descriptor written past the authority, as the operator
+    pass will write it."""
+    world.admin(
+        "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, "
+        "descriptor, recorded_at) VALUES (?, ?, ?, ?, ?)",
+        str(fact), recipe, str(uuid4()),
+        canonical_bytes(document(subject, questions, identifiers or None)), AT,
+    )  # fmt: skip
+
+
+class _WatchedRead:
+    """The disclosure connection as ``_search_keys`` uses it, recording each
+    descriptor statement's bound values and the fact ids of the rows the
+    database returned, before any filter in the process."""
+
+    def __init__(self, inner: Any, bound: list[str], fetched: list[str]) -> None:
+        self.inner, self.bound, self.fetched = inner, bound, fetched
+        self.tables: set[str] = set()
+
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        cursor = self.inner.execute(sql, parameters)
+        if "_descriptors" not in sql:
+            return cursor
+        self.tables.update(
+            t
+            for t in ("fact_descriptors", "fact_derived_descriptors")
+            if f" {t} " in sql
+        )
+        self.bound.extend(str(value) for value in parameters)
+        rows = cursor.fetchall()
+        self.fetched.extend(str(row[0]) for row in rows)
+        return SimpleNamespace(fetchall=lambda: rows)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+_DESCRIPTOR_EXCLUSIONS = [*_EXCLUSIONS, "scope", "realm"]
+
+
+@pytest.mark.parametrize("crowd", [GRADE_LIMIT, 600])
+@pytest.mark.parametrize("exclusion", _DESCRIPTOR_EXCLUSIONS)
+def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order(
+    world: World, recall_actor: Actor, exclusion: str, crowd: int
+) -> None:
+    """Descriptors on the read side, over admitted facts only: ``crowd``
+    excluded facts whose descriptor words and identifiers beat every
+    readable fact's, and whose question rows are nearer the query, leave
+    recall, recall-page, suggest, their counters and the audit exactly as
+    they are without them. Descriptors are read for the allowed set alone,
+    so the joined words statistics cannot see an excluded fact; question
+    rows are not read by ranking at all. Besides the six admission
+    exclusions, a fact of another scope (outside the caller's chain) and
+    one of another realm."""
+    index = world.index(Pair(query=Stub(lambda text: E0)), question_vectors=True)
+    readable = []
+    # Bodies share no query word; descriptor words differ, so contaminated
+    # BM25 statistics would show after normalisation.
+    for body, subject, cosine in (
+        ("first plain body", "orbital satellite", 0.6),
+        ("second plain body", "orbital note", 0.4),
+        ("third plain body", "satellite note", 0.2),
+    ):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=ZERO)
+        _described_with_rows(
+            world, index, fact, subject, (f"Which {subject} is meant here?",),
+            _unit(cosine),
+        )  # fmt: skip
+        readable.append(fact)
+    _derived_row(world, readable[2], "recipe-a", "satellite note", ("Which note?",))
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    scope, trust = Scope(REALM, ()), frozenset({TrustClass.VALIDATED})
+    cid = UUID(int=539, version=4)
+    excluded: list[UUID] = []
+
+    def answers() -> tuple[str, list[Any]]:
+        (since,) = world.admin("SELECT coalesce(max(sequence), 0) FROM audit_events")[0]
+        found: list[Any] = []
+        for query in ("orbital satellite", "orbital-7"):
+            for relevant_only in (True, False):
+                for budget in (16384, 1):
+                    found.append(
+                        memory.recall(
+                            recall_actor,
+                            Recall(
+                                scope, query, budget=budget, trust_filters=trust,
+                                relevant_only=relevant_only,
+                            ),
+                            correlation_id=cid,
+                        )
+                    )  # fmt: skip
+                found.append(
+                    CairnMemoryPages(memory, SnapshotStore()).recall_page(
+                        recall_actor,
+                        RecallPage(
+                            scope, query, relevant_only=relevant_only,
+                            trust_filters=trust,
+                        ),
+                        correlation_id=cid,
+                    )
+                )  # fmt: skip
+            if exclusion != "trust":  # suggest takes no trust filter
+                found.append(
+                    suggest(
+                        memory, recall_actor, Suggest(scope, query), correlation_id=cid
+                    )
+                )
+        return repr(found), _disclosed(world, since, [*readable, *excluded])
+
+    alone, audited = answers()
+    first = memory.recall(
+        recall_actor,
+        Recall(scope, "orbital satellite", trust_filters=trust),
+        correlation_id=cid,
+    )
+    assert isinstance(first, RecallResult) and not first.semantic_degraded
+    # Descriptors order the readable facts: no body shares a query word and
+    # no pooled grade scores.
+    assert "over body and descriptors" in first.policy
+    assert {h.fact.fact_id for h in first.hits} == set(readable)
+    assert first.hits[0].fact.fact_id == readable[0]
+    assert first.hits[0].relevance_score > first.hits[1].relevance_score
+    for _ in range(crowd):
+        if exclusion == "scope":
+            fact = world.fact("plain", SIBLING)
+        elif exclusion == "realm":
+            fact = world.fact("plain", realm=OTHER_REALM)
+        else:
+            fact = _excluded(world, "plain", exclusion)
+        world.rows(index, fact, "plain", E0, pooled=E0)
+        _described_with_rows(
+            world, index, fact, "orbital orbital satellite",
+            ("Which orbital satellite orbital is meant?",), E0, ("orbital-7",),
+        )  # fmt: skip
+        _derived_row(
+            world, fact, "recipe-a", "orbital satellite orbital",
+            ("Where is the orbital satellite?",), ("orbital-7",),
+        )  # fmt: skip
+        excluded.append(fact)
+    crowded, crowded_audit = answers()
+    assert crowded == alone
+    assert crowded_audit == audited
+    # Ranking is a function of the allowed set, so the answers above would
+    # hide an excluded descriptor that reached the process; so the read
+    # itself is watched at the connection: what each descriptor statement
+    # (author and derived) binds, and the fact of every row the database
+    # returns, before any check in the process.
+    allowed_sets: list[frozenset[UUID]] = []
+    watched: list[_WatchedRead] = []
+    values: list[str] = []
+    fetched: list[str] = []
+    real_keys = memory_module._search_keys
+
+    def keys(connection: Any, allowed: frozenset[UUID], namespace: str) -> Any:
+        allowed_sets.append(allowed)
+        watched.append(_WatchedRead(connection, values, fetched))
+        return real_keys(watched[-1], allowed, namespace)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(memory_module, "_search_keys", keys)
+        memory.recall(
+            recall_actor,
+            Recall(scope, "orbital satellite", trust_filters=trust),
+            correlation_id=cid,
+        )
+    readable_ids = {str(f) for f in readable}
+    assert allowed_sets and all(ids == set(readable) for ids in allowed_sets)
+    assert all(
+        w.tables == {"fact_descriptors", "fact_derived_descriptors"} for w in watched
+    )
+    assert values and set(values) == readable_ids
+    # Every readable fact's author row and readable[2]'s derived row; no
+    # row of an excluded fact, of either table.
+    assert sorted(fetched) == sorted([*readable_ids, str(readable[2])])
+
+
+def test_parsed_descriptors_are_cached_without_changing_any_answer(
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parsed-descriptor cache: author and derived rows answer the same
+    cold, warm and under a bound that evicts every entry; a corrupt row is
+    skipped cold and warm alike and never cached."""
+    index = _fixed(world)
+    facts = []
+    for n, (body, _subject) in enumerate(
+        (("first plain body", "orbital satellite"), ("second plain body", "orbital note"),
+         ("third plain body", "satellite note"))
+    ):  # fmt: skip
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(0.3 + n / 10))
+        facts.append(fact)
+    _described_with_rows(
+        world, index, facts[0], "orbital satellite", ("Which orbital satellite?",),
+        _unit(0.5), ("orbital-7",),
+    )  # fmt: skip
+    world.admin(
+        "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, "
+        "descriptor, recorded_at) VALUES (?, 'recipe-a', ?, ?, ?)",
+        str(facts[1]), str(recall_actor.principal_id),
+        canonical_bytes(document("orbital note", ("Where is the orbital note?",), None)),
+        AT,
+    )  # fmt: skip
+    # Not canonical (a space after the colon): parse_stored refuses it.
+    world.admin(
+        "INSERT INTO fact_descriptors (fact_id, descriptor, recorded_at) "
+        "VALUES (?, ?, ?)",
+        str(facts[2]), b'{"subject": "satellite note"}', AT,
+    )  # fmt: skip
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    cid = UUID(int=540, version=4)
+
+    def answers() -> str:
+        found = [
+            memory.recall(
+                recall_actor, Recall(Scope(REALM, ()), query), correlation_id=cid
+            )
+            for query in ("orbital satellite", "satellite note", "orbital-7")
+        ]
+        return repr(found)
+
+    descriptor_cache._reset()
+    cold = answers()
+    assert len(descriptor_cache._cache) == 2  # the corrupt row is not cached
+    warm = answers()
+    monkeypatch.setattr(descriptor_cache, "_MAX_BYTES", 1)
+    descriptor_cache._reset()
+    evicting = answers()
+    assert len(descriptor_cache._cache) == 0
+    assert cold == warm == evicting
+    # Unchanged by the cache: the same answers with it bypassed.
+    monkeypatch.setattr(
+        descriptor_cache, "parsed", lambda raw, namespace: parse_stored(raw)
+    )
+    assert answers() == cold
+    first = memory.recall(
+        recall_actor, Recall(Scope(REALM, ()), "satellite note"), correlation_id=cid
+    )
+    assert isinstance(first, RecallResult)
+    # The corrupt row leaves its fact undescribed: no descriptor word.
+    assert "over body and descriptors" in first.policy
+
+
+class _FailingEvidence:
+    """A semantic source that fails every request: recall degrades."""
+
+    def search_with_evidence(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> SemanticEvidence:
+        raise SemanticEvidenceError()
+
+
+@pytest.mark.parametrize(
+    "path", ["fused/v2", "no source", "degraded", "unstaged graded", "members only"]
+)
+def test_descriptors_are_read_and_rank_on_the_fused_v2_path_alone(
+    world: World, recall_actor: Actor, path: str
+) -> None:
+    """A described store, author and derived rows, on each path: only
+    fused/v2 reads descriptors; on every other path no descriptor statement
+    runs and every answer (order, scores, lists, policy) equals the answer
+    after the descriptor rows are deleted, that is the store as main ranks
+    it. Fact 1's body shares nothing with any query; its descriptors would
+    make it relevant, and first for the identifier lookup."""
+    index = _fixed(world)
+    facts = []
+    for n, body in enumerate(
+        ("an unrelated body", "orbital satellite notes", "the service host")
+    ):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(0.3 + n / 10))
+        facts.append(fact)
+    _described_with_rows(
+        world, index, facts[0], "orbital satellite", ("Which orbital satellite?",),
+        _unit(0.5), ("svc-7", "ISSUE 7"),
+    )  # fmt: skip
+    _derived_row(world, facts[0], "recipe-a", "satellite orbit", (), ("orbital-7",))
+    sources: dict[str, dict[str, Any]] = {
+        "fused/v2": {"semantic_evidence": index},
+        "no source": {},
+        "degraded": {"semantic_evidence": _FailingEvidence()},
+        "unstaged graded": {"semantic_evidence": _LegacyEvidence(index)},
+        "members only": {"index": index},
+    }
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        **sources[path],
+    )  # fmt: skip
+    cid = UUID(int=541, version=4)
+    calls: list[frozenset[UUID]] = []
+    real_keys = memory_module._search_keys
+
+    def keys(connection: Any, allowed: frozenset[UUID], namespace: str) -> Any:
+        calls.append(allowed)
+        return real_keys(connection, allowed, namespace)
+
+    def answers() -> list[Any]:
+        found: list[Any] = []
+        for query in ("svc-7", "orbital satellite", "orbital-7", "#7"):
+            for relevant_only in (True, False):
+                found.append(
+                    memory.recall(
+                        recall_actor,
+                        Recall(Scope(REALM, ()), query, relevant_only=relevant_only),
+                        correlation_id=cid,
+                    )
+                )
+        return found
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(memory_module, "_search_keys", keys)
+        described = answers()
+    assert all(isinstance(r, RecallResult) for r in described)
+    world.admin("DELETE FROM fact_descriptors")
+    world.admin("DELETE FROM fact_derived_descriptors")
+    bare = answers()
+    policies = {r.policy for r in described}
+    if path == "fused/v2":
+        assert calls and all(ids == set(facts) for ids in calls)
+        assert repr(described) != repr(bare)
+        assert any("descriptors" in p for p in policies)
+        lookup = described[0]
+        assert lookup.hits[0].fact.fact_id == facts[0]
+    else:
+        assert calls == []
+        assert repr(described) == repr(bare)
+        assert not any("descriptors" in p for p in policies)
+        assert {p.split(":")[0] for p in policies} == {"fused/v1"}
+        assert all(r.semantic_degraded is (path == "degraded") for r in described)
+
+
+def test_a_source_repeating_another_adds_no_descriptor_text(
+    world: World, recall_actor: Actor
+) -> None:
+    """A derived descriptor whose subject and questions equal the author's
+    counts once: every answer equals the answer without the copy. One that
+    differs does count, so the comparison can tell."""
+    index = _fixed(world)
+    facts = []
+    for n, body in enumerate(("first plain body", "second plain body")):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(0.3 + n / 10))
+        facts.append(fact)
+    for fact, subject in zip(facts, ("orbital satellite", "orbital note"), strict=True):
+        _described_with_rows(
+            world, index, fact, subject, (f"Which {subject}?",), _unit(0.5)
+        )
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    cid = UUID(int=542, version=4)
+
+    def answers() -> str:
+        return repr([
+            memory.recall(recall_actor, Recall(Scope(REALM, ()), q), correlation_id=cid)
+            for q in ("orbital", "orbital satellite", "note")
+        ])  # fmt: skip
+
+    alone = answers()
+    _derived_row(
+        world, facts[0], "recipe-a", "orbital satellite",
+        ("Which orbital satellite?",), ("orbital-9",),
+    )  # fmt: skip
+    assert answers() == alone
+    _derived_row(world, facts[0], "recipe-b", "orbital orbital", ("Which orbital?",))
+    assert answers() != alone
+
+
 def test_without_an_admitted_set_the_index_fails_closed(world: World) -> None:
     index = _fixed(world)
     fact = world.fact("téléscope")
@@ -1475,6 +2215,40 @@ def test_without_an_admitted_set_the_index_fails_closed(world: World) -> None:
     (envelope,) = index.search_with_evidence("q", 256, (key(),), frozenset()).partitions
     assert envelope == PartitionGrades(key(), True, 0, ())
     assert graded(index, "q") == {key(): (True, 1, [fact])}
+
+
+class _NoOffset(tzinfo):
+    """A tzinfo that is set but gives no offset: not a known instant."""
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> None:
+        return None
+
+
+def test_recorded_times_must_be_known_instants(world: World) -> None:
+    """Every admitted fact's recorded time is checked, not only those of
+    facts with a pooled hit: ``other`` has none (a zero pooled vector), so
+    nothing else would read its time."""
+    index = _fixed(world)
+    fact, other = world.fact("téléscope"), world.fact("antenna")
+    world.rows(index, fact, "téléscope", NEAR, pooled=E0)
+    world.rows(index, other, "antenna", NEAR, pooled=ZERO)
+    prepared = index.prepare_evidence("q", 256, (key(),))
+    with index._transactions.store.read() as connection:
+        scored = index.scored_evidence(connection, prepared)
+    admitted = frozenset({fact, other})
+    good = index.admitted_evidence(scored, admitted, {fact: NOW, other: NOW})
+    assert [g.fact_id for g in good.pooled] == [fact]
+    for bad in (NOW.replace(tzinfo=None), NOW.replace(tzinfo=_NoOffset()), AT):
+        with pytest.raises(SemanticEvidenceError):
+            index.admitted_evidence(scored, admitted, {fact: NOW, other: bad})  # type: ignore[dict-item]
+    with pytest.raises(SemanticEvidenceError):
+        index.admitted_evidence(scored, admitted, {fact: NOW})
 
 
 def test_a_stale_grade_in_the_top_256_gives_rank_257_nothing(
@@ -1535,13 +2309,12 @@ def test_a_write_between_the_reads_is_graded_as_it_is_disclosed(
     for n in range(GRADE_LIMIT):
         cosine = 0.95 - n * 0.001
         fact = world.fact(f"fact {n}")
-        world.rows(
-            index, fact, f"fact {n}", [cosine, math.sqrt(1 - cosine**2)] + ZERO[2:],
-            pooled=ZERO,
-        )  # fmt: skip
+        unit = [cosine, math.sqrt(1 - cosine**2)] + ZERO[2:]
+        # fused/v2 orders by the pooled grade: give it the chunk's.
+        world.rows(index, fact, f"fact {n}", unit, pooled=unit)
         ranked.append(fact)
     target = world.fact("target")
-    world.rows(index, target, "target", NEAR, pooled=ZERO)  # 0.8: rank 257
+    world.rows(index, target, "target", NEAR, pooled=NEAR)  # 0.8: rank 257
     added: list[UUID] = []
 
     def commit() -> None:
@@ -1553,7 +2326,7 @@ def test_a_write_between_the_reads_is_graded_as_it_is_disclosed(
             )  # fmt: skip
         else:
             fact = world.fact("newcomer")
-            world.rows(index, fact, "newcomer", E0, pooled=ZERO)
+            world.rows(index, fact, "newcomer", E0, pooled=E0)
             added.append(fact)
 
     memory = CairnMemory(
@@ -1596,7 +2369,7 @@ def test_a_recall_loads_its_facts_once(
 ) -> None:
     """Two reads, one load of the facts, and on
     PostgreSQL both scoring statements on the disclosure read's own
-    connection. A source that is not staged (Graphiti's kind)
+    connection. A source that is not staged (the legacy contract)
     issues no scoring statement there and loads nothing more."""
     index = _fixed(world)
     for n in range(3):
@@ -1649,11 +2422,12 @@ class _LegacyEvidence:
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> SemanticEvidence:
         # These fixtures only use scores above the legacy floor. Use the
-        # PostgreSQL query to supply rows for the unstaged Graphiti contract.
+        # PostgreSQL query to supply rows for the unstaged legacy contract.
         advice = self.index.search_with_evidence(
             query, limit, partition_keys, everyone()
         )
-        return replace(advice, search_policy=SEARCH_POLICY)
+        # A legacy source supplies no pooled grades.
+        return replace(advice, search_policy=SEARCH_POLICY, pooled=())
 
 
 def _recording_memory(world: World, index: PostgresIndex) -> tuple[Recording, Any]:
@@ -1871,6 +2645,95 @@ def test_validation_refuses_more_than_256_grades_in_a_partition() -> None:
         )
 
 
+def _unit(cosine: float) -> list[float]:
+    """A unit vector at ``cosine`` to E0: pooled grade (1 + cosine) / 2."""
+    return [cosine, math.sqrt(1 - cosine**2)] + ZERO[2:]
+
+
+@pytest.mark.parametrize("grades", ["equal", "quantised-equal"])
+def test_the_pooled_cut_keeps_what_ranking_would_keep(
+    world: World, recall_actor: Actor, grades: str
+) -> None:
+    """258 admitted facts with one pooled grade after quantising: the cut
+    at 256 follows ranking's order (quantised grade, newest, then id), so
+    the two oldest facts are left out. ``newest`` has the lowest identity
+    and the newest recorded time: a cut by identity, or by highest identity
+    first, would decide differently. In the second case the oldest fact has
+    the highest unquantised grade, which must not keep it. Every retained
+    fact scores in full."""
+    index = _fixed(world)
+    newest = world.fact("pooled newest")  # the lowest identity
+    world.admin(
+        "UPDATE facts SET recorded_at = ? WHERE fact_id = ?",
+        "2026-11-30T11:59:00.000000Z", str(newest),
+    )  # fmt: skip
+    world.rows(index, newest, "pooled newest", ZERO, pooled=_unit(0.6))
+    facts = []
+    for n in range(GRADE_LIMIT + 1):
+        fact = world.fact(f"pooled {n}")
+        # Older than ``newest``, newest last among these.
+        world.admin(
+            "UPDATE facts SET recorded_at = ? WHERE fact_id = ?",
+            f"2026-11-30T{7 + n // 60:02d}:{n % 60:02d}:00.000000Z", str(fact),
+        )  # fmt: skip
+        # 0.8000002 against 0.8 in the second case, equal in millionths.
+        cosine = 0.6000004 if grades == "quantised-equal" and n == 0 else 0.6
+        world.rows(index, fact, f"pooled {n}", ZERO, pooled=_unit(cosine))
+        facts.append(fact)
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    result = memory.recall(
+        recall_actor,
+        Recall(Scope(REALM, ()), "orbital", budget=1_048_576, relevant_only=False),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    scores = {hit.fact.fact_id: hit.relevance_score for hit in result.hits}
+    left_out = facts[:2]
+    assert scores == (
+        {newest: 1.0} | dict.fromkeys(left_out, 0.0) | dict.fromkeys(facts[2:], 1.0)
+    )
+    # Newest first among equals; the two left out last, newer first.
+    assert [hit.fact.fact_id for hit in result.hits] == (
+        [newest] + facts[:1:-1] + [facts[1], facts[0]]
+    )
+
+
+def test_only_semantic_members_pooled_grades_score(
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one semantic place per partition, only the best pooled hit is a
+    member; the others' pooled grades must not score (0.8 would otherwise
+    score half and come second)."""
+    index = _fixed(world)
+    # Created lowest grade first, so identity order is the reverse of grade.
+    made = [
+        (world.fact(f"pooled {n}"), f"pooled {n}", c)
+        for n, c in ((7, 0.4), (8, 0.6), (9, 0.8))
+    ]
+    for fact, body, cosine in made:
+        world.rows(index, fact, body, ZERO, pooled=_unit(cosine))
+    third, second, first = (fact for fact, _, _ in made)
+    monkeypatch.setattr(memory_module, "_SEMANTIC_LIMIT", 1)
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    result = memory.recall(
+        recall_actor,
+        Recall(Scope(REALM, ()), "orbital", relevant_only=False),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    assert [(hit.fact.fact_id, hit.relevance_score) for hit in result.hits] == [
+        (first, 1.0),
+        (third, 0.0),
+        (second, 0.0),
+    ]
+
+
 def test_one_envelope_per_requested_partition_within_realm_scope_and_identity(
     world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1917,6 +2780,15 @@ def test_one_envelope_per_requested_partition_within_realm_scope_and_identity(
                 (FactGrade(child, key(CHILD), local_body_fingerprint("child"), 1.0),),
             ),
         ),
+        tuple(
+            FactGrade(fact, partition, local_body_fingerprint("pooled"), score)
+            for fact, partition, score in zip(
+                pooled,
+                (key(), key(), key(CHILD), key(CHILD)),
+                (1.0, 0.8) * 2,
+                strict=True,
+            )
+        ),
     )
     monkeypatch.setattr(memory_module, "_SEMANTIC_LIMIT", 1)
     memory = CairnMemory(
@@ -1933,16 +2805,16 @@ def test_one_envelope_per_requested_partition_within_realm_scope_and_identity(
         correlation_id=uuid4(),
     )
     assert isinstance(result, RecallResult) and not result.semantic_degraded
-    # fused/v1, two active lists ("q" is a content token that no body
-    # shares), so a vector rank r alone scores 10^6 * 61 / 2 / (60 + r),
-    # rounded half up: equal grades 1.0 take ranks 1 and 2 (root, then
-    # child by id), 0.8 rank 3, the two ungraded members share rank 4.
+    # fused/v2 ("q" is a content token that no body shares): only pooled
+    # grades score. One pooled member per partition (the limit is 1), the
+    # two winners, share the best pooled grade and score in full; the
+    # chunk-graded members have zero pooled vectors and score nothing.
     assert {hit.fact.fact_id: hit.relevance_score for hit in result.hits} == {
-        root: 0.5,
-        child: 0.491935,
-        second: 0.484127,
-        root_winner: 0.476563,
-        child_winner: 0.476563,
+        root: 0.0,
+        child: 0.0,
+        second: 0.0,
+        root_winner: 1.0,
+        child_winner: 1.0,
     }
     empty = key('[{"id":"c3","kind":"project"}]')
     assert graded(index, "q", empty) == {empty: (True, 0, [])}
@@ -4791,3 +5663,33 @@ def test_recall_is_the_same_with_and_without_question_rows(
     present = recalled()
     world.admin("DELETE FROM fact_question")
     assert recalled() == present
+
+
+def test_derived_descriptors_get_no_question_rows_and_are_not_owed_any(
+    world: World,
+) -> None:
+    """``cairn derive-descriptors`` (stage 5) writes derived descriptors;
+    with question vectors on, only the author's questions are embedded.
+    A fact whose only questions are derived gets no question row and no
+    provider call for them, and neither it nor a fact with author questions
+    beside derived ones is ever owed rows for the derived ones: the
+    coverage audit and the reuse check read the author's descriptor alone."""
+    index, pair, _ = _questioned(world)
+    derived_only = world.fact("The kiln is hot.")
+    both = _described(world)
+    for fact in (derived_only, both):
+        world.admin(
+            "INSERT INTO fact_derived_descriptors "
+            "(fact_id, recipe, principal_id, descriptor, recorded_at) "
+            "VALUES (?, 'descriptors/v1', ?, ?, ?)",
+            str(fact), str(uuid4()), _descriptor("How hot is the kiln?"), AT,
+        )  # fmt: skip
+    assert index.project(state(derived_only, "The kiln is hot.")) == FactProjected()
+    assert index.project(state(both, KILN)) == FactProjected()
+    assert _asked(world, derived_only) == []
+    assert {row[1] for row in _asked(world, both)} == {"author"}
+    assert index.coverage_audit(key()).defective == frozenset()
+    calls = pair.projection.calls
+    assert index.project(state(derived_only, "The kiln is hot.")) == FactProjected()
+    assert index.project(state(both, KILN)) == FactProjected()
+    assert pair.projection.calls == calls

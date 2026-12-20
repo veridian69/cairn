@@ -1,7 +1,6 @@
 import hashlib
 import itertools
 import json
-import sqlite3
 import threading
 from _thread import LockType
 from collections.abc import Callable, Iterator
@@ -34,7 +33,6 @@ from cairn.authority.mutations import (
     PromoteFacts,
     _segment_documents,
 )
-from cairn.catalogue import sqlite_store
 from cairn.catalogue.audit import (
     AuditDraft,
     ChainKind,
@@ -42,11 +40,6 @@ from cairn.catalogue.audit import (
     Scope,
     ScopeSegment,
     TrustClass,
-)
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    read_connection,
 )
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection, Utf8Text
 from cairn.catalogue.transactions import (
@@ -64,7 +57,7 @@ from cairn.catalogue.transactions import (
     _GuardedTransaction,
     _MutationTransaction,
 )
-from cairn.screening import POLICY_VERSION, SecretFinding, SecretScreen
+from cairn.screening import POLICY_VERSION, SecretFinding, SecretScreen, first_finding
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 _TS = "2026-08-05T10:11:12.123456Z"
@@ -161,7 +154,7 @@ def _racing(
     """``edit``, made with ``_store_write``, as a race hook; each firing
     appends what it cost in admissions of the fixture's stores (one per
     write transaction on PostgreSQL, where every admission is counted;
-    none on SQLite)."""
+    per transaction)."""
 
     def race(path: Path) -> None:
         before = catalogue.admissions
@@ -173,7 +166,7 @@ def _racing(
 
 def _writes(catalogue: Catalogue, count: int = 1) -> list[int]:
     """What one firing of a hook making ``count`` store writes records."""
-    return [count if catalogue.backend == "postgres" else 0]
+    return [(count)]
 
 
 # The edits the races make, each a store write per row.
@@ -397,19 +390,9 @@ def _tampered(
     table: str | None = None,
     constraint: str | None = None,
 ) -> AbstractContextManager[tamper.TamperConnection]:
-    """``catalogue.tamper`` on the catalogue at ``data_path``. On SQLite a
-    catalogue that ``support.catalogue_rows.create_at`` made at a path of
-    the test's choosing is not one the fixture names, and the fixture's own
-    SQLite tamper is reached by its file."""
     name = catalogue.name_of(data_path)
-    if name is not None:
-        return catalogue.tamper(name, mode, table=table, constraint=constraint)
-    assert catalogue.backend == "sqlite", data_path
-    if (mode == "unchecked") != (table is not None and constraint is not None):
-        raise ValueError("table and constraint are unchecked's, and both")
-    return tamper.tamper_sqlite(
-        data_path / CATALOGUE_FILENAME, mode, constraint=constraint
-    )
+    assert name is not None, data_path
+    return catalogue.tamper(name, mode, table=table, constraint=constraint)
 
 
 def _no_update_trigger(table: str) -> str:
@@ -438,14 +421,12 @@ def _rewritten(
       foreign keys judged when the block closes;
     * one CHECK: a ``data`` block deletes the row past its no-delete
       trigger and an ``unchecked`` block inserts the changed copy past that
-      CHECK alone, every other CHECK, trigger and foreign key in force (the
-      shape of ``tests/catalogue/test_verification.py``'s ``_MARKER_SEVEN``).
+      CHECK alone, every other CHECK, trigger and foreign key in force .
       Its constraints are made immediate first: PostgreSQL cannot put the
       CHECK back on a table with deferred foreign-key events pending;
     * more than one, or a CHECK with a foreign key: a ``schema`` block,
       which drops each named constraint and updates past the trigger,
-      disabled for the statement; the definition stays changed. PostgreSQL
-      only: on SQLite such a write is the test's own.
+      disabled for the statement. The definition stays changed.
 
     On PostgreSQL a bytes value is for a ``bytea`` column: the seven UTF-8
     columns take ``str.encode()`` here."""
@@ -463,11 +444,11 @@ def _rewritten(
             names = [
                 str(name)
                 for (name,) in connection.execute(
-                    "SELECT name FROM pragma_table_info(?) ORDER BY cid"
-                    if catalogue.backend == "sqlite"
-                    else "SELECT column_name::text FROM information_schema.columns "
-                    "WHERE table_schema = 'cairn' AND table_name = ? "
-                    "ORDER BY ordinal_position",
+                    (
+                        "SELECT column_name::text FROM information_schema.columns "
+                        "WHERE table_schema = 'cairn' AND table_name = ? "
+                        "ORDER BY ordinal_position"
+                    ),
                     (table,),
                 ).fetchall()
             ]
@@ -481,15 +462,14 @@ def _rewritten(
         with _tampered(
             catalogue, data_path, "unchecked", table=table, constraint=defeated[0]
         ) as connection:
-            if catalogue.backend == "postgres":
-                connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
             connection.execute(
                 f"INSERT INTO {table} ({', '.join(names)}) "
                 f"VALUES ({', '.join('?' for _ in names)})",
                 copy,
             )
         return
-    assert catalogue.backend == "postgres"
+
     trigger = _no_update_trigger(table)
     with _tampered(catalogue, data_path, "schema") as connection:
         for constraint in defeated:
@@ -499,53 +479,11 @@ def _rewritten(
         connection.execute(f"ALTER TABLE {table} ENABLE TRIGGER {trigger}")
 
 
-def _sqlite_unchecked_write(
-    data_path: Path,
-    table: str,
-    sql: str,
-    parameters: tuple[object, ...] = (),
-    *,
-    foreign_keys: bool = True,
-) -> None:
-    """SQLite only: ``sql``, an UPDATE of ``table``, past that table's
-    no-update trigger alone and past the unnamed column or table CHECK that
-    refuses it, which no tamper mode can name (``unchecked`` needs a
-    constraint's name); the PostgreSQL case of the same test makes it
-    through ``_rewritten``. The write is tried first with every CHECK in
-    force, on the same connection, and must be refused by a CHECK: one that
-    a CHECK admits belongs in ``data`` mode, and this fails rather than
-    bypass more than it needs. The foreign keys stay on unless
-    ``foreign_keys`` is False, for a write that also breaks one. The
-    definition stays changed: the trigger is not put back."""
-    with _open_write_connection(data_path, create=False) as connection:
-        if not foreign_keys:
-            connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute(f"DROP TRIGGER {_no_update_trigger(table)}")
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute("SAVEPOINT trial")
-        refused: sqlite3.IntegrityError | None = None
-        try:
-            connection.execute(sql, parameters)
-        except sqlite3.IntegrityError as error:
-            refused = error
-        connection.execute("ROLLBACK TO trial")
-        connection.execute("RELEASE trial")
-        connection.execute("ROLLBACK")
-        assert refused is not None and str(refused).startswith(
-            "CHECK constraint failed"
-        ), f"no CHECK refuses this write of {table}: it takes data mode"
-        connection.execute("PRAGMA ignore_check_constraints=ON")
-        connection.execute(sql, parameters)
-
-
 def _dangling_references(
     catalogue: Catalogue, data_path: Path
 ) -> list[tuple[object, ...]]:
-    """Every child row whose foreign key finds no parent: SQLite's
-    ``PRAGMA foreign_key_check``; on PostgreSQL the same question asked of
-    each foreign key of both Cairn schemas, from ``pg_constraint``."""
-    if catalogue.backend == "sqlite":
-        return _rows(data_path, "PRAGMA foreign_key_check")
+    """Find each child row with a missing foreign key target in either schema."""
+
     found: list[tuple[object, ...]] = []
     for name, child, parent, columns, targets in _rows(
         data_path,
@@ -956,13 +894,12 @@ def _restarted(catalogue: Catalogue, data_path: Path) -> None:
     """The catalogue reopened as a restarted process would find it: on
     PostgreSQL the fixture's store is closed, so that the reads after it go
     through a new store and new connections, none the one that wrote; a
-    SQLite store opens the file for every read already."""
-    if catalogue.backend == "postgres":
-        name = catalogue.name_of(data_path)
-        assert name is not None
-        before = catalogue_store(data_path)
-        catalogue.reopen(name)
-        assert catalogue_store(data_path) is not before
+    read opens a distinct transaction."""
+    name = catalogue.name_of(data_path)
+    assert name is not None
+    before = catalogue_store(data_path)
+    catalogue.reopen(name)
+    assert catalogue_store(data_path) is not before
 
 
 def _restart_query(
@@ -1331,7 +1268,7 @@ class _GrantRaceTransactions(CatalogueTransactions):
         clock: Callable[[], datetime],
         uuid_factory: Callable[[], UUID],
         interfere: Callable[[Path], None],
-        data_path: Path | None = None,
+        data_path: Path,
     ) -> None:
         super().__init__(
             store,
@@ -1340,9 +1277,7 @@ class _GrantRaceTransactions(CatalogueTransactions):
             uuid_factory=uuid_factory,
         )
         self._interfere = interfere
-        # The catalogue the edit is made in: the store's own data path,
-        # which only a SQLite store has, unless the test names it.
-        self._race_path = self._data_path if data_path is None else data_path
+        self._race_path = data_path
 
     def mutate_idempotent[T](
         self,
@@ -1360,7 +1295,6 @@ class _GrantRaceTransactions(CatalogueTransactions):
         reauthorise: Callable[[_GuardedTransaction], None] | None = None,
         authorise_replay: Callable[[_GuardedTransaction, T], None] | None = None,
     ) -> MutationOutcome[T]:
-        assert self._race_path is not None
         self._interfere(self._race_path)
         return super().mutate_idempotent(
             draft,
@@ -1382,7 +1316,7 @@ def _unvalidated_draft(body: str) -> FactDraft:
     """A draft carrying a body the value layer would have refused, built by
     bypassing ``__post_init__``. It is the only way to reach the command
     layer's own re-validation, which is what stands between a hostile value
-    and a raw ``sqlite3.IntegrityError`` surfacing to a caller."""
+    and a raw constraint error surfacing to a caller."""
     draft = FactDraft(body="placeholder", valid_from=None, valid_to=None)
     object.__setattr__(draft, "body", body)
     return draft
@@ -1405,11 +1339,7 @@ def _over_long_segments() -> tuple[ScopeSegment, ...]:
 
 
 def _fact_inserts(sent: catalogue_scan.Sent) -> list[tuple[str, str]]:
-    """The fact inserts the store sent, in order, each as its identity and
-    its body (the first and fourth bound values of the product's insert),
-    read as text: on PostgreSQL the wire values are UTF-8 octets. On SQLite
-    the connection's trace also records each statement, with no values
-    beside it; those are the same sends and are left out."""
+    """Read each sent fact insert as its identity and decoded body."""
 
     def text(value: object) -> str:
         return value.decode("utf-8") if isinstance(value, bytes) else str(value)
@@ -1421,21 +1351,10 @@ def _fact_inserts(sent: catalogue_scan.Sent) -> list[tuple[str, str]]:
     ]
 
 
-def _catalogue_bytes(data_path: Path) -> bytes:
-    """The SQLite catalogue file and its journals; it fails where there is
-    no such file, so it can never read nothing (``support.catalogue_scan``)."""
-    return catalogue_scan.sqlite_file_bytes(data_path)
-
-
 def _column_occurrences(data_path: Path, needle: bytes) -> set[tuple[str, str]]:
-    """Every ``(schema.table, column)`` in the whole catalogue holding a
-    value that contains ``needle`` — an exhaustive scan of the schema, not
-    of the columns the test happens to know about: the logical scan of
-    ``support.catalogue_scan``, which discovers every table and column from
-    the database's own catalogue on either backend, both of PostgreSQL's
-    schemas included, and fails on an empty discovery. The schema is kept,
-    so that a copy in a same-named table of ``cairn_index`` is a second
-    location; SQLite's one schema is ``main``."""
+    """Every ``(schema.table, column)`` in the catalogue with a value
+    containing ``needle``. The scan discovers all tables and columns in both
+    schemas from the database catalogue and fails on empty discovery."""
     found = catalogue_scan.scan(data_path)
     return {
         (where, column)
@@ -1446,7 +1365,7 @@ def _column_occurrences(data_path: Path, needle: bytes) -> set[tuple[str, str]]:
 
 def _located(catalogue: Catalogue, table: str, column: str) -> set[tuple[str, str]]:
     """``_column_occurrences``' name of one column of Cairn's own schema."""
-    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    schema = "cairn"
     return {(f"{schema}.{table}", column)}
 
 
@@ -1474,16 +1393,9 @@ def _copies(data_path: Path, needle: Needle) -> int:
 def _assert_never_stored(
     catalogue: Catalogue, data_path: Path, sent: catalogue_scan.Sent, *needles: Needle
 ) -> None:
-    """Each needle is in no committed row of any table and in nothing the
-    store sent while the command ran (``support.catalogue_scan``); on
-    SQLite it is also in no byte of the catalogue file or its journals."""
+    """Every needle is absent from committed rows and sent statements."""
     assert catalogue_scan.scan(data_path).find(*needles) == []
     assert sent.find(*needles) == []
-    if catalogue.backend == "sqlite":
-        file_bytes = _catalogue_bytes(data_path)
-        for needle in needles:
-            raw = needle.encode() if isinstance(needle, str) else needle
-            assert raw not in file_bytes
 
 
 def test_a_hundred_fact_batch_is_accepted(catalogue: Catalogue, tmp_path: Path) -> None:
@@ -2116,12 +2028,7 @@ def test_identity_assignment_follows_assertion_then_drafts_then_evidence(
         ("20000001-0000-4000-8000-000000000000", _BODY),
         ("20000002-0000-4000-8000-000000000000", _OTHER_BODY),
     ]
-    if catalogue.backend == "sqlite":
-        # And as SQLite's rowid recorded it.
-        assert _rows(tmp_path, "SELECT fact_id FROM facts ORDER BY rowid") == [
-            ("20000001-0000-4000-8000-000000000000",),
-            ("20000002-0000-4000-8000-000000000000",),
-        ]
+
     assert outcome.value.evidence_id == UUID("20000003-0000-4000-8000-000000000000")
 
 
@@ -2253,7 +2160,7 @@ def test_the_column_scan_covers_every_custody_table(
     enumerated nothing would satisfy any "appears nowhere else" assertion."""
     _seed_catalogue(tmp_path)
     # The scan's own discovery, the one ``_column_occurrences`` reads.
-    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    schema = "cairn"
     tables = {
         table for (found, table) in catalogue_scan.discover(tmp_path) if found == schema
     }
@@ -2337,15 +2244,7 @@ def test_the_catalogue_file_holds_one_copy_of_each_body_and_payload(
     catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    """Coarse secondary check on the raw file bytes, below the schema the
-    column scan reads through. The count is exactly one only because every
-    connection here is context-managed: SQLite checkpoints and removes the
-    ``-wal`` sidecar when the last one closes cleanly, so no committed page
-    survives in two files. It is a corroborating check, not the binding
-    oracle — the column scan above is.
-
-    On both backends the logical scan finds one stored value holding each;
-    the file bytes, which only SQLite has, are counted there."""
+    """The logical catalogue scan finds one stored copy of each value."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
 
@@ -2355,14 +2254,6 @@ def test_the_catalogue_file_holds_one_copy_of_each_body_and_payload(
     assert _copies(tmp_path, _BODY) == 1
     assert _copies(tmp_path, _OTHER_BODY) == 1
     assert _copies(tmp_path, _PAYLOAD) == 1
-    if catalogue.backend == "sqlite":
-        file_bytes = _catalogue_bytes(tmp_path)
-        # The catalogue file stands alone: no file whose name begins with
-        # its name, a journal or anything else, is beside it.
-        assert catalogue_scan.sqlite_sidecars(tmp_path) == []
-        assert file_bytes.count(_BODY.encode()) == 1
-        assert file_bytes.count(_OTHER_BODY.encode()) == 1
-        assert file_bytes.count(_PAYLOAD) == 1
 
 
 def test_the_command_digest_is_sha256_of_the_p20_document(
@@ -6080,34 +5971,22 @@ def test_an_instance_refusal_reuses_the_already_open_read_connection(
     row of catalogue metadata.
 
     Dropping ``fetch=fetch`` at those call sites changes no outcome, no
-    failure and no audit event — SQLite is happy to hand out a second reader
-    — so every other assertion in this file keeps passing. That is what makes
+    failure or audit event, so this probe counts read scopes directly. That is what makes
     the omission invisible, and why the connection count has to be asserted
     directly rather than inferred from a result.
     """
     seed(tmp_path)
     opened = 0
 
-    def counting(data_path: Path) -> AbstractContextManager[object]:
+    store = catalogue_store(tmp_path)
+    reading = cast(Callable[..., object], store.read)
+
+    def counted(*args: object, **options: object) -> object:
         nonlocal opened
         opened += 1
-        return read_connection(data_path)
+        return reading(*args, **options)
 
-    if catalogue.backend == "sqlite":
-        # Every store read opens its connection here.
-        monkeypatch.setattr(sqlite_store, "read_connection", counting)
-    else:
-        # A PostgreSQL store's every read block takes its pooled connection
-        # in ``read``: the store this catalogue hands out is counted there.
-        store = catalogue_store(tmp_path)
-        reading = cast(Callable[..., object], store.read)
-
-        def counted(*args: object, **options: object) -> object:
-            nonlocal opened
-            opened += 1
-            return reading(*args, **options)
-
-        monkeypatch.setattr(store, "read", counted)
+    monkeypatch.setattr(store, "read", counted)
 
     outcome = call(tmp_path)
 
@@ -6162,29 +6041,26 @@ def test_a_commit_ambiguity_event_keeps_the_identity_sets(
 _PEM_BODY = (
     "the deploy key is\n"
     "-----BEGIN RSA PRIVATE KEY-----\n"
-    "MIIEowIBAAKCAQEA\n"
+    "MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge\n"
     "-----END RSA PRIVATE KEY-----"
 )
-_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+_AWS_KEY = "AKIATTD4UVLFC705B0VV"
 # Canonical JSON, because ``_validate_metadata`` re-serialises and compares:
 # keys sorted, no spaces. A hand-written literal in any other shape fails as
 # ``invalid_metadata`` before the screen ever sees it.
-_SECRET_METADATA = '{"aws_key":"AKIAIOSFODNN7EXAMPLE","runner":"ci"}'
-_SECRET_URI = "https://ci:AKIAIOSFODNN7EXAMPLE@artifacts.internal/build/42.log"
-_PEM_RULE = f"{POLICY_VERSION}/pem-block"
-_AWS_RULE = f"{POLICY_VERSION}/upstream/AWSKeyDetector"
-# A synthetic digest the Task 11 leak sweep found evading the canonical
-# metadata string: the pinned detector extracts quoted strings from text,
-# and JSON escaping of the caller's own quotes (``\"``) hides this one
-# entirely, so the same content refused in a fact body committed in
-# metadata. Screened as a member value it trips its rule again.
-_ESCAPED_HEX_VALUE = (
-    'digest "3f8a1c9e7b5d2046f1a3c9e7b5d2048a6c4e2d0b8f7a5931e6c4a2d08b7f59e13"'
+_SECRET_METADATA = '{"aws_key":"AKIATTD4UVLFC705B0VV","runner":"ci"}'
+_SECRET_URI = "https://ci:AKIATTD4UVLFC705B0VV@artifacts.internal/build/42.log"
+_PEM_RULE = f"{POLICY_VERSION}/private-key"
+_AWS_RULE = f"{POLICY_VERSION}/provider-token"
+# The Task 11 leak sweep's shape: a value evading the canonical metadata
+# string, because JSON escaping turns the newline before the key into
+# ``\n``, so an "n" stands where the provider token's left boundary must be
+# and the same content refused in a fact body would commit in metadata.
+# Screened as a member value it trips its rule again. The key is fabricated.
+_ESCAPED_VALUE = "rotated key\nAKIATTD4UVLFC705B0VV"
+_ESCAPED_METADATA = json.dumps(
+    {"note": _ESCAPED_VALUE}, sort_keys=True, separators=(",", ":")
 )
-_ESCAPED_HEX_METADATA = json.dumps(
-    {"note": _ESCAPED_HEX_VALUE}, sort_keys=True, separators=(",", ":")
-)
-_HEX_RULE = f"{POLICY_VERSION}/upstream/HexHighEntropyString"
 
 
 def _custody_rows(data_path: Path) -> dict[str, int]:
@@ -6216,7 +6092,7 @@ def test_ingest_rejects_a_secret_in_a_fact_body(
         policy=POLICY_VERSION, rule=_PEM_RULE, field_path="facts[0].body"
     )
     assert _audit_rows(tmp_path) == [
-        ("realm", "data", "ingest", "deny", "secret_pem_block")
+        ("realm", "data", "ingest", "deny", "secret_private_key")
     ]
 
 
@@ -6234,7 +6110,7 @@ def test_ingest_rejects_a_secret_in_the_canonical_metadata(
         policy=POLICY_VERSION, rule=_AWS_RULE, field_path="metadata"
     )
     assert _audit_rows(tmp_path) == [
-        ("realm", "data", "ingest", "deny", "secret_upstream_awskeydetector")
+        ("realm", "data", "ingest", "deny", "secret_provider_token")
     ]
 
 
@@ -6243,28 +6119,26 @@ def test_ingest_screens_each_metadata_member_not_only_the_whole_string(
     tmp_path: Path,
 ) -> None:
     """The canonical string alone is not sufficient, proven by content it
-    misses: escaped quotes hide this digest from every rule when the whole
+    misses: escaped quotes hide this value from every rule when the whole
     document is screened, and the member screen catches it. The field path
     is positional — a key may itself be the secret, and a path travels back
     to the caller and into the safe log."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
-    assert SecretScreen().screen("metadata", _ESCAPED_HEX_METADATA) == ()
+    assert SecretScreen().screen("metadata", _ESCAPED_METADATA) == ()
 
     with catalogue_scan.recording(tmp_path) as sent:
-        outcome = _ingest(
-            _authority(tmp_path), _command(metadata=_ESCAPED_HEX_METADATA)
-        )
+        outcome = _ingest(_authority(tmp_path), _command(metadata=_ESCAPED_METADATA))
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
     assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_HEX_RULE, field_path="metadata[0].value"
+        policy=POLICY_VERSION, rule=_AWS_RULE, field_path="metadata[0].value"
     )
     assert _custody_rows(tmp_path) == {
         table: 0 for table in _CUSTODY_TABLES + ("idempotency_records",)
     }
-    _assert_never_stored(catalogue, tmp_path, sent, _ESCAPED_HEX_VALUE)
+    _assert_never_stored(catalogue, tmp_path, sent, _ESCAPED_VALUE)
 
 
 def test_ingest_screens_a_secret_bearing_metadata_key(
@@ -6274,15 +6148,13 @@ def test_ingest_screens_a_secret_bearing_metadata_key(
     names its position rather than its text."""
     _seed_catalogue(tmp_path)
     _seed_ingester(tmp_path)
-    metadata = json.dumps(
-        {_ESCAPED_HEX_VALUE: "ci"}, sort_keys=True, separators=(",", ":")
-    )
+    metadata = json.dumps({_ESCAPED_VALUE: "ci"}, sort_keys=True, separators=(",", ":"))
 
     outcome = _ingest(_authority(tmp_path), _command(metadata=metadata))
 
     assert isinstance(outcome, Rejected)
     assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_HEX_RULE, field_path="metadata[0].key"
+        policy=POLICY_VERSION, rule=_AWS_RULE, field_path="metadata[0].key"
     )
 
 
@@ -6327,318 +6199,115 @@ def test_a_binary_evidence_payload_is_screened_rather_than_skipped(
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
 
 
-# === I-96: attested-digest masking at the custody screen seam ===============
+# === A body's digest is judged like any other text (I-107) ================
 #
-# The migration envelope quotes the SHA-256 of its own fact body in ingest
-# metadata and repeats it in the verbatim-row evidence payload; a quoted
-# 64-hex string is precisely what ``HexHighEntropyString`` exists to catch.
-# I-96 masks every literal occurrence of an *attested* digest — the SHA-256
-# of a sibling fact body in the same command — on the screening copy only.
-# Every literal below was run through the real ``SecretScreen``.
+# I-96's attested-digest mask is gone: under ``cairn.secret/v2`` no rule
+# refuses a bare 64-hex digest, so the migration envelope's
+# ``content_sha256`` passes on its own, and a digest used as a URI password
+# is refused like any other password in a URI.
 
 _ATTESTED_BODY = "the deploy pipeline uses kaniko"
 _ATTESTED_DIGEST = hashlib.sha256(_ATTESTED_BODY.encode("utf-8")).hexdigest()
-_ATTESTED_METADATA = json.dumps(
-    {"content_sha256": _ATTESTED_DIGEST}, sort_keys=True, separators=(",", ":")
-)
+_DIGEST_URI = f"https://ci:{_ATTESTED_DIGEST}@artifacts.invalid/build/42.log"
+_URI_RULE = f"{POLICY_VERSION}/credential-uri"
 
 
-def test_ingest_admits_the_attested_digest_of_a_fact_body_in_metadata(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """The guard proves the canonical metadata string trips the hex rule on
-    its own, so the admission below is the mask's doing and not a quiet
-    policy change."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    assert _rule_identities_of(
-        SecretScreen().screen("metadata", _ATTESTED_METADATA)
-    ) == {_HEX_RULE}
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=_ATTESTED_METADATA),
-    )
-
-    assert isinstance(outcome, Committed)
-    # The mask is a screening copy only (I-30): the stored metadata keeps
-    # the digest it arrived with. The positive control of the scans above:
-    # each finds what is stored.
-    assert catalogue_scan.scan(tmp_path).find(_ATTESTED_DIGEST) != []
-    if catalogue.backend == "sqlite":
-        assert _ATTESTED_DIGEST.encode() in _catalogue_bytes(tmp_path)
-
-
-def test_a_near_miss_of_the_attested_digest_is_still_rejected(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """One flipped hex character is not the digest of any fact body, so the
-    hex rule keeps its finding."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    near_miss = _ATTESTED_DIGEST[:-1] + ("0" if _ATTESTED_DIGEST[-1] != "0" else "1")
+def test_a_bare_body_digest_passes_in_metadata_and_the_evidence_payload() -> None:
+    """The envelope's shape, field by field: every screened field is yielded
+    under its own path, unchanged, and none of them holds a finding."""
     metadata = json.dumps(
-        {"content_sha256": near_miss}, sort_keys=True, separators=(",", ":")
-    )
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_HEX_RULE, field_path="metadata"
-    )
-
-
-def test_a_digest_attested_by_no_fact_body_is_not_masked(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    """The exemption is semantic: a 64-hex string is masked only when it is
-    the SHA-256 of a sibling fact body in the same command."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    foreign = hashlib.sha256(b"a body this command does not carry").hexdigest()
-    metadata = json.dumps(
-        {"content_sha256": foreign}, sort_keys=True, separators=(",", ":")
-    )
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_HEX_RULE, field_path="metadata"
-    )
-
-
-def test_a_fact_body_is_never_masked(catalogue: Catalogue, tmp_path: Path) -> None:
-    """A digest quoted inside a fact body is that body's own content, and the
-    body is what the digests attest — masking there would let the attested
-    value hide a finding in the field it came from."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    quoting_body = f'the access token is "{_ATTESTED_DIGEST}"'
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY), _draft(quoting_body))),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION,
-        rule=f"{POLICY_VERSION}/contextual-entropy",
-        field_path="facts[1].body",
-    )
-
-
-def test_the_attested_digest_is_masked_in_a_metadata_member_value(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """The escaped-quote shape from the Task 11 leak sweep: invisible to the
-    whole-string screen, caught at the member — so the member's own copy
-    must be masked too."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    member_value = f'digest "{_ATTESTED_DIGEST}"'
-    metadata = json.dumps({"note": member_value}, sort_keys=True, separators=(",", ":"))
-    assert SecretScreen().screen("metadata", metadata) == ()
-    assert _rule_identities_of(SecretScreen().screen("m", member_value)) == {_HEX_RULE}
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Committed)
-
-
-def test_a_digest_embedded_in_a_token_shaped_value_is_not_masked(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """Operator's F1 ruling on the I-96 review, 23 August 2026: masking is
-    standalone-occurrence only. A credential constructed around a known
-    digest — chosen after the body, no preimage required — must keep its
-    pattern finding; substring replacement would have destroyed it."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    metadata = json.dumps(
-        {"key": f"sk-{_ATTESTED_DIGEST}"}, sort_keys=True, separators=(",", ":")
-    )
-    assert _rule_identities_of(SecretScreen().screen("metadata", metadata)) == {
-        f"{POLICY_VERSION}/provider-token"
-    }
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION,
-        rule=f"{POLICY_VERSION}/provider-token",
-        field_path="metadata",
-    )
-
-
-def test_a_format_separator_does_not_make_an_embedded_digest_standalone(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """Re-review blocking finding over ``db8b510``: the boundary decision
-    must use the same normalised rendering the screen judges. A U+200B
-    between ``sk-`` and the digest is stripped by the P-36 fold, joining
-    the credential the raw-text boundary saw as two values."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    value = f"sk-​{_ATTESTED_DIGEST}"
-    metadata = json.dumps(
-        {"key": value}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    assert _rule_identities_of(SecretScreen().screen("m", value)) == {
-        f"{POLICY_VERSION}/provider-token"
-    }
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION,
-        rule=f"{POLICY_VERSION}/provider-token",
-        field_path="metadata",
-    )
-
-
-def test_a_fullwidth_token_prefix_does_not_make_a_digest_standalone(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """The sibling bypass: a fullwidth ``ｓｋ－`` folds to ``sk-`` under
-    NFKC, so the digest the raw-text boundary judged standalone is the tail
-    of a constructed credential on the screened rendering."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    value = f"ｓｋ－{_ATTESTED_DIGEST}"
-    metadata = json.dumps(
-        {"key": value}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    assert _rule_identities_of(SecretScreen().screen("m", value)) == {
-        f"{POLICY_VERSION}/provider-token"
-    }
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION,
-        rule=f"{POLICY_VERSION}/provider-token",
-        field_path="metadata",
-    )
-
-
-def test_the_seam_verdict_matches_the_screen_across_a_composition_boundary(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    """Closure-review finding over ``c9ccda2``: stripping U+200B exposes a
-    composition boundary (A + U+030A composes to Å), so a fold that
-    normalises before stripping is not its own fixed point and the seam's
-    pre-folded copy was screened over a rendering the policy never judged.
-    On the stable fold there is one rendering: the direct screen and the
-    admission verdict must name the same finding."""
-    _seed_catalogue(tmp_path)
-    _seed_ingester(tmp_path)
-    value = "client_secretA\u200b\u030a: 0011223344556677"
-    metadata = json.dumps(
-        {"note": value}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    assert _rule_identities_of(SecretScreen().screen("metadata", metadata)) == {
-        f"{POLICY_VERSION}/contextual-entropy"
-    }
-
-    outcome = _ingest(
-        _authority(tmp_path),
-        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
-    )
-
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION,
-        rule=f"{POLICY_VERSION}/contextual-entropy",
-        field_path="metadata",
-    )
-
-
-def test_only_standalone_digest_occurrences_are_masked() -> None:
-    """The boundary at the generator: an occurrence flanked by a
-    token-charset character is part of a larger value and is not the
-    attested digest; a quote- or whitespace-delimited occurrence is."""
-    payload = json.dumps(
-        {
-            "content": _ATTESTED_BODY,
-            "content_sha256": _ATTESTED_DIGEST,
-            "joined": f"deadbeef{_ATTESTED_DIGEST}",
-            "prefixed": f"sk-{_ATTESTED_DIGEST}",
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    command = _command(
-        facts=(_draft(_ATTESTED_BODY),),
-        evidence_payload=payload,
-    )
-
-    fields = dict(mutations._ingest_screened_fields(command))
-
-    screened_payload = fields["evidence_payload"]
-    assert f"deadbeef{_ATTESTED_DIGEST}" in screened_payload
-    assert f"sk-{_ATTESTED_DIGEST}" in screened_payload
-    assert f'"content_sha256":"{_ATTESTED_DIGEST}"' not in screened_payload
-
-
-def test_the_seam_masks_the_screening_copies_and_nothing_else() -> None:
-    """The masking map, pinned at the generator: the canonical metadata
-    string, each metadata member value and the decoded evidence payload are
-    masked; fact bodies and member keys are not."""
-    quoting_body = f"the marker was {_ATTESTED_DIGEST}"
-    metadata = json.dumps(
-        {_ATTESTED_DIGEST: "ci", "content_sha256": _ATTESTED_DIGEST},
-        sort_keys=True,
-        separators=(",", ":"),
+        {"content_sha256": _ATTESTED_DIGEST}, sort_keys=True, separators=(",", ":")
     )
     payload = json.dumps(
         {"content": _ATTESTED_BODY, "content_sha256": _ATTESTED_DIGEST},
         sort_keys=True,
         separators=(",", ":"),
-    ).encode("utf-8")
+    )
     command = _command(
-        facts=(_draft(_ATTESTED_BODY), _draft(quoting_body)),
+        facts=(_draft(_ATTESTED_BODY),),
         metadata=metadata,
-        evidence_payload=payload,
+        evidence_payload=payload.encode("utf-8"),
     )
 
     fields = dict(mutations._ingest_screened_fields(command))
 
-    assert _ATTESTED_DIGEST in fields["facts[1].body"]
-    assert _ATTESTED_DIGEST not in fields["metadata"]
-    assert fields["metadata[0].key"] == _ATTESTED_DIGEST
-    assert _ATTESTED_DIGEST not in fields["metadata[1].value"]
-    assert _ATTESTED_DIGEST not in fields["evidence_payload"]
+    assert fields == {
+        "facts[0].body": _ATTESTED_BODY,
+        "metadata": metadata,
+        "metadata[0].key": "content_sha256",
+        "metadata[0].value": _ATTESTED_DIGEST,
+        "evidence_payload": payload,
+    }
+    assert first_finding(SecretScreen(), fields.items()) is None
+
+
+def test_ingest_admits_a_bare_body_digest_in_metadata(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+    metadata = json.dumps(
+        {"content_sha256": _ATTESTED_DIGEST}, sort_keys=True, separators=(",", ":")
+    )
+
+    outcome = _ingest(
+        _authority(tmp_path),
+        _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata),
+    )
+
+    assert isinstance(outcome, Committed)
+    assert catalogue_scan.scan(tmp_path).find(_ATTESTED_DIGEST) != []
+
+
+@pytest.mark.parametrize(
+    ("field", "field_path"),
+    [
+        ("body", "facts[1].body"),
+        ("metadata", "metadata"),
+        ("evidence_payload", "evidence_payload"),
+    ],
+)
+def test_a_body_digest_used_as_a_uri_password_is_refused_in_every_field(
+    catalogue: Catalogue, tmp_path: Path, field: str, field_path: str
+) -> None:
+    """Even beside the body it digests, a digest in a URI's password slot is
+    a password in a URI, refused under its own field path."""
+    _seed_catalogue(tmp_path)
+    _seed_ingester(tmp_path)
+    facts = (_draft(_ATTESTED_BODY),)
+    if field == "body":
+        command = _command(facts=(*facts, _draft(f"mirror {_DIGEST_URI}")))
+    elif field == "metadata":
+        command = _command(
+            facts=facts,
+            metadata=json.dumps(
+                {"mirror": _DIGEST_URI}, sort_keys=True, separators=(",", ":")
+            ),
+        )
+    else:
+        command = _command(facts=facts, evidence_payload=_DIGEST_URI.encode())
+
+    outcome = _ingest(_authority(tmp_path), command)
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.SECRET_REJECTED
+    assert outcome.failure.detail == FailureDetail(
+        policy=POLICY_VERSION, rule=_URI_RULE, field_path=field_path
+    )
+
+
+def test_a_body_digest_used_as_a_uri_password_is_refused_at_each_member_path() -> None:
+    """The member screen sees the same unmasked text: the key and the value
+    each carry their own finding under their own positional path."""
+    metadata = json.dumps({_DIGEST_URI: _DIGEST_URI}, separators=(",", ":"))
+    command = _command(facts=(_draft(_ATTESTED_BODY),), metadata=metadata)
+
+    fields = dict(mutations._ingest_screened_fields(command))
+
+    for path in ("metadata", "metadata[0].key", "metadata[0].value"):
+        assert _rule_identities_of(SecretScreen().screen(path, fields[path])) == {
+            _URI_RULE
+        }, path
 
 
 def _rule_identities_of(findings: tuple[SecretFinding, ...]) -> set[str]:
@@ -6708,7 +6377,7 @@ def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.detail is not None
     event = _events(tmp_path)[-1]
-    assert event["reason_code"] == "secret_pem_block"
+    assert event["reason_code"] == "secret_private_key"
     assert "facts[0].body" not in json.dumps(event)
 
 
@@ -6882,7 +6551,7 @@ def test_promote_rejects_a_secret_in_the_reason(
         policy=POLICY_VERSION, rule=_PEM_RULE, field_path="reason"
     )
     assert _audit_rows(tmp_path) == [
-        ("realm", "data", "promote", "deny", "secret_pem_block")
+        ("realm", "data", "promote", "deny", "secret_private_key")
     ]
 
 
@@ -6933,7 +6602,7 @@ def test_invalidate_rejects_a_secret_in_the_reason(
         policy=POLICY_VERSION, rule=_PEM_RULE, field_path="reason"
     )
     assert _audit_rows(tmp_path) == [
-        ("realm", "data", "invalidate", "deny", "secret_pem_block")
+        ("realm", "data", "invalidate", "deny", "secret_private_key")
     ]
 
 

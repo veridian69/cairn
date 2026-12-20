@@ -105,7 +105,7 @@ from contextlib import AbstractContextManager, contextmanager
 from importlib.resources import files
 from pathlib import Path
 from types import FrameType
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 import psycopg
 from psycopg import errors, generators, pq, waiting
@@ -514,7 +514,7 @@ def _wire_rows(bound: Bound) -> list[list[bytes | None]]:
 
 
 class _BoolAsInt(Loader):
-    """``EXISTS`` and comparisons give ``int``, as on SQLite."""
+    """``EXISTS`` and comparisons give ``int``, matching the store result contract."""
 
     format = pq.Format.BINARY
 
@@ -540,13 +540,18 @@ def _reset(raw: psycopg.Connection[Any], wait: float) -> None:
         raise StoreError("the reset on return failed")
 
 
+_UNDECODABLE_UTF8 = object()
+
+
 class _Result:
     """A statement's result, held in memory. Each row is loaded when it is
     fetched, where a value that does not load, or invalid UTF-8 in one of
-    the ``utf8_bytes_columns``, raises ``StoreError``."""
+    the ``utf8_bytes_columns``, raises ``StoreError``. Verification sees a
+    marker for malformed UTF-8 so its logical checks can diagnose the row."""
 
     __slots__ = (
         "_decode",
+        "_keep_invalid_utf8",
         "_position",
         "_raw",
         "_result",
@@ -561,10 +566,13 @@ class _Result:
         raw: psycopg.Connection[Any],
         utf8: frozenset[tuple[int, int]],
         rowcount: int | None = None,
+        *,
+        keep_invalid_utf8: bool = False,
     ) -> None:
         self._result = result
         self._raw = raw
         self._utf8 = utf8
+        self._keep_invalid_utf8 = keep_invalid_utf8
         self._transformer: Any = None
         self._decode: list[int] = []
         self._position = 0
@@ -622,7 +630,9 @@ class _Result:
         try:
             rows = self._loader().load_rows(start, start + count, tuple)
             if self._decode:
-                rows = [_decoded(row, self._decode) for row in rows]
+                rows = [
+                    _decoded(row, self._decode, self._keep_invalid_utf8) for row in rows
+                ]
         except Exception:
             rows = None
         # Raised outside the handler: a decoding error holds the value.
@@ -645,11 +655,19 @@ class _Result:
             yield row
 
 
-def _decoded(row: tuple[Any, ...], decode: list[int]) -> tuple[Any, ...]:
+def _decoded(
+    row: tuple[Any, ...], decode: list[int], keep_invalid_utf8: bool
+) -> tuple[Any, ...]:
     values = list(row)
     for index in decode:
         if values[index] is not None:
-            values[index] = bytes(values[index]).decode("utf-8")
+            octets = bytes(values[index])
+            try:
+                values[index] = octets.decode("utf-8")
+            except UnicodeDecodeError:
+                if not keep_invalid_utf8:
+                    raise
+                values[index] = _UNDECODABLE_UTF8
     return tuple(values)
 
 
@@ -685,6 +703,7 @@ class _Connection:
 
     _writing = False
     _attempting = False
+    _keep_invalid_utf8 = False
 
     def __init__(self, store: PostgresStore, raw: psycopg.Connection[Any]) -> None:
         self._store = store
@@ -704,6 +723,9 @@ class _Connection:
     def _confined(self) -> None:
         if _thread_token() is not self._thread:
             raise StoreError("store_connection_wrong_thread")
+
+    def _allow_invalid_utf8(self) -> None:
+        self._keep_invalid_utf8 = True
 
     @property
     def _pgconn(self) -> Any:
@@ -781,7 +803,12 @@ class _Connection:
         segments, text = self._store._wire_text(sql)
         result = self._run(text, values, bound.type_oids)
         self._logged("execute", segments, text)
-        return _Result(result, self._raw, self._store._utf8)
+        return _Result(
+            result,
+            self._raw,
+            self._store._utf8,
+            keep_invalid_utf8=self._keep_invalid_utf8,
+        )
 
     def octets(self, column: str) -> str:
         return postgres_octets(column)
@@ -1134,8 +1161,6 @@ class PostgresStore:
     fails after opening it, and by ``close()``.
     """
 
-    dialect: Literal["sqlite", "postgres"] = "postgres"
-
     def __init__(
         self,
         login: PgLogin,
@@ -1157,9 +1182,7 @@ class PostgresStore:
         # LeaseError unless the lease is published and alive.
         self._ownership: Ownership = lease.ownership
         self._lease = lease
-        self._registry = packaged_registry("postgres") if registry is None else registry
-        if self._registry.dialect != "postgres":
-            raise ValueError("a PostgreSQL store takes a postgres registry")
+        self._registry = packaged_registry() if registry is None else registry
         statement_ms = _timeout(statement_timeout_ms)
         lock_ms = _timeout(lock_timeout_ms)
         read_idle_ms = _timeout(read_idle_timeout_ms)

@@ -87,7 +87,6 @@ def test_uppercase_proposal_identity_is_schema_valid_and_refused(
             "UPDATE memory_proposal_decisions SET proposal_id=upper(proposal_id)"
         )
     assert h._dangling_references(catalogue, tmp_path) == []
-    _integrity_checked(catalogue, tmp_path)
     command = {
         "read": p.api().ReadProposal(proposal.scope, proposal.proposal_id),
         "list": p.api().ListProposals(proposal.scope),
@@ -113,7 +112,6 @@ _UTF8 = {
 # PostgreSQL: a value no entry names is refused by those alone, on both
 # backends, and takes data mode. A CHECK and a foreign key together need
 # the schema mode there, so the composite key's constraint is named too.
-# On SQLite the same CHECKs refuse the same five values, unnamed.
 _DEFEATED: dict[tuple[str, str, str], tuple[str, ...]] = {
     ("memory_proposals", "reason", "b''"): ("ck_memory_proposals_reason",),
     ("memory_proposals", "command_digest", "b'short'"): (
@@ -188,33 +186,17 @@ def test_all_routes_validate_complete_stored_records(
     encoded = (
         value.encode() if (table, column) in _UTF8 and isinstance(value, str) else value
     )
-    stored = encoded if catalogue.backend == "postgres" else value
+    stored = encoded
     defeated = _DEFEATED.get((table, column, str(encoded)), ())
-    if catalogue.backend == "sqlite" and defeated:
-        # The CHECK that refuses this value is unnamed on SQLite (a column
-        # CHECK, or for the decision's reason the table's state-form
-        # CHECK), so the write is the test's own: past that table's
-        # no-update trigger, the foreign keys on unless the value breaks
-        # one too (the operation's composite key).
-        h._sqlite_unchecked_write(
-            tmp_path,
-            table,
-            f"UPDATE {table} SET {column}=?",
-            (value,),
-            foreign_keys=not any(name.endswith("_fkey") for name in defeated),
-        )
-    else:
-        # Every CHECK admits the value, or on PostgreSQL each one that
-        # refuses it is named: the narrowest tamper mode on either backend.
-        h._rewritten(
-            catalogue,
-            tmp_path,
-            table,
-            "proposal_id",
-            proposal.proposal_id,
-            {column: stored},
-            defeated=defeated,
-        )
+    h._rewritten(
+        catalogue,
+        tmp_path,
+        table,
+        "proposal_id",
+        proposal.proposal_id,
+        {column: stored},
+        defeated=defeated,
+    )
     command = {
         "read": p.api().ReadProposal(proposal.scope, proposal.proposal_id),
         "list": p.api().ListProposals(proposal.scope),
@@ -467,12 +449,6 @@ def test_acceptance_rejects_noncanonical_named_evidence_scope(
     refuse(tmp_path, service, "accept", p.accept(proposal), uuid4())
 
 
-def _integrity_checked(catalogue: Catalogue, path: Path) -> None:
-    """SQLite's own check of the file; PostgreSQL has no file to check."""
-    if catalogue.backend == "sqlite":
-        assert h._rows(path, "PRAGMA integrity_check") == [("ok",)]
-
-
 def alter_checked(
     catalogue: Catalogue,
     path: Path,
@@ -485,7 +461,7 @@ def alter_checked(
     """Corrupt only a disposable row past its no-update trigger, retaining
     every CHECK (the data mode bypasses none) and every foreign key: no
     reference dangles afterwards."""
-    if catalogue.backend == "postgres" and (table, column) in _UTF8:
+    if (table, column) in _UTF8:
         assert isinstance(value, str)
         value = value.encode()
     with h._tampered(catalogue, path, "data") as connection:
@@ -494,7 +470,6 @@ def alter_checked(
             (value, str(identity)),
         )
     assert h._dangling_references(catalogue, path) == []
-    _integrity_checked(catalogue, path)
 
 
 @pytest.mark.parametrize("route", ["replay", "read", "list"])
@@ -808,7 +783,7 @@ def test_normal_authority_uses_fresh_time_after_optional_validation(
 ) -> None:
     import test_promotion_acceptance_guard as seam
 
-    from cairn.catalogue.sqlite import parse_timestamp
+    from cairn.catalogue.timestamps import parse_timestamp
 
     p.seed(tmp_path)
     now = h._NOW

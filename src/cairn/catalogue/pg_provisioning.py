@@ -26,7 +26,7 @@ from psycopg import sql
 from pydantic import ValidationError
 
 from cairn.catalogue import pg_secrets
-from cairn.catalogue.migration import Created
+from cairn.catalogue.migration_common import Created, Current, Migrated
 from cairn.catalogue.pg_definition import SCHEMAS
 from cairn.catalogue.pg_migration import (
     EXTENSION_STATE,
@@ -78,9 +78,13 @@ class PgProvisionError(ProvisionError):
         exit_code: int = 4,
         *,
         missing_usage: tuple[str, str] | None = None,
+        hint: str | None = None,
     ) -> None:
         super().__init__(code, exit_code)
         self.missing_usage = missing_usage
+        # The runner's own remedy text for catalogue_schema_ahead, built from
+        # two version numbers and fixed text: never a server message.
+        self.hint = hint
 
 
 def _closed_errors[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
@@ -124,7 +128,10 @@ def _closed_errors[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
 def _provisioning_failure(error: BaseException) -> BaseException:
     if isinstance(error, PgProvisionError):
         return PgProvisionError(
-            error.code, error.exit_code, missing_usage=error.missing_usage
+            error.code,
+            error.exit_code,
+            missing_usage=error.missing_usage,
+            hint=error.hint,
         )
     if isinstance(error, ProvisionError):
         return PgProvisionError(error.code, error.exit_code)
@@ -132,7 +139,13 @@ def _provisioning_failure(error: BaseException) -> BaseException:
         status = (
             3 if error.code.endswith(("_connection_failed", "_outcome_unknown")) else 4
         )
-        return PgProvisionError(error.code, status)
+        hint = (
+            error.detail
+            if isinstance(error, PgMigrationError)
+            and error.code == "catalogue_schema_ahead"
+            else None
+        )
+        return PgProvisionError(error.code, status, hint=hint)
     if isinstance(error, (ConfigError, LeaseError)):
         return PgProvisionError(error.code, 3)
     if isinstance(error, ValidationError):
@@ -402,7 +415,7 @@ def check_catalogue_instance(connection: Any, instance_id: UUID) -> None:
 
 
 def check_no_catalogue(connection: Any) -> None:
-    """Neither of Cairn's schemas exists: the test a move target must pass."""
+    """Neither of Cairn's schemas exists: the test a restore target must pass."""
     if _one(connection, _PRESENT, {"schemas": list(SCHEMAS)}) != (0,):
         raise ProvisionError("target_not_empty")
 
@@ -760,7 +773,7 @@ def _check_migration_target(login: PgLogin, roles: Roles) -> None:
 @_closed_errors
 def migrate_store(
     store: StoreConfig, instance_id: UUID, owner_password_file: Path
-) -> str:
+) -> Created | Current | Migrated:
     """Preflight the team or owned database, then initialise and grant as owner."""
     if not owner_password_file.is_absolute():
         raise ProvisionError("invalid_arguments", 2)
@@ -773,4 +786,4 @@ def migrate_store(
     _check_migration_target(owner, roles)
     migrated = migrate_catalogue(owner, instance_id, lambda: datetime.now(UTC))
     apply_privileges(owner, instance_id=instance_id)
-    return "created" if isinstance(migrated, Created) else "current"
+    return migrated

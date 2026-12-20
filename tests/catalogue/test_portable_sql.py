@@ -1,32 +1,12 @@
-"""Lint: SQL outside the SQLite adapter modules avoids known SQLite-only constructs.
+"""Lint against retired SQL constructs and transaction control above the seam.
 
-Code above the catalogue seam must run on PostgreSQL as well as SQLite. This
-scan reads every module under ``src/cairn`` with ``ast``, collects string
-expressions that begin with an SQL keyword (any case) or are the first argument
-of an ``execute``, ``executemany``, ``query`` or ``fetch`` call, splits each into
-tokens with a small character-level tokeniser (comments, string literals and
-quoted identifiers are told apart), and reports every denylisted construct in
-one go. Nothing inside a string or a comment is ever flagged.
-
-It is a lint, not a portability gate: a denylist of known SQLite-only constructs
-over statically visible SQL. It cannot see SQL assembled from fragments that
-neither start with a keyword nor are passed directly to an execute-like call,
-nor any construct not on the list, and a clean result proves nothing.
-
-Keywords, function names and type names are recognised only as bare words.
-SQLite also accepts a quoted function name (``"glob"(a, b)``) or a quoted or
-string type name (``CAST(x AS "BLOB")``); the lint does not chase those
-spellings, because reading quoted words as syntax makes ordinary quoted
-columns (``"LIMIT"``, ``"LIKE"``) false alarms, and Cairn's SQL quotes neither.
-The identifier constructs ``rowid`` and ``sqlite_*`` are the exception: they
-match quoted, since ``"rowid"`` names the same column.
-
-The portability gate is a later slice's test that runs every catalogue
-statement on PostgreSQL (Operator's ruling, 26 November 2026).
+The scan collects SQL-looking expressions or execute-like call arguments
+from the syntax tree. It checks static text, skipping string literals and
+comments inside a statement. The live statement registry independently
+checks SQL that reaches a PostgreSQL store.
 """
 
 import ast
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -35,14 +15,10 @@ import pytest
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "cairn"
 
-# Modules that may speak SQLite directly (paths relative to src/cairn). Client
-# code carries no catalogue SQL at all.
-SQLITE_MODULES = frozenset(
+# Modules with adapter-owned transaction control and clients, which carry no
+# catalogue SQL.
+ADAPTER_MODULES = frozenset(
     {
-        "catalogue/sqlite.py",
-        "catalogue/sqlite_store.py",
-        "catalogue/sqlite_verifier.py",
-        "catalogue/migration.py",
         # The ownership lease's own statements (pg_lease.OWN_STATEMENTS).
         "catalogue/pg_lease.py",
         # The PostgreSQL store's own transaction control (OWN_STATEMENTS).
@@ -51,35 +27,14 @@ SQLITE_MODULES = frozenset(
         "catalogue/postgres_verifier.py",
         # The store's pre-publication preflight (STARTUP_STATEMENTS).
         "catalogue/pg_startup.py",
-        "evidence/attic.py",
-        # The frozen move reader checks the SQLite scratch copy's schema.
-        "legacy_sqlite/schema13.py",
-        # Source custody joins the two SQLite scratch copies.
-        "legacy_sqlite/custody.py",
-        "operations/backup.py",
         # The backup role's PostgreSQL snapshot transaction.
         "operations/pg_backup.py",
         # Read-only PostgreSQL transactions for target preflight and outcome checks.
         "operations/pg_restore.py",
-        "operations/restore.py",
     }
 )
-SQLITE_PREFIXES = ("client/",)
+CLIENT_PREFIXES = ("client/",)
 
-# Transaction control that a scanned module may keep, by exact text and exact
-# number of occurrences. The move's owner writer (operations/move.py,
-# _write_move_transaction) is PostgreSQL-only: it opens its own private owner
-# connection, pins the transaction and records its transaction id before it
-# sends COMMIT, so it cannot go through the store's transaction seam; its
-# caller settles an uncertain commit by that id. The second COMMIT and the one
-# ROLLBACK are command tags the writer compares the reply with, not statements
-# it sends: they read as the same words. Every other statement in the module
-# stays scanned, and any change in a count reports every occurrence again.
-OWN_TRANSACTION_CONTROL = {
-    ("operations/move.py", "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"): 1,
-    ("operations/move.py", "COMMIT"): 2,
-    ("operations/move.py", "ROLLBACK"): 1,
-}
 _TRANSACTION_CONTROL_LABEL = "transaction control statement"
 
 PLACEHOLDER = "{…}"
@@ -100,9 +55,8 @@ _TRANSACTION_CONTROL = frozenset(
     {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}
 )
 
-# Cypher: the graph projection holds Cypher queries (``MATCH``, ``WITH collect(``,
-# ``UNWIND``). A statement is Cypher only if it has a bare upper-case word MATCH,
-# RETURN or UNWIND (``RETURNING`` is a different word) and no word SELECT.
+# The retired Cypher projection used bare MATCH, RETURN and UNWIND.
+# Keep a guard against its return without excluding any statements from the scan.
 _CYPHER_WORDS = frozenset({"MATCH", "RETURN", "UNWIND"})
 
 # Denylist. Keywords and function names match bare words only: a quoted
@@ -378,98 +332,56 @@ def collect_statements(tree: ast.AST, path: str) -> list[Statement]:
     return found
 
 
-def scan_tree(tree: ast.AST, path: str) -> tuple[list[Statement], list[Statement]]:
-    """Collect, then set Cypher aside: the SQL and the Cypher statements."""
-    sql: list[Statement] = []
-    cypher: list[Statement] = []
-    for statement in collect_statements(tree, path):
-        (cypher if is_cypher(statement.text) else sql).append(statement)
-    return sql, cypher
-
-
 def flagged(source: str, path: str = "m.py") -> list[str]:
     """Constructs reported for a snippet, through the repository scan's pipeline."""
-    sql, _ = scan_tree(ast.parse(source), path)
-    return [name for statement in sql for name in violations(statement.text)]
+    statements = collect_statements(ast.parse(source), path)
+    return [name for statement in statements for name in violations(statement.text)]
 
 
 def _scanned_modules() -> list[Path]:
     modules: list[Path] = []
     for module in sorted(SOURCE_ROOT.rglob("*.py")):
         relative = module.relative_to(SOURCE_ROOT).as_posix()
-        if relative in SQLITE_MODULES or relative.startswith(SQLITE_PREFIXES):
+        if relative in ADAPTER_MODULES or relative.startswith(CLIENT_PREFIXES):
             continue
         modules.append(module)
     return modules
 
 
-def _scan() -> tuple[list[Statement], list[Statement]]:
-    """The SQL statements, and the Cypher statements the scan set aside."""
-    sql: list[Statement] = []
-    cypher: list[Statement] = []
+def _scan() -> list[Statement]:
+    statements: list[Statement] = []
     for module in _scanned_modules():
         relative = module.relative_to(SOURCE_ROOT).as_posix()
         tree = ast.parse(module.read_text(encoding="utf-8"), filename=str(module))
-        module_sql, module_cypher = scan_tree(tree, relative)
-        sql += module_sql
-        cypher += module_cypher
-    return sql, cypher
+        statements.extend(collect_statements(tree, relative))
+    return statements
 
 
 def _offences(sql: list[Statement]) -> list[str]:
-    """Each violation, less the own transaction control at its pinned count."""
-    counts = Counter((statement.path, statement.text) for statement in sql)
+    """Each violation."""
     return [
         f"{statement.path}:{statement.line}: {name}"
         for statement in sql
         for name in violations(statement.text)
-        if not (
-            name == _TRANSACTION_CONTROL_LABEL
-            and OWN_TRANSACTION_CONTROL.get((statement.path, statement.text))
-            == counts[(statement.path, statement.text)]
-        )
     ]
 
 
 def test_sql_above_the_seam_is_portable() -> None:
-    sql, _ = _scan()
-    offences = _offences(sql)
-    assert not offences, "SQLite-only SQL outside the adapter modules:\n" + "\n".join(
-        offences
-    )
+    offences = _offences(_scan())
+    assert not offences, "SQLite-only SQL in Cairn source:\n" + "\n".join(offences)
 
 
-def test_own_transaction_control_is_pinned_by_text_and_count() -> None:
-    sql, _ = _scan()
-    counts = Counter((statement.path, statement.text) for statement in sql)
-    assert {key: counts[key] for key in OWN_TRANSACTION_CONTROL} == (
-        OWN_TRANSACTION_CONTROL
-    )
-    for path, text in OWN_TRANSACTION_CONTROL:
-        assert violations(text) == [_TRANSACTION_CONTROL_LABEL]
-        assert path not in SQLITE_MODULES
-
-    def more(path: str, text: str) -> list[str]:
-        return _offences([*sql, Statement(path, 9999, text)])
-
-    # One more of an exempt text reports every occurrence, not only the new one.
-    assert len(more("operations/move.py", "ROLLBACK")) == 2
-    assert len(more("operations/move.py", "COMMIT")) == 3
-    # A near miss in the same module, and the same text elsewhere, are reported.
-    assert more("operations/move.py", "BEGIN") == [
-        "operations/move.py:9999: transaction control statement"
+def test_transaction_control_above_the_seam_is_reported() -> None:
+    """No scanned module keeps transaction control of its own: the one
+    module that did, the v2 store move's owner writer, went with the move
+    in Cairn v3.0.0."""
+    assert _offences([Statement("authority/memory.py", 9999, "COMMIT")]) == [
+        f"authority/memory.py:9999: {_TRANSACTION_CONTROL_LABEL}"
     ]
-    assert more("operations/pg_move.py", "COMMIT") == [
-        "operations/pg_move.py:9999: transaction control statement"
-    ]
-    # One fewer is reported too: the remaining occurrence loses its exemption.
-    commit = ("operations/move.py", "COMMIT")
-    first = next(s for s in sql if (s.path, s.text) == commit)
-    assert len(_offences([s for s in sql if s is not first])) == 1
 
 
 def test_scan_is_not_vacuous() -> None:
-    sql, _ = _scan()
+    sql = _scan()
     assert len(sql) >= 190  # 203 statements when set (Nov 2026)
     assert any(
         statement.path == "catalogue/transactions.py"
@@ -478,17 +390,13 @@ def test_scan_is_not_vacuous() -> None:
     )
 
 
-def test_scan_skips_the_sqlite_modules() -> None:
-    scanned = {m.relative_to(SOURCE_ROOT).as_posix() for m in _scanned_modules()}
-    assert not scanned & SQLITE_MODULES
-    assert not any(path.startswith(SQLITE_PREFIXES) for path in scanned)
-
-
-def test_cypher_is_set_aside_not_scanned() -> None:
-    sql, cypher = _scan()
-    assert cypher
-    assert all(statement.path.startswith("projection/") for statement in cypher)
-    assert not any(is_cypher(statement.text) for statement in sql)
+def test_no_cypher_is_left() -> None:
+    found = [
+        f"{statement.path}:{statement.line}"
+        for statement in _scan()
+        if is_cypher(statement.text)
+    ]
+    assert not found, "Cypher in Cairn source:\n" + "\n".join(found)
 
 
 _FORMS = {"variable": "q = {!r}\n", "execute": "connection.execute({!r})\n"}
@@ -642,16 +550,6 @@ def test_tokens_separate_comments_strings_and_identifiers(
     assert flagged(source, path) == expected
 
 
-def test_cypher_is_set_aside_by_tokens() -> None:
-    source = (
-        'g.query("MATCH (n) RETURN n")\n'
-        'c.execute("UPDATE t /* MATCH */ SET x = rowid")\n'
-    )
-    sql, cypher = scan_tree(ast.parse(source), "projection/x.py")
-    assert [s.text for s in cypher] == ["MATCH (n) RETURN n"]
-    assert [s.text for s in sql] == ["UPDATE t /* MATCH */ SET x = rowid"]
-
-
 def _shape(text: str) -> list[tuple[str, str, bool]]:
     return [(t.kind, t.value, t.quoted) for t in tokenise(text)]
 
@@ -694,18 +592,23 @@ def test_string_collected_by_both_rules_counts_once() -> None:
     assert len(collect_statements(tree, "m.py")) == 2
 
 
-def test_cypher_set_aside_is_narrow() -> None:
+def test_cypher_guard_is_narrow() -> None:
     source = (
         'g.query("MATCH (n) RETURN n")\n'
         'g.query("WITH 1 AS x UNWIND [x] AS y RETURN y")\n'
         "c.execute(\"SELECT a FROM t WHERE a = 'MATCH'\")\n"
+        'c.execute("UPDATE t /* MATCH */ SET x = rowid")\n'
     )
-    sql, cypher = scan_tree(ast.parse(source), "projection/x.py")
-    assert [s.text for s in cypher] == [
+    statements = collect_statements(ast.parse(source), "projection/x.py")
+    assert [s.text for s in statements if is_cypher(s.text)] == [
         "MATCH (n) RETURN n",
         "WITH 1 AS x UNWIND [x] AS y RETURN y",
     ]
-    assert [s.text for s in sql] == ["SELECT a FROM t WHERE a = 'MATCH'"]
+    assert [s.text for s in statements if not is_cypher(s.text)] == [
+        "SELECT a FROM t WHERE a = 'MATCH'",
+        "UPDATE t /* MATCH */ SET x = rowid",
+    ]
+    assert flagged(source) == ["rowid"]
 
 
 @pytest.mark.parametrize(

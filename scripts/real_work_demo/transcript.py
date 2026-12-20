@@ -104,9 +104,9 @@ def _turns(meta: dict[str, Any]) -> list[str]:
 
 
 def _memory(out: Path, meta: dict[str, Any]) -> list[str]:
-    from scripts.real_work_demo.verify import Catalogue, load_evidence
+    from scripts.real_work_demo.verify import SNAPSHOT, Catalogue, load_evidence
 
-    catalogue = out / "snapshot" / "cairn" / "catalogue.sqlite3"
+    catalogue = out / SNAPSHOT
     if not catalogue.exists():
         return []
     names = {v: k for k, v in (meta.get("principals") or {}).items()}
@@ -117,7 +117,9 @@ def _memory(out: Path, meta: dict[str, Any]) -> list[str]:
     parts = [
         "## Memory at the end of the run", "",
         "Read from the catalogue snapshot taken after the last turn. `recorded_at` "
-        "values come from the disposable instance's fixed test clock, not wall time.", "",
+        "values come from the disposable instance's fixed test clock, not wall time. "
+        "Records are in the order they were made; those made by one command are in "
+        "ID order.", "",
         "### Facts", "",
     ]  # fmt: skip
     with Catalogue(catalogue) as cat:

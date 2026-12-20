@@ -23,7 +23,7 @@ from uuid import UUID
 import psycopg
 import pytest
 from support import pg_catalogue
-from support.catalogue_fixture import Catalogue, SqliteRefused
+from support.catalogue_fixture import Catalogue
 from support.pg_custody import (
     EXACT,
     EXTERNAL,
@@ -53,14 +53,11 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import AtticStorageError, SqliteAttic
+from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.evidence.reconciliation import DisclosedEvidence
 
-pytestmark = [
-    pytest.mark.postgres,
-    pytest.mark.parametrize("store_backend", ["postgres"]),
-]
+pytestmark = pytest.mark.postgres
 
 SITE = "tests/evidence/test_pg_attic.py"
 
@@ -271,11 +268,9 @@ def test_a_store_that_cannot_be_reached_raises_only_the_closed_codes(
 
 # --- The search query (slice 5, design note 4) ---------------------------------
 #
-# Each difference from SQLite's FTS5 that decision 7 lists for Operator is pinned
-# by one representative case, PostgreSQL's answer beside SQLite's real
-# Attic's; cases that match alike are pinned as parity. Payloads are stored
-# through store() and made searchable by repair passes, as delivery and the
-# loop do; every statement runs as cairn_app.
+# The cases pin the search results in payload order. Payloads are stored
+# through store() and made searchable by repair passes; every statement
+# runs as cairn_app.
 
 
 def _ids(count: int) -> list[UUID]:
@@ -295,78 +290,56 @@ def _searchable(world: World, *payloads: bytes) -> list[UUID]:
     raise AssertionError("the repair pass did not finish in 20 passes")
 
 
-def _sqlite_answer(
-    directory: Path, payloads: tuple[bytes, ...], query: str
-) -> tuple[int, ...] | str:
-    """What SQLite's real Attic, in a file of its own, answers: the indexes
-    of the payloads it matches, or its closed code."""
-    attic = SqliteAttic(directory)
-    identities = _ids(len(payloads))
-    for identity, payload in zip(identities, payloads, strict=True):
-        assert attic.store(identity, payload) == PayloadStored()
-    try:
-        found = attic.search(query, 10)
-    except AtticStorageError as error:
-        return error.code
-    return tuple(identities.index(identity) for identity in found)
-
-
 _PAST_255 = b"alpha " * 300 + b"omega"
 _PAST_16383 = b"filler " * 16_400 + b"alpha omega"
 
-# (payloads, query, PostgreSQL's matches, SQLite's answer), one
-# representative case per difference of decision 7 that a small payload
-# shows. The long word and the oversized vector are left to
-# test_pg_search_repair.py's over-limit and NULL-row tests and to
-# test_a_null_vector_never_matches below.
-_DIFFERENCES: dict[
-    str, tuple[tuple[bytes, ...], str, tuple[int, ...], tuple[int, ...] | str]
-] = {
-    # Every combining mark is removed, where unicode61 keeps this one's.
-    "o-with-two-marks": (("tộc".encode(), b"tac"), "toc", (0,), ()),
+# (payloads, query, expected positions in payload order).
+_SEARCH_CASES: dict[str, tuple[tuple[bytes, ...], str, tuple[int, ...]]] = {
+    "single-term": ((b"the quick brown fox", b"a slow green turtle"), "fox", (0,)),
+    "folded-cafe": (("Café au lait".encode(), b"tea"), "CAFÉ", (0,)),
+    # An apostrophe splits a word, so this phrase matches precisely.
+    "quoted-apostrophe": ((b"I can't say", b"can say"), '"can\'t"', (0,)),
+    # Every combining mark is removed.
+    "o-with-two-marks": (("tộc".encode(), b"tac"), "toc", (0,)),
     # A hyphenated word is a phrase of the whole and its parts.
-    "foo-bar": ((b"foo-bar", b"foo bar"), "foo-bar", (0,), "invalid_query"),
-    # AND, NOT and NEAR are words.
+    "foo-bar": ((b"foo-bar", b"foo bar"), "foo-bar", (0,)),
+    # AND is a word.
     "and-is-a-word": (
         (b"alpha beta", b"alpha and beta"),
         "alpha AND beta",
         (1,),
-        (0, 1),
     ),
-    # * is a separator: no prefix match.
-    "no-prefix": ((b"terminal", b"term"), "term*", (1,), (0, 1)),
-    # col: is no column filter; both words are required.
-    "column-filter": ((b"alpha", b"col alpha"), "col:alpha", (1,), "invalid_query"),
-    # + is punctuation, not FTS5's phrase join.
-    "plus": ((b"beta then alpha", b"gamma"), "alpha + beta", (0,), ()),
+    # * separates words and col contributes a search term.
+    "no-prefix": ((b"terminal", b"term"), "term*", (1,)),
+    "colon-separates-words": ((b"alpha", b"col alpha"), "col:alpha", (1,)),
+    # + separates words, which can match in either order.
+    "plus": ((b"beta then alpha", b"gamma"), "alpha + beta", (0,)),
     # Infix or outside quotes is OR in any case, and a folded mark makes it.
-    "infix-or": ((b"alpha", b"beta", b"gamma"), "alpha or beta", (0, 1), ()),
-    "folded-or": ((b"alpha", b"beta", b"gamma"), "alpha oŕ beta", (0, 1), ()),
+    "infix-or": ((b"alpha", b"beta", b"gamma"), "alpha or beta", (0, 1)),
+    "folded-or": ((b"alpha", b"beta", b"gamma"), "alpha oŕ beta", (0, 1)),
     # Bare -word excludes, matching every vector without it, an empty one
     # included.
-    "exclusion": ((b"alpha", b"beta", b"..."), "-alpha", (1, 2), "invalid_query"),
-    # An unbalanced quote is the phrase, where FTS5 refuses the query.
+    "exclusion": ((b"alpha", b"beta", b"..."), "-alpha", (1, 2)),
+    # An unbalanced quote introduces a phrase through the end of the query.
     "unbalanced-quote": (
         (b"alpha beta", b"beta alpha"),
         '"alpha beta',
         (0,),
-        "invalid_query",
     ),
     # No lexeme: an empty tsquery, which matches nothing.
-    "no-lexeme": ((b"alpha", b"..."), "!!! ...", (), "invalid_query"),
+    "no-lexeme": ((b"alpha", b"..."), "!!! ...", ()),
     # A URL is one token and its host another: no word of it alone.
     "url": (
         (b"see https://example.com/docs/page today", b"gamma"),
         "example",
         (),
-        (0,),
     ),
     # An e-mail address is one token.
-    "e-mail": ((b"write to alice@example.com today", b"gamma"), "alice", (), (0,)),
+    "e-mail": ((b"write to alice@example.com today", b"gamma"), "alice", ()),
     # A word keeps its first 255 positions only, so a phrase past them misses.
-    "past-255-positions": ((_PAST_255, b"gamma"), '"alpha omega"', (), (0,)),
+    "past-255-positions": ((_PAST_255, b"gamma"), '"alpha omega"', ()),
     # No position is above 16,383, so a phrase past it misses.
-    "past-position-16383": ((_PAST_16383, b"gamma"), '"alpha omega"', (), (0,)),
+    "past-position-16383": ((_PAST_16383, b"gamma"), '"alpha omega"', ()),
 }
 
 
@@ -382,42 +355,15 @@ _CONTROLS = {
 }
 
 
-@pytest.mark.parametrize("case", _DIFFERENCES)
-def test_each_difference_from_fts5_is_pinned(
-    world: World, tmp_path: Path, case: str
+@pytest.mark.parametrize("case", _SEARCH_CASES)
+def test_search_returns_the_expected_evidence_identities(
+    world: World, case: str
 ) -> None:
-    """PostgreSQL's answer, and SQLite's real Attic's, which differs. A
-    PostgreSQL miss follows its control's hit on the same payload."""
-    payloads, query, matched, sqlite = _DIFFERENCES[case]
+    payloads, query, matched = _SEARCH_CASES[case]
     identities = _searchable(world, *payloads)
     if not matched:
         assert world.attic.search(_CONTROLS[case], 10) == (identities[0],)
     assert world.attic.search(query, 10) == tuple(identities[i] for i in matched)
-    assert _sqlite_answer(tmp_path, payloads, query) == sqlite != matched
-
-
-# Cases that match identically on both: not differences.
-_PARITY: dict[str, tuple[tuple[bytes, ...], str, tuple[int, ...]]] = {
-    # The query is folded as the text is, and unicode61 removes the accent.
-    "folded-cafe": (("Café au lait".encode(), b"tea"), "CAFÉ", (0,)),
-    # An apostrophe splits a word on both, and the phrase meets it.
-    "quoted-apostrophe": ((b"I can't say", b"can say"), '"can\'t"', (0,)),
-}
-
-
-@pytest.mark.parametrize(
-    ("payloads", "query", "matched"), _PARITY.values(), ids=_PARITY
-)
-def test_each_parity_case_matches_as_on_sqlite(
-    world: World,
-    tmp_path: Path,
-    payloads: tuple[bytes, ...],
-    query: str,
-    matched: tuple[int, ...],
-) -> None:
-    identities = _searchable(world, *payloads)
-    assert world.attic.search(query, 10) == tuple(identities[i] for i in matched)
-    assert _sqlite_answer(tmp_path, payloads, query) == matched
 
 
 def test_a_stored_payload_is_unsearchable_until_a_repair_pass(world: World) -> None:
@@ -538,6 +484,38 @@ def test_a_null_vector_never_matches(world: World) -> None:
     assert world.attic.search("-alpha", 10) == (indexed,)
 
 
+def test_search_accepts_a_query_at_the_utf8_byte_bound(world: World) -> None:
+    (identity,) = _searchable(world, b"alpha")
+    assert world.attic.search("alpha", 10) == (identity,)
+    # The full query is accepted. Its overlong single token is skipped.
+    query = "é" * 4096
+    assert world.attic.search(query, 10) == ()
+    assert world.attic.search_after(query, 10, 0, world.attic.search_bound()) == ()
+
+
+def test_search_reports_a_corrupt_stored_identity(world: World) -> None:
+    (identity,) = _searchable(world, b"alpha")
+    bound = world.attic.search_bound()
+    assert world.attic.search("alpha", 10) == (identity,)
+    # A dash in a hex position passes the shape CHECK but fails UUID parsing.
+    malformed = "0000000--0000-4000-8000-000000000000"
+    # The damage leaves the payload's foreign key and search row intact.
+    with world.catalogue.tamper("main", "data") as connection:
+        connection.execute(
+            "UPDATE evidence_records SET evidence_id = ? WHERE evidence_id = ?",
+            (malformed, str(identity)),
+        )
+        connection.execute(
+            "UPDATE attic_payloads SET evidence_id = ? WHERE evidence_id = ?",
+            (malformed, str(identity)),
+        )
+    with pytest.raises(AtticStorageError) as unpaged:
+        world.attic.search("alpha", 10)
+    with pytest.raises(AtticStorageError) as paged:
+        world.attic.search_after("alpha", 10, 0, bound)
+    assert unpaged.value.code == paged.value.code == "attic_corrupt"
+
+
 @pytest.mark.parametrize(
     ("query", "limit", "code"),
     [
@@ -547,6 +525,7 @@ def test_a_null_vector_never_matches(world: World) -> None:
         ("lone \ud800 surrogate", 10, "invalid_query"),
         ("alpha", True, "invalid_limit"),
         ("alpha", 0, "invalid_limit"),
+        ("alpha", -1, "invalid_limit"),
         ("-" * 8191 + "a", 10, "attic_search_failed"),
     ],
     ids=[
@@ -556,16 +535,15 @@ def test_a_null_vector_never_matches(world: World) -> None:
         "lone-surrogate",
         "boolean-limit",
         "zero-limit",
+        "negative-limit",
         "in-bound-but-operationally-refused",
     ],
 )
 def test_the_search_raises_only_its_closed_codes(
     world: World, query: object, limit: object, code: str
 ) -> None:
-    """SQLite's exact-type checks and codes, the bound measured in bytes
-    before the fold; invalid_query only for text with no UTF-8 encoding;
-    and a query within the bound that the server refuses (54000) is a
-    failed search."""
+    """Check argument types, the UTF-8 byte bound before folding and the
+    closed failure when the server refuses a query within the bound."""
     _searchable(world, b"alpha")
     with pytest.raises(AtticStorageError) as refused:
         world.attic.search(query, limit)  # type: ignore[arg-type]
@@ -1046,11 +1024,9 @@ def test_a_canary_vector_reaches_no_refusal_and_no_diagnostic(
 # --- One catalogue -------------------------------------------------------------
 
 
-def test_the_adapter_takes_its_store_from_its_transactions(store_backend: str) -> None:
+def test_the_adapter_takes_its_store_from_its_transactions() -> None:
     """It cannot be given a read store of another catalogue than the one
-    it writes: the constructor has no such parameter. (Static; the
-    module's PostgreSQL parametrisation is all ``store_backend`` gives.)"""
-    assert store_backend == "postgres"
+    it writes: the constructor has no such parameter."""
     assert list(inspect.signature(PostgresAttic).parameters) == ["transactions"]
 
 
@@ -1094,19 +1070,3 @@ def test_a_canary_payload_reaches_no_diagnostic(
     codes = canary_probe(catalogue, tmp_path, capfd, _store_and_fetch, _ADAPTER_SITES)
     if codes:
         pytest.fail(", ".join(codes), pytrace=False)
-
-
-# --- The run-time check against a SQLite fallback (plan, PR 5.1 step 7) --------
-
-
-def test_the_sqlite_attic_is_refused_beside_a_postgres_catalogue(
-    world: World, tmp_path: Path
-) -> None:
-    """Slice 4's run-time check (C1), through ``SqliteAttic`` itself: its
-    ``file:`` URI is refused before SQLite opens anything, in a PostgreSQL
-    case, whatever its query says."""
-    with SqliteRefused([tmp_path]) as refusal:
-        with pytest.raises(pytest.fail.Exception, match="a file: URI"):
-            SqliteAttic(tmp_path).fetch(EXACT)
-    assert [what for what in refusal.refused if "a file: URI" in what]
-    assert not list(tmp_path.glob("attic.sqlite3-*"))

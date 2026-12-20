@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -109,7 +110,45 @@ def _cost(stdout: Path) -> dict[str, Any]:
     return {"claude_usd": round(usd, 4), "codex_tokens": tokens}
 
 
-def _serve(instance: object) -> tuple[str, object, threading.Thread]:
+def _stop_server(server: Any, thread: threading.Thread) -> None:
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def _stop_garden(host: subprocess.Popen[bytes]) -> None:
+    host.terminate()
+    try:
+        host.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        host.kill()
+        host.wait()
+
+
+def _writable(top: Path) -> None:
+    """Every directory under ``top`` writable by its owner again (the venv
+    is made read-only), in this process: nothing to launch that could fail.
+    Walked by descriptor and never through a link, each directory changed
+    through its own descriptor: a link as ``top`` is left alone and nothing
+    is changed, and a link below it is neither followed nor changed, so
+    nothing outside the runtime is touched."""
+    if top.is_symlink():
+        return
+    for _, _, _, directory in os.fwalk(top, follow_symlinks=False):
+        os.fchmod(directory, stat.S_IMODE(os.fstat(directory).st_mode) | stat.S_IRWXU)
+
+
+def _remove_runtime(runtime: Path) -> None:
+    """The runtime, removed: attempted even if making it writable fails."""
+    from support.disposable import Teardown
+
+    with Teardown() as steps:
+        steps.callback(shutil.rmtree, runtime)
+        _writable(runtime)
+
+
+def _serve(instance: object, teardown: Any) -> tuple[str, object, threading.Thread]:
+    """Cairn served on a free loopback port, stopped by ``teardown`` from the
+    moment its thread starts."""
     import uvicorn
 
     listener = socket.socket()
@@ -122,6 +161,7 @@ def _serve(instance: object) -> tuple[str, object, threading.Thread]:
         target=server.run, kwargs={"sockets": [listener]}, daemon=True
     )
     thread.start()
+    teardown.callback(_stop_server, server, thread)
     deadline = time.monotonic() + 15
     while not server.started:
         if time.monotonic() > deadline:
@@ -131,8 +171,14 @@ def _serve(instance: object) -> tuple[str, object, threading.Thread]:
 
 
 def _garden(
-    runtime: Path, endpoint: str, instance_id: str, made: dict[str, Any], out: Path
+    runtime: Path,
+    endpoint: str,
+    instance_id: str,
+    made: dict[str, Any],
+    out: Path,
+    teardown: Any,
 ) -> tuple[subprocess.Popen[bytes], dict[str, Path]]:
+    """The Garden host, stopped by ``teardown`` from the moment it starts."""
     from scripts.real_work_demo.actors import DEMO_SCOPE
 
     with socket.socket() as sock:
@@ -156,6 +202,7 @@ def _garden(
     env = {"HOME": str(runtime), "PATH": "/usr/bin:/bin"}
     host = subprocess.Popen([str(GARDEN_BIN), "host", "--config", str(config)], stdout=log,
                             stderr=subprocess.STDOUT, env=env)  # fmt: skip
+    teardown.callback(_stop_garden, host)
     log.close()  # the child holds its own descriptor
     profiles: dict[str, Path] = {}
     for name in GARDEN_ACTORS:
@@ -176,8 +223,13 @@ def _garden(
 
 
 def main(argv: list[str] | None = None) -> int:
-    sys.path[:0] = [str(ROOT), str(ROOT / "tests" / "transports" / "memory")]
+    sys.path[:0] = [
+        str(ROOT),
+        str(ROOT / "tests"),
+        str(ROOT / "tests" / "transports" / "memory"),
+    ]
     from memory_support import Instance
+    from support.disposable import Teardown, disposable_instances
 
     from scripts.real_work_demo import (
         actors,
@@ -211,8 +263,12 @@ def main(argv: list[str] | None = None) -> int:
     RUNTIME_PARENT.mkdir(mode=0o700, parents=True, exist_ok=True)
     runtime = Path(tempfile.mkdtemp(prefix="rwd-", dir=RUNTIME_PARENT))
     runtime.chmod(0o700)
-    server = thread = garden = None
-    try:
+    # Every step is undone whether or not another failed; the error that was
+    # leaving the run is the one raised, the clean-up failures noted on it.
+    with Teardown() as teardown:
+        # The runtime holds copies of provider credentials, bearer tokens and
+        # the workspaces: removed last, always.
+        teardown.callback(_remove_runtime, runtime)
         origin = runtime / "origin.git"
         workspace.make_bare(args.deepdiff, args.rev, origin)
         venv = runtime / "venv"
@@ -221,11 +277,13 @@ def main(argv: list[str] | None = None) -> int:
         build = workspace.clone_for(origin, runtime / "build", args.rev)
         lock_hash = workspace.build_venv(build, venv)
         subprocess.run(["chmod", "-R", "a-w", str(venv)], check=True)
+        # The catalogue's disposable PostgreSQL, removed once Cairn has stopped.
+        teardown.enter(disposable_instances(runtime))
         instance = Instance(runtime / "cairn", attic=True)
         made = actors.create_actors(instance, runtime)
-        endpoint, server, thread = _serve(instance)
+        endpoint, _, _ = _serve(instance, teardown)
         instance_id = str(instance.config.instance_id)
-        garden, profiles = _garden(runtime, endpoint, instance_id, made, out)
+        _, profiles = _garden(runtime, endpoint, instance_id, made, out, teardown)
 
         meta: dict[str, Any] = {
             "schema": "cairn.real-work-demo/v1",
@@ -254,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         for turn in agents.TURNS:
             if turn.prefix == agents.LOOP[0]:
                 # Spec Amendment A: the correction loop runs only if T4 promoted nothing.
-                with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+                with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
                     run_loop = not verify.spike_fix_promoted(cat, meta["principals"])
             if turn.prefix in agents.LOOP and not run_loop:
                 meta["turns"].append(
@@ -335,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Snapshot while everything is still up; verification reads these.
         snapshot = out / "snapshot"
-        shutil.copytree(instance.data_path, snapshot / "cairn")
+        verify.write_snapshot(out / verify.SNAPSHOT, verify.snapshot(instance.rows))
         shutil.copytree(
             runtime / "garden", snapshot / "garden", ignore_dangling_symlinks=True
         )
@@ -360,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         # Attic payloads are read while Cairn still serves, then persisted, so that
         # verification itself needs nothing that teardown destroys.
         try:
-            with verify.Catalogue(snapshot / "cairn" / "catalogue.sqlite3") as cat:
+            with verify.Catalogue(out / verify.SNAPSHOT) as cat:
                 ids = set(cat.evidence_by_fact().values())
             payloads = verify.read_evidence(
                 endpoint, made["verifier"].token, actors.DEMO_SCOPE, ids
@@ -382,19 +440,6 @@ def main(argv: list[str] | None = None) -> int:
             code = 1
         _private(out / "run-metadata.json", json.dumps(meta, indent=2))
         return code
-    finally:
-        if garden is not None:
-            garden.terminate()
-            try:
-                garden.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                garden.kill()
-                garden.wait()
-        if server is not None:
-            server.should_exit = True  # type: ignore[attr-defined]
-            thread.join(timeout=5)  # type: ignore[union-attr]
-        subprocess.run(["chmod", "-R", "u+w", str(runtime)], check=False)
-        shutil.rmtree(runtime, ignore_errors=True)
 
 
 if __name__ == "__main__":

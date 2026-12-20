@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,61 +59,124 @@ class Session:
     resolved: frozenset[str]
 
 
+# Where a run keeps its catalogue snapshot, under its output directory.
+SNAPSHOT = Path("snapshot") / "cairn" / "catalogue.json"
+_FACT_KEYS = ("fact_id", "trust", "derived_from", "promoted_by", "evidence_id",
+              "body", "principal_id")  # fmt: skip
+_FACTS = (
+    "SELECT f.fact_id, f.trust, f.derived_from, f.promoted_by, f.evidence_id, "
+    "f.body, a.principal_id "
+    "FROM facts f LEFT JOIN assertions a ON a.assertion_id = f.assertion_id"
+)
+# Ingested facts link evidence through their assertion; promoted ones directly.
+_EVIDENCE = (
+    "SELECT f.fact_id, COALESCE(f.evidence_id, e.evidence_id) FROM facts f "
+    "LEFT JOIN evidence_records e ON e.assertion_id = f.assertion_id"
+)
+_COLUMNS = (
+    "SELECT column_name::pg_catalog.text FROM information_schema.columns "
+    "WHERE table_schema = 'cairn' AND table_name = ? ORDER BY ordinal_position"
+)
+_AUDIT = (
+    "SELECT action_code, outcome, canonical_event FROM audit_events "
+    "WHERE action_kind = 'data' ORDER BY chain_kind, chain_identity, sequence"
+)
+
+
+def snapshot(rows: Callable[..., list[tuple[Any, ...]]]) -> dict[str, Any]:
+    """What the checks read of the catalogue, queried from PostgreSQL while
+    the instance serves (``rows`` is ``memory_support.Instance.rows``), so
+    that verification needs nothing that teardown destroys.
+
+    Facts, disagreements and resolutions are in mutation order: that of the
+    first data audit event naming them (``affected_fact_ids``,
+    ``mutation_id``). Within one mutation, which the audit event does not
+    order, they are by ID, ascending, not by their place in the command; a
+    row no audit event names comes after every one that is named, by ID."""
+    events = [
+        (code, outcome, json.loads(bytes(raw))) for code, outcome, raw in rows(_AUDIT)
+    ]
+    first: dict[str, int] = {}
+    for index, (_, _, event) in enumerate(events):
+        for key in [*(event.get("affected_fact_ids") or []), event.get("mutation_id")]:
+            if isinstance(key, str):
+                first.setdefault(key, index)
+
+    def created(key: str, tie: str) -> tuple[int, str]:
+        return first.get(key, len(events)), tie
+
+    def table(name: str, order: str) -> list[dict[str, Any]]:
+        columns = [column for (column,) in rows(_COLUMNS, (name,))]
+        found = [dict(zip(columns, row, strict=True))
+                 for row in rows(f"SELECT {', '.join(columns)} FROM {name}")]  # fmt: skip
+        return sorted(found, key=lambda r: created(r[order], r["relationship_id"]))
+
+    facts = sorted(
+        (dict(zip(_FACT_KEYS, row, strict=True)) for row in rows(_FACTS)),
+        key=lambda f: created(f["fact_id"], f["fact_id"]),
+    )
+    return {
+        "facts": facts,
+        "evidence_by_fact": {fact: ev for fact, ev in rows(_EVIDENCE) if ev},
+        "evidence_ids": sorted(e for (e,) in rows("SELECT evidence_id FROM evidence_records")),
+        "disagreements": table("memory_disagreements", "mutation_id"),
+        "resolutions": table("memory_resolutions", "mutation_id"),
+        "audit": [[code, outcome, event.get("principal_id")]
+                  for code, outcome, event in events],
+    }  # fmt: skip
+
+
+def write_snapshot(path: Path, taken: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(taken, indent=2) + "\n")
+
+
 class Catalogue:
-    """Read-only view of a catalogue snapshot, using the c4ca86ef schema."""
+    """Read-only view of a catalogue snapshot (``snapshot``), from its file."""
 
     def __init__(self, path: Path) -> None:
-        self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        self.con.row_factory = sqlite3.Row
+        self.taken: dict[str, Any] = json.loads(Path(path).read_text())
+
+    @classmethod
+    def of(cls, taken: dict[str, Any]) -> Catalogue:
+        """A view of a snapshot just taken, not read from a file."""
+        found = cls.__new__(cls)
+        found.taken = taken
+        return found
 
     def __enter__(self) -> Catalogue:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.con.close()
+        pass
 
-    def facts(self) -> list[sqlite3.Row]:
-        return self.con.execute(
-            "SELECT f.fact_id, f.trust, f.derived_from, f.promoted_by, f.evidence_id, "
-            "f.body, a.principal_id "
-            "FROM facts f LEFT JOIN assertions a ON a.assertion_id = f.assertion_id"
-        ).fetchall()
+    def facts(self) -> list[dict[str, Any]]:
+        return list(self.taken["facts"])
 
     def evidence_by_fact(self) -> dict[str, str]:
-        """Ingested facts link evidence through their assertion; promoted ones directly."""
-        rows = self.con.execute(
-            "SELECT f.fact_id, COALESCE(f.evidence_id, e.evidence_id) AS evidence_id FROM facts f "
-            "LEFT JOIN evidence_records e ON e.assertion_id = f.assertion_id"
-        ).fetchall()
-        return {r["fact_id"]: r["evidence_id"] for r in rows if r["evidence_id"]}
+        return dict(self.taken["evidence_by_fact"])
 
     def citable_ids(self) -> set[str]:
         """Every ID a PR text may legitimately cite: facts, evidence, relationships."""
-        queries = (
-            "SELECT fact_id FROM facts",
-            "SELECT evidence_id FROM evidence_records",
-            "SELECT relationship_id FROM memory_disagreements",
-            "SELECT relationship_id FROM memory_resolutions",
+        return (
+            {f["fact_id"] for f in self.taken["facts"]}
+            | set(self.taken["evidence_ids"])
+            | {r["relationship_id"] for r in self.taken["disagreements"]}
+            | {r["relationship_id"] for r in self.taken["resolutions"]}
         )
-        return {row[0] for q in queries for row in self.con.execute(q)}
 
-    def disagreements(self) -> list[sqlite3.Row]:
-        return self.con.execute("SELECT * FROM memory_disagreements").fetchall()
+    def disagreements(self) -> list[dict[str, Any]]:
+        return list(self.taken["disagreements"])
 
-    def resolutions(self) -> list[sqlite3.Row]:
-        return self.con.execute("SELECT * FROM memory_resolutions").fetchall()
+    def resolutions(self) -> list[dict[str, Any]]:
+        return list(self.taken["resolutions"])
 
     def mutating_audit(self) -> list[tuple[str, str, str | None]]:
-        rows = self.con.execute(
-            "SELECT action_code, outcome, canonical_event FROM audit_events WHERE action_kind = 'data'"
-        ).fetchall()
-        out = []
-        for row in rows:
-            if row["action_code"] in READS:
-                continue
-            event = json.loads(bytes(row["canonical_event"]))
-            out.append((row["action_code"], row["outcome"], event.get("principal_id")))
-        return out
+        return [
+            (code, outcome, who)
+            for code, outcome, who in self.taken["audit"]
+            if code not in READS
+        ]
 
 
 def check_custody(cat: Catalogue, principals: dict[str, str]) -> Check:
@@ -640,7 +702,7 @@ def verify(out: Path, build_venv: bool = True) -> dict[str, Any]:
         if not t.get("skipped")
     }
     verifier = sessions(meta["turns"], calls)
-    with Catalogue(out / "snapshot" / "cairn" / "catalogue.sqlite3") as cat:
+    with Catalogue(out / SNAPSHOT) as cat:
         payloads = load_evidence(out)
         custody = check_custody(cat, principals)
         memory = check_memory(cat, principals, verifier, payloads, origin)

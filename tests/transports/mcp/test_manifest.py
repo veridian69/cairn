@@ -29,12 +29,13 @@ from uuid import UUID
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 import cairn.runtime.composition as composition_module
 from cairn import __version__
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import configure_logging
@@ -138,8 +139,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -148,8 +149,7 @@ def seed_bearer(data_path: Path) -> str:
     directly, since this package carries no shared ``conftest.py``."""
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -161,7 +161,6 @@ def seed_bearer(data_path: Path) -> str:
             "VALUES (?, ?, ?, ?, ?)",
             (str(CREDENTIAL_ID), str(PRINCIPAL_ID), minted.verifier, timestamp, None),
         )
-        connection.commit()
     return f"Bearer {minted.text}"
 
 
@@ -261,6 +260,7 @@ def test_the_document_carries_no_environment_derived_content() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_published_tools_are_the_tools_the_server_advertises(
     tmp_path: Path,
 ) -> None:
@@ -277,6 +277,7 @@ async def test_the_published_tools_are_the_tools_the_server_advertises(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_published_revision_is_the_one_the_handshake_settles_on(
     tmp_path: Path,
 ) -> None:
@@ -341,6 +342,7 @@ def _references(node: object) -> list[str]:
     return []
 
 
+@pytest.mark.postgres
 def test_an_instance_without_its_packaged_manifest_refuses_to_start(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

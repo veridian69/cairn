@@ -45,7 +45,10 @@ jobs:
           sudo apt-get install --yes --no-install-recommends bubblewrap
           /usr/bin/bwrap --version
       - run: uv sync --locked
+      - run: docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
       - name: Run actual isolation tests under existing runner policy
+        env:
+          CAIRN_REQUIRE_POSTGRES: "1"
         run: >-
           uv run --locked pytest -n auto --no-cov -m host_isolation
           tests/conformance tests

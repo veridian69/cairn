@@ -359,15 +359,21 @@ def _v0_11_6(body: str, query: str) -> int:
         ("the quince", " !!! ", 0),
     ],
 )
-def test_word_overlap_reproduces_v0_11_6(body: str, query: str, expected: int) -> None:
-    assert lexical.word_overlap(body, query) == _v0_11_6(body, query) == expected
-    assert lexical.word_overlap(query, body) == expected
+def test_shared_raw_words_reproduce_v0_11_6(
+    body: str, query: str, expected: int
+) -> None:
+    assert _shared_words(body, query) == _v0_11_6(body, query) == expected
+    assert _shared_words(query, body) == expected
 
 
-def test_word_overlap_counts_what_content_tokens_drop() -> None:
+def _shared_words(body: str, query: str) -> int:
+    return len(lexical.words(body) & lexical.words(query))
+
+
+def test_raw_words_count_what_content_tokens_drop() -> None:
     # A stop-word-only match: raw words share "the", content tokens nothing.
-    assert lexical.word_overlap("the larder key", "where is the kiln") == 1
+    assert _shared_words("the larder key", "where is the kiln") == 1
     assert lexical.overlap("the larder key", "where is the kiln") == 0
     # A possessive leaves a stray "s" that matches another possessive.
     assert lexical.words("Operator's kiln") == {"operator", "s", "kiln"}
-    assert lexical.word_overlap("Operator's kiln", "Val's") == 1
+    assert _shared_words("Operator's kiln", "Val's") == 1

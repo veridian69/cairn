@@ -13,9 +13,8 @@ Module-local fixtures for the reason ``test_mount_auth.py`` records:
 """
 
 import json
-import sqlite3
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -28,16 +27,13 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
 from mcp.server.lowlevel import Server
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
 from cairn.authority.gate import INTERNAL_ERROR_MESSAGE
 from cairn.catalogue.audit import ActionKind
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.transports.mcp.mount import MOUNT_PATH
@@ -73,7 +69,7 @@ OTHER_SCOPE: dict[str, object] = {
 
 MCP_HEADERS = {"Content-Type": "application/json", "Accept": "application/json"}
 
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 KEY_ONE = "aaaaaaaa-1111-4111-8111-111111111111"
 KEY_TWO = "bbbbbbbb-2222-4222-8222-222222222222"
@@ -97,8 +93,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -110,8 +106,7 @@ def granted_credential(data_path: Path) -> Issue:
     """One principal with one grant over ``acme/repo:cairn``, and
     credentials against it on demand."""
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, timestamp),
@@ -146,14 +141,12 @@ def granted_credential(data_path: Path) -> Issue:
                 timestamp,
             ),
         )
-        connection.commit()
     ordinals = count(1)
 
     def issue() -> str:
         credential_id = UUID(f"{next(ordinals):08x}-6666-4666-8666-666666666666")
         minted = mint_token(credential_id, lambda size: bytes(range(size)))
-        with _open_write_connection(data_path, create=False) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with catalogue_rows.write(data_path) as connection:
             connection.execute(
                 "INSERT INTO credentials "
                 "(credential_id, principal_id, verifier, created_at, expires_at) "
@@ -166,7 +159,6 @@ def granted_credential(data_path: Path) -> Issue:
                     None,
                 ),
             )
-            connection.commit()
         return f"Bearer {minted.text}"
 
     return issue
@@ -240,28 +232,15 @@ def structured(result: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def catalogue_bytes(data_path: Path) -> bytes:
-    return (data_path / CATALOGUE_FILENAME).read_bytes()
-
-
 def rows(data_path: Path, table: str) -> int:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        count_row = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-    total: int = count_row[0]
+    total: int = catalogue_rows.rows(data_path, f"SELECT COUNT(*) FROM {table}")[0][0]
     return total
 
 
 def audit_action_codes(data_path: Path) -> list[str]:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        found = connection.execute(
-            "SELECT canonical_event FROM audit_events ORDER BY sequence"
-        ).fetchall()
+    found = catalogue_rows.rows(
+        data_path, "SELECT canonical_event FROM audit_events ORDER BY sequence"
+    )
     return [json.loads(row[0])["action_code"] for row in found]
 
 
@@ -282,6 +261,7 @@ def ingest_arguments(key: str, scope: dict[str, object] = SCOPE) -> dict[str, ob
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_mutation_commits_and_returns_the_i72_envelope(tmp_path: Path) -> None:
     """The whole path, end to end: a tool call reaches the authority, the
     catalogue changes, and the caller gets the I-72 envelope."""
@@ -303,6 +283,7 @@ async def test_a_mutation_commits_and_returns_the_i72_envelope(tmp_path: Path) -
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_replaying_the_key_returns_the_original_receipt(tmp_path: Path) -> None:
     """I-27 through the argument rather than the header: the second call
     is a replay, not a second commit."""
@@ -326,6 +307,7 @@ async def test_replaying_the_key_returns_the_original_receipt(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unknown_argument_is_unknown_field_and_not_jsonschema_prose(
     tmp_path: Path,
 ) -> None:
@@ -415,6 +397,7 @@ async def test_an_unknown_argument_is_unknown_field_and_not_jsonschema_prose(
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_a_malformed_argument_carries_its_rule_and_field_path(
     tmp_path: Path,
     mutate: Callable[[dict[str, object]], dict[str, object]],
@@ -437,6 +420,7 @@ async def test_a_malformed_argument_carries_its_rule_and_field_path(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_stable_failure_is_an_error_result_the_sdk_does_not_replace(
     tmp_path: Path,
 ) -> None:
@@ -468,6 +452,7 @@ async def test_a_stable_failure_is_an_error_result_the_sdk_does_not_replace(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_raising_inner_call_is_the_safe_internal_error_envelope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -505,6 +490,7 @@ async def test_a_raising_inner_call_is_the_safe_internal_error_envelope(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_failing_preamble_is_the_safe_envelope_not_the_sdks_string(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -546,6 +532,7 @@ async def test_a_failing_preamble_is_the_safe_envelope_not_the_sdks_string(
 @pytest.mark.parametrize(
     "tool", sorted(entry.tool for entry in OPERATIONS if not entry.mutation)
 )
+@pytest.mark.postgres
 async def test_the_idempotency_key_is_forbidden_on_every_read_tool(
     tmp_path: Path, tool: str
 ) -> None:
@@ -571,6 +558,7 @@ async def test_the_idempotency_key_is_forbidden_on_every_read_tool(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_mcp_failure_body_is_the_rest_failure_body(tmp_path: Path) -> None:
     """I-86 and I-90: one refusal, described once. Both transports are
     driven on one running instance and their public bodies compared, minus
@@ -604,6 +592,7 @@ async def test_the_mcp_failure_body_is_the_rest_failure_body(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_in_an_addressing_field_is_screened_at_the_boundary(
     tmp_path: Path,
 ) -> None:
@@ -622,19 +611,23 @@ async def test_a_secret_in_an_addressing_field_is_screened_at_the_boundary(
         "segments": [{"kind": "repo", "identifier": AWS_EXAMPLE_KEY}],
     }
 
-    async with running(build_application(config)) as client:
-        result = await call(client, token, "ingest", ingest_arguments(KEY_ONE, hostile))
+    with catalogue_scan.recording(config.paths.data) as sent:
+        async with running(build_application(config)) as client:
+            result = await call(
+                client, token, "ingest", ingest_arguments(KEY_ONE, hostile)
+            )
 
     failure = failure_of(result)
     assert failure["code"] == "secret_rejected"
     assert failure["detail"] == {
-        "policy": "cairn.secret/v1",
-        "rule": "cairn.secret/v1/upstream/AWSKeyDetector",
+        "policy": "cairn.secret/v2",
+        "rule": "cairn.secret/v2/provider-token",
         "field_path": "scope.segments[0].identifier",
     }
     assert rows(config.paths.data, "facts") == 0
     assert rows(config.paths.data, "assertions") == 0
-    assert AWS_EXAMPLE_KEY.encode() not in catalogue_bytes(config.paths.data)
+    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY) == []
+    assert sent.find(AWS_EXAMPLE_KEY) == []
     assert AWS_EXAMPLE_KEY not in result["content"][0]["text"]
 
 

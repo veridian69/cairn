@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .core import MAX_OUTPUT, NAME, InstallError
+from .core import MAX_OUTPUT, NAME, InstallError, installation_realm, recorded_store
 from .output import features_label
 
 _MODES = frozenset({"disposable", "native", "docker", "kubernetes", "garden-server"})
@@ -70,14 +70,15 @@ def _open_root(path: Path) -> int | None:
 
 
 @contextmanager
-def _locked_root(path: Path) -> Iterator[int | None]:
+def _locked_root(path: Path, *, lock: bool) -> Iterator[int | None]:
     fd = _open_root(path)
     if fd is None:
         yield None
         return
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if lock:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise InstallError(
                 "Installer state cleanup is busy; retry shortly"
@@ -206,7 +207,7 @@ def _row(value: dict[str, Any], name: str) -> dict[str, object]:
     else:
         instance_id = _uuid(value.get("instance_id"))
         features = features_label(semantic, "garden" in value)
-    return {
+    row: dict[str, object] = {
         "name": name,
         "mode": mode,
         "status": status_value,
@@ -214,6 +215,19 @@ def _row(value: dict[str, Any], name: str) -> dict[str, object]:
         "features": features,
         "instance_id": instance_id,
     }
+    if mode == "docker":
+        # A Docker record written before --store existed is a SQLite installation.
+        store = recorded_store(value)
+        if store not in ("sqlite", "postgres"):
+            raise _Unavailable
+        row["store"] = store
+    restored = value.get("restored_from")
+    if isinstance(restored, dict) and "realm" in restored:
+        try:
+            row["restore_realm"] = installation_realm(value)
+        except InstallError as error:
+            raise _Unavailable from error
+    return row
 
 
 def _journal_row(root_fd: int, name: str) -> dict[str, object]:
@@ -263,9 +277,11 @@ def _candidate_names(root_fd: int) -> tuple[set[str], set[str]]:
     return instances, journals
 
 
-def list_instances(state_root: Path) -> list[dict[str, object]]:
-    """List protected recorded state without probing or changing an instance."""
-    with _locked_root(state_root) as root_fd:
+def list_instances(state_root: Path, *, lock: bool = True) -> list[dict[str, object]]:
+    """List protected recorded state without probing or changing an instance.
+
+    lock=False is for a caller already holding the state-root lock."""
+    with _locked_root(state_root, lock=lock) as root_fd:
         if root_fd is None:
             return []
         instances, journals = _candidate_names(root_fd)

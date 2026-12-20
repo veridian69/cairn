@@ -19,12 +19,6 @@ plain psycopg connection as the clone's superuser, in autocommit, with
 rows of the still-open transaction are not checked. The seam is the store
 connection's ``execute``: just before it sends the one insert, the outside
 connection inserts and commits the same row.
-
-**No SQLite case.** SQLite's write lock shuts the second writer out for the
-whole transaction, so there the handler is reachable only by a trigger that
-refuses the insert, which is DDL, a tamper here, and which
-``tests/authority/test_proposals.py::test_failed_decision_insert_rolls_back_normal_publication``
-covers on SQLite. This module is PostgreSQL-only in the collection check.
 """
 
 import json
@@ -60,12 +54,6 @@ TEST_SHAPES = (
 _PROPOSAL_INSERT = "INSERT INTO memory_proposals VALUES"
 _ACCEPTANCE_INSERT = "INSERT INTO memory_proposal_decisions VALUES (?, 'accepted'"
 
-POSTGRES = pytest.mark.parametrize(
-    "store_backend",
-    [pytest.param("postgres", id="postgres", marks=pytest.mark.postgres)],
-    indirect=True,
-)
-
 
 class _Seam:
     """A store whose write connections commit a conflicting row from
@@ -75,7 +63,6 @@ class _Seam:
 
     def __init__(self, inner: CatalogueStore, conninfo: str, target: str) -> None:
         self.inner = inner
-        self.dialect = inner.dialect
         self.conninfo = conninfo
         self.target = target
         self.interfered = False
@@ -203,7 +190,7 @@ def _assert_refused(catalogue: Catalogue, seam: _Seam, outcome: Any) -> None:
     ) == [("deny", "proposal_conflict")]
 
 
-@POSTGRES
+@pytest.mark.postgres
 def test_a_proposal_committed_by_another_writer_is_a_conflict(
     catalogue: Catalogue,
 ) -> None:
@@ -213,7 +200,7 @@ def test_a_proposal_committed_by_another_writer_is_a_conflict(
     assert _rows(catalogue, "SELECT count(*) FROM memory_proposals") == [(2,)]
 
 
-@POSTGRES
+@pytest.mark.postgres
 def test_a_decision_committed_by_another_writer_is_a_conflict(
     catalogue: Catalogue,
 ) -> None:
@@ -222,7 +209,7 @@ def test_a_decision_committed_by_another_writer_is_a_conflict(
     assert _rows(catalogue, "SELECT count(*) FROM memory_proposal_decisions") == [(1,)]
 
 
-@POSTGRES
+@pytest.mark.postgres
 def test_the_seam_keeps_the_producer_in_the_statement_log(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -256,7 +243,7 @@ def _no_savepoint() -> Iterator[None]:
     yield
 
 
-@POSTGRES
+@pytest.mark.postgres
 @pytest.mark.parametrize("case", ["propose", "accept"])
 def test_without_attempt_the_handler_cannot_refuse(
     catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, case: str

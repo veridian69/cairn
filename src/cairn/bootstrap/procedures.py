@@ -2,9 +2,8 @@
 
 Neither procedure is ever reachable through a transport: no REST route or
 MCP operation exposes bootstrap or recovery (I-63). Both take ownership
-of the catalogue through ``open_owner`` for the whole procedure, the data
-directory's lease on SQLite and the ownership lease on PostgreSQL, which
-is also what keeps them from racing a ``serve`` instance or each other, so
+of the catalogue through ``open_owner`` for the whole procedure. The
+PostgreSQL lease keeps them from racing a ``serve`` instance or each other, so
 a single realm/principal-existence check taken inside the compound
 transaction is sufficient — nothing else can be writing to the catalogue
 while ownership is held. The one acquired store serves the identity read
@@ -49,11 +48,9 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
 )
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.runtime.config import CairnConfig
 from cairn.runtime.lease import LeaseError

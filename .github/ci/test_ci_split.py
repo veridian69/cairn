@@ -16,10 +16,15 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+POSTGRES_PULL = (
+    "docker --host unix:///var/run/docker.sock pull "
+    "pgvector/pgvector@sha256:"
+    "b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
+)
 HOST_FUNCTIONS = {
     "test_host_workflow_sandbox.py": [
         "test_actual_allowed_read_immutable_paths_and_private_scratch",
-        "test_nested_cli_excludes_oauth_server_state_and_host_runtime",
+        "test_jails_exclude_instance_data_and_postgres_password",
         "test_maximum_checkpoint_content_and_json_escaping_reach_cli",
         "test_cli_stdin_exact_limit_and_one_byte_over",
         "test_renderer_accepted_packet_reaches_stdout_without_stderr_using_its_budget",
@@ -76,6 +81,13 @@ HOST_FUNCTIONS = {
         "test_wheel_sdk_suggestion_confirmation_refusal_and_lost_response_replay"
     ],
 }
+HOST_POSTGRES_FUNCTIONS = {
+    "test_host_disagreement.py": "test_wheel_sdk_suggestion_confirmation_refusal_and_lost_response_replay",
+    "test_host_proposals.py": "test_built_skill_sdk_lifecycle_and_real_lost_publication_replay",
+    "test_host_workflow_bridge.py": "test_actual_jailed_sdk_bridge_and_nested_wheel_cli",
+    "test_host_workflow_native.py": "test_real_scoped_checkpoint_receipt_and_recovery",
+    "test_host_workflow_runtime.py": "test_actual_wheel_cli_inside_nested_sandbox",
+}
 
 
 def workflow(name):
@@ -100,47 +112,6 @@ class SplitTests(unittest.TestCase):
                         ),
                         condition,
                     )
-
-    def test_mac_acceptance_is_manual_bounded_and_secret_free(self):
-        doc = workflow("macos-foreground.yml")
-        self.assertEqual(set(doc["on"]), {"workflow_dispatch"})
-        self.assertEqual(doc["permissions"], {"contents": "read"})
-        self.assertEqual(set(doc["jobs"]), {"native"})
-        job = doc["jobs"]["native"]
-        self.assertEqual(
-            job["if"],
-            "${{ github.event.repository.private == false && github.event_name == 'workflow_dispatch' }}",
-        )
-        self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
-        self.assertEqual(job["timeout-minutes"], "${{ matrix.timeout }}")
-        self.assertEqual(
-            job["strategy"]["matrix"]["include"],
-            [
-                {
-                    "runner": "macos-26-intel",
-                    "architecture": "x86_64",
-                    "timeout": "10",
-                    "acceptance_deadline": "300",
-                },
-                {
-                    "runner": "macos-26",
-                    "architecture": "arm64",
-                    "timeout": "4",
-                    "acceptance_deadline": "180",
-                },
-            ],
-        )
-        text = (ROOT / ".github/workflows/macos-foreground.yml").read_text()
-        self.assertNotIn("secrets.", text)
-        self.assertNotIn("secrets[", text)
-        for step in job["steps"]:
-            if "uses" in step:
-                self.assertRegex(step["uses"], r"^[^@]+@[0-9a-f]{40}$")
-            self.assertNotIn("continue-on-error", step)
-        commands = "\n".join(step.get("run", "") for step in job["steps"])
-        self.assertIn("scripts/test_macos_native.py", commands)
-        self.assertIn('test -z "${OPENAI_API_KEY:-}"', commands)
-        self.assertIn('test -z "${ANTHROPIC_API_KEY:-}"', commands)
 
     def test_marker_inventory_is_individual_and_exact(self):
         actual = {}
@@ -246,27 +217,17 @@ class SplitTests(unittest.TestCase):
         for required in (
             "uv sync --locked",
             "uv build --wheel",
-            "./scripts/fetch-kubectl",
             "make check",
             ".github/ci/test_bwrap_policy.py",
             ".github/ci/test_private_namespace_canary.py",
             ".github/ci/test_ci_split.py",
         ):
             self.assertIn(required, commands)
-        self.assertLess(
-            commands.index("./scripts/fetch-kubectl"), commands.index("make check")
-        )
         # make check fails without the test PostgreSQL image, so the hosted
         # runner pulls it, by digest, before the gate.
-        self.assertLess(
-            commands.index(
-                "docker --host unix:///var/run/docker.sock pull "
-                "pgvector/pgvector@sha256:"
-                "b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
-            ),
-            commands.index("make check"),
-        )
+        self.assertLess(commands.index(POSTGRES_PULL), commands.index("make check"))
         for forbidden in (
+            "fetch-kubectl",
             "sudo",
             "sysctl",
             "private-namespace-canary.py",
@@ -311,7 +272,7 @@ class SplitTests(unittest.TestCase):
     def test_makefile_and_default_coverage_remain_intact(self):
         self.assertEqual(
             hashlib.sha256((ROOT / "Makefile").read_bytes()).hexdigest(),
-            "e50fbcc73233dd000d7a31581e2b3eb4446ef6124cb71bb86384ccf5821a5482",
+            "e7a78ef80647c42b32d756a0202ca76dbb42bdd27d8d5b23ae31d79dbe5b543e",
         )
         import tomllib
 
@@ -380,9 +341,19 @@ class SplitTests(unittest.TestCase):
         ]
         self.assertEqual(len(setup_python), 1)
         self.assertEqual(setup_python[0]["with"]["python-version"], "3.14")
-        commands = "\n".join(s.get("run", "") for s in job["steps"])
+        steps = job["steps"]
+        commands = "\n".join(s.get("run", "") for s in steps)
         self.assertIn('test "$CAIRN_RUNNER_ENVIRONMENT" = github-hosted', commands)
-        self.assertIn("pytest -n auto --no-cov -m host_isolation", commands)
+        (pull,) = [step for step in steps if step.get("run") == POSTGRES_PULL]
+        (gate,) = [
+            step
+            for step in steps
+            if "pytest -n auto --no-cov -m host_isolation" in step.get("run", "")
+        ]
+        self.assertLess(steps.index(pull), steps.index(gate))
+        self.assertNotIn("if", pull)
+        self.assertNotIn("if", gate)
+        self.assertEqual(gate["env"], {"CAIRN_REQUIRE_POSTGRES": "1"})
         for forbidden in (
             "apparmor_parser",
             "sysctl",
@@ -429,6 +400,7 @@ class SplitTests(unittest.TestCase):
         full = collect(None)
         ordinary = collect("not host_isolation")
         host = collect("host_isolation")
+        host_postgres = collect("host_isolation and postgres")
         self.assertTrue(full)
         self.assertTrue(host)
         self.assertFalse(ordinary & host)
@@ -441,6 +413,17 @@ class SplitTests(unittest.TestCase):
         self.assertEqual({node.split("[")[0] for node in host}, expected)
         self.assertEqual(
             host, {node for node in full if node.split("[")[0] in expected}
+        )
+        expected_postgres = {
+            f"tests/client/{path}::{name}"
+            for path, name in HOST_POSTGRES_FUNCTIONS.items()
+        }
+        self.assertEqual(
+            {node.split("[")[0] for node in host_postgres}, expected_postgres
+        )
+        self.assertEqual(
+            host_postgres,
+            {node for node in host if node.split("[")[0] in expected_postgres},
         )
         conformance = {node for node in full if node.startswith("tests/conformance/")}
         self.assertTrue(conformance)

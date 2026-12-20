@@ -40,9 +40,8 @@ Module-local fixtures for the reason ``test_mount_auth.py`` gives: the
 import ast
 import json
 import logging
-import sqlite3
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -58,15 +57,12 @@ from mcp.types import INVALID_PARAMS as JSONRPC_INVALID_PARAMS
 from mcp.types import INVALID_REQUEST as JSONRPC_INVALID_REQUEST
 from mcp.types import METHOD_NOT_FOUND as JSONRPC_METHOD_NOT_FOUND
 from mcp.types import PARSE_ERROR as JSONRPC_PARSE_ERROR
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
 from cairn.authority.gate import INVALID_REQUEST_MESSAGE
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import FailureCode, RetryClass, StableFailure
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
@@ -112,8 +108,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -127,8 +123,7 @@ def credential(data_path: Path) -> str:
     timestamp = canonical_timestamp(NOW)
     credential_id = UUID(f"{next(count(1)):08x}-6666-4666-8666-666666666666")
     minted = mint_token(credential_id, lambda size: bytes(range(size)))
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -140,7 +135,6 @@ def credential(data_path: Path) -> str:
             "VALUES (?, ?, ?, ?, ?)",
             (str(credential_id), str(PRINCIPAL_ID), minted.verifier, timestamp, None),
         )
-        connection.commit()
     return f"Bearer {minted.text}"
 
 
@@ -166,13 +160,9 @@ async def post(
 
 
 def audit_events(data_path: Path) -> list[dict[str, Any]]:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events ORDER BY sequence"
-        ).fetchall()
+    rows = catalogue_rows.rows(
+        data_path, "SELECT canonical_event FROM audit_events ORDER BY sequence"
+    )
     return [json.loads(row[0]) for row in rows]
 
 
@@ -354,6 +344,7 @@ def test_the_failure_vocabulary_is_absent_from_the_error_object_mapping() -> Non
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_every_protocol_fault_is_a_json_rpc_error_object(
     tmp_path: Path,
     frame: str,
@@ -390,6 +381,7 @@ async def test_every_protocol_fault_is_a_json_rpc_error_object(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unknown_tool_name_is_an_error_object_and_names_nothing(
     tmp_path: Path,
 ) -> None:
@@ -426,6 +418,7 @@ async def test_an_unknown_tool_name_is_an_error_object_and_names_nothing(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_non_conforming_frame_echoes_none_of_the_callers_content(
     tmp_path: Path,
 ) -> None:
@@ -453,6 +446,7 @@ async def test_a_non_conforming_frame_echoes_none_of_the_callers_content(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_method_specific_fault_leaks_nothing_into_any_log(
     tmp_path: Path,
 ) -> None:
@@ -512,6 +506,7 @@ async def test_a_method_specific_fault_leaks_nothing_into_any_log(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_string_identifier_is_echoed_as_itself(tmp_path: Path) -> None:
     """JSON-RPC 2.0 allows string identifiers, and the echo must not
     coerce one: a client correlating by identifier compares exactly."""
@@ -536,6 +531,7 @@ async def test_a_string_identifier_is_echoed_as_itself(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_oversized_and_wrong_media_type_rules_arrive_under_invalid_request(
     tmp_path: Path,
 ) -> None:
@@ -570,6 +566,7 @@ async def test_the_oversized_and_wrong_media_type_rules_arrive_under_invalid_req
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.postgres
 async def test_the_405_rule_is_this_endpoints_own_refusal(
     tmp_path: Path, method: str
 ) -> None:
@@ -675,6 +672,7 @@ def test_the_admitted_methods_are_the_handshake_and_the_surface() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_cancellation_is_accepted_and_the_session_carries_on(
     tmp_path: Path,
 ) -> None:
@@ -729,6 +727,7 @@ def test_the_screened_tool_names_are_the_advertised_registry() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_conforming_client_handshake_is_admitted_end_to_end(
     tmp_path: Path,
 ) -> None:

@@ -11,12 +11,13 @@ import time
 import tracemalloc
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from cairn.authority import lexical
@@ -24,6 +25,7 @@ from cairn.authority import recall_pipeline as rp
 from cairn.authority.recall_pipeline import (
     BODY_VECTORS,
     BODY_WORDS,
+    DESCRIPTOR_WORDS,
     IDENTIFIERS,
     Candidate,
     Predecessor,
@@ -43,6 +45,7 @@ def fact(
     writer: UUID | None = None,
     subject: str | None = None,
     identifiers: tuple[str, ...] = (),
+    described: str = "",
 ) -> Candidate:
     """Fact n, recorded n seconds after T0 unless ``age`` says otherwise."""
     return Candidate(
@@ -52,6 +55,7 @@ def fact(
         writer,
         subject,
         identifiers,
+        described,
     )
 
 
@@ -60,6 +64,8 @@ def order(result: rp.Ranked) -> list[int]:
 
 
 NO_VECTORS = VectorEvidence({}, frozenset())
+NO_POOLED = VectorEvidence({}, frozenset(), pooled={})
+MEMBERS_ONLY = VectorEvidence({}, frozenset(), graded=False)
 
 
 @pytest.fixture(autouse=True)
@@ -354,16 +360,17 @@ def test_equal_scores_order_newest_then_by_id() -> None:
 
 
 def test_grades_closer_than_a_millionth_tie() -> None:
-    # The older fact has the higher grade: only quantising to millionths
-    # makes the two tie, so the newer comes first.
+    # The older fact has the higher pooled grade: only quantising to
+    # millionths makes the two tie, so the newer comes first.
     facts = [fact(1, "alpha", age=1), fact(2, "beta", age=2)]
+    both = frozenset({UUID(int=1), UUID(int=2)})
     vectors = VectorEvidence(
-        {UUID(int=1): 0.9000002, UUID(int=2): 0.9000001}, frozenset()
+        {}, both, pooled={UUID(int=1): 0.9000002, UUID(int=2): 0.9000001}
     )
     result = rp.rank("gamma", facts, vectors=vectors)
     assert order(result) == [2, 1]
-    # Equal quantised grades still take distinct ranks, newest first.
-    assert [hit.units for hit in result.hits] == [500_000, 491_935]
+    # Equal quantised grades are both the best: each scores in full.
+    assert [hit.units for hit in result.hits] == [1_000_000, 1_000_000]
 
 
 def test_ungraded_members_share_the_rank_after_the_graded() -> None:
@@ -374,6 +381,26 @@ def test_ungraded_members_share_the_rank_after_the_graded() -> None:
     # Two active lists: body words (no match) and body vectors.
     assert units == {1: 500_000, 3: 491_935, 2: 491_935}
     assert order(result) == [1, 3, 2]
+
+
+def test_with_pooled_grades_a_clause_grade_orders_nothing() -> None:
+    facts = [fact(1, "a"), fact(2, "b"), fact(3, "c"), fact(4, "d")]
+    vectors = VectorEvidence(
+        {UUID(int=1): 0.8}, frozenset({UUID(int=2), UUID(int=3)}), pooled={}
+    )
+    result = rp.rank("zzz", facts, vectors=vectors)
+    # Every member holds a place in the body-vector list, but with no
+    # pooled grade all score 0, newest first.
+    assert {hit.fact_id.int: hit.lists for hit in result.hits} == {
+        n: (BODY_VECTORS,) for n in (1, 2, 3)
+    }
+    assert [hit.units for hit in result.hits] == [0, 0, 0]
+    assert order(result) == [3, 2, 1]
+    pooled = dict.fromkeys((UUID(int=2), UUID(int=3)), 0.5)
+    pooled[UUID(int=1)] = 0.7
+    ordered = rp.rank("zzz", facts, vectors=replace(vectors, pooled=pooled))
+    assert order(ordered) == [1, 3, 2]
+    assert [hit.units for hit in ordered.hits] == [1_000_000, 0, 0]
 
 
 def test_vector_evidence_outside_the_candidates_is_ignored() -> None:
@@ -436,7 +463,11 @@ def test_identifier_matches_form_a_first_tier_only_in_lookup() -> None:
         fact(1, "kettle", age=1, identifiers=("PR 12",)),
         fact(2, "kettle kettle kettle", age=2),
     ]
-    vectors = VectorEvidence({UUID(int=2): 0.95}, frozenset())
+    vectors = VectorEvidence(
+        {UUID(int=2): 0.95},
+        frozenset({UUID(int=1), UUID(int=2)}),
+        pooled={UUID(int=1): 0.5, UUID(int=2): 0.95},
+    )
     lookup = rp.rank("kettle PR 12", facts, vectors=vectors)
     assert lookup.intent == "lookup"
     assert order(lookup) == [1, 2]
@@ -461,14 +492,16 @@ def test_graded_relevance_is_a_raw_word_an_identifier_or_any_listed_member() -> 
         fact(2, "see #7"),
         fact(3, "the spout"),  # shares only the raw word "the"
         fact(4, "a member with no grade"),
-        fact(5, "nothing here", identifiers=("issue 7",)),  # no shared word
+        # No shared word, and a descriptor identifier that fused/v1 never
+        # reads: not relevant.
+        fact(5, "nothing here", identifiers=("issue 7",)),
         *(fact(n, f"filler{n}") for n in range(10, 10 + 65)),
         fact(99, "nothing shared"),
     ]
     vectors = VectorEvidence(graded, frozenset({UUID(int=4)}))
     result = rp.rank("the kettle #7", facts, intent="current", vectors=vectors)
     returned = {hit.fact_id.int: hit for hit in result.hits}
-    assert {1, 2, 3, 4, 5} | set(range(10, 75)) == set(returned)
+    assert {1, 2, 3, 4} | set(range(10, 75)) == set(returned)
     assert returned[3].fused == 0 and returned[3].lists == ()
     assert returned[4].lists == (BODY_VECTORS,)
     everything = rp.rank(
@@ -484,17 +517,18 @@ def test_without_vectors_relevance_is_a_content_token_or_an_identifier() -> None
         fact(1, "kettle"),
         fact(2, "see #7"),
         fact(3, "the spout"),
-        fact(5, "nothing here", identifiers=("issue 7",)),  # no shared word
+        # Descriptor identifiers take part on fused/v2 alone.
+        fact(5, "nothing here", identifiers=("issue 7",)),
     ]
     for degraded in (False, True):
         result = rp.rank("the kettle #7", facts, intent="current", degraded=degraded)
-        assert set(order(result)) == {1, 2, 5}
+        assert set(order(result)) == {1, 2}
     everything = rp.rank("the kettle #7", facts, intent="current", relevant_only=False)
     assert {h.fact_id.int: h.relevant for h in everything.hits} == {
         1: True,
         2: True,
         3: False,
-        5: True,
+        5: False,
     }
 
 
@@ -580,6 +614,489 @@ def test_hits_name_the_lists_they_hold_a_rank_in() -> None:
     assert result.hits[0].lists == (IDENTIFIERS, BODY_WORDS, BODY_VECTORS)
     assert result.lists == (IDENTIFIERS, BODY_WORDS, BODY_VECTORS)
     assert result.hits[0].relevance_score == 1.0
+
+
+# ---------------------------------------------------------------- convex fusion
+
+
+def _pooled(grades: Mapping[int, float], **kwargs: object) -> VectorEvidence:
+    """Graded evidence whose members are exactly the pooled facts."""
+    pooled = {UUID(int=n): g for n, g in grades.items()}
+    return VectorEvidence({}, frozenset(pooled), pooled=pooled, **kwargs)  # type: ignore[arg-type]
+
+
+def test_a_fact_best_in_every_active_list_scores_one() -> None:
+    facts = [fact(1, "kettle #7"), fact(2, "kettle"), fact(3, "spout #7")]
+    vectors = _pooled({1: 0.9, 2: 0.8, 3: 0.7})
+    result = rp.rank("kettle #7", facts, intent="current", vectors=vectors)
+    assert order(result)[0] == 1
+    assert result.hits[0].lists == (IDENTIFIERS, BODY_WORDS, BODY_VECTORS)
+    assert result.hits[0].fused == rp.UNIT_SCALE
+    assert result.hits[0].relevance_score == 1.0
+
+
+def test_the_weights_the_string_states_are_the_weights_applied() -> None:
+    # Fact 1 is best in body words only, fact 2 best in pooled grades only:
+    # each scores its own list's share of the stated weights, so swapping
+    # the weights in the arithmetic, or in the string alone, fails here.
+    facts = [fact(1, "kettle"), fact(2, "unrelated")]
+    result = rp.rank("kettle", facts, vectors=_pooled({1: 0.2, 2: 0.9}))
+    assert "weights identifiers 0 words 3 vectors 2" in result.policy
+    assert {hit.fact_id.int: hit.fused for hit in result.hits} == {
+        1: 600_000,
+        2: 400_000,
+    }
+
+
+def test_with_one_active_list_the_order_is_that_lists_order() -> None:
+    # Vectors alone: the query shares nothing, so only pooled grades order.
+    grades = {1: 0.61, 2: 0.93, 3: 0.75, 4: 0.88}
+    facts = [fact(n, f"filler{n}") for n in grades]
+    alone = rp.rank("zzz", facts, vectors=_pooled(grades))
+    assert order(alone) == sorted(grades, key=lambda n: -grades[n])
+    # Words alone: no pooled grade, so BM25 orders as the words list does.
+    words = [
+        fact(1, "kettle kettle kettle", age=1),
+        fact(2, "kettle and a long tail of other words", age=2),
+        fact(3, "kettle spout", age=3),
+    ]
+    bm25 = rp.bm25(
+        {f.fact_id: lexical.counts(f.body) for f in words}, lexical.tokens("kettle")
+    )
+    ranked = rp.rank("kettle", words, vectors=NO_POOLED)
+    assert [UUID(int=n) for n in order(ranked)] == sorted(bm25, key=lambda i: -bm25[i])
+    assert ranked.hits[0].fused == rp.UNIT_SCALE
+
+
+def test_a_decisive_first_in_one_list_is_not_buried_by_middling_ranks() -> None:
+    # Fact 1 is far ahead on vectors and shares no query word; fact 99 is
+    # far ahead on body words and last on vectors; facts 2 to 21 are
+    # middling on both. Under RRF k 60 a first in one of two lists scores
+    # as about rank 62 in both; here the two decisive firsts lead.
+    facts = [fact(1, "unrelated wording", age=0)]
+    grades = {1: 0.95}
+    for n in range(2, 22):
+        facts.append(fact(n, f"kettle filler{n} " + "pad " * (n + 60), age=n))
+        grades[n] = 0.50 - n / 1000
+    grades[99] = 0.40
+    facts.append(fact(99, "kettle kettle kettle", age=99))
+    result = rp.rank("kettle", facts, vectors=_pooled(grades))
+    assert set(order(result)[:2]) == {1, 99}
+
+
+def test_pooled_grades_of_strangers_move_nothing() -> None:
+    facts = [fact(1, "kettle"), fact(2, "kettle spout")]
+    base = _pooled({1: 0.8, 2: 0.6})
+    outside = VectorEvidence(
+        {}, base.members, pooled={**(base.pooled or {}), UUID(int=9): 0.99}
+    )
+    # Fact 9 is not a candidate: its pooled grade moves nothing.
+    assert repr(rp.rank("kettle", facts, vectors=base)) == repr(
+        rp.rank("kettle", facts, vectors=outside)
+    )
+
+
+def test_a_pooled_grade_counts_without_a_place_in_the_bounded_list() -> None:
+    # A full list of clause grades leaves no slot for a pooled-only fact;
+    # its pooled grade still orders it (it is relevant here by its word).
+    clause = {UUID(int=n): 0.9 - n / 10_000 for n in range(10, 10 + rp.LIST_DEPTH)}
+    facts = [fact(n.int, f"filler{n.int}") for n in clause]
+    facts.append(fact(1, "kettle", age=0))
+    vectors = VectorEvidence(
+        clause,
+        frozenset({UUID(int=1)}),
+        bounded_membership=True,
+        pooled={UUID(int=1): 0.95, **{n: 0.5 for n in clause}},
+    )
+    result = rp.rank("kettle", facts, vectors=vectors)
+    assert BODY_VECTORS not in result.hits[0].lists
+    assert order(result)[0] == 1 and result.hits[0].fused == rp.UNIT_SCALE
+
+
+def test_a_bad_pooled_grade_is_refused() -> None:
+    with pytest.raises(ValueError, match="invalid_grade"):
+        rp.rank("a", [fact(1, "a")], vectors=_pooled({1: 1.5}))
+
+
+def test_without_graded_evidence_the_order_is_fused_v1() -> None:
+    facts = [
+        fact(1, "kettle #7", age=1),
+        fact(2, "kettle", age=2),
+        fact(3, "spout #7", age=3),
+    ]
+    # Words by count without vectors (1 holds both tokens, then newest);
+    # by BM25 with members-only evidence. Identifiers tie, newest first.
+    count = {1: 1, 3: 2, 2: 3}
+    bm25 = {1: 1, 2: 2, 3: 3}
+    cases: list[tuple[dict[str, object], dict[int, int]]] = [
+        ({}, count),
+        ({"degraded": True}, count),
+        ({"vectors": MEMBERS_ONLY}, bm25),
+        ({"vectors": NO_VECTORS}, bm25),
+    ]
+    for kwargs, words in cases:
+        result = rp.rank("kettle #7", facts, intent="current", **kwargs)  # type: ignore[arg-type]
+        assert result.policy.startswith("fused/v1: ")
+        ranks = {IDENTIFIERS: {3: 1, 1: 2}, BODY_WORDS: words}
+        for hit in result.hits:
+            held = [ranks[name][hit.fact_id.int] for name in hit.lists]
+            assert hit.fused == rp.rrf_units(held, len(result.lists))
+
+
+# ---------------------------------------------------------------- descriptors
+
+
+def test_descriptors_join_the_words_document_of_their_fact() -> None:
+    facts = [
+        fact(1, "the spout was descaled on Monday", described="kettle maintenance"),
+        fact(2, "unrelated wording"),
+    ]
+    result = rp.rank("kettle", facts, vectors=_pooled({1: 0.5, 2: 0.5}))
+    assert order(result) == [1, 2]
+    assert result.hits[0].lists == (BODY_WORDS, DESCRIPTOR_WORDS, BODY_VECTORS)
+    assert result.hits[0].relevant is True
+    assert result.lists == (BODY_WORDS, DESCRIPTOR_WORDS, BODY_VECTORS)
+    assert (
+        "fused/v2: body words (BM25 k1 1.2 b 0.75 over body and descriptors, "
+        "scope statistics), descriptor words (relevance only), body vectors"
+    ) in result.policy
+    # The weights are unchanged: no list of its own scores descriptors.
+    assert "weights identifiers 0 words 3 vectors 2;" in result.policy
+
+
+def test_the_joined_document_is_bm25_over_body_and_descriptors() -> None:
+    facts = [
+        fact(1, "kettle spout", described="kettle descaling"),
+        fact(2, "kettle lid and handle"),
+        fact(3, "teapot"),
+    ]
+    joined = rp.bm25(
+        {
+            UUID(int=1): lexical.counts("kettle spout\nkettle descaling"),
+            UUID(int=2): lexical.counts("kettle lid and handle"),
+            UUID(int=3): lexical.counts("teapot"),
+        },
+        lexical.tokens("kettle"),
+    )
+    result = rp.rank("kettle", facts, vectors=NO_POOLED)
+    expected = sorted(joined, key=lambda i: -joined[i])
+    assert [UUID(int=n) for n in order(result)] == expected
+    best, second = (joined[i] for i in expected)
+    assert result.hits[1].fused == math.floor(
+        rp.UNIT_SCALE
+        * math.floor(second * 10**9 + 0.5)
+        / math.floor(best * 10**9 + 0.5)
+        + 0.5
+    )
+
+
+def test_without_descriptors_nothing_changes() -> None:
+    facts = [fact(1, "kettle #7"), fact(2, "kettle spout"), fact(3, "spout")]
+    vectors = _pooled({1: 0.4, 3: 0.8})
+    plain = rp.rank("kettle #7", facts, intent="current", vectors=vectors)
+    assert DESCRIPTOR_WORDS not in plain.lists
+    assert "over body and descriptors" not in plain.policy
+    empty = [replace(f, descriptor_text="") for f in facts]
+    assert repr(rp.rank("kettle #7", empty, intent="current", vectors=vectors)) == repr(
+        plain
+    )
+
+
+def test_a_descriptor_token_confers_relevance_a_common_word_does_not() -> None:
+    facts = [
+        fact(1, "unrelated", described="kettle care"),
+        fact(2, "also unrelated", described="What is the plan?"),
+    ]
+    result = rp.rank(
+        "the kettle", facts, vectors=VectorEvidence({}, frozenset(), pooled={})
+    )
+    # "the" is a raw word of fact 2's descriptors, but only a content token
+    # of the descriptors confers relevance; fact 2 shares no raw body word.
+    assert order(result) == [1]
+
+
+def test_descriptor_identifiers_join_the_identifier_list_and_the_lookup_tier() -> None:
+    facts = [
+        fact(1, "release notes", identifiers=("cairn-edge",)),
+        fact(2, "cairn edge release notes and more"),
+    ]
+    result = rp.rank("cairn-edge", facts, vectors=_pooled({1: 0.1, 2: 0.9}))
+    assert result.intent == "lookup"
+    assert order(result)[0] == 1
+    assert IDENTIFIERS in result.hits[0].lists
+    assert result.policy.startswith("fused/v2: identifiers (body and descriptors), ")
+
+
+def test_the_policy_names_descriptor_identifiers_only_when_they_took_part() -> None:
+    """The string says what ordered the result: descriptor identifiers are
+    named when the query has an identifier key and some fact the caller may
+    read has descriptor identifiers, on fused/v2; otherwise the identifier
+    list is the body's alone and the string is the earlier one."""
+    named = [fact(1, "release notes", identifiers=("cairn-edge",)), fact(2, "edge")]
+    bare = [replace(f, identifiers=()) for f in named]
+    vectors = _pooled({1: 0.1, 2: 0.9})
+    for query, facts, expected in (
+        ("cairn-edge", named, True),
+        ("cairn-edge", bare, False),
+        ("release", named, False),  # no identifier key: no identifier list
+    ):
+        result = rp.rank(query, facts, vectors=vectors)
+        assert ("identifiers (body and descriptors)" in result.policy) is expected
+        assert result.policy in rp.fused_policies()
+        if not expected:
+            assert repr(rp.rank(query, bare, vectors=vectors)) == repr(result)
+    with pytest.raises(ValueError, match="invalid_rank_input"):
+        rp.policy(
+            [IDENTIFIERS, BODY_WORDS, BODY_VECTORS],
+            words_count=False,
+            lookup_tier=True,
+            relevant_only=True,
+            degraded=False,
+            descriptor_identifiers=True,
+        )
+
+
+def test_descriptor_identifiers_are_expanded_once_per_text() -> None:
+    rp._reset_profile_cache()
+    calls: list[str] = []
+    real = rp.identifiers
+
+    def counting(text: str, *, body: bool) -> frozenset[str]:
+        calls.append(text)
+        return real(text, body=body)
+
+    named = tuple(f"svc-{n}.example/path_{n}" for n in range(16))
+    facts = [fact(n, f"body {n}", identifiers=named) for n in range(1, 50)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rp, "identifiers", counting)
+        rp.rank("svc-3.example", facts, vectors=_pooled({}))
+        first = len(calls)
+        rp.rank("svc-4.example", facts, vectors=_pooled({}))
+    # Each query expands only itself (read twice: intent and keys) and the
+    # one identifier that can hold its key, once for all 49 facts; the
+    # other fifteen are never expanded, and every body profile is a hit.
+    assert calls[:first].count("svc-3.example/path_3") == 1
+    assert not set(calls[:first]) & set(named[4:]) - {named[3]}
+    assert calls[first:] == ["svc-4.example", "svc-4.example", "svc-4.example/path_4"]
+    rp._reset_profile_cache()
+
+
+_KEY_PIECES = (
+    "svc", "-", ".", "/", "_", ":", "@", "#", "# ", " ", "pr", "PR", "Pr", "pr#",
+    "issue", "ISSUE", "pull request", "PULL REQUEST", "pullrequest", "0", "07",
+    "12", "012", "١٢", "１２", "𝟙𝟚", "²", "v1.2", "1.2.3", "2026-02-03",
+    "2026-02-30", "٢٠٢٦-١٢-١٨", "abcdef1", "DEADBEEF1", "hex:", "HEX:", "date:",
+    "ß", "SS", "ẞ", "İ", "ﬁ", "Σ", "ς", "x", "prod", "api-preview",
+)  # fmt: skip
+
+
+@settings(max_examples=3000, deadline=None)
+@given(
+    st.lists(
+        st.lists(st.sampled_from(_KEY_PIECES), max_size=8), min_size=1, max_size=4
+    ),
+    st.lists(st.sampled_from(_KEY_PIECES), max_size=8),
+)
+@example(
+    # Pieces are joined, as for the generated cases. The marker and the
+    # number are apart so that the source carries no tracker-shaped text.
+    named=[
+        ["#", "123"],
+        ["issue ", "#", "120"],
+        ["#", "12"],
+        ["PULL REQUEST 0012"],
+        ["ISSUE ١٢"],
+    ],
+    query=["PR", " 12"],
+)
+@example(
+    named=[["#", "120 api-v2"], ["#", "12.3"], ["#", "12"]],
+    query=["PR", " 12 api-v2"],
+)
+def test_unexpanded_identifiers_share_no_query_key(
+    named: list[list[str]], query: list[str]
+) -> None:
+    # Skipped identifiers hold no query key, so the intersection, the
+    # identifier list and the lookup tier are unchanged.
+    texts = tuple("".join(pieces) for pieces in named)
+    query_keys = rp.identifiers("".join(query), body=False)
+    probes = rp._probes(query_keys)
+    for text in texts:
+        if not rp._may_name(probes, text):
+            assert not query_keys & rp._author_keys([text])
+    assert query_keys & rp._named_keys(probes, texts) == query_keys & rp._author_keys(
+        texts
+    )
+
+
+@settings(max_examples=3000, deadline=None)
+@given(
+    st.lists(st.sampled_from(_KEY_PIECES), min_size=1, max_size=6),
+    st.sampled_from(["#", "PR ", "issue ", "Pull Request ", "pr#"]),
+    st.data(),
+)
+def test_a_query_built_from_an_identifiers_own_keys_still_reaches_it(
+    pieces: list[str], reference: str, data: st.DataObject
+) -> None:
+    # Queries most likely to expose a missed match: the identifier's own
+    # keys, upper-cased or with references written another way.
+    text = "".join(pieces)
+    keys = sorted(rp.identifiers(text, body=True) | {text.casefold()})
+    chosen = data.draw(st.lists(st.sampled_from(keys), min_size=1, max_size=3))
+    query = " ".join(chosen).replace("#", reference)
+    if data.draw(st.booleans()):
+        query = query.upper()
+    query_keys = rp.identifiers(query, body=False)
+    full = query_keys & rp._author_keys([text])
+    assert query_keys & rp._named_keys(rp._probes(query_keys), [text]) == full
+    assert rp._may_name(rp._probes(query_keys), text) or not full
+
+
+def test_a_reference_query_expands_no_identifier_that_only_contains_pr() -> None:
+    """A numbered reference is matched against the identifier's own
+    numbered references, not against marker letters: identifiers full of
+    "pr" (project, prod, api-preview) are never expanded for a numbered reference, and
+    the one that names that reference is."""
+    named = tuple(f"project-{n}.prod/api-preview-{n}" for n in range(15))
+    facts = [fact(n, f"body {n}", identifiers=named) for n in range(1, 40)]
+    facts.append(fact(40, "body 40", identifiers=(*named, "PULL REQUEST 0012")))
+    result = rp.rank("status of Pr 12", facts, vectors=_pooled({}))
+    cached = {text for _namespace, text in rp._profile_cache}
+    assert not cached & set(named)
+    assert "PULL REQUEST 0012" in cached
+    assert order(result)[0] == 40
+    assert result.policy.startswith("fused/v2: identifiers (body and descriptors), ")
+
+
+def test_a_reference_query_skips_identifier_prefix_collisions() -> None:
+    number = 12
+    prefixes = (f"#{number}3", f"issue #{number}0")
+    exact = "PULL REQUEST 0012"
+    facts = [
+        fact(n, f"body {n}", identifiers=(named,))
+        for n, named in enumerate((*prefixes, exact), 1)
+    ]
+    result = rp.rank(f"PR {number}", facts, vectors=_pooled({}))
+    cached = {text for _namespace, text in rp._profile_cache}
+    assert cached.isdisjoint(prefixes)
+    assert exact in cached
+    assert order(result) == [3]
+
+
+@pytest.mark.parametrize(
+    ("query", "named"),
+    [
+        # Markers in any case: identifiers and probes both casefold.
+        ("Pr 12", "ISSUE ١٢"),
+        ("#7", "PULL REQUEST 0007"),
+        ("#7", "#7"),
+        ("hex:abcdef1", "commit abcdef1234"),
+        ("abcdef1234", "hex:abcdef1"),
+        ("2026-02-03", "date:2026-02-03"),
+        ("v1.2.3", "release 1.2.3"),
+        ("STRASSE-1", "straße-1"),
+        ("Pr 12", "fix (ISSUE 012)"),
+        ("#0", "Pr 000"),
+    ],
+)
+def test_keys_of_another_form_still_reach_the_identifier(
+    query: str, named: str
+) -> None:
+    query_keys = rp.identifiers(query, body=False)
+    assert query_keys & rp._author_keys([named])
+    assert rp._may_name(rp._probes(query_keys), named)
+
+
+def test_descriptors_join_only_on_the_fused_v2_path() -> None:
+    facts = [fact(1, "kettle", described="kettle"), fact(2, "kettle kettle tea")]
+    for result in (
+        rp.rank("kettle", facts),
+        rp.rank("kettle", facts, degraded=True),
+        rp.rank("kettle", facts, vectors=NO_VECTORS),
+    ):
+        assert result.policy.startswith("fused/v1: ")
+        assert DESCRIPTOR_WORDS not in result.lists
+        bare = rp.rank(
+            "kettle",
+            [replace(f, descriptor_text="") for f in facts],
+            degraded="unavailable" in result.policy,
+            vectors=NO_VECTORS if "grade rank" in result.policy else None,
+        )
+        assert repr(bare) == repr(result)
+    with pytest.raises(ValueError, match="invalid_rank_input"):
+        rp.policy(
+            [BODY_WORDS, DESCRIPTOR_WORDS],
+            words_count=False,
+            lookup_tier=False,
+            relevant_only=True,
+            degraded=False,
+        )
+
+
+_FALLBACKS: dict[str, dict[str, Any]] = {
+    "no source": {},
+    "degraded": {"degraded": True},
+    "graded, no pooled grades": {"vectors": NO_VECTORS},
+    "members only": {"vectors": MEMBERS_ONLY},
+}
+
+
+@pytest.mark.parametrize("path", sorted(_FALLBACKS))
+@pytest.mark.parametrize("kind", ["identifiers", "text", "both"])
+@pytest.mark.parametrize(
+    "query", ["svc-7", "svc-7 kettle", "kettle", "#7", "the kettle", "zzz"]
+)
+def test_descriptors_take_no_part_off_the_fused_v2_path(
+    path: str, kind: str, query: str
+) -> None:
+    """On every path but fused/v2, ranking reads no descriptor: a described
+    allowed set ranks exactly as the same set with none (order, scores,
+    lists, relevance, the lookup tier and the policy string), as main
+    ranks it. Fact 1's body shares nothing with any query; its descriptors
+    would make it relevant and, for an identifier query, first."""
+    described = {
+        "identifiers": {"identifiers": ("svc-7", "ISSUE 7")},
+        "text": {"described": "kettle svc-7 #7"},
+        "both": {"identifiers": ("svc-7", "ISSUE 7"), "described": "kettle svc-7"},
+    }[kind]
+    facts = [
+        fact(1, "an unrelated body", **described),  # type: ignore[arg-type]
+        fact(2, "kettle descaled"),
+        fact(3, "see svc-7.example for the kettle"),
+        fact(4, "the lid of #7"),
+    ]
+    bare = [replace(f, identifiers=(), descriptor_text="") for f in facts]
+    for relevant_only in (True, False):
+        kwargs: dict[str, Any] = {**_FALLBACKS[path], "relevant_only": relevant_only}
+        result = rp.rank(query, facts, **kwargs)
+        assert repr(result) == repr(rp.rank(query, bare, **kwargs))
+        assert "descriptors" not in result.policy
+    # On fused/v2 the same descriptors do take part: fact 1 joins the
+    # identifier list and with it the lookup tier.
+    if kind != "text" and query.startswith("svc-7"):
+        result = rp.rank(query, facts, vectors=_pooled({}))
+        first = {hit.fact_id.int: hit for hit in result.hits}[1]
+        assert IDENTIFIERS in first.lists
+
+
+def test_a_bad_descriptor_text_is_refused() -> None:
+    bad = replace(fact(1, "a"), descriptor_text=cast(str, None))
+    with pytest.raises(ValueError, match="invalid_candidate"):
+        rp.rank("a", [bad], vectors=_pooled({}))
+
+
+def test_descriptor_policies_are_enumerated() -> None:
+    known = rp.fused_policies() | rp.fused_policies(relevant_only=False)
+    facts = [
+        fact(1, "kettle #7", described="kettle"),
+        fact(2, "lid", identifiers=("ISSUE 7",)),
+    ]
+    for query in ("kettle #7", "kettle", "zzz", "#7"):
+        for relevant_only in (True, False):
+            result = rp.rank(
+                query, facts, vectors=_pooled({1: 0.5}), relevant_only=relevant_only
+            )
+            assert result.policy in known
 
 
 # ---------------------------------------------------------------- set selection
@@ -720,20 +1237,36 @@ def test_policy_strings_are_the_fused_family_and_enumerated() -> None:
     cases = [
         rp.rank("kettle", [fact(1, "kettle")]),
         rp.rank("kettle", [fact(1, "kettle")], degraded=True),
-        rp.rank("kettle #7", [fact(1, "kettle")], vectors=NO_VECTORS),
         rp.rank("kettle", [fact(1, "kettle")], relevant_only=False),
+        rp.rank("kettle", [fact(1, "kettle")], vectors=MEMBERS_ONLY),
+        rp.rank("kettle", [fact(1, "kettle")], vectors=NO_VECTORS),
     ]
     for case in cases:
         assert case.policy.startswith("fused/v1: ")
         assert case.policy in known
+    graded = [
+        rp.rank("kettle #7", [fact(1, "kettle")], vectors=NO_POOLED),
+        rp.rank("kettle", [fact(1, "kettle")], vectors=NO_POOLED),
+        rp.rank("zzz", [fact(1, "kettle")], vectors=NO_POOLED, relevant_only=False),
+    ]
+    for case in graded:
+        assert case.policy.startswith("fused/v2: ")
+        assert case.policy in known
     assert cases[1].policy.endswith("; semantic-unavailable")
-    assert cases[2].policy == (
-        "fused/v1: identifiers, body words (BM25 k1 1.2 b 0.75, scope statistics), "
-        "body vectors (grade rank, depth 256); RRF k 60; identifier tier first, "
-        "in the upper half of scores; ties newest then id; relevant_only: word, "
-        "identifier or semantic-member match"
+    assert graded[0].policy == (
+        "fused/v2: identifiers, body words (BM25 k1 1.2 b 0.75, scope statistics), "
+        "body vectors (pooled cosine, depth 256); convex fusion of scores over "
+        "each list's best, weights identifiers 0 words 3 vectors 2; identifier "
+        "tier first, in the upper half of scores; ties newest then id; "
+        "relevant_only: word, identifier or semantic-member match"
     )
-    assert max(len(p.encode()) for p in known) < 400
+    assert cases[3].policy == (
+        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope statistics), "
+        "body vectors (grade rank, depth 256); RRF k 60; ties newest then id; "
+        "relevant_only: word, identifier or semantic-member match"
+    )
+    # A sanity bound, not a wire limit: no transport caps the string.
+    assert max(len(p.encode()) for p in known) < 512
 
 
 def test_degraded_with_vectors_is_refused() -> None:
@@ -787,7 +1320,10 @@ def _build(
     ]
     grades = {UUID(int=n): g for n, row in enumerate(rows, 1) if (g := row[4])}
     members = frozenset(UUID(int=n) for n, row in enumerate(rows, 1) if row[5])
-    return facts, VectorEvidence(grades, members)
+    # A pooled grade for every graded fact and every member: the clause
+    # grade's, or 0.75 for a member without one.
+    pooled = {i: grades.get(i, 0.75) for i in (*grades, *members)}
+    return facts, VectorEvidence(grades, members, pooled=pooled)
 
 
 def _bare(candidate: Candidate) -> Candidate:
@@ -914,6 +1450,8 @@ def test_permuting_the_input_never_changes_the_output(
     rng.shuffle(shuffled)
     grades = list(vectors.grades.items())
     rng.shuffle(grades)
+    pooled = list((vectors.pooled or {}).items())
+    rng.shuffle(pooled)
     first = rp.rank(
         query,
         facts,
@@ -923,7 +1461,9 @@ def test_permuting_the_input_never_changes_the_output(
     second = rp.rank(
         query,
         shuffled,
-        vectors=VectorEvidence(dict(grades), vectors.members) if with_vectors else None,
+        vectors=VectorEvidence(dict(grades), vectors.members, pooled=dict(pooled))
+        if with_vectors
+        else None,
         relevant_only=relevant_only,
     )
     assert repr(first) == repr(second)
@@ -1350,7 +1890,11 @@ facts = [
         ["rare kettle token", "rare spout token", "PR 12 kettle", "spout v3.4.1"], 1
     )
 ]
-vectors = rp.VectorEvidence({UUID(int=1): 0.81, UUID(int=2): 0.8}, frozenset())
+vectors = rp.VectorEvidence(
+    {UUID(int=1): 0.81, UUID(int=2): 0.8},
+    frozenset({UUID(int=1), UUID(int=2)}),
+    pooled={UUID(int=1): 0.71, UUID(int=2): 0.7},
+)
 sys.stdout.write(repr(rp.rank("kettle spout PR 12 v3.4.1", facts, vectors=vectors)))
 """
 
@@ -1368,7 +1912,7 @@ def test_the_same_input_gives_the_same_bytes_under_any_hash_seed() -> None:
             ).stdout
         )
     assert len(outputs) == 1
-    assert b"fused/v1" in outputs.pop()
+    assert b"fused/v2" in outputs.pop()
 
 
 # One body that holds the words of five queries, written last, against five

@@ -1,6 +1,6 @@
 """The catalogue-on-PostgreSQL overlay and its example configuration
 (deploy/compose/compose.postgres.yaml over compose.yaml,
-config.postgres.example.yaml, postgres/pg_hba.conf).
+config.example.yaml, postgres/pg_hba.conf).
 
 The sources are parsed, as ``test_compose_project.py`` parses the base, so
 that the posture holds on a host without Docker: one pin shared with the
@@ -31,7 +31,7 @@ COMPOSE_DIR = REPOSITORY / "deploy" / "compose"
 BASE_FILE = COMPOSE_DIR / "compose.yaml"
 OVERLAY_FILE = COMPOSE_DIR / "compose.postgres.yaml"
 HBA_FILE = COMPOSE_DIR / "postgres" / "pg_hba.conf"
-EXAMPLE = COMPOSE_DIR / "config.postgres.example.yaml"
+EXAMPLE = COMPOSE_DIR / "config.example.yaml"
 IMAGES_LOCK = REPOSITORY / "deploy" / "images.lock"
 RIG_LABEL = pg.LABEL_PREFIX.removesuffix(".test-postgres") + ".pg-rig"
 ID_LABEL = RIG_LABEL + ".id"
@@ -335,7 +335,6 @@ def test_the_example_configuration_is_the_in_container_one(tmp_path: Path) -> No
     assert config.attic.enabled is True
     assert config.semantic is not None and config.semantic_enabled is False
     assert yaml.safe_load(text)["delivery"]["repair_cap"] == 50
-    assert config.graphiti.enabled is False
     assert "graphiti" not in yaml.safe_load(text)
     store = config.store
     assert store is not None
@@ -348,5 +347,3 @@ def test_the_example_configuration_is_the_in_container_one(tmp_path: Path) -> No
     )
     assert store.password_file == Path(STORE_SECRETS) / "cairn_app"
     assert store.sslrootcert == Path(STORE_SECRETS) / "ca.crt"
-    base = yaml.safe_load((COMPOSE_DIR / "config.example.yaml").read_text())
-    assert yaml.safe_load(text)["paths"] == base["paths"]

@@ -14,9 +14,9 @@ import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from opentelemetry import _logs, metrics, trace
+from support.memory_catalogue import store_for
 
 import cairn.runtime.composition as composition
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -82,6 +82,7 @@ def test_a_default_fastapi_application_reports_to_a_configured_provider(
     assert providers.requests
 
 
+@pytest.mark.postgres
 def test_cairn_application_ignores_a_configured_provider_and_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -92,8 +93,8 @@ def test_cairn_application_ignores_a_configured_provider_and_environment(
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=tmp_path, credentials=tmp_path / "credentials"),
+        store=store_for(tmp_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     application = composition.build_application(config)
 
     assert _get(application, "/health/ready", "/no-such-path?query=value") == [

@@ -1,4 +1,10 @@
+import json
+import shutil
+import sys
+import threading
 from collections.abc import Iterator
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -6,7 +12,13 @@ from uuid import uuid4
 import pytest
 
 from cairn_install.core import InstallError, open_context
-from cairn_install.verification import ingest, validate_instance
+from cairn_install.verification import (
+    BODY,
+    PAYLOAD,
+    ingest,
+    validate_instance,
+    verify_reads,
+)
 
 
 def test_instance_identity_must_match() -> None:
@@ -24,7 +36,8 @@ def test_ingest_reuses_committed_receipt_without_another_write(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -43,6 +56,27 @@ def test_ingest_reuses_committed_receipt_without_another_write(
 
         def request(*args: Any, **kwargs: Any) -> dict[str, Any]:
             calls.append(kwargs["key"])
+            assert (
+                kwargs["data"]
+                == (
+                    json.dumps(
+                        {
+                            "scope": {
+                                "realm": "local",
+                                "segments": [
+                                    {"kind": "repository", "identifier": "example"}
+                                ],
+                            },
+                            "classification": "internal",
+                            "source_type": "human",
+                            "facts": [{"body": BODY}],
+                            "evidence_payload": PAYLOAD,
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                ).encode()
+            )
             return response
 
         monkeypatch.setattr("cairn_install.verification.request", request)
@@ -59,7 +93,8 @@ def test_uncertain_ingest_retries_only_same_request_key(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -80,6 +115,87 @@ def test_uncertain_ingest_retries_only_same_request_key(
 TOKEN_VALUE = f"cairn1.{uuid4()}.{'A' * 43}"
 OPENAPI = b'{"openapi": "3.1.0"}\n'
 MANIFEST = b'{"tools": []}\n'
+
+
+@pytest.mark.parametrize("realm", ["local", "cairn"])
+def test_attic_read_uses_the_installation_realm(tmp_path: Path, realm: str) -> None:
+    evidence_id = str(uuid4())
+    payload = PAYLOAD.encode()
+    digest = sha256(payload).hexdigest()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            if body["scope"]["realm"] != realm:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "evidence_id": evidence_id,
+                        "payload": PAYLOAD,
+                        "sha256": digest,
+                        "byte_length": len(payload),
+                        "media_type": "text/plain; charset=utf-8",
+                    }
+                ).encode()
+            )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            scripts = Path(__file__).resolve().parents[2] / "scripts"
+            source = tmp_path / "source"
+            (source / "scripts").mkdir(parents=True)
+            shutil.copyfile(
+                scripts / "verify-retrieval.py",
+                source / "scripts" / "verify-retrieval.py",
+            )
+            (source / "json.py").write_text('raise RuntimeError("unexpected import")\n')
+            options = {
+                "source": str(source),
+                "mode": "docker",
+                "store": "postgres",
+                "port": server.server_port,
+                "semantic": False,
+            }
+            if realm != "local":
+                options["restored_from"] = {"realm": realm}
+            with open_context(tmp_path / "state", "demo", create=options) as ctx:
+                ctx.write_file(
+                    ctx.root / "credentials" / "admin.token",
+                    TOKEN_VALUE + "\n",
+                    secret=True,
+                )
+                ctx.write_file(ctx.root / "checks" / "payload.txt", PAYLOAD)
+                verify_reads(
+                    ctx, sys.executable, {"result": {"evidence_id": evidence_id}}
+                )
+                assert ctx.state["receipts"]["attic"] == {
+                    "status": "verified",
+                    "evidence_id": evidence_id,
+                    "sha256": digest,
+                }
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests == [
+        (
+            "/v1/read-evidence",
+            {
+                "scope": {
+                    "realm": realm,
+                    "segments": [{"kind": "repository", "identifier": "example"}],
+                },
+                "evidence_id": evidence_id,
+            },
+        )
+    ]
 
 
 def _source_tree(tmp_path: Path) -> Path:
@@ -116,7 +232,8 @@ def _instance(
         "demo",
         create={
             "source": str(_source_tree(tmp_path)),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },

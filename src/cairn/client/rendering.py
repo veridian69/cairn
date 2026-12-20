@@ -13,7 +13,8 @@ from enum import Enum
 from typing import cast
 from uuid import UUID
 
-from cairn.catalogue.sqlite import CatalogueStorageError, canonical_timestamp
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import canonical_timestamp
 
 MAX_OUTPUT_BYTES = 1048576
 _COMMANDS = frozenset(

@@ -17,7 +17,7 @@ from uuid import UUID
 from starlette.routing import Route
 
 from cairn.runtime.composition import build_application
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig, StoreConfig
 from cairn.runtime.logging import Operation
 from cairn.transports.mcp.server import TOOLS
 from cairn.transports.rest.v1.openapi import render_document
@@ -60,12 +60,23 @@ def make_config(tmp_path: Path) -> CairnConfig:
     credentials = tmp_path / "credentials"
     data.mkdir(exist_ok=True)
     credentials.mkdir(exist_ok=True)
+    password_file = credentials / "pg-password"
+    password_file.touch(mode=0o600)
+    password_file.write_text("test-only\n", encoding="utf-8")
     return CairnConfig(
         schema_version="cairn.config/v1",
         instance_id=INSTANCE_ID,
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=StoreConfig(
+            host="127.0.0.1",
+            port=5432,
+            database="cairn",
+            user="cairn_app",
+            password_file=password_file,
+            sslmode="disable",
+        ),
     )
 
 

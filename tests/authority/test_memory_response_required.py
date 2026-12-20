@@ -6,7 +6,7 @@ it has nothing to say is optional.
 Checked two ways: each schema's required set against the field sets the
 client validators enforce, and every object of documents the server's own
 translation renders from real recall, recall-page, history and suggest
-results, on SQLite and PostgreSQL, against the schema that describes it.
+results against the schema that describes it.
 The routes send exactly ``model_dump(mode="json")`` of these models."""
 
 from datetime import timedelta
@@ -176,12 +176,9 @@ def test_every_rendered_response_carries_each_required_key(
     assert isinstance(corrected, Committed)
     assert isinstance(_disagree(tmp_path, left, right), Committed)
     targets = [replacement, left, old]
-    if catalogue.backend == "postgres":
-        # Descriptors are PostgreSQL only; they put the optional history
-        # field on the wire.
-        described = _remember(tmp_path, ("the quartz oven runs hot",), (_DESCRIBED,))
-        assert isinstance(described, Committed)
-        targets.extend(described.value.fact_ids)
+    described = _remember(tmp_path, ("the quartz oven runs hot",), (_DESCRIBED,))
+    assert isinstance(described, Committed)
+    targets.extend(described.value.fact_ids)
     service = _memory(tmp_path, now=_NOW + timedelta(seconds=1))
     actor, seen = _agent_actor(), set[str]()
 
@@ -265,6 +262,5 @@ def test_every_rendered_response_carries_each_required_key(
         "SuggestionResultBody",
         "SuggestionBody",
     }
-    if catalogue.backend == "postgres":
-        reached.add("DescriptorsBody")
+    reached.add("DescriptorsBody")
     assert reached <= seen, reached - seen

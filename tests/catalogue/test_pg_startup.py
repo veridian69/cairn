@@ -127,7 +127,7 @@ def test_the_preflight_opens_one_read_only_session_and_leaves_none(
     seen: list[tuple[Any, ...]] = []
     real = pg_startup._judge
 
-    def observe(raw: Connection, roles: Roles, pinned: str) -> Any:
+    def observe(raw: Connection, roles: Roles, pinned: Any) -> Any:
         verdict = real(raw, roles, pinned)
         row = raw.execute(
             "SELECT current_setting('transaction_read_only'), "
@@ -587,7 +587,7 @@ def test_durability_off_in_the_session_is_store_durability_invalid(
     So the checks run here on a cairn_app session whose synchronous_commit
     was set off, as a server's own setting would leave it."""
     login = database.app.login()
-    pinned = load_pg_migration_set().definition_digest
+    pinned = load_pg_migration_set()
     with psycopg.connect(**login.keywords(), autocommit=True) as raw:
         raw.execute("SET synchronous_commit = off")
         assert pg_startup._judge(raw, ROLES, pinned) == "store_durability_invalid"
@@ -737,3 +737,168 @@ def test_the_preflight_sends_only_its_listed_statements() -> None:
     source = inspect.getsource(pg_startup)
     assert source.count("psycopg.connect(") == 1
     assert "FROM pg_catalog.pg_authid" not in source
+
+
+# --- Schema versions ------------------------------------------------------------------
+
+
+def _two_steps(
+    tmp_path: Path, database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    import test_pg_migration as steps
+
+    return steps._pin_steps(tmp_path / "set", steps.TWO_STEPS, database, monkeypatch)
+
+
+def _release(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """This process plays the release that packages ``root``'s set."""
+    real = load_pg_migration_set
+    monkeypatch.setattr(pg_startup, "load_pg_migration_set", lambda: real(root))
+
+
+def _verify_prints(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str]:
+    import importlib
+    from unittest.mock import Mock
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    config = _store_config(tmp_path / "verify", database)
+    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
+    capsys.readouterr()
+    status = cli.main(["verify", "--config", str(tmp_path / "config.yaml")])
+    return status, capsys.readouterr().err.strip().splitlines()[-1]
+
+
+def test_a_catalogue_behind_the_release_is_catalogue_schema_behind(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Start-up never migrates: version 1 under a release whose head is 3
+    is refused, by the preflight, the factory and ``verify`` alike."""
+    root = _two_steps(tmp_path, database, monkeypatch)
+    _release(monkeypatch, root)
+    assert _refused(database) == "catalogue_schema_behind"
+    owner = open_owner(_store_config(tmp_path / "owner", database))
+    with pytest.raises(LeaseError) as caught:
+        owner.acquire()
+    assert (caught.value.code, caught.value.detail) == (
+        "data_unavailable",
+        "catalogue_schema_behind",
+    )
+    assert _verify_prints(tmp_path, database, monkeypatch, capsys) == (
+        3,
+        '{"code": "catalogue_unavailable", "detail": "catalogue_schema_behind", '
+        '"status": "error"}',
+    )
+
+
+def test_a_catalogue_ahead_of_the_release_is_catalogue_schema_ahead(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Migrated to version 3 by a 'later release', then started by this
+    one, whose head is version 1."""
+    root = _two_steps(tmp_path, database, monkeypatch)
+    pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    assert _refused(database) == "catalogue_schema_ahead"
+    assert _verify_prints(tmp_path, database, monkeypatch, capsys) == (
+        3,
+        '{"code": "catalogue_unavailable", "detail": "catalogue_schema_ahead", '
+        '"status": "error"}',
+    )
+
+
+def test_a_catalogue_at_the_head_of_a_stepped_release_passes(
+    tmp_path: Path, database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _two_steps(tmp_path, database, monkeypatch)
+    pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    _release(monkeypatch, root)
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+
+
+@pytest.mark.parametrize("at", ["version-1", "head"])
+def test_drift_at_any_version_is_catalogue_definition_mismatch(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    at: str,
+) -> None:
+    """Drift is drift even where the guarded history claims a version past
+    the head: a claim is read only from the plain history table."""
+    root = _two_steps(tmp_path, database, monkeypatch)
+    if at == "head":
+        pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+        _release(monkeypatch, root)
+    admin.execute("ALTER TABLE cairn.realms ADD COLUMN drifted text")
+    assert _refused(database) == "catalogue_definition_mismatch"
+
+
+def test_an_unguarded_history_claim_is_not_ahead(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At version 3 of a later release, a rule on the history table fails
+    the guard: drift, not ahead."""
+    root = _two_steps(tmp_path, database, monkeypatch)
+    pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    admin.execute(
+        "CREATE RULE probe AS ON INSERT TO cairn.schema_migrations DO ALSO NOTHING"
+    )
+    assert _refused(database) == "catalogue_definition_mismatch"
+
+
+@pytest.mark.parametrize("code", ["catalogue_schema_behind", "catalogue_schema_ahead"])
+def test_the_new_refusals_are_shown_as_closed_details(code: str) -> None:
+    from cairn.runtime.lease import shown_detail
+
+    assert code in pg_startup.CODES
+    assert shown_detail(code) == code
+
+
+def test_a_history_one_row_short_at_the_head_passes_start_up_and_fails_verify(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Start-up judges the definition, not the history: the head's
+    definition with its last history row gone passes the preflight, and
+    the verifier, which compares the history, refuses it."""
+    admin.execute("SET session_replication_role = replica")
+    admin.execute("DELETE FROM cairn.schema_migrations WHERE version = 1")
+    admin.execute("SET session_replication_role = origin")
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+    status, printed = _verify_prints(tmp_path, database, monkeypatch, capsys)
+    assert (status, printed) == (
+        4,
+        '{"code": "schema_version_mismatch", "status": "error"}',
+    )
+
+
+def test_a_later_history_that_differs_within_the_head_is_drift_at_start_up(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read as cairn_app: version 3 claimed, but row 1 is not this
+    release's, so the catalogue is not ahead of it."""
+    root = _two_steps(tmp_path, database, monkeypatch)
+    pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    admin.execute("SET session_replication_role = replica")
+    admin.execute("UPDATE cairn.schema_migrations SET name = 'other' WHERE version = 1")
+    admin.execute("SET session_replication_role = origin")
+    assert _refused(database) == "catalogue_definition_mismatch"

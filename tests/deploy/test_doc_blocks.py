@@ -24,8 +24,8 @@ Text.
 
 ```sh
 set -eu
-kube_context='YOUR_CONTEXT'
-echo "$kube_context"
+target_name='YOUR_TARGET'
+echo "$target_name"
 ```
 
 ```text
@@ -69,9 +69,7 @@ def guide(tmp_path: Path) -> Path:
 def test_extracts_the_nth_shell_block_under_a_heading(guide: Path) -> None:
     first = _run(str(guide), "--section", "Build the thing")
     assert first.returncode == 0, first.stderr
-    assert (
-        first.stdout == "set -eu\nkube_context='YOUR_CONTEXT'\necho \"$kube_context\"\n"
-    )
+    assert first.stdout == "set -eu\ntarget_name='YOUR_TARGET'\necho \"$target_name\"\n"
 
     second = _run(str(guide), "--section", "Build the thing", "--index", "2")
     assert second.returncode == 0, second.stderr
@@ -115,21 +113,23 @@ def test_replacements_apply_and_leftover_placeholders_are_refused(
         "--section",
         "Build the thing",
         "--replace",
-        "'YOUR_CONTEXT'",
-        "reference",
+        "'YOUR_TARGET'",
+        "example-target",
     )
     assert replaced.returncode == 0, replaced.stderr
-    assert replaced.stdout == 'set -eu\nkube_context=reference\necho "$kube_context"\n'
+    assert (
+        replaced.stdout == 'set -eu\ntarget_name=example-target\necho "$target_name"\n'
+    )
 
     leftover = _run(str(guide), "--section", "Build the thing", "--require-complete")
     assert leftover.returncode == 2
-    assert "YOUR_CONTEXT" in leftover.stderr
+    assert "YOUR_TARGET" in leftover.stderr
 
     guarded = tmp_path / "guarded.md"
     guarded.write_text(
         "## Guarded\n\n```sh\n"
-        "kube_context='REPLACE_WITH_KUBE_CONTEXT'\n"
-        "case \"$kube_context\" in\n  ''|REPLACE_WITH_KUBE_CONTEXT) exit 2 ;;\n  *YOUR_*) exit 2 ;;\nesac\n"
+        "target_name='REPLACE_WITH_TARGET_NAME'\n"
+        "case \"$target_name\" in\n  ''|REPLACE_WITH_TARGET_NAME) exit 2 ;;\n  *YOUR_*) exit 2 ;;\nesac\n"
         'test "$url" != REPLACE_WITH_URL || exit 2\n'
         "```\n"
     )
@@ -139,11 +139,11 @@ def test_replacements_apply_and_leftover_placeholders_are_refused(
         "Guarded",
         "--require-complete",
         "--replace",
-        "'REPLACE_WITH_KUBE_CONTEXT'",
-        "reference",
+        "'REPLACE_WITH_TARGET_NAME'",
+        "example-target",
     )
     assert complete.returncode == 0, complete.stderr
-    assert "''|REPLACE_WITH_KUBE_CONTEXT) exit 2 ;;" in complete.stdout
+    assert "''|REPLACE_WITH_TARGET_NAME) exit 2 ;;" in complete.stdout
     assert "*YOUR_*) exit 2 ;;" in complete.stdout
 
     unused = _run(
@@ -151,8 +151,8 @@ def test_replacements_apply_and_leftover_placeholders_are_refused(
         "--section",
         "Other section",
         "--replace",
-        "'YOUR_CONTEXT'",
-        "reference",
+        "'YOUR_TARGET'",
+        "example-target",
     )
     assert unused.returncode == 2
     assert "replacement not found" in unused.stderr

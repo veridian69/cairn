@@ -1,14 +1,8 @@
-"""The statement registry (plan slice 3, "PR C addendum: the statement
-registry", review rounds 1 to 3): the run-time side in
-``cairn.catalogue.pg_statements``, the tool and its policy in
-``support.pg_statements``, and the completeness plugin in
-``support.sql_shapes``.
+"""Runtime, policy, capture and static tests for the statement registry.
 
-The run-time and static tests need no server. The policy, freshness and
-unused-entry tests resolve on a clone of the template as the bootstrap
-superuser, in a transaction the tool rolls back.
-``test_every_entry_was_issued`` is the check's entry point and skips
-unless its option is given (see ``support.pg_statements``).
+The policy and freshness tests resolve on a clone of the template as the
+bootstrap superuser, in a transaction the tool rolls back.
+``test_every_entry_was_issued`` checks a PostgreSQL execution capture.
 """
 
 from __future__ import annotations
@@ -18,7 +12,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import os
 import re
 import struct
 import sys
@@ -30,8 +23,7 @@ from uuid import UUID
 
 import pytest
 from support import pg_statements as tool
-from support import sql_shapes
-from support.postgres import REQUIRE_ENV
+from support.catalogue_fixture import Catalogue, install_miss_capture
 
 from cairn.catalogue.pg_statements import (
     MAX_VALUES,
@@ -40,7 +32,6 @@ from cairn.catalogue.pg_statements import (
     check_value,
     load_document,
     packaged_registry,
-    postgres_octet_length,
     postgres_octets,
 )
 from cairn.catalogue.sql_scan import Shape, normalise, to_numbered
@@ -202,7 +193,7 @@ def test_the_type_vector_follows_each_lists_length() -> None:
     assert statement.types(lengths) == tuple(expected)
 
 
-def test_more_values_than_sqlite_takes_are_refused() -> None:
+def test_more_values_than_the_registry_limit_are_refused() -> None:
     entry = _entries(
         lambda e: (
             sum("list" in p for p in e["parameters"]) == 1 and len(e["parameters"]) == 1
@@ -211,22 +202,6 @@ def test_more_values_than_sqlite_takes_are_refused() -> None:
     with pytest.raises(StatementRefused) as refused:
         REGISTRY.bind(_text(entry, (MAX_VALUES + 1,)), ["x"] * (MAX_VALUES + 1))
     assert refused.value.code == "statement_too_many_values"
-
-
-def test_the_octets_sites_register_both_texts() -> None:
-    dialect = _entries(lambda e: "sqlite_text" in e)
-    assert dialect
-    sqlite = packaged_registry("sqlite")
-    for entry in dialect:
-        pg = _text(entry)
-        lite = Shape(tuple(entry["sqlite_text"])).render(
-            (1,) * Shape(tuple(entry["text"])).lists
-        )
-        assert "AS BLOB" not in pg and "AS BLOB" in lite
-        assert REGISTRY.lookup(pg) is not None and REGISTRY.lookup(lite) is None
-        assert sqlite.lookup(lite) is not None
-    assert postgres_octets("p.body") == "cairn.octets(p.body)"
-    assert postgres_octet_length("body") == "octet_length(body)"
 
 
 @pytest.mark.parametrize(
@@ -391,36 +366,17 @@ def test_nothing_under_src_builds_a_registry_but_the_loader() -> None:
     ]
     in_tests = {path for path, _ in tool.registry_builders(ROOT / "tests")}
     assert in_tests <= {
-        "tests/support/sql_shapes.py",
         "tests/support/pg_statements.py",
         "tests/catalogue/test_pg_statement_registry.py",
+        # An empty registry, to prove a miss is refused and never registered.
+        "tests/catalogue/test_pg_statement_capture.py",
     }
 
 
-# --- The completeness plugin ---------------------------------------------------
+# --- Capture of unregistered statements ---------------------------------------------------
 
 _INSTANCE = UUID("11111111-1111-4111-8111-111111111111")
 _NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Any:
-    from support.store import catalogue_store
-
-    from cairn.catalogue.migration import migrate_catalogue
-    from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-
-    migrate_catalogue(
-        CairnConfig(
-            schema_version="cairn.config/v1",
-            instance_id=_INSTANCE,
-            mode="test",
-            http=HttpConfig(host="127.0.0.1", port=8000),
-            paths=PathConfig(data=tmp_path, credentials=tmp_path / "credentials"),
-        ),
-        lambda: _NOW,
-    )
-    return catalogue_store(tmp_path)
 
 
 def _producer(name: str, body: str) -> Any:
@@ -431,271 +387,38 @@ def _producer(name: str, body: str) -> Any:
     return namespace
 
 
-# A registered read with one text parameter, as SQLite sends it.
+# A registered read with one text parameter.
 _READ = _text(
-    _entries(
-        lambda e: (
-            e["verb"] == "select"
-            and e["parameters"] == [{"type": "text"}]
-            and "sqlite_text" not in e
-        )
-    )[0]
+    _entries(lambda e: e["verb"] == "select" and e["parameters"] == [{"type": "text"}])[
+        0
+    ]
 )
 
 
-@pytest.fixture
-def plugin() -> Iterator[list[Any]]:
-    restores: list[Any] = []
-    yield restores
-    for restore in reversed(restores):
-        restore()
-    with sql_shapes._lock:
-        sql_shapes._misses.clear()
-
-
-def test_an_unregistered_shape_from_cairn_fails_at_the_call(
-    store: Any, plugin: list[Any]
+@pytest.mark.postgres
+def test_postgres_captures_the_producer_at_a_refused_call(
+    catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    assert packaged_registry("sqlite").lookup(_READ) is not None
-    empty = StatementRegistry.from_document(
-        {"format": 1, "statements": []}, dialect="sqlite"
-    )
-    plugin.append(
-        sql_shapes.install(empty, sql_shapes.default_classifier(), fail=True, log=False)
-    )
+    catalogue.create("main", _INSTANCE, _NOW)
+    store = catalogue.store("main")
     code = _producer(
-        "fake_producer", "def run(c):\n    return c.execute(SQL, ('x',))\n"
+        "fake_pg_producer", "def run(c):\n    return c.execute(SQL, ('x',))\n"
     )
-    code["SQL"] = _READ
-    with store.read() as connection:
-        # The test's own SQL is outside the check.
-        connection.execute(_READ, ("x",))
-        with pytest.raises(pytest.fail.Exception, match="fake_producer.py:2"):
-            code["run"](connection)
-    # The plugin also fails the test after the call; this one expected it.
-    with sql_shapes._lock:
-        assert len(sql_shapes._misses) == 1
-        sql_shapes._misses.clear()
+    code["SQL"] = "SELECT missing_column FROM realms WHERE realm_id = ?"
+    capture = tmp_path / "misses"
+    patch = install_miss_capture(capture)
+    try:
+        with store.read() as connection:
+            with pytest.raises(StatementRefused) as refused:
+                code["run"](connection)
+            assert refused.value.code == "statement_not_registered"
+            connection.execute(_READ, ("x",)).fetchall()
+    finally:
+        patch.undo()
 
-
-def test_two_producers_through_one_forwarder_are_two_sites(
-    store: Any, plugin: list[Any]
-) -> None:
-    plugin.append(
-        sql_shapes.install(
-            packaged_registry("sqlite"),
-            sql_shapes.default_classifier(),
-            fail=True,
-            log=True,
-        )
-    )
-    code = _producer(
-        "fake_producers",
-        "from cairn.authority.gate import fetch_from\n"
-        "def one(c):\n    return fetch_from(c)(SQL, ('x',))\n"
-        "def two(c):\n    return fetch_from(c)(SQL, ('y',))\n",
-    )
-    code["SQL"] = _READ
-    with sql_shapes._lock:
-        before = set(sql_shapes._seen)
-    with store.read() as connection:
-        code["one"](connection)
-        code["two"](connection)
-    with sql_shapes._lock:
-        added = set(sql_shapes._seen) - before
-        sql_shapes._seen.difference_update(added)
-    sites = {producer for _, sql, producer in added if sql == _READ}
-    assert sites == {
-        "src/cairn/fake_producers.py:3",
-        "src/cairn/fake_producers.py:5",
-    }
-
-
-def test_the_frame_is_read_only_on_a_miss(store: Any, plugin: list[Any]) -> None:
-    calls: list[object] = []
-
-    class Counting(sql_shapes.Classifier):
-        def producer(self, frame: Any) -> str | None:
-            calls.append(frame)
-            return super().producer(frame)
-
-    classifier = Counting(tool.FORWARDERS, tool.ADAPTER_MODULES)
-    plugin.append(
-        sql_shapes.install(
-            packaged_registry("sqlite"), classifier, fail=True, log=False
-        )
-    )
-    with store.read() as connection:
-        connection.execute(_READ, ("x",))
-        assert calls == []
-        connection.execute("SELECT 1 FROM realms WHERE 0")
-        assert len(calls) == 1
-
-
-_ESCAPES = """\
-import threading
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Iterator
-from uuid import UUID
-
-import pytest
-from support.pg_statements import ROOT
-
-UNREGISTERED = "SELECT 1 FROM realms WHERE 0 = 0 AND 1 = 1"
-REGISTERED = {registered!r}
-
-
-def _producer(name: str, body: str) -> Any:
-    namespace: dict[str, Any] = {{"SQL": UNREGISTERED}}
-    filename = str(ROOT / "src" / "cairn" / f"{{name}}.py")
-    exec(compile(body, filename, "exec"), namespace)
-    return namespace
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Any:
-    from support.store import catalogue_store
-
-    from cairn.catalogue.migration import migrate_catalogue
-    from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-
-    migrate_catalogue(
-        CairnConfig(
-            schema_version="cairn.config/v1",
-            instance_id=UUID("00000000-0000-4000-8000-000000000001"),
-            mode="test",
-            http=HttpConfig(host="127.0.0.1", port=8000),
-            paths=PathConfig(data=tmp_path, credentials=tmp_path / "credentials"),
-        ),
-        lambda: datetime(2026, 8, 5, tzinfo=UTC),
-    )
-    return catalogue_store(tmp_path)
-
-
-SWALLOW = _producer(
-    "escape_swallow",
-    "def run(c):\\n    try:\\n        c.execute(SQL)\\n    except BaseException:\\n        pass\\n",
-)
-CALLBACK = _producer(
-    "escape_callback",
-    "import contextlib\\ndef run(c):\\n    with contextlib.ExitStack() as stack:\\n"
-    "        stack.callback(c.execute, SQL)\\n",
-)
-THREAD = _producer(
-    "escape_thread",
-    "import threading\\ndef run(c):\\n    t = threading.Thread(target=c.execute, args=(SQL,))\\n"
-    "    t.start()\\n    t.join()\\n",
-)
-
-
-def test_control_registered(store: Any) -> None:
-    with store.read() as c:
-        c.execute(REGISTERED, ("x",))
-
-
-@pytest.fixture
-def swallowed_in_setup(store: Any) -> Iterator[None]:
-    with store.read() as c:
-        SWALLOW["run"](c)
-    yield
-
-
-def test_swallowed_in_setup(swallowed_in_setup: None) -> None:
-    pass
-
-
-@pytest.fixture
-def swallowed_in_teardown(store: Any) -> Iterator[None]:
-    yield
-    with store.read() as c:
-        SWALLOW["run"](c)
-
-
-def test_swallowed_in_teardown(swallowed_in_teardown: None) -> None:
-    pass
-
-
-def test_called_back_from_contextlib(store: Any) -> None:
-    with store.read() as c:
-        CALLBACK["run"](c)
-
-
-def test_thread_target(store: Any) -> None:
-    with store.read() as c:
-        THREAD["run"](c)
-"""
-
-
-def _inner_env() -> dict[str, str]:
-    """The environment of an inner pytest session. It must not write into an
-    outer capture, and must not inherit the PostgreSQL gate: under
-    ``CAIRN_REQUIRE_POSTGRES=1`` the gate refuses a probe that holds no
-    postgres-marked test before the plugin under test has anything to read."""
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if k not in (sql_shapes.LOG_ENV, "PYTEST_XDIST_WORKER", REQUIRE_ENV)
-    }
-
-
-def test_the_plugin_fails_each_demonstrated_escape(tmp_path: Path) -> None:
-    """The security review's escapes, run as an inner session with the
-    plugin as the suite loads it: each now fails its test."""
-    import subprocess
-    import xml.etree.ElementTree as ElementTree
-
-    probe = tmp_path / "test_escapes.py"
-    probe.write_text(_ESCAPES.format(registered=_READ), encoding="utf-8")
-    report = tmp_path / "report.xml"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--no-cov",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-c",
-            str(ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(ROOT),
-            f"--junitxml={report}",
-            str(probe),
-        ],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        env=_inner_env(),
-    )
-    outcomes: dict[str, set[str]] = {}
-    for case in ElementTree.parse(report).getroot().iter("testcase"):
-        outcomes.setdefault(case.get("name", ""), set()).update(
-            child.tag for child in case if child.tag in ("failure", "error")
-        )
-    assert outcomes == {
-        "test_control_registered": set(),
-        "test_swallowed_in_setup": {"error"},
-        "test_swallowed_in_teardown": {"error"},
-        "test_called_back_from_contextlib": {"failure"},
-        "test_thread_target": {"failure"},
-    }
-
-
-def test_an_installed_cairn_outside_the_checkout_is_refused(plugin: list[Any]) -> None:
-    sql_shapes.verify_provenance()
-    fake = "/usr/lib/python3/site-packages/cairn/__init__.py"
-    with pytest.raises(sql_shapes.ProvenanceError):
-        sql_shapes.verify_provenance(fake)
-    with pytest.raises(sql_shapes.ProvenanceError):
-        sql_shapes.install(
-            packaged_registry("sqlite"),
-            sql_shapes.default_classifier(),
-            fail=True,
-            log=False,
-            package_file=fake,
-        )
+    (miss,) = tool.read_misses(capture)
+    assert miss["shape"] == list(normalise(code["SQL"])[0].segments)
+    assert tool.logged_producer(miss["frames"]) == "src/cairn/fake_pg_producer.py:2"
 
 
 # --- Policy, on the pinned server ------------------------------------------------
@@ -1075,24 +798,11 @@ def test_an_aggregate_with_an_unlisted_transition_function_is_refused(
 
 
 @pytest.mark.postgres
-def test_a_row_comparison_with_unlisted_support_is_refused(
-    resolver: tool.Resolver,
-) -> None:
-    """A bigint row comparison on a table with no bigint index and no other
-    bigint operator: btint8cmp is needed by the row comparison alone."""
+def test_a_row_comparison_is_refused(resolver: tool.Resolver) -> None:
     sql = "SELECT 1 FROM evidence_outbox WHERE (attempts, attempts) > (?, ?)"
-    entry = resolver.resolve(normalise(sql)[0])
-    assert "pg_catalog.btint8cmp(bigint,bigint)" in entry["support"]
-    assert "ROWCOMPAREEXPR" in entry["node_kinds"]
-    support = {
-        k: v
-        for k, v in tool.SUPPORT_ROUTINES.items()
-        if k != "pg_catalog.btint8cmp(bigint,bigint)"
-    }
     with pytest.raises(tool.PolicyRefusal) as refused:
-        _narrowed(resolver, support=support).resolve(normalise(sql)[0])
-    assert refused.value.rule == "support_routine"
-    assert "of row comparison" in refused.value.detail
+        resolver.resolve(normalise(sql)[0])
+    assert (refused.value.rule, refused.value.detail) == ("node_kind", "ROWCOMPAREEXPR")
 
 
 @pytest.mark.postgres
@@ -1199,17 +909,16 @@ def test_both_octets_overloads_register(resolver: tool.Resolver) -> None:
 
 
 @pytest.mark.postgres
-def test_the_upsert_records_its_update_path() -> None:
-    entry = _entries(lambda e: "DO UPDATE" in "".join(e["text"]))
-    upsert = [e for e in entry if "cairn.projection_embedding_cache" in e["writes"]][0]
-    assert set(upsert["writes"]["cairn.projection_embedding_cache"]) == {
-        "insert",
-        "update",
-    }
-    assert set(DOCUMENT["effects"]["cairn.projection_embedding_cache"]) >= {
-        "insert",
-        "update",
-    }
+def test_an_upsert_is_refused(resolver: tool.Resolver) -> None:
+    """No statement Cairn sends has had an ON CONFLICT clause since the
+    extraction cache was removed (v3.0.0), so the policy admits none."""
+    upsert = (
+        "INSERT INTO projection_embedding_cache (cache_key, payload, created_at) "
+        "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
+        "payload = excluded.payload, created_at = excluded.created_at "
+        "WHERE projection_embedding_cache.payload = ?"
+    )
+    assert _rule(resolver, upsert) == "node_kind"
 
 
 @pytest.mark.postgres
@@ -1791,7 +1500,7 @@ def test_every_seam_call_is_a_producer_site_or_a_forwarder() -> None:
     ]
     neither = [c for c in calls if c not in forwarders and c not in producers]
     assert neither == []
-    assert len(forwarders) == len(tool.FORWARDERS) == 4
+    assert len(forwarders) == len(tool.FORWARDERS) == 3
     assert len(producers) == PRODUCER_SITES
     starts = [(c.path, c.line) for c in calls]
     assert len(starts) == len(set(starts)), "two seam calls start on one line"
@@ -1889,30 +1598,6 @@ def _line_of(source: str) -> Iterator[int]:
 # SQL is their own.
 PRODUCER_SITES = 162
 
-# The family members registered by enumeration that no test issues (SQLite
-# shape: producer sites). A new one is a visible change here.
-# The assertion batch of ``memory._load_assertion_rows`` is not listed: recall's
-# lazy writer lookup for folding (``memory._writers``) issues it on every
-# backend.
-ENUMERATED_NOT_ISSUED = {
-    # The disagreement check with no link to omit and a resolution to omit.
-    json.dumps(
-        [
-            "SELECT 1 FROM memory_disagreements d JOIN facts a ON a.fact_id = d.left_fact_id JOIN facts b ON b.fact_id = d.right_fact_id WHERE (d.left_fact_id = ? OR d.right_fact_id = ?) AND d.realm_id = ? AND d.scope_segments IN ",
-            " AND d.classification IN ",
-            " AND d.recorded_at <= ? AND a.realm_id = ? AND a.scope_segments IN ",
-            " AND a.classification IN ",
-            " AND a.recorded_at <= ? AND b.realm_id = ? AND b.scope_segments IN ",
-            " AND b.classification IN ",
-            " AND b.recorded_at <= ? AND (1 = 1 OR EXISTS (SELECT 1 FROM memory_resolutions r JOIN evidence_records e ON e.evidence_id = r.evidence_id WHERE r.disagreement_id = d.relationship_id AND r.relationship_id NOT IN ",
-            " AND r.classification IN ",
-            " AND r.recorded_at <= ? AND e.realm_id = ? AND e.scope_segments IN ",
-            " AND e.classification IN ",
-            " AND e.recorded_at <= ? LIMIT 1)) LIMIT 1",
-        ]
-    ): ["src/cairn/authority/memory.py::_flag_context#2"],
-}
-
 _INDEX = "src/cairn/projection/pg_index.py::PostgresIndex."
 # Each vector statement at its one producer site.
 _PRODUCERS = {
@@ -1938,8 +1623,7 @@ _PRODUCERS = {
 }
 
 
-# The declared PostgreSQL-only statements (PostgreSQL shape: declared
-# sites), as ``check`` reports them. A new one is a visible change here.
+# Exact declarations and producer sites, as the capture check reports them.
 POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
     json.dumps(
         [
@@ -1971,8 +1655,54 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
             "SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id > ? AND fact_id <= ? ORDER BY fact_id"
         ]
     ): ["src/cairn/catalogue/verification.py::_descriptor_range#2"],
-    json.dumps(["SELECT fact_id FROM fact_derived_descriptors LIMIT ?"]): [
-        "src/cairn/catalogue/verification.py::_verify_derived_descriptors#1"
+    json.dumps(
+        [
+            "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, descriptor, recorded_at) VALUES (?, ?, ?, ?, ?)"
+        ]
+    ): [
+        "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#4",
+    ],
+    json.dumps(
+        ["SELECT 1 FROM fact_derived_descriptors WHERE fact_id = ? AND recipe = ?"]
+    ): [
+        "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#2",
+    ],
+    json.dumps(["SELECT 1 FROM fact_descriptors WHERE fact_id = ?"]): [
+        "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#1",
+    ],
+    json.dumps(["SELECT 1 FROM fact_invalidations WHERE fact_id = ?"]): [
+        "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#3",
+    ],
+    json.dumps(["SELECT f.body FROM facts f WHERE f.fact_id = ?"]): [
+        "src/cairn/operations/derive_descriptors.py::_body#1",
+    ],
+    json.dumps(
+        [
+            "SELECT descriptor FROM fact_derived_descriptors WHERE fact_id = ? AND recipe = ?"
+        ]
+    ): [
+        "src/cairn/catalogue/verification.py::_verify_derived_descriptors#1",
+    ],
+    json.dumps(
+        [
+            "SELECT f.fact_id, f.classification, octet_length(f.body) FROM facts f WHERE f.realm_id = ? AND NOT EXISTS (SELECT 1 FROM fact_descriptors d WHERE d.fact_id = f.fact_id) AND NOT EXISTS (SELECT 1 FROM fact_derived_descriptors x WHERE x.fact_id = f.fact_id AND x.recipe = ?) AND NOT EXISTS (SELECT 1 FROM fact_invalidations i WHERE i.fact_id = f.fact_id) ORDER BY f.fact_id"
+        ]
+    ): [
+        "src/cairn/operations/derive_descriptors.py::_select#1",
+    ],
+    json.dumps(
+        [
+            "SELECT fact_id, recipe, principal_id, recorded_at, octet_length(descriptor) FROM fact_derived_descriptors ORDER BY fact_id, recipe LIMIT ?"
+        ]
+    ): [
+        "src/cairn/catalogue/verification.py::_derived_page#1",
+    ],
+    json.dumps(
+        [
+            "SELECT fact_id, recipe, principal_id, recorded_at, octet_length(descriptor) FROM fact_derived_descriptors WHERE fact_id > ? OR (fact_id = ? AND recipe > ?) ORDER BY fact_id, recipe LIMIT ?"
+        ]
+    ): [
+        "src/cairn/catalogue/verification.py::_derived_page#2",
     ],
     json.dumps(
         ["INSERT INTO attic_payloads (evidence_id, payload, digest) VALUES (?, ?, ?)"]
@@ -2165,17 +1895,55 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
             ("DELETE FROM embedding_drift", ["clear.<locals>.work#5"]),
         )
     },
+    # Descriptors on the read side: the allowed set's descriptors, author
+    # and derived, by its fact ids alone.
+    json.dumps(
+        ["SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id IN ", ""]
+    ): ["src/cairn/authority/memory.py::_search_keys#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, recipe, descriptor FROM fact_derived_descriptors "
+            "WHERE fact_id IN ",
+            "",
+        ]
+    ): ["src/cairn/authority/memory.py::_search_keys#2"],
 }
+
+
+def test_an_f_string_declared_site_is_read_only_with_placeholders_in_a_list(
+    tmp_path: Path,
+) -> None:
+    """A declared site may build an IN list of ``?`` (``{placeholders}``):
+    its shape is the literal's with one ``?``. Any other interpolation, or
+    ``{placeholders}`` outside ``IN (``, is refused."""
+    module = "src/cairn/p.py"
+    (tmp_path / "src" / "cairn").mkdir(parents=True)
+    (tmp_path / module).write_text(
+        "def listed(tx, placeholders, other):\n"
+        '    tx.query(f"SELECT 1 FROM realms WHERE realm_id IN ({placeholders})")\n'
+        '    tx.query(f"SELECT 1 FROM realms WHERE realm_id IN ({other})")\n'
+        '    tx.query(f"SELECT 1 FROM realms WHERE realm_id = {placeholders}")\n',
+        encoding="utf-8",
+    )
+    found = tool.postgres_only([f"{module}::listed#1"], tmp_path)
+    assert list(found) == [
+        normalise("SELECT 1 FROM realms WHERE realm_id IN (?, ?)")[0]
+    ]
+    for ordinal in (2, 3):
+        with pytest.raises(tool.ListedSiteRefused, match="not one string literal"):
+            tool.postgres_only([f"{module}::listed#{ordinal}"], tmp_path)
 
 
 # --- The generator -------------------------------------------------------------
 
 
-def test_every_entry_was_issued(pytestconfig: pytest.Config) -> None:
+def test_every_entry_was_issued(pytestconfig: pytest.Config, tmp_path: Path) -> None:
     directory = pytestconfig.getoption(tool.CHECK_OPTION)
     if directory is None:
         pytest.skip(f"the check runs with {tool.CHECK_OPTION}=DIR")
-    report = tool.check_report(tool.capture_entries(Path(directory)), DOCUMENT)
+    capture = tmp_path / "capture"
+    tool.pg_capture(Path(directory), capture)
+    report = tool.check_report(tool.capture_entries(capture), DOCUMENT)
     print(
         "registered by enumeration, not issued by any producer:\n"
         + json.dumps(report["by_enumeration"], indent=1),
@@ -2183,7 +1951,6 @@ def test_every_entry_was_issued(pytestconfig: pytest.Config) -> None:
     )
     print("\n".join(report["unissued"] + report["stale"]), file=sys.stderr)
     assert report["unissued"] == []
-    assert report["by_enumeration"] == ENUMERATED_NOT_ISSUED
     assert report["postgres_only"] == POSTGRES_ONLY_DECLARED
     # Every recorded line resolves to a site, and the map of shapes to
     # producer sites is the file's, both ways.
@@ -2200,7 +1967,9 @@ def _document(*texts: str) -> dict[str, Any]:
 
 
 def test_an_entry_only_a_test_issued_is_reported_by_check() -> None:
-    entries = [{"method": "execute", "sql": "SELECT 1 FROM realms", "producer": None}]
+    entries = [
+        {"method": "execute", "shape": ["SELECT 1 FROM realms"], "producer": None}
+    ]
     # The packaged declarations are left out: this document holds none of them.
     report = tool.check_report(
         entries, _document("SELECT 1 FROM realms"), {}, listed={}
@@ -2413,30 +2182,35 @@ def test_a_capture_that_cannot_ground_a_run_is_refused(
     if layout != "missing":
         directory.mkdir()
     if layout == "only-test-sql":
-        (directory / "shapes-main-1.json").write_text(
-            json.dumps([{"method": "execute", "sql": "SELECT 1", "producer": None}]),
+        (directory / "pg-statements-1.jsonl").write_text(
+            json.dumps({"method": "execute", "shape": ["SELECT 1"], "frames": []})
+            + "\n",
             encoding="utf-8",
         )
-    with pytest.raises(tool.CaptureError):
-        tool.capture_entries(directory)
 
     def never(*_: Any, **__: Any) -> int:
         raise AssertionError("pytest ran")
 
     monkeypatch.setattr(pytest, "main", never)
     before = tool.REGISTRY_PATH.read_bytes()
-    assert tool.main(["generate", str(directory)]) == 2
-    assert tool.main(["check", str(directory)]) == 2
+    output = tmp_path / "registry.json"
+    assert tool.main(["generate-pg", str(directory), str(output)]) == 2
+    assert not output.exists()
     assert tool.REGISTRY_PATH.read_bytes() == before
 
 
 def _capture(tmp_path: Path) -> Path:
     directory = tmp_path / "capture"
     directory.mkdir()
-    (directory / "shapes-main-1.json").write_text(
+    (directory / "pg-statements-1.jsonl").write_text(
         json.dumps(
-            [{"method": "execute", "sql": "SELECT 1", "producer": "src/cairn/x.py:1"}]
-        ),
+            {
+                "method": "execute",
+                "shape": ["SELECT 1"],
+                "frames": [["src/cairn/x.py", 1, "f"]],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     return directory
@@ -2462,7 +2236,9 @@ def test_a_generator_that_did_not_run_is_a_failure(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pytest, "main", skipping)
-    assert tool.main(["generate", str(_capture(tmp_path))]) == 1
+    assert (
+        tool.main(["generate-pg", str(_capture(tmp_path)), str(tmp_path / "out")]) == 1
+    )
 
 
 def test_a_generator_that_passed_is_success_and_bootstraps_without_a_file(
@@ -2482,11 +2258,11 @@ def test_a_generator_that_passed_is_success_and_bootstraps_without_a_file(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pytest, "main", passing)
     directory = _capture(tmp_path)
-    assert tool.main(["generate", str(directory)]) == 0
-    assert sql_shapes.BOOTSTRAP_OPTION not in seen[-1]
     monkeypatch.setattr(tool, "REGISTRY_PATH", tmp_path / "absent.json")
-    assert tool.main(["generate", str(directory)]) == 0
-    assert seen[-1][0] == sql_shapes.BOOTSTRAP_OPTION
+    output = tmp_path / "out"
+    assert tool.main(["generate-pg", str(directory), str(output)]) == 0
+    assert any(option.startswith(tool.PG_GENERATE_OPTION + "=") for option in seen[-1])
+    assert f"{tool.OUTPUT_OPTION}={output}" in seen[-1]
 
 
 def test_the_generator_module_reads_no_artefact_at_import() -> None:
@@ -2631,12 +2407,12 @@ def test_whole_row_excluded_outside_its_own_target_list_is_refused(
         "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET payload = ? "
         f"WHERE {where}"
     )
+    # Refused at the ON CONFLICT clause itself, before its whole-row
+    # reference, since no registered statement has one (v3.0.0).
     with pytest.raises(tool.PolicyRefusal) as refused:
         resolver.resolve(normalise(sql)[0])
-    assert (refused.value.rule, refused.value.detail) == (
-        "type",
-        "a whole-row reference",
-    )
+    assert refused.value.rule == "node_kind"
+    assert "ONCONFLICTEXPR" in refused.value.detail
 
 
 # --- Round 2 closures ---------------------------------------------------------
@@ -2845,12 +2621,20 @@ def test_the_cli_resolves_a_relative_capture_path_once(
         )
         return 0
 
-    _capture(tmp_path)
+    log = _capture(tmp_path)
+    real_capture = tool.pg_capture
+    resolved_logs: list[Path] = []
+
+    def capture(directory: Path, destination: Path) -> int:
+        resolved_logs.append(directory)
+        return real_capture(directory, destination)
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pytest, "main", passing)
-    assert tool.main(["generate", "capture"]) == 0
-    absolute = tmp_path.resolve() / "capture"
-    assert f"{tool.GENERATE_OPTION}={absolute}" in seen[0]
+    monkeypatch.setattr(tool, "pg_capture", capture)
+    assert tool.main(["generate-pg", log.name, "registry.json"]) == 0
+    assert resolved_logs == [log.resolve()]
+    assert f"{tool.OUTPUT_OPTION}={tmp_path.resolve() / 'registry.json'}" in seen[0]
 
 
 _SAMPLES: dict[str, object] = {"text": "x", "bytea": b"x", "bigint": 1}
@@ -2884,159 +2668,13 @@ def test_a_bound_carries_the_registered_rendering_not_the_callers_text() -> None
     assert refused.value.code == "statement_not_registered"
 
 
-_LATE_CONFTEST = """\
-import pytest
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_sessionfinish(session):
-    if not session.items:  # the xdist controller runs no test
-        return
-    module = session.items[0].module
-    with module.STORES[0].read() as c:
-        module.SWALLOW["run"](c)
-"""
-
-_LATE = (
-    _ESCAPES.split("def test_control_registered")[0]
-    + """
-STORES = []
-
-
-def test_keeps_a_store(store):
-    STORES.append(store)
-"""
-)
-
-
-@pytest.mark.parametrize("workers", [[], ["-n", "1"]], ids=["main", "xdist"])
-def test_a_miss_after_the_last_teardown_fails_the_session(
-    tmp_path: Path, workers: list[str]
-) -> None:
-    """Observation ends at the session's finish, not at the last teardown:
-    a miss from a session hook that swallows its failure still fails the
-    run, with no shape log."""
-    import subprocess
-
-    (tmp_path / "conftest.py").write_text(_LATE_CONFTEST, encoding="utf-8")
-    probe = tmp_path / "test_late.py"
-    probe.write_text(_LATE.format(registered=_READ), encoding="utf-8")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--no-cov",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-c",
-            str(ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(ROOT),
-            *workers,
-            str(probe),
-        ],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_inner_env(),
-    )
-    assert "1 passed" in result.stdout
-    assert result.returncode != 0
-    assert "statement misses after the last test" in result.stdout
-    assert "escape_swallow.py:3" in result.stdout
-
-
-_BOUNDARY_CONFTEST = {
-    "before": """\
-import pytest
-
-
-@pytest.hookimpl
-def pytest_sessionfinish(session):
-    if not session.items:  # the xdist controller runs no test
-        return
-    module = session.items[0].module
-    with module.STORES[0].read() as c:
-        module.SWALLOW["run"](c)
-""",
-    "after": """\
-import pytest
-
-
-@pytest.hookimpl(wrapper=True)
-def pytest_sessionfinish(session):
-    result = yield
-    if session.items:  # the xdist controller runs no test
-        module = session.items[0].module
-        with module.STORES[0].read() as c:
-            module.CALLBACK["run"](c)  # nothing swallows a failure here
-    return result
-""",
-}
-
-
-@pytest.mark.parametrize("workers", [[], ["-n", "1"]], ids=["main", "xdist"])
-@pytest.mark.parametrize("when", ["before", "after"])
-def test_observation_closes_at_one_stated_point(
-    tmp_path: Path, workers: list[str], when: str
-) -> None:
-    """The boundary control of the plugin's close: an unregistered
-    src-framed statement from a session hook that runs just before the
-    close fails the session; one from a hook wrapper's code after its
-    ``yield``, just after the close, is not observed, as the module's
-    docstring states, and leaves the exit status alone: neither recorded
-    nor failed at the call, where nothing swallows the failure."""
-    import subprocess
-
-    stated = " ".join((sql_shapes.__doc__ or "").split())
-    assert (
-        "a statement issued after that point, by a hook wrapper's code after "
-        "its ``yield``, at interpreter exit or from a finaliser, is not observed."
-    ) in stated
-    (tmp_path / "conftest.py").write_text(_BOUNDARY_CONFTEST[when], encoding="utf-8")
-    probe = tmp_path / "test_boundary.py"
-    probe.write_text(_LATE.format(registered=_READ), encoding="utf-8")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--no-cov",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-c",
-            str(ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(ROOT),
-            *workers,
-            str(probe),
-        ],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_inner_env(),
-    )
-    assert "1 passed" in result.stdout
-    if when == "before":
-        assert result.returncode == pytest.ExitCode.TESTS_FAILED
-        assert "escape_swallow.py:3" in result.stdout
-    else:
-        assert result.returncode == pytest.ExitCode.OK, result.stdout
-        assert "statement misses" not in result.stdout
-
-
 def test_no_support_module_forwards_directly_and_positionally_to_a_store() -> None:
     """A forwarding proxy compiled under tests/support would make Cairn's
     SQL read as a test's own. The scan catches direct positional
     forwarding only: every function there that passes its own parameter,
     by name, as the first positional argument of an ``execute`` or
-    ``executemany`` call is listed, each forwarding to a psycopg, sqlite3
-    or tamper connection, never a store's. An alias of the parameter, a keyword
+    ``executemany`` call is listed, each forwarding to a psycopg or tamper
+    connection, never a store's. An alias of the parameter, a keyword
     argument, or forwarding through another call is outside the scan."""
     found = set()
     for path in sorted((ROOT / "tests" / "support").rglob("*.py")):
@@ -3056,14 +2694,10 @@ def test_no_support_module_forwards_directly_and_positionally_to_a_store() -> No
     assert found == {
         ("tests/support/pg_statements.py", "Catalogue._one"),
         ("tests/support/pg_statements.py", "Resolver._attempt"),
-        # The tamper fixture's SQLite side, to a raw sqlite3 connection, and
-        # two of its tests, to a tamper connection.
-        ("tests/support/tamper.py", "_Sqlite._run"),
-        ("tests/support/tamper.py", "_Sqlite._trial"),
+        # The tamper fixture's tests forward to a tamper connection.
         ("tests/support/test_tamper.py", "_count"),
         ("tests/support/test_tamper.py", "test_ordinary_has_every_control_in_force"),
-        # A test's own rows (slice 4, PR C), to a tamper connection of the
-        # ordinary mode or, on SQLite, a raw sqlite3 connection.
+        # A test's own rows, forwarded to an ordinary tamper connection.
         ("tests/support/catalogue_rows.py", "_Decoding.execute"),
         ("tests/support/catalogue_rows.py", "rows"),
         # The Attic's world (slice 5), to a tamper connection of the
@@ -3082,8 +2716,7 @@ def test_no_support_module_forwards_directly_and_positionally_to_a_store() -> No
 
 def test_every_literal_site_call_is_registered() -> None:
     """Every site call whose SQL the classifier reads as literal, ``query``
-    included, is a site of a registry entry: a statement no SQLite test
-    issues is caught here, not only by the seam-call test above."""
+    included, is a site of a registry entry, even if no test issues it."""
     from support.pg_families import classified_sites
 
     registered = {site for entry in DOCUMENT["statements"] for site in entry["sites"]}
@@ -3203,7 +2836,10 @@ def test_a_literal_at_a_declared_site_is_its_statement(listed_root: Path) -> Non
         ("refused#5", "arguments unpacked"),
         ("refused#6", "not an execute, executemany or query method call"),
         ("refused#7", "not an execute, executemany or query method call"),
-        ("refused#8", "the dialect translation changes it"),
+        (
+            tool.site_name(_M, "refused", 8).split("::")[1],
+            "CAST AS BLOB is not a PostgreSQL octet expression",
+        ),
         ("refused#9", "arguments unpacked"),
         ("refused#10", "arguments unpacked"),
         ("refused#11", "not an execute, executemany or query method call"),
@@ -3288,7 +2924,13 @@ def test_a_declared_site_outside_the_producers_is_refused(site: str, rule: str) 
 
 
 def _captured(text: str, line: int) -> list[dict[str, Any]]:
-    return [{"method": "execute", "sql": text, "producer": f"{_M}:{line}"}]
+    return [
+        {
+            "method": "execute",
+            "shape": list(normalise(text)[0].segments),
+            "producer": f"{_M}:{line}",
+        }
+    ]
 
 
 def test_a_shape_captured_at_one_site_and_declared_at_another_is_one_entry(
@@ -3343,15 +2985,14 @@ def test_a_declared_site_the_capture_attributes_is_refused(listed_root: Path) ->
         tool.generation_shapes(entries, {}, tool.Sites(listed_root), listed)
 
 
-def test_a_declared_shape_another_input_translates_to_is_refused(
+def test_a_declared_shape_repeated_in_the_capture_stays_one_entry(
     listed_root: Path,
 ) -> None:
-    """The loader refuses two entries with one PostgreSQL key."""
-    text = "SELECT CAST(realm_id AS BLOB) FROM realms"
-    entries = _captured(text, _line(text))
-    listed = tool.postgres_only([f"{_M}::good#3"], listed_root)
-    with pytest.raises(tool.ListedSiteRefused, match="translates to the same shape"):
-        tool.generation_shapes(entries, {}, tool.Sites(listed_root), listed)
+    text = "SELECT realm_id FROM realms WHERE realm_id = ?"
+    entries = _captured(text, _line('"WHERE realm_id = ?",') - 2) * 2
+    listed = tool.postgres_only([tool.site_name(_M, "good", 1)], listed_root)
+    shapes = tool.generation_shapes(entries, {}, tool.Sites(listed_root), listed)
+    assert shapes == listed
 
 
 # --- Text search (slice 5, design note 3, decision 19) --------------------------
@@ -3511,7 +3152,7 @@ _REFUSALS: dict[tuple[str, str], dict[str, str]] = {
         "constructed-and-compared": _COUNT
         + "WHERE to_tsvector('simple', ?) = to_tsvector('simple', ?)",
     },
-    ("type", f"ROWCOMPAREEXPR operand: type {_VECTOR}"): {
+    ("node_kind", "ROWCOMPAREEXPR"): {
         "vector-row-compared": _FROM + "WHERE (vector, payload_id) < (vector, ?)",
     },
     # C's count anywhere but as the sole target of a table-free, one-row

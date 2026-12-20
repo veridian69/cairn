@@ -12,11 +12,8 @@ from cairn.authority.evidence_window import MAX_QUERY_BYTES as WINDOW_QUERY_BYTE
 from cairn.authority.evidence_window import MAX_START_BYTE
 from cairn.authority.retrieval import MAX_BUDGET_BYTES
 from cairn.catalogue.audit import AuditValueError, Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.client.command_io import (
     MAX_INPUT_BYTES,
     CommandInputError,

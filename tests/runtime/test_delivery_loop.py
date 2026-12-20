@@ -1,9 +1,9 @@
 """The P-41 background delivery loop: lifecycle, resilience and shutdown,
-plus the test-mode in-memory index the image smoke needs.
+plus the in-memory index tests inject.
 
 Two levels. The loop function is driven directly against a real catalogue
 whose outbox rows were written by a real ingest, with counting adapters
-standing in for Attic and Graphiti — so the deliverers do their genuine
+standing in for Attic and the retrieval index — so the deliverers do their genuine
 work and the test observes only the loop's own behaviour. The composed
 application is then exercised through its real lifespan, proving the loop
 starts after verification, drains while the server runs, and stops without
@@ -14,7 +14,6 @@ on an event the adapter sets, rather than sleeping and hoping.
 """
 
 import asyncio
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -22,7 +21,7 @@ from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import anyio
@@ -30,6 +29,9 @@ import httpx
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
+from support import catalogue_rows
+from support.memory_catalogue import hand_over, store_for
+from support.pg_custody import Double
 from support.store import catalogue_store
 
 import cairn.runtime.composition as composition
@@ -39,12 +41,7 @@ from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority, IngestAssertion
 from cairn.catalogue.audit import Classification, Scope, TrustClass
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.catalogue.verification import VerificationError
 from cairn.evidence.adapter import (
@@ -53,6 +50,7 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
+from cairn.evidence.pg_attic import PostgresAttic
 from cairn.projection.adapter import (
     CoverageAudit,
     FactProjected,
@@ -63,14 +61,11 @@ from cairn.projection.adapter import (
 from cairn.projection.delivery import DeliveryReport, deliver_projection_outbox
 from cairn.projection.memory import (
     MemoryIndex,
-    MemoryIndexRefused,
-    build_memory_index,
 )
 from cairn.runtime.config import (
     AtticConfig,
     CairnConfig,
     DeliveryConfig,
-    GraphitiConfig,
     HttpConfig,
     PathConfig,
 )
@@ -92,7 +87,6 @@ def _config(
     data_path: Path,
     *,
     attic_enabled: bool = False,
-    graphiti_enabled: bool = False,
     interval_seconds: int = 1,
     chunk_size: int = 1,
     repair_cap: int = 50,
@@ -104,12 +98,12 @@ def _config(
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
         attic=AtticConfig(enabled=attic_enabled),
-        graphiti=GraphitiConfig(enabled=graphiti_enabled),
         delivery=DeliveryConfig(
             interval_seconds=interval_seconds,
             chunk_size=chunk_size,
             repair_cap=repair_cap,
         ),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
 
 
@@ -133,6 +127,11 @@ class _CountingAttic:
         if self.raises:
             raise RuntimeError("attic is unwell")
         return PayloadStored()
+
+    def store_in(
+        self, tx: object, evidence_id: UUID, payload: bytes, digest: bytes
+    ) -> PayloadStored | PayloadCorrupt:
+        return self.store(evidence_id, payload)
 
     def fetch(
         self, evidence_id: UUID
@@ -201,14 +200,21 @@ class _BulkRecordingIndex:
         return None
 
 
+class _DrainedAttic(Double):
+    """The real PostgreSQL Attic behind ``support.pg_custody.Double``, setting
+    ``drained`` on each delivery as ``_CountingAttic`` does."""
+
+    def __init__(self, transactions: CatalogueTransactions) -> None:
+        self.drained = threading.Event()
+        super().__init__(
+            PostgresAttic(transactions), before=lambda _tx, _call: self.drained.set()
+        )
+
+
 class _RaisingTransactions:
     """Stands in for ``CatalogueTransactions`` and fails every batch fetch —
     the unexpected-failure arm the deliverers do *not* convert into a
     recorded attempt, and therefore the one the loop's guard must absorb."""
-
-    # Delivery dispatches on the store's dialect first (design note 1,
-    # decision 15); this stands in for a SQLite catalogue's.
-    dialect = "sqlite"
 
     def __init__(self) -> None:
         self.calls = 0
@@ -223,18 +229,23 @@ class _RaisingTransactions:
 # --- the loop function -------------------------------------------------------
 
 
+@pytest.mark.postgres
 def test_the_loop_drains_both_queues_each_pass(tmp_path: Path) -> None:
+    # The Attic is the real PostgreSQL one behind a counting double: delivery
+    # on PostgreSQL stores inside the row's transaction, so a plain adapter
+    # is refused by design (``attic_not_transactional``).
     config = _config(tmp_path, attic_enabled=True)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=True)
     assert _depth(tmp_path, "evidence_outbox") == 1
     assert _depth(tmp_path, "projection_outbox") == 1
-    attic = _CountingAttic()
+    attic = _DrainedAttic(_transactions(tmp_path))
     index = _CountingIndex()
 
     _run_loop_until(tmp_path, attic=attic, index=index, until=(attic, index))
 
     assert attic.calls >= 1
+    assert b"loop evidence" in attic.payloads
     assert index.calls >= 1
     assert _depth(tmp_path, "evidence_outbox") == 0
     assert _depth(tmp_path, "projection_outbox") == 0
@@ -585,6 +596,7 @@ def test_a_raising_drain_is_logged_and_the_loop_survives() -> None:
     assert "catalogue is unwell" not in logged
 
 
+@pytest.mark.postgres
 def test_a_disabled_subsystem_is_not_drained(tmp_path: Path) -> None:
     """Attic disabled: its queue is left alone while the projection queue
     still drains. The evidence row here was written while Attic was on, so
@@ -600,11 +612,12 @@ def test_a_disabled_subsystem_is_not_drained(tmp_path: Path) -> None:
     assert _depth(tmp_path, "evidence_outbox") == 1
 
 
+@pytest.mark.postgres
 def test_the_loop_forwards_chunk_size_to_the_bulk_path(tmp_path: Path) -> None:
     """P-82: chunk_size threads from run_delivery_loop through _drain_once
     into deliver_projection_outbox — with it above one, the bulk path
     runs, not the per-fact one."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     index = _BulkRecordingIndex()
@@ -658,49 +671,18 @@ def test_the_loop_runs_with_both_subsystems_absent() -> None:
     assert transactions.calls == 0
 
 
-def test_the_search_repair_pass_does_nothing_on_sqlite(tmp_path: Path) -> None:
-    """Design note 5, decision 2: SQLite's Attic indexes in its own file, so
-    a pass delivers as before and runs no repair, and logs no repair
-    failure."""
-    from cairn.evidence.attic import SqliteAttic
-    from cairn.runtime.delivery import _drain_once
-
-    config = _config(tmp_path, attic_enabled=True)
-    _seed_instance(config)
-    _ingest(tmp_path, with_payload=True)
-    stream = StringIO()
-    transactions = CatalogueTransactions(
-        catalogue_store(tmp_path),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW,
-        uuid_factory=uuid4,
-    )
-    report = anyio.run(
-        lambda: _drain_once(
-            transactions,
-            attic=SqliteAttic(tmp_path),
-            index=None,
-            clock=lambda: NOW,
-            metrics=None,
-            logger=configure_logging(stream),
-        )
-    )
-    assert report == (1, 0)
-    assert "evidence_search" not in stream.getvalue()
-    assert '"event": "evidence_delivery_completed"' in stream.getvalue()
-
-
 # --- the composed application ------------------------------------------------
 
 
+@pytest.mark.postgres
 def test_the_loop_drains_a_real_ingest_and_stops_cleanly(tmp_path: Path) -> None:
     """End to end through the real lifespan: an ingest over ``/v1`` queues
     projection work, the loop drains it while the server runs, and shutdown
     leaves nothing outstanding."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     token = _seed_instance(config)
     index = _CountingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):
@@ -713,33 +695,49 @@ def test_the_loop_drains_a_real_ingest_and_stops_cleanly(tmp_path: Path) -> None
     assert _depth(tmp_path, "projection_outbox") == 0
 
 
+@pytest.mark.postgres
 def test_the_loop_does_not_start_before_verification(tmp_path: Path) -> None:
     """A catalogue that fails verification must not have been drained: the
     loop starts after that gate, so a failed start leaves the outbox
     untouched rather than delivering from an instance that never proved it
-    owns the data."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    owns the data. The failure is the realm's audit head, no longer the
+    hash of the chain's last event, with a projection row queued."""
+    config = _config(tmp_path)
+    _seed_instance(config)
+    _ingest(tmp_path, with_payload=False)
+    with catalogue_rows.write(tmp_path) as connection:
+        connection.execute(
+            "UPDATE audit_heads SET last_hash = ? "
+            "WHERE chain_kind = 'realm' AND chain_identity = ?",
+            (bytes(32), REALM),
+        )
+    queued = catalogue_rows.rows(tmp_path, "SELECT * FROM projection_outbox")
+    assert len(queued) == 1
     index = _CountingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
-        with pytest.raises(VerificationError):
+        with pytest.raises(VerificationError) as caught:
             async with LifespanManager(application):
                 pass
+        assert caught.value.code == "audit_head_invalid"
 
     asyncio.run(exercise())
 
     assert index.calls == 0
+    # The same row, untouched: not a replacement, no attempt counted.
+    assert catalogue_rows.rows(tmp_path, "SELECT * FROM projection_outbox") == queued
 
 
+@pytest.mark.postgres
 def test_undelivered_rows_survive_a_shutdown(tmp_path: Path) -> None:
     """I-25: shutdown leaves undelivered rows durable. The index refuses
     every projection, so the loop records failed attempts and the row is
     still queued — with its attempt recorded — after the instance stops."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     token = _seed_instance(config)
     index = _CountingIndex(raises=True)
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):
@@ -752,26 +750,7 @@ def test_undelivered_rows_survive_a_shutdown(tmp_path: Path) -> None:
     assert _max_attempts(tmp_path) >= 1
 
 
-def test_the_configured_index_is_used_when_no_adapter_is_injected(
-    tmp_path: Path,
-) -> None:
-    """The composition seam is an override, not the only path: a test-mode
-    instance with graphiti enabled builds the in-memory index itself, and
-    the ingested fact becomes searchable once the loop has drained."""
-    config = _config(tmp_path, graphiti_enabled=True)
-    token = _seed_instance(config)
-    application = composition.build_application(config)
-
-    async def exercise() -> None:
-        async with LifespanManager(application):
-            await _ingest_over_http(application, token)
-            await anyio.to_thread.run_sync(_wait_for_drain, tmp_path)
-
-    asyncio.run(exercise())
-
-    assert _depth(tmp_path, "projection_outbox") == 0
-
-
+@pytest.mark.postgres
 def test_the_composed_application_forwards_configured_chunk_size(
     tmp_path: Path,
 ) -> None:
@@ -781,10 +760,10 @@ def test_the_composed_application_forwards_configured_chunk_size(
     function, so a chunk_size above one reaches the bulk path from a
     genuinely composed application rather than only from a hand-built
     call."""
-    config = _config(tmp_path, graphiti_enabled=True, chunk_size=2)
+    config = _config(tmp_path, chunk_size=2)
     token = _seed_instance(config)
     index = _BulkRecordingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):
@@ -798,11 +777,6 @@ def test_the_composed_application_forwards_configured_chunk_size(
 
 
 # --- the in-memory index ------------------------------------------------------
-
-
-def test_the_memory_index_is_refused_outside_test_mode() -> None:
-    with pytest.raises(MemoryIndexRefused):
-        build_memory_index("production")
 
 
 def test_the_memory_index_matches_projected_bodies_within_its_partitions() -> None:
@@ -861,16 +835,21 @@ def test_reprojection_replaces_state_and_keeps_position() -> None:
 # --- helpers ------------------------------------------------------------------
 
 
+def _composed(config: CairnConfig, **options: Any) -> Any:
+    """``build_application``, after the test's own stores have handed the
+    PostgreSQL catalogue over (``support.memory_catalogue.hand_over``)."""
+    hand_over(config.paths.data)
+    return composition.build_application(config, **options)
+
+
 def _seed_instance(config: CairnConfig) -> str:
     """A migrated catalogue with one realm and one actor holding every data
     operation, by the conformance harness's direct-row recipe (bootstrap is
     CLI-only per I-63). Returns the bearer token."""
     data_path = config.paths.data
     config.paths.credentials.mkdir(parents=True, exist_ok=True)
-    migrate_catalogue(config, lambda: NOW)
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (REALM, TS)
         )
@@ -906,7 +885,6 @@ def _seed_instance(config: CairnConfig) -> str:
                 TS,
             ),
         )
-        connection.commit()
     return minted.text
 
 
@@ -968,9 +946,9 @@ async def _ingest_over_http(application: FastAPI, token: str) -> None:
 def _run_loop_until(
     data_path: Path,
     *,
-    attic: _CountingAttic | None,
+    attic: _CountingAttic | _DrainedAttic | None,
     index: _CountingIndex | None,
-    until: tuple[_CountingAttic | _CountingIndex, ...],
+    until: tuple[_CountingAttic | _DrainedAttic | _CountingIndex, ...],
 ) -> None:
     transactions = CatalogueTransactions(
         catalogue_store(data_path),
@@ -1042,23 +1020,15 @@ def _wait_for_drain(data_path: Path, seconds: float = 10.0) -> None:
 
 
 def _depth(data_path: Path, table: str) -> int:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    try:
-        return cast(
-            int, connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        )
-    finally:
-        connection.close()
+    return cast(
+        int, catalogue_rows.rows(data_path, f"SELECT COUNT(*) FROM {table}")[0][0]
+    )
 
 
 def _max_attempts(data_path: Path) -> int:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    try:
-        row = connection.execute(
-            "SELECT MAX(attempts) FROM projection_outbox"
-        ).fetchone()
-    finally:
-        connection.close()
+    (row,) = catalogue_rows.rows(
+        data_path, "SELECT MAX(attempts) FROM projection_outbox"
+    )
     return cast(int, row[0] or 0)
 
 
@@ -1260,8 +1230,9 @@ def _run_loop_with_repair(
     anyio.run(exercise)
 
 
+@pytest.mark.postgres
 def test_startup_repair_runs_once_before_the_first_drain(tmp_path: Path) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
@@ -1276,13 +1247,14 @@ def test_startup_repair_runs_once_before_the_first_drain(tmp_path: Path) -> None
     assert _depth(tmp_path, "projection_outbox") == 0
 
 
+@pytest.mark.postgres
 def test_the_index_stays_unverified_until_the_repair_rows_drain(
     tmp_path: Path,
 ) -> None:
     """Graded memory recall does not read the
     outbox, so an enqueued repair is not yet coverage. Verification waits
     until the owed fact has actually projected and its row is gone."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
@@ -1317,13 +1289,14 @@ def test_the_index_stays_unverified_until_the_repair_rows_drain(
     assert _depth(tmp_path, "projection_outbox") == 0
 
 
+@pytest.mark.postgres
 def test_a_fact_left_to_its_own_failing_row_keeps_the_index_unverified(
     tmp_path: Path,
 ) -> None:
     """The audit leaves a torn fact that already
     has a custody row to that row. Until that row delivers, the fact is
     still missing, so verification must wait on it as on a repair row."""
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     assert _depth(tmp_path, "projection_outbox") == 1
@@ -1356,10 +1329,11 @@ def test_a_fact_left_to_its_own_failing_row_keeps_the_index_unverified(
     assert _depth(tmp_path, "projection_outbox") == 0
 
 
+@pytest.mark.postgres
 def test_a_repair_over_the_loop_cap_enqueues_nothing_and_logs_it(
     tmp_path: Path,
 ) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _ingest(tmp_path, with_payload=False)
@@ -1385,8 +1359,9 @@ def test_a_repair_over_the_loop_cap_enqueues_nothing_and_logs_it(
     assert '"event": "projection_repair_over_cap"' in stream.getvalue()
 
 
+@pytest.mark.postgres
 def test_a_zero_cap_switches_startup_repair_off(tmp_path: Path) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
@@ -1411,8 +1386,9 @@ def test_a_zero_cap_switches_startup_repair_off(tmp_path: Path) -> None:
     assert index.calls == 0
 
 
+@pytest.mark.postgres
 def test_a_failing_repair_is_logged_and_the_loop_still_drains(tmp_path: Path) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     index = _AuditingIndex(audit_raises=True)
@@ -1437,10 +1413,11 @@ def test_a_failing_repair_is_logged_and_the_loop_still_drains(tmp_path: Path) ->
     assert "audit is unwell" not in logged
 
 
+@pytest.mark.postgres
 def test_a_raising_audit_is_retried_on_the_next_pass_and_then_verifies(
     tmp_path: Path,
 ) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     index = _AuditingIndex(audit_failures=1)
@@ -1459,10 +1436,11 @@ def test_a_raising_audit_is_retried_on_the_next_pass_and_then_verifies(
     assert stream.getvalue().count('"event": "projection_repair_failed"') == 1
 
 
+@pytest.mark.postgres
 def test_an_index_without_an_audit_is_unaffected_by_startup_repair(
     tmp_path: Path,
 ) -> None:
-    config = _config(tmp_path, graphiti_enabled=True)
+    config = _config(tmp_path)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     index = _CountingIndex()
@@ -1481,18 +1459,19 @@ def test_an_index_without_an_audit_is_unaffected_by_startup_repair(
     assert "projection_repair" not in stream.getvalue()
 
 
+@pytest.mark.postgres
 def test_the_composed_application_repairs_within_the_configured_cap(
     tmp_path: Path,
 ) -> None:
     """composition.py forwards ``delivery.repair_cap`` from configuration, so
     two targets under a cap of two are both re-projected by the lifespan."""
-    config = _config(tmp_path, graphiti_enabled=True, repair_cap=2)
+    config = _config(tmp_path, repair_cap=2)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
     index = _AuditingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):
@@ -1508,18 +1487,19 @@ def test_the_composed_application_repairs_within_the_configured_cap(
     assert index.calls == 2
 
 
+@pytest.mark.postgres
 def test_the_composed_application_leaves_the_index_verified_when_repair_is_off(
     tmp_path: Path,
 ) -> None:
     """A zero cap means no startup audit, so composition never marks the
     index unverified: search keeps its default, with nothing to wait for."""
-    config = _config(tmp_path, graphiti_enabled=True, repair_cap=0)
+    config = _config(tmp_path, repair_cap=0)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
     index = _AuditingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):
@@ -1531,16 +1511,17 @@ def test_the_composed_application_leaves_the_index_verified_when_repair_is_off(
     assert index.verified == []
 
 
+@pytest.mark.postgres
 def test_the_composed_application_refuses_a_repair_above_the_configured_cap(
     tmp_path: Path,
 ) -> None:
-    config = _config(tmp_path, graphiti_enabled=True, repair_cap=1)
+    config = _config(tmp_path, repair_cap=1)
     _seed_instance(config)
     _ingest(tmp_path, with_payload=False)
     _ingest(tmp_path, with_payload=False)
     _drain_all(tmp_path)
     index = _AuditingIndex()
-    application = composition.build_application(config, index_adapter=index)
+    application = _composed(config, index_adapter=index)
 
     async def exercise() -> None:
         async with LifespanManager(application):

@@ -3,15 +3,76 @@
 import asyncio
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
+from time import time
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient, Response
+from support import postgres
+from support.script_catalogue import script_catalogue as script_catalogue
+
+from cairn.runtime.config import CairnConfig
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/evaluate_memory_recall.py"
+
+
+@pytest.mark.postgres
+def test_cli_evaluates_and_removes_its_disposable_postgres(tmp_path: Path) -> None:
+    docker = postgres.find_docker()
+    if isinstance(docker, postgres.Unavailable):
+        postgres.refuse(docker)
+    run_id = uuid4().hex
+    label = f"{postgres.RUN_LABEL}={run_id}"
+    since = str(int(time()))
+    try:
+        finished = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT)],
+            cwd=SCRIPT.parent.parent,
+            env={**os.environ, "TMPDIR": str(tmp_path), postgres.RUN_ID_ENV: run_id},
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert not docker.labelled(label), (
+            "Recall evaluation CLI left a PostgreSQL container"
+        )
+    finally:
+        docker.remove([identifier for identifier, _, _ in docker.labelled(label)])
+
+    assert finished.returncode == 0, "Recall evaluation CLI failed"
+    starts = docker.run(
+        "events",
+        "--since",
+        since,
+        "--until",
+        "0s",
+        "--filter",
+        "type=container",
+        "--filter",
+        "event=start",
+        "--filter",
+        f"label={label}",
+        "--format",
+        "{{.Actor.ID}}",
+    )
+    assert starts.returncode == 0, "Cannot read disposable PostgreSQL start events"
+    started = starts.stdout.splitlines()
+    assert len(started) == len(set(started)) == 2, (
+        "Recall evaluation CLI must start two distinct disposable PostgreSQL containers"
+    )
+    assert not list(tmp_path.glob("cairn-demo-*")), "Demo data survived teardown"
+    report = json.loads(finished.stdout)
+    assert {mode["name"] for mode in report["evaluation_modes"]} == {
+        "baseline",
+        "relevant_only",
+    }
 
 
 def evaluator() -> Any:
@@ -56,21 +117,15 @@ def test_metrics_do_not_award_recall_for_a_miss_or_empty_relevance() -> None:
 
 
 @pytest.fixture(scope="module")
-def report() -> dict[str, Any]:
-    evaluator()
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT)],
-        cwd=SCRIPT.parent.parent,
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=True,
-    )
-    document = json.loads(result.stdout)
+def report(
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+) -> dict[str, Any]:
+    document = asyncio.run(evaluator().evaluate(script_catalogue))
     assert isinstance(document, dict)
     return document
 
 
+@pytest.mark.postgres
 def test_real_app_report_exposes_paraphrase_and_clutter_limits(
     report: dict[str, Any],
 ) -> None:
@@ -106,6 +161,7 @@ def test_real_app_report_exposes_paraphrase_and_clutter_limits(
     ]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("mode", ["baseline", "relevant_only"])
 def test_correction_contradiction_and_age_outcomes(
     report: dict[str, Any],
@@ -136,6 +192,7 @@ def test_correction_contradiction_and_age_outcomes(
     assert all(cued["expectations"].values())
 
 
+@pytest.mark.postgres
 def test_filter_removes_uncued_clutter_without_inventing_paraphrase_recall(
     report: dict[str, Any],
 ) -> None:
@@ -185,6 +242,7 @@ def test_filter_removes_uncued_clutter_without_inventing_paraphrase_recall(
     ]
 
 
+@pytest.mark.postgres
 def test_modes_compare_the_same_queries_budgets_and_controlled_clock(
     report: dict[str, Any],
 ) -> None:
@@ -205,6 +263,7 @@ def test_modes_compare_the_same_queries_budgets_and_controlled_clock(
             assert row[field] == filtered[name][field]
 
 
+@pytest.mark.postgres
 def test_report_metrics_and_budgets_are_derived_from_disclosed_packets(
     report: dict[str, Any],
 ) -> None:
@@ -227,21 +286,20 @@ def test_report_metrics_and_budgets_are_derived_from_disclosed_packets(
     assert report["controlled_clock"]["start"] == "2026-01-01T12:00:00+00:00"
 
 
-def test_repeated_runs_have_identical_quality_results(report: dict[str, Any]) -> None:
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=True,
-    )
-    again = json.loads(result.stdout)
+@pytest.mark.postgres
+def test_repeated_runs_have_identical_quality_results(
+    report: dict[str, Any],
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+) -> None:
+    again = asyncio.run(evaluator().evaluate(script_catalogue))
     assert again["scenarios"] == report["scenarios"]
     assert again["failed_expectations"] == report["failed_expectations"]
 
 
+@pytest.mark.postgres
 def test_missing_contradiction_endpoints_are_quality_misses_not_invalid_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = evaluator()
     original_post = AsyncClient.post
@@ -265,7 +323,8 @@ def test_missing_contradiction_endpoints_are_quality_misses_not_invalid_requests
         return response
 
     monkeypatch.setattr(AsyncClient, "post", missing_endpoints)
-    result = asyncio.run(module.evaluate_mode(tmp_path, relevant_only=True))
+    with script_catalogue() as config:
+        result = asyncio.run(module.evaluate_mode(config, relevant_only=True))
     rows = {row["name"]: row for row in result["scenarios"]}
     for name in ("contradiction_context", "contradiction_limited_context"):
         row = rows[name]
@@ -279,12 +338,15 @@ def test_missing_contradiction_endpoints_are_quality_misses_not_invalid_requests
     assert result["catalogue_verified"] is True
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     "fingerprint",
     ["evaluation_sha256", "lock_sha256", "git_head", "cairn_python_sha256"],
 )
 def test_fingerprint_drift_during_first_mode_refuses_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fingerprint: str
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+    monkeypatch: pytest.MonkeyPatch,
+    fingerprint: str,
 ) -> None:
     module = evaluator()
     changed = False
@@ -326,4 +388,4 @@ def test_fingerprint_drift_during_first_mode_refuses_evidence(
     monkeypatch.setattr(Path, "read_bytes", changed_bytes)
     monkeypatch.setattr(subprocess, "run", changed_git)
     with pytest.raises(RuntimeError, match="changed during evaluation"):
-        asyncio.run(module.evaluate(tmp_path))
+        asyncio.run(module.evaluate(script_catalogue))

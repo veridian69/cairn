@@ -336,17 +336,15 @@ def test_every_case_is_stable_across_independent_setups(
 
 
 @pytest.mark.parametrize(
-    ("selected", "sqlite_expected", "postgres_expected"),
+    ("selected", "expected"),
     [
         pytest.param(
             False,
-            "029b2b5cadc5bc68bd09fbdbec02f8ead9689dd3a3ea621195e6157e6db3e9a9",
             "0240945ca65cd5e06c1fc47ba81350fd0b2efc7769bcbadff7b347bbea9a0692",
             id="observation",
         ),
         pytest.param(
             True,
-            "3e212fce8e124fb78e6cb452fedb6e5ec965f2425c60a8e7655b05b8f209d941",
             "ed6e616196037c1e9a863f2c45d3db583f41899c0885cde1868d1d9fd8f08bde",
             id="selected-fact",
         ),
@@ -357,13 +355,9 @@ def test_suggest_response_bytes_match_golden_digest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     selected: bool,
-    sqlite_expected: str,
-    postgres_expected: str,
+    expected: str,
 ) -> None:
-    # The SQLite pins cover the pre-batching bytes. Batching flips the
-    # top-level semantic_degraded flag from true to false on PostgreSQL
-    # for these cases. The PostgreSQL pins hash the result of that substitution.
-    # Fused ranking re-pinned all four: the old bytes are exactly the new ones with the
+    # The fused ranking pins use the old bytes are exactly the new ones with the
     # fused/v1 policy put back to lexical-age/v2's, each recall hit's score
     # 1.0 or 0.983871 (body-words ranks 1 and 2) put back to
     # 2.2419354838709675, and budget_consumed restored to match.
@@ -383,9 +377,8 @@ def test_suggest_response_bytes_match_golden_digest(
                 support._agent_actor(), command, correlation_id=support._CORRELATION_ID
             )
     assert isinstance(result, SuggestionResult) and result.items
-    expected = postgres_expected if catalogue.backend == "postgres" else sqlite_expected
     assert hashlib.sha256(_bytes(result)).hexdigest() == expected
     # Recall and final revalidation each read the shared assertion. The
     # selected-fact case also reads its root assertion once through history.
-    reads = 2 if catalogue.backend == "postgres" else 4
+    reads = 2
     assert list(map(len, _attribution_reads(sent))) == [1] * (reads + selected)

@@ -3,6 +3,7 @@ any remember receipt and ``descriptors`` in history, and refuses either
 when malformed."""
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from types import ModuleType
 from typing import cast
 from uuid import UUID, uuid4
@@ -13,6 +14,7 @@ from test_arrival_briefing import memory_support as memory_support
 from test_memory_client import _remember_body
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client import MemoryClient
 from cairn.client.errors import MemoryOperationFailure
 from cairn.client.types import DurableObservation, PersistenceStatus
@@ -27,13 +29,11 @@ def anyio_backend() -> str:
 
 
 @pytest.mark.anyio
-async def test_real_client_sends_descriptors_and_sqlite_refuses_them(
-    tmp_path: object, memory_support: ModuleType
+async def test_real_client_round_trips_descriptors(
+    tmp_path: Path, memory_support: ModuleType
 ) -> None:
-    from pathlib import Path
-
-    instance = memory_support.Instance(Path(str(tmp_path)))
-    _, token = instance.add_actor(segments=[])
+    instance = memory_support.Instance(tmp_path)
+    principal, token = instance.add_actor(segments=[])
     async with memory_support.serve(instance) as http:
         http.headers["Authorization"] = f"Bearer {token}"
         client = MemoryClient(
@@ -45,12 +45,35 @@ async def test_real_client_sends_descriptors_and_sqlite_refuses_them(
             (DurableObservation("Synthetic plain note"),), idempotency_key=uuid4()
         )
         assert plain.status is PersistenceStatus.COMMITTED
-        with pytest.raises(MemoryOperationFailure):
-            await client.remember(
-                (DurableObservation("Synthetic described note"),),
-                idempotency_key=uuid4(),
-                descriptors=({"subject": "a synthetic note"},),
-            )
+        described = await client.remember(
+            (DurableObservation("Synthetic described note"),),
+            idempotency_key=uuid4(),
+            descriptors=(
+                {
+                    "subject": "a synthetic note",
+                    "questions": ["What is the synthetic note about?"],
+                    "identifiers": ["synthetic-note"],
+                },
+            ),
+        )
+        assert described.status is PersistenceStatus.COMMITTED
+        assert described.result is not None
+        assert described.result["advice"] == ()
+        fact_ids = described.result["fact_ids"]
+        assert isinstance(fact_ids, tuple)
+        (fact_id,) = fact_ids
+        assert isinstance(fact_id, str)
+        history = await client.history(UUID(fact_id))
+        assert history.data["descriptors"] == (
+            {
+                "fact_id": fact_id,
+                "principal_id": str(principal),
+                "recorded_at": canonical_timestamp(instance.clock()),
+                "subject": "a synthetic note",
+                "questions": ("What is the synthetic note about?",),
+                "identifiers": ("synthetic-note",),
+            },
+        )
         with pytest.raises(TypeError):
             await client.remember(
                 (DurableObservation("Synthetic note"),),

@@ -1,67 +1,16 @@
-"""Proof that a rejected secret is absent from a catalogue, on either backend
-(plan slice 4, PR C, decision 3 and "What the logical scan proves").
+"""Scan committed values and record what the application sent to PostgreSQL.
 
-* ``backend_of(path)``: the one backend decision, used by everything
-  below. A path is PostgreSQL's when a PostgreSQL catalogue fixture
-  registered it, SQLite's when it holds a catalogue file; a path that is
-  both (a stray file beside a registered database) or neither is refused
-  with ``ScanError``, not guessed.
-* ``scan(path)``: every value of every column of every application table,
-  discovered from the database's own catalogue, independently of the code
-  under test: on PostgreSQL every table (plain, partitioned or
-  materialised) of both Cairn schemas, ``cairn`` and ``cairn_index``,
-  generated columns included; on SQLite every table but SQLite's own, by
-  SQLite's exact rule (a name that begins with ``sqlite_``, without
-  case), each with ``table_xinfo``'s columns, hidden and generated ones
-  included. Values are read as stored: the seven ``bytea`` columns of
-  PostgreSQL as their bytes, not decoded. ``Scan.find`` names each place
-  a needle occurs, by one matching function for a scalar and for every
-  leaf and key of a structure alike: in raw bytes, in text (searched as
-  its UTF-8, so that a needle that is not UTF-8 is found inside a
-  character too), in the bytes decoded as UTF-8, and in the strings and
-  keys of JSON the text holds (so that an escaped spelling such as
-  ``\\u0070`` is found too); an array, tuple or document the driver gives
-  is searched leaf by leaf in all those ways. The scan fails on an empty
-  discovery, on a table with no column, on a table it cannot read and on a
-  value, or an element of a structure at any depth, of a type it does not
-  know.
-* ``recording(path)``: everything the store sends to the database while
-  the block runs, each statement's text and its bound values: on
-  PostgreSQL at ``postgres_store._send``, the store's one call into libpq;
-  on SQLite the store connection's ``execute`` and ``executemany`` with
-  their parameters, and the connection's trace for the statements the
-  store issues itself. ``Sent.find`` matches each needle, as UTF-8 and as
-  its hexadecimal spellings, by the scan's matching function, and fails if
-  nothing was recorded; the block itself fails when it closes if a store
-  transaction was admitted while it ran and nothing was recorded.
-* ``failing_at(path, statement, position, value, constraint)``: a
-  constraint violation injected at the store's send, for a test whose
-  SQLite case makes a statement fail with a trigger, which on PostgreSQL
-  would change the definition digest (plan slice 4, decision 6). PostgreSQL
-  only; it records as ``recording`` does, through the same wrapper of
-  ``postgres_store._send``, and its limits are its own docstring's.
-* ``sqlite_file_bytes(path)``: the bytes of the SQLite catalogue file and
-  its journals, for the file-byte assertions that stay SQLite's; it fails
-  where the path is not SQLite's, so that it can never read nothing.
-  ``sqlite_sidecars(path)``, as strict, names the files beside it.
-
-**Stated limits.** A logical scan sees committed rows only: not the
-write-ahead log, dead tuples or obsolete out-of-line data. A scenario that
-claims a secret never reached persistence also asserts, with
-``recording``, that the secret was in nothing the store sent. Ordinary
-views and foreign tables are not scanned: a view holds no rows of its
-own, and a foreign table's rows are not in this database.
-
-On PostgreSQL the reads are the application role's own session
-(``catalogue.tamper(name, "ordinary")``, found as ``support.catalogue_rows``
-finds it, without that module's decoding); a table that role cannot read is
-a failure of the scan, not a table skipped.
+Scan discovers every application table (plain, partitioned or materialised)
+and column in both Cairn schemas. It reads values as stored and matches
+needles in binary and text values, including nested structures and JSON.
+A logical scan covers committed rows. Recording independently checks the
+text and parameters sent to the database, even for a rolled-back write.
+Fault helpers intercept a selected send and require evidence that it ran.
 """
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -74,11 +23,11 @@ import pytest
 from psycopg import pq
 from psycopg import sql as pgsql
 
-from cairn.catalogue import postgres_store, sqlite_store
+from cairn.catalogue import postgres_store
 from cairn.catalogue.pg_statements import RegisteredStatement, packaged_registry
 from cairn.catalogue.sql_scan import to_numbered
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from support import catalogue_rows
+from support import store as store_factory
 
 if TYPE_CHECKING:
     from support.catalogue_fixture import Catalogue
@@ -99,16 +48,6 @@ _PG_COLUMNS = (
     "WHERE n.nspname IN ('cairn', 'cairn_index') AND c.relkind IN ('r', 'p', 'm') "
     "ORDER BY 1, 2, a.attnum"
 )
-# table_xinfo, not table_info, so that hidden and generated columns are
-# read too. SQLite reserves exactly the names that begin with "sqlite_",
-# compared without case (sqlite3CheckObjectName); LIKE would read the
-# underscore as a wildcard and leave out a table named sqliteproof.
-_SQLITE_COLUMNS = (
-    "SELECT 'main', m.name, p.name FROM sqlite_master m "
-    "LEFT JOIN pragma_table_xinfo(m.name) p "
-    "WHERE m.type = 'table' AND lower(substr(m.name, 1, 7)) <> 'sqlite_' "
-    "ORDER BY m.name, p.cid"
-)
 
 
 class ScanError(AssertionError):
@@ -116,41 +55,11 @@ class ScanError(AssertionError):
     unreadable or a value it does not know."""
 
 
-@dataclass(frozen=True)
-class _Backend:
-    """Which database ``path`` is, decided once by ``backend_of`` for the
-    scan, the recorder and the file bytes alike: PostgreSQL's with the
-    fixture and the name it registered, or SQLite's file."""
-
-    path: Path
-    postgres: tuple[Catalogue, str] | None
-
-    @property
-    def sqlite(self) -> bool:
-        return self.postgres is None
-
-    @property
-    def file(self) -> Path:
-        return Path(self.path) / CATALOGUE_FILENAME
-
-
-def backend_of(path: Path) -> _Backend:
-    """The one backend decision of this module. A path is PostgreSQL's
-    when a PostgreSQL catalogue fixture registered it
-    (``support.catalogue_rows``' rule), SQLite's when it holds a catalogue
-    file; one that is both (a stray file beside a registered database) or
-    neither is refused, not guessed."""
-    registered = catalogue_rows._named(path)
-    file = Path(path) / CATALOGUE_FILENAME
-    present = file.exists() or file.is_symlink()
-    if registered is not None and present:
-        raise ScanError(
-            f"{path} is a registered PostgreSQL catalogue and also holds "
-            f"{CATALOGUE_FILENAME}: which one to prove is ambiguous"
-        )
-    if registered is None and not file.is_file():
-        raise ScanError(f"{path} holds no catalogue the scan can reach")
-    return _Backend(Path(path), registered)
+def _registered_catalogue(path: Path) -> tuple[Catalogue, str]:
+    try:
+        return catalogue_rows.named(path)
+    except store_factory.Unregistered as error:
+        raise ScanError(f"{path} has no registered catalogue to scan") from error
 
 
 def _quoted(name: str) -> str:
@@ -158,30 +67,18 @@ def _quoted(name: str) -> str:
 
 
 @contextmanager
-def _session(path: Path) -> Iterator[tuple[bool, Callable[[str], list[Any]]]]:
-    """One session on the catalogue at ``path`` and whether it is SQLite's,
-    reading every value as the driver gives it: on PostgreSQL the
-    application role's own session (``catalogue.tamper(name, "ordinary")``)
-    without ``support.catalogue_rows``' decoding, so that the seven
-    ``bytea`` columns are read as their bytes."""
-    backend = backend_of(path)
-    if backend.postgres is not None:
-        catalogue, name = backend.postgres
-        with catalogue.tamper(name, "ordinary") as connection:
-            yield False, lambda sql: list(connection.execute(sql).rows)
-        return
-    raw = sqlite3.connect(backend.file)
-    try:
-        yield True, lambda sql: raw.execute(sql).fetchall()
-    finally:
-        raw.close()
+def _session(path: Path) -> Iterator[Callable[[str], list[Any]]]:
+    """Read values as the driver gives them, including any UTF-8 bytea."""
+    catalogue, name = _registered_catalogue(path)
+    with catalogue.tamper(name, "ordinary") as connection:
+        yield lambda sql: list(connection.execute(sql).rows)
 
 
 def _discovered(
-    sqlite: bool, run: Callable[[str], list[Any]]
+    run: Callable[[str], list[Any]],
 ) -> dict[tuple[str, str], tuple[str, ...]]:
     found: dict[tuple[str, str], list[str]] = {}
-    for schema, table, column in run(_SQLITE_COLUMNS if sqlite else _PG_COLUMNS):
+    for schema, table, column in run(_PG_COLUMNS):
         columns = found.setdefault((str(schema), str(table)), [])
         if column is not None:
             columns.append(str(column))
@@ -191,8 +88,8 @@ def _discovered(
 def discover(path: Path) -> dict[tuple[str, str], tuple[str, ...]]:
     """(schema, table) -> its columns in order, from the database's own
     catalogue; a table with no column maps to ``()``."""
-    with _session(path) as (sqlite, run):
-        return _discovered(sqlite, run)
+    with _session(path) as run:
+        return _discovered(run)
 
 
 def _structure(text: str) -> Any:
@@ -307,17 +204,15 @@ def scan(
     """Every value of the catalogue at ``path``, as stored; ``columns``
     replaces the discovery, for the scan's own tests."""
     values: list[tuple[str, str, Any]] = []
-    with _session(path) as (sqlite, run):
-        tables = _discovered(sqlite, run) if columns is None else columns
+    with _session(path) as run:
+        tables = _discovered(run) if columns is None else columns
         empty = sorted(".".join(key) for key, names in tables.items() if not names)
         if not tables or empty:
             raise ScanError(
                 f"discovery found no table or a table with no column: {empty}"
             )
         for (schema, table), names in tables.items():
-            qualified = (
-                _quoted(table) if sqlite else f"{_quoted(schema)}.{_quoted(table)}"
-            )
+            qualified = f"{_quoted(schema)}.{_quoted(table)}"
             sql = f"SELECT {', '.join(_quoted(n) for n in names)} FROM {qualified}"
             try:
                 rows = run(sql)
@@ -380,48 +275,36 @@ _Around = Callable[[Callable[[Values], Any], Any, bytes, Values, tuple[Any, ...]
 
 @contextmanager
 def recording(path: Path) -> Iterator[Sent]:
-    """What the store sent while the block ran, on the backend
-    ``backend_of`` decides. A block in which a store transaction was
-    admitted and nothing was recorded fails when it closes, whether it
-    closes normally or by an ordinary exception: a recorder that heard
-    nothing cannot pass for a proof. A ``KeyboardInterrupt``, a
-    ``SystemExit`` and a ``GeneratorExit`` pass through untouched. Admissions are the
-    fixture's count on PostgreSQL and, on SQLite, the store's ``read``,
-    ``write`` and ``resolve`` calls while the block runs."""
-    with _recording(backend_of(path)) as sent:
+    """Record every statement and its parameters sent while the block runs."""
+    catalogue, _ = _registered_catalogue(path)
+    with _recording(catalogue, None) as sent:
         yield sent
 
 
 @contextmanager
-def _recording(backend: _Backend, around: _Around | None = None) -> Iterator[Sent]:
-    """``recording``'s body, the one wrapper of ``postgres_store._send``;
-    ``around``, PostgreSQL's only, is ``failing_at``'s."""
+def _recording(catalogue: Catalogue, around: _Around | None) -> Iterator[Sent]:
     sent = Sent()
     patch = pytest.MonkeyPatch()
-    admitted: list[str] = []
-    before = 0 if backend.postgres is None else backend.postgres[0].admissions
+    before = catalogue.admissions
     interrupted = False
     try:
-        if backend.postgres is None:
-            _record_sqlite(patch, sent, admitted)
-        else:
-            send = postgres_store._send
+        send = postgres_store._send
 
-            def recorded(pgconn: Any, text: bytes, values: Values, *args: Any) -> Any:
-                def sending(chosen: Values) -> Any:
-                    sent.statements.append(
-                        (
-                            bytes(text).decode("utf-8", "surrogateescape"),
-                            tuple(chosen or ()),
-                        )
+        def recorded(pgconn: Any, text: bytes, values: Values, *args: Any) -> Any:
+            def sending(chosen: Values) -> Any:
+                sent.statements.append(
+                    (
+                        bytes(text).decode("utf-8", "surrogateescape"),
+                        tuple(chosen or ()),
                     )
-                    return send(pgconn, text, chosen, *args)
+                )
+                return send(pgconn, text, chosen, *args)
 
-                if around is None:
-                    return sending(values)
-                return around(sending, pgconn, bytes(text), values, args)
+            if around is None:
+                return sending(values)
+            return around(sending, pgconn, bytes(text), values, args)
 
-            patch.setattr(postgres_store, "_send", recorded)
+        patch.setattr(postgres_store, "_send", recorded)
         yield sent
     except BaseException as error:
         # An interrupt, an exit or the closing of an enclosing generator
@@ -433,16 +316,12 @@ def _recording(backend: _Backend, around: _Around | None = None) -> Iterator[Sen
         # Judged when the block ends normally or by an ordinary exception:
         # a body that raises what its test expects must not carry a silent
         # recorder past the check.
-        if not interrupted:
-            if backend.postgres is not None:
-                admitted.extend(
-                    ["admission"] * (backend.postgres[0].admissions - before)
-                )
-            if admitted and not sent.statements:
-                raise ScanError(
-                    f"{len(admitted)} store transactions were admitted while "
-                    "the recording ran and it recorded nothing"
-                )
+        admitted = catalogue.admissions - before
+        if not interrupted and admitted and not sent.statements:
+            raise ScanError(
+                f"{admitted} store transactions were admitted while "
+                "the recording ran and it recorded nothing"
+            )
 
 
 # --- A constraint violation at the store's send -----------------------------------
@@ -515,7 +394,7 @@ def _registered(statement: str) -> tuple[RegisteredStatement, str]:
         raise TypeError("the statement is its registered text")
     found: list[RegisteredStatement] = [
         registered
-        for registered in packaged_registry("postgres").statements
+        for registered in packaged_registry().statements
         if "".join(registered.shape.segments) == statement
     ]
     if len(found) != 1:
@@ -569,8 +448,7 @@ def failing_at(
     that is not exactly one registered statement without an IN list,
     ``IndexError`` for a position it lacks, ``TypeError`` for a position
     that is not text, a value that is not bytes, a ``sqlstate`` outside
-    ``SQLSTATES``, or a catalogue that is SQLite's, where the test keeps its
-    trigger.
+    ``SQLSTATES``, or ``ScanError`` for an unregistered catalogue path.
 
     **Stated limits.** It injects a constraint violation or 54000 only: no
     connection loss, no timeout (those are ``pg_relay``'s). It cannot target
@@ -587,12 +465,7 @@ def failing_at(
             raise TypeError("54000 names no constraint")
     elif type(constraint) is not str or not constraint:
         raise TypeError("the constraint is the name the server must give")
-    backend = backend_of(path)
-    if backend.postgres is None:
-        raise TypeError(
-            "failing_at is PostgreSQL's; on SQLite the test keeps its trigger"
-        )
-    catalogue, name = backend.postgres
+    catalogue, name = _registered_catalogue(path)
     store = catalogue.store(name)
     assert isinstance(store, postgres_store.PostgresStore)
     borrowed: list[Any] = []
@@ -638,7 +511,7 @@ def failing_at(
     patch = pytest.MonkeyPatch()
     patch.setattr(store, "_admit", admitted)
     try:
-        with _recording(backend, around) as sent:
+        with _recording(catalogue, around) as sent:
             fault = Fault(statement, constraint or "", sent)
             try:
                 yield fault
@@ -689,86 +562,6 @@ def _diagnosis(result: Any) -> tuple[str, str | None, str | None]:
     )
 
 
-def _record_sqlite(patch: pytest.MonkeyPatch, sent: Sent, admitted: list[str]) -> None:
-    execute = sqlite_store._Connection.execute
-    executemany = sqlite_store._WriteConnection.executemany
-
-    def recorded_execute(
-        self: Any, sql: str, parameters: Sequence[object] = (), /
-    ) -> Any:
-        sent.statements.append((sql, tuple(parameters)))
-        return execute(self, sql, parameters)
-
-    def recorded_executemany(
-        self: Any, sql: str, parameters: Sequence[Sequence[object]], /
-    ) -> Any:
-        rows = [tuple(row) for row in parameters]
-        sent.statements.append((sql, tuple(v for row in rows for v in row)))
-        return executemany(self, sql, rows)
-
-    def traced(opener: Any) -> Any:
-        @contextmanager
-        def opened(*args: Any, **kwargs: Any) -> Iterator[sqlite3.Connection]:
-            with opener(*args, **kwargs) as raw:
-                raw.set_trace_callback(lambda text: sent.statements.append((text, ())))
-                yield raw
-
-        return opened
-
-    def counted(method: str) -> Any:
-        original = getattr(sqlite_store.SqliteStore, method)
-
-        def admit(self: Any, *args: Any, **kwargs: Any) -> Any:
-            admitted.append(method)
-            return original(self, *args, **kwargs)
-
-        return admit
-
-    for method in ("read", "write", "resolve"):
-        patch.setattr(sqlite_store.SqliteStore, method, counted(method))
-    patch.setattr(sqlite_store._Connection, "execute", recorded_execute)
-    patch.setattr(sqlite_store._WriteConnection, "executemany", recorded_executemany)
-    # The names the SQLite store opens its connections by, in its module.
-    for opener in ("read_connection", "_open_write_connection"):
-        patch.setattr(sqlite_store, opener, traced(getattr(sqlite_store, opener)))
-
-
-def sqlite_sidecars(path: Path) -> list[str]:
-    """The name of every file beside the SQLite catalogue file whose name
-    begins with its name (a journal, a copy), sorted, where ``backend_of``
-    decides the path is SQLite's: empty when the file stands alone."""
-    _sqlite_file(path)
-    return sorted(
-        found.name
-        for found in Path(path).iterdir()
-        if found.name.startswith(CATALOGUE_FILENAME)
-        and found.name != CATALOGUE_FILENAME
-    )
-
-
-def _sqlite_file(path: Path) -> None:
-    try:
-        sqlite = backend_of(path).sqlite
-    except ScanError as error:
-        raise ScanError(f"{path} holds no SQLite catalogue file: {error}") from error
-    if not sqlite:
-        raise ScanError(f"{path} holds no SQLite catalogue file")
-
-
-def sqlite_file_bytes(path: Path) -> bytes:
-    """The SQLite catalogue file and every journal beside it, where
-    ``backend_of`` decides the path is SQLite's."""
-    _sqlite_file(path)
-    return b"".join(
-        found.read_bytes()
-        for found in sorted(Path(path).iterdir())
-        if found.is_file() and found.name.startswith(CATALOGUE_FILENAME)
-    )
-
-
-# --- A different value, or a lost connection, at the store's send ---------------
-
-
 @contextmanager
 def _intercepting(
     path: Path,
@@ -784,10 +577,7 @@ def _intercepting(
     every matching send, and the block fails unless at least one matched."""
     registered, numbered = _registered(statement)
     wire = numbered.encode("utf-8")
-    backend = backend_of(path)
-    if backend.postgres is None:
-        raise TypeError("the interception is PostgreSQL's")
-    catalogue, name = backend.postgres
+    catalogue, name = _registered_catalogue(path)
     store = catalogue.store(name)
     assert isinstance(store, postgres_store.PostgresStore)
     borrowed: list[Any] = []
@@ -820,7 +610,7 @@ def _intercepting(
     patch = pytest.MonkeyPatch()
     patch.setattr(store, "_admit", admitted)
     try:
-        with _recording(backend, around) as sent:
+        with _recording(catalogue, around) as sent:
             fault = Fault(statement, "", sent)
             try:
                 yield fault
@@ -913,11 +703,8 @@ def disconnecting_at(path: Path, statement: str) -> Iterator[Fault]:
     and nothing is sent. When it ends, the block fails unless exactly one
     send matched and the connection was lost at it. ``evidence`` is the
     terminated process number and what the send met."""
-    backend = backend_of(path)
-    if backend.postgres is None:
-        raise TypeError("the interception is PostgreSQL's")
     _registered(statement)
-    catalogue, name = backend.postgres
+    catalogue, name = _registered_catalogue(path)
     conninfo = catalogue.database(name).conninfo().reveal()
 
     def act(sending: Callable[[Values], Any], pgconn: Any, values: Values) -> Any:
@@ -1015,8 +802,8 @@ def blocked_at(path: Path, statement: str, table: str) -> Iterator[Fault]:
     SQLSTATE, read from the server's result, and ``trace`` the matched
     send. Refused on entry, before anything is patched: a text that is not
     exactly one registered statement without an IN list (``LookupError``),
-    a table the registry does not list among the statement's reads, or a
-    catalogue that is SQLite's (``TypeError``). It records as ``recording``
+    a table the registry does not list among the statement's reads (``TypeError``),
+    or an unregistered catalogue path (``ScanError``). It records as ``recording``
     does. Stated limit: it guards against a test that blocks nothing or the
     wrong statement by mistake, not against one written to deceive it."""
     _, numbered = _registered(statement)
@@ -1030,10 +817,7 @@ def blocked_at(path: Path, statement: str, table: str) -> Iterator[Fault]:
     ]
     if f"cairn.{table}" not in entry["reads"]:
         raise TypeError(f"the statement does not read cairn.{table}")
-    backend = backend_of(path)
-    if backend.postgres is None:
-        raise TypeError("the block is PostgreSQL's")
-    catalogue, name = backend.postgres
+    catalogue, name = _registered_catalogue(path)
     conninfo = catalogue.database(name).conninfo().reveal()
     fault: Fault | None = None
 
@@ -1064,7 +848,7 @@ def blocked_at(path: Path, statement: str, table: str) -> Iterator[Fault]:
         fault.evidence = [_diagnosis(result) for result in results]
         return results
 
-    with _recording(backend, around) as sent:
+    with _recording(catalogue, around) as sent:
         fault = Fault(statement, "", sent)
         try:
             yield fault

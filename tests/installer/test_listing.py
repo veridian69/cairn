@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from cairn_install import listing
 from cairn_install.core import MAX_OUTPUT, InstallError
 from cairn_install.listing import list_instances
 
@@ -93,6 +94,7 @@ def test_lists_recorded_state_in_name_order_and_ignores_unrelated_entries(
             "port": 19002,
             "features": "Attic plus semantic search",
             "instance_id": "22222222-2222-4222-8222-222222222222",
+            "store": "sqlite",
         },
     ]
 
@@ -198,6 +200,7 @@ def test_protected_recovery_journal_is_authoritative_and_deduplicated(
             "port": 19003,
             "features": "Attic plus semantic search",
             "instance_id": "33333333-3333-4333-8333-333333333333",
+            "store": "sqlite",
         }
     ]
 
@@ -371,3 +374,43 @@ def test_shared_root_lock_refuses_concurrent_cleanup(tmp_path: Path) -> None:
             list_instances(root)
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        ({}, "sqlite"),
+        ({"store": "sqlite"}, "sqlite"),
+        ({"store": "postgres"}, "postgres"),
+    ],
+)
+def test_docker_listing_names_the_recorded_store(
+    recorded: dict[str, str], expected: str
+) -> None:
+    value = {
+        "schema": 1,
+        "owner_uid": os.getuid(),
+        "name": "demo",
+        "mode": "docker",
+        "status": "verified",
+        "port": 19000,
+        "semantic": False,
+        "instance_id": "44444444-4444-4444-8444-444444444444",
+        **recorded,
+    }
+    assert listing._row(value, "demo")["store"] == expected
+    assert "store" not in listing._row({**value, "mode": "native"}, "demo")
+    with pytest.raises(listing._Unavailable):
+        listing._row({**value, "store": "mysql"}, "demo")
+
+
+@pytest.mark.parametrize("mode", ["disposable", "native", "docker"])
+def test_records_of_the_local_modes_cairn_2_offered_are_listed(
+    tmp_path: Path, mode: str
+) -> None:
+    # Only docker remains in v3.0.0; ls still shows what Cairn 2.x recorded.
+    # Kubernetes and garden-server records have their own tests above.
+    root = _root(tmp_path)
+    _state(root, "demo", mode=mode)
+
+    assert [row["mode"] for row in list_instances(root)] == [mode]

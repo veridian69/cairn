@@ -1,20 +1,17 @@
 import hashlib
 import itertools
 import json
-import os
-import shutil
-import sqlite3
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 import pytest
-from support import tamper
+from support import served, tamper
 from support.catalogue_fixture import Catalogue
 
 from cairn.authority.credentials import GrantOperation, PrincipalKind
@@ -37,7 +34,6 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
@@ -51,20 +47,11 @@ from cairn.catalogue.verification import (
     VerificationError,
     VerificationReport,
     supersession_check,
-    verify_catalogue,
 )
-from cairn.evidence.adapter import AtticAdapter, PayloadStored
-from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
-from cairn.legacy_sqlite import SourceError, custody, open_schema13
-from cairn.operations import move
 from cairn.runtime.config import (
-    AtticConfig,
     CairnConfig,
-    HttpConfig,
-    PathConfig,
-    StoreConfig,
 )
 from cairn.screening import SecretScreen
 
@@ -93,9 +80,8 @@ _PROMOTED_FACT_ID = UUID("40001001-0000-4000-8000-000000000000")
 _OTHER_ASSERTION_ID = UUID("20000000-0000-4000-8000-000000000001")
 _OTHER_FACT_ID = UUID("20000000-0000-4000-8000-000000000002")
 _SECOND_TAMPER_ID = UUID("10000000-0000-4000-8000-000000000098")
-# Passes every CHECK in migration 0003 (length 36, GLOB-legal, charset limited
-# to hex digits and dashes) and still raises ValueError from UUID(), because
-# the GLOB's `?` wildcards accept a dash where a hex digit belongs.
+# Has the length and dash positions checked by the catalogue, but UUID()
+# cannot parse the other positions as hexadecimal digits.
 _MALFORMED_UUID = "--------------4----8----------------"
 
 _CUSTODY_AGENT_ID = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
@@ -111,14 +97,49 @@ _EXTERNAL_URI = "https://example.test/evidence/build-log"
 _NO_LOOPS = SupersessionCheck("supersession_consistent", 0, 0, ())
 
 
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
+def verify_in_fresh_process(catalogue: Catalogue, *, fact_count: int) -> None:
+    """Run startup's custody check and the CLI's verifier without producer imports."""
+    config = served.configured(catalogue, "c", INSTANCE_ID)
+    catalogue.hand_over("c")
+    script = """
+import importlib.abc
+import sys
+
+class BlockProducers(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        forbidden = (
+            "cairn.authority", "cairn.client", "cairn.http", "cairn.services",
+            "cairn.transports", "cairn.runtime.composition", "fastapi", "httpx",
+        )
+        if fullname.startswith(forbidden) or "session_codec" in fullname:
+            raise AssertionError("forbidden verifier dependency: " + fullname)
+
+sys.meta_path.insert(0, BlockProducers())
+from cairn.catalogue.verification import verify_catalogue, verify_store
+from cairn.runtime.config import CairnConfig
+from cairn.runtime.ownership import open_owner
+
+config = CairnConfig.model_validate_json(sys.stdin.read())
+# Startup's custody-only call first, then the CLI's call with Attic search.
+owner = open_owner(config)
+try:
+    custody = verify_store(owner.acquire().store, config.instance_id)
+finally:
+    owner.release()
+assert custody.fact_count == int(sys.argv[1])
+report = verify_catalogue(config)
+assert report.fact_count == int(sys.argv[1])
+assert report.attic_search is not None
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(fact_count)],
+        input=config.model_dump_json(by_alias=True),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
+    assert result.returncode == 0, result.stderr
 
 
 def _values[T](values: list[T]) -> Iterator[T]:
@@ -352,7 +373,7 @@ class _Read:
 # which may be a ``_Read``.
 type Step = tuple[str, tuple[object, ...]]
 # The steps of a case, or each backend's own where the SQL must differ.
-type Steps = tuple[Step, ...] | dict[str, tuple[Step, ...]]
+type Steps = tuple[Step, ...]
 
 
 def _row(table: str, baseline: dict[str, object], **changes: object) -> Step:
@@ -603,9 +624,7 @@ def _seed_custody_catalogue(
 def _copier(
     catalogue: Catalogue, source: str, seed: Callable[[Catalogue, str], None]
 ) -> Callable[[str], CairnConfig]:
-    """Copies of one populated catalogue, seeded once, by name. The copy's
-    config is what the SQLite tamper cases write through; the cases that
-    run on both backends verify by the copy's name (``_verify``)."""
+    """Named clones of a catalogue seeded once for the fixture."""
     catalogue.extend(TEST_SHAPES, SITE)
     seed(catalogue, source)
 
@@ -646,8 +665,6 @@ def _tamper(
     """One tamper block on the copy ``config`` names. ``check`` is the
     (table, constraint) an ``unchecked`` block defeats."""
     table, constraint = check if check is not None else (None, None)
-    if isinstance(steps, dict):
-        steps = steps[catalogue.backend]
     with catalogue.tamper(
         config.paths.data.name, mode, table=table, constraint=constraint
     ) as connection:
@@ -680,12 +697,6 @@ def _ordinary_or_unchecked(
 def _assert_code(catalogue: Catalogue, config: CairnConfig, code: str) -> None:
     with pytest.raises(VerificationError) as caught:
         _verify(catalogue, config)
-    assert caught.value.code == code
-
-
-def _assert_failure(config: CairnConfig, code: str) -> None:
-    with pytest.raises(VerificationError) as caught:
-        verify_catalogue(config)
     assert caught.value.code == code
 
 
@@ -891,10 +902,7 @@ _REALM_EVENT = "WHERE chain_kind = 'realm' AND sequence = 1"
         (
             "schema-drift",
             "schema",
-            {
-                "sqlite": (("DROP INDEX ix_audit_events_recorded_at", ()),),
-                "postgres": (("DROP INDEX cairn.ix_audit_events_recorded_at", ()),),
-            },
+            (("DROP INDEX cairn.ix_audit_events_recorded_at", ()),),
             "catalogue_schema_invalid",
         ),
     ],
@@ -918,52 +926,31 @@ def test_tampering_is_detected_without_repair(
     [
         (
             "same-name-index-drift",
-            {
-                "sqlite": (
-                    ("DROP INDEX ix_audit_events_recorded_at", ()),
-                    (
-                        "CREATE INDEX ix_audit_events_recorded_at "
-                        "ON audit_events(action_code)",
-                        (),
-                    ),
+            (
+                ("DROP INDEX cairn.ix_audit_events_recorded_at", ()),
+                (
+                    "CREATE INDEX ix_audit_events_recorded_at "
+                    "ON cairn.audit_events (action_code)",
+                    (),
                 ),
-                "postgres": (
-                    ("DROP INDEX cairn.ix_audit_events_recorded_at", ()),
-                    (
-                        "CREATE INDEX ix_audit_events_recorded_at "
-                        "ON cairn.audit_events (action_code)",
-                        (),
-                    ),
-                ),
-            },
+            ),
         ),
         (
-            # The trigger keeps its name and stops refusing anything: on
-            # SQLite its body does nothing, on PostgreSQL it never fires.
+            # The trigger keeps its name but never fires.
             "same-name-trigger-drift",
-            {
-                "sqlite": (
-                    ("DROP TRIGGER trg_audit_events_no_update", ()),
-                    (
-                        "CREATE TRIGGER trg_audit_events_no_update "
-                        "BEFORE UPDATE ON audit_events BEGIN SELECT 1; END",
-                        (),
-                    ),
+            (
+                (
+                    "DROP TRIGGER trg_audit_events_no_update ON cairn.audit_events",
+                    (),
                 ),
-                "postgres": (
-                    (
-                        "DROP TRIGGER trg_audit_events_no_update ON cairn.audit_events",
-                        (),
-                    ),
-                    (
-                        "CREATE TRIGGER trg_audit_events_no_update "
-                        "BEFORE UPDATE ON cairn.audit_events FOR EACH ROW "
-                        "WHEN (false) EXECUTE FUNCTION "
-                        "cairn.refuse('immutable_audit_event')",
-                        (),
-                    ),
+                (
+                    "CREATE TRIGGER trg_audit_events_no_update "
+                    "BEFORE UPDATE ON cairn.audit_events FOR EACH ROW "
+                    "WHEN (false) EXECUTE FUNCTION "
+                    "cairn.refuse('immutable_audit_event')",
+                    (),
                 ),
-            },
+            ),
         ),
     ],
 )
@@ -1017,10 +1004,8 @@ def test_event_failures_precede_projection_failures_globally(
     _assert_code(catalogue, config, "audit_event_invalid")
 
 
-# PostgreSQL has no file header. Its application_id is the one row of
-# store_marker, and its user_version the newest schema_migrations version:
-# rows, which only a write past their triggers (and, for the marker, its
-# CHECK) can change.
+# The marker row and newest recorded migration version can change only
+# through privileged tampering.
 _MARKER_SEVEN = (
     ("data", (("DELETE FROM store_marker", ()),), None),
     (
@@ -1035,17 +1020,15 @@ _VERSION_FOURTEEN = (
 
 
 @pytest.mark.parametrize(
-    ("name", "pragma", "blocks", "code"),
+    ("name", "blocks", "code"),
     [
         (
             "application_id",
-            "PRAGMA application_id = 7",
             _MARKER_SEVEN,
             "application_id_mismatch",
         ),
         (
             "user_version",
-            "PRAGMA user_version = 14",
             _VERSION_FOURTEEN,
             "schema_version_mismatch",
         ),
@@ -1055,16 +1038,12 @@ def test_header_tampering_is_detected(
     catalogue: Catalogue,
     copied_catalogue: Callable[[str], CairnConfig],
     name: str,
-    pragma: str,
     blocks: tuple[tuple[tamper.Mode, tuple[Step, ...], tuple[str, str] | None], ...],
     code: str,
 ) -> None:
     config = copied_catalogue(name)
-    if catalogue.backend == "sqlite":
-        _tamper(catalogue, config, "schema", ((pragma, ()),))
-    else:
-        for mode, steps, check in blocks:
-            _tamper(catalogue, config, mode, steps, check=check)
+    for mode, steps, check in blocks:
+        _tamper(catalogue, config, mode, steps, check=check)
 
     _assert_code(catalogue, config, code)
 
@@ -1633,7 +1612,7 @@ def test_authority_credential_baselines_verify_cleanly(
     ("name", "statements"),
     [
         # ck_credentials_credential_id is the same shape-only GLOB the grant
-        # columns carry, so SQLite stores this and UUID() raises on it.
+        # columns carry, so the catalogue can hold a value UUID() refuses.
         (
             "credential-id-unparseable",
             (
@@ -1729,7 +1708,7 @@ def test_authority_grant_baselines_verify_cleanly(
     [
         # The three UUID columns. ck_grants_grant_id and its siblings bound
         # length and character class without pinning the dashes to the
-        # canonical positions, so SQLite stores these happily and UUID()
+        # canonical positions, so the catalogue accepts a value that UUID()
         # raises on them — no bypass needed.
         (
             "grant-id-unparseable",
@@ -1927,7 +1906,6 @@ def test_every_custody_count_reports_its_own_table(
 def test_evidence_outbox_depth_drops_after_a_delivery_run(
     catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
-    tmp_path: Path,
 ) -> None:
     config = copied_custody_catalogue("custody-delivered")
     transactions = CatalogueTransactions(
@@ -1936,14 +1914,7 @@ def test_evidence_outbox_depth_drops_after_a_delivery_run(
         clock=lambda: NOW,
         uuid_factory=lambda: _TAMPER_ID,
     )
-    # The Attic is the catalogue's own tables on PostgreSQL (delivered in
-    # one transaction) and its own SQLite file beside a SQLite catalogue.
-    attic: AtticAdapter
-    if catalogue.backend == "postgres":
-        attic = PostgresAttic(transactions)
-    else:
-        (tmp_path / "attic").mkdir()
-        attic = SqliteAttic(tmp_path / "attic")
+    attic = PostgresAttic(transactions)
     report = deliver_evidence_outbox(transactions, attic, clock=lambda: NOW)
 
     assert (report.delivered, report.failed, report.remaining) == (1, 0, 0)
@@ -1953,529 +1924,6 @@ def test_evidence_outbox_depth_drops_after_a_delivery_run(
     # content-free projection queue.
     assert verified.evidence_count == 2
     assert verified.projection_outbox_depth == 3
-
-
-@pytest.mark.sqlite_only
-@pytest.mark.parametrize(
-    ("case", "code"),
-    [
-        ("missing", "custody_payload_missing"),
-        ("absent-file", "custody_payload_missing"),
-        ("different-digest", "custody_payload_invalid"),
-        ("different-length", "custody_payload_invalid"),
-        ("changed-bytes", "custody_payload_invalid"),
-        ("changed-digest", "custody_payload_invalid"),
-        ("external", "custody_payload_unexpected"),
-        ("orphan", "custody_payload_invalid"),
-        ("invalid-file", "attic_integrity_failed"),
-        ("integrity-check", "attic_integrity_failed"),
-        ("renamed-column", "attic_schema_invalid"),
-        ("non-integer-primary-key", "attic_schema_invalid"),
-        ("disabled", "custody_attic_disabled"),
-    ],
-)
-def test_move_source_custody_refuses_damaged_or_disabled_attic(
-    catalogue: Catalogue,
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    case: str,
-    code: str,
-) -> None:
-    config = copied_custody_catalogue("move-delivered")
-    data = config.paths.data
-    transactions = CatalogueTransactions(
-        catalogue.store(data.name),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW,
-        uuid_factory=lambda: _TAMPER_ID,
-    )
-    attic = SqliteAttic(data)
-    delivery = deliver_evidence_outbox(transactions, attic, clock=lambda: NOW)
-    assert (delivery.delivered, delivery.failed, delivery.remaining) == (1, 0, 0)
-
-    attic_path = data / ATTIC_FILENAME
-    if case == "invalid-file":
-        attic_path.write_bytes(b"invalid Attic file canary")
-    elif case == "absent-file":
-        attic_path.unlink()
-        attic_path.with_name(f"{ATTIC_FILENAME}-wal").unlink(missing_ok=True)
-    elif case in ("external", "orphan"):
-        evidence_id = _EXTERNAL_EVIDENCE_ID if case == "external" else _NONEXISTENT_ID
-        assert attic.store(evidence_id, _EVIDENCE_PAYLOAD) == PayloadStored()
-    elif case == "integrity-check":
-        with closing(sqlite3.connect(attic_path)) as connection, connection:
-            connection.execute("CREATE TABLE probe (value INTEGER)")
-            (page,) = connection.execute(
-                "SELECT rootpage FROM sqlite_schema WHERE name = 'probe'"
-            ).fetchone()
-            (page_size,) = connection.execute("PRAGMA page_size").fetchone()
-        # Damage a leaf page that the custody queries would never visit.
-        with attic_path.open("r+b") as file:
-            file.seek((page - 1) * page_size)
-            file.write(b"\x00")
-    elif case != "disabled":
-        with closing(sqlite3.connect(attic_path)) as connection, connection:
-            if case == "missing":
-                connection.execute("DELETE FROM payloads")
-            elif case == "different-digest":
-                changed = b"0" * len(_EVIDENCE_PAYLOAD)
-                connection.execute(
-                    "UPDATE payloads SET payload = ?, digest = ?",
-                    (changed, hashlib.sha256(changed).digest()),
-                )
-            elif case == "different-length":
-                connection.execute(
-                    "UPDATE payloads SET payload = ?", (_EVIDENCE_PAYLOAD + b"!",)
-                )
-                monkeypatch.setattr(
-                    custody,
-                    "sha256",
-                    lambda _: pytest.fail("hashed wrong-length payload"),
-                )
-            elif case == "changed-bytes":
-                connection.execute(
-                    "UPDATE payloads SET payload = ?", (b"0" * len(_EVIDENCE_PAYLOAD),)
-                )
-            elif case == "changed-digest":
-                connection.execute("UPDATE payloads SET digest = zeroblob(32)")
-            elif case == "renamed-column":
-                connection.execute("ALTER TABLE payloads RENAME COLUMN id TO old_id")
-            else:
-                connection.execute("ALTER TABLE payloads RENAME TO old_payloads")
-                connection.execute(
-                    "CREATE TABLE payloads (id INT PRIMARY KEY, "
-                    "evidence_id TEXT NOT NULL UNIQUE, payload BLOB NOT NULL, "
-                    "digest BLOB NOT NULL) STRICT"
-                )
-                connection.execute("INSERT INTO payloads SELECT * FROM old_payloads")
-
-    if case == "invalid-file":
-        with pytest.raises(SourceError, match=f"^{code}$") as refused:
-            with open_schema13(data):
-                pytest.fail("yielded a reader with an invalid Attic file")
-    else:
-        with open_schema13(data) as source:
-            assert source.verify(INSTANCE_ID).evidence_outbox_depth == 0
-            if case == "disabled":
-                custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-            with pytest.raises(SourceError, match=f"^{code}$") as refused:
-                custody.verify_source_custody(
-                    source, INSTANCE_ID, attic_enabled=case != "disabled"
-                )
-    assert refused.value.__cause__ is None
-    assert refused.value.__context__ is None
-    _move_refuses_source(
-        data, tmp_path, monkeypatch, code, attic_enabled=case != "disabled"
-    )
-
-
-def _move_refuses_source(
-    data: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    code: str,
-    *,
-    attic_enabled: bool = True,
-) -> None:
-    config = _config(data).model_copy(
-        update={
-            "attic": AtticConfig(enabled=attic_enabled),
-            "store": StoreConfig(
-                host="127.0.0.1",
-                port=5432,
-                database="unused",
-                user="cairn_app",
-                password_file=tmp_path / "unread-password",
-                sslmode="disable",
-            ),
-        }
-    )
-    entered: list[bool] = []
-
-    def no_target(*args: object) -> None:
-        entered.append(True)
-        pytest.fail("the move reached target login")
-
-    monkeypatch.setattr(move, "_logins", no_target)
-    with pytest.raises(move.MoveError, match=f"^{code}$") as refused:
-        move.move_store(
-            config,
-            source_dir=data,
-            bundle=None,
-            owner_password_file=tmp_path / "owner",
-            receipt_dir=tmp_path / "move-receipts",
-            show_receipt=lambda _: None,
-        )
-    assert entered == []
-    assert refused.value.__cause__ is refused.value.__context__ is None
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_rejects_an_oversized_digest_before_comparing_it(
-    catalogue: Catalogue,
-) -> None:
-    name = "move-oversized-digest"
-    payload = b"x"
-    _seed_custody_catalogue(catalogue, name, payload=payload)
-    data = catalogue.config(name, INSTANCE_ID).paths.data
-    assert SqliteAttic(data).store(_EXACT_EVIDENCE_ID, payload) == PayloadStored()
-    with closing(sqlite3.connect(data / ATTIC_FILENAME)) as connection, connection:
-        connection.execute("UPDATE payloads SET digest = zeroblob(?)", (2 * 1024**2,))
-    with open_schema13(data) as source:
-        source._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2)
-        with pytest.raises(SourceError, match="^custody_payload_invalid$"):
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-
-
-@pytest.mark.sqlite_only
-@pytest.mark.parametrize("stage", ["attachment", "integrity"])
-@pytest.mark.parametrize(
-    "result_code", [sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_SHMSIZE]
-)
-def test_move_source_custody_reports_attic_scratch_capacity_failure(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    stage: str,
-    result_code: int,
-) -> None:
-    data = copied_custody_catalogue("move-scratch-capacity").paths.data
-    assert (
-        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
-        == PayloadStored()
-    )
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    connect = sqlite3.connect
-
-    class ScratchConnection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-            if (
-                stage == "attachment"
-                and sql.startswith("ATTACH DATABASE")
-                or stage == "integrity"
-                and sql == "PRAGMA move_attic.integrity_check"
-            ):
-                error = sqlite3.OperationalError("scratch error canary")
-                error.sqlite_errorcode = result_code
-                raise error
-            return super().execute(sql, parameters)
-
-    def connect_scratch(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-        return connect(*args, **kwargs, factory=ScratchConnection)
-
-    monkeypatch.setattr(sqlite3, "connect", connect_scratch)
-    with pytest.raises(SourceError, match="^source_scratch_write_failed$") as refused:
-        with open_schema13(data, scratch_parent=scratch) as source:
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-    assert refused.value.__cause__ is None
-    assert refused.value.__context__ is None
-    assert list(scratch.iterdir()) == []
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_refuses_duplicate_outbox_entries(
-    catalogue: Catalogue,
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = copied_custody_catalogue("move-duplicate")
-    _tamper(
-        catalogue,
-        config,
-        "ordinary",
-        (
-            (
-                "INSERT INTO evidence_outbox "
-                "SELECT ?, kind, evidence_id, mutation_id, payload, created_at, "
-                "attempts, last_attempt_at, last_failure_code FROM evidence_outbox",
-                (str(_TAMPER_ID),),
-            ),
-        ),
-    )
-    with open_schema13(config.paths.data) as source:
-        assert source.verify(INSTANCE_ID).evidence_outbox_depth == 2
-        with pytest.raises(SourceError, match="^custody_outbox_duplicate$"):
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-    _move_refuses_source(
-        config.paths.data, tmp_path, monkeypatch, "custody_outbox_duplicate"
-    )
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_checks_overlapping_copies_byte_for_byte(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    data = copied_custody_catalogue("move-overlap").paths.data
-    attic = SqliteAttic(data)
-    assert attic.store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD) == PayloadStored()
-    changed = b"0" * len(_EVIDENCE_PAYLOAD)
-    with closing(sqlite3.connect(data / ATTIC_FILENAME)) as connection, connection:
-        connection.execute("UPDATE payloads SET payload = ?", (changed,))
-    # Isolate the byte comparison by making the different Attic bytes pass
-    # the earlier digest check. The catalogue verifier still uses real SHA-256.
-    monkeypatch.setattr(custody, "sha256", lambda _: hashlib.sha256(_EVIDENCE_PAYLOAD))
-    with (
-        open_schema13(data) as source,
-        pytest.raises(SourceError, match="^custody_copies_disagree$"),
-    ):
-        custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-    _move_refuses_source(data, tmp_path, monkeypatch, "custody_copies_disagree")
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_accepts_an_absent_attic_without_internal_records(
-    catalogue: Catalogue,
-) -> None:
-    _seed_custody_catalogue(catalogue, "move-external", payload=None)
-    data = catalogue.config("move-external", INSTANCE_ID).paths.data
-    assert not (data / ATTIC_FILENAME).exists()
-    assert not (data / f"{ATTIC_FILENAME}-wal").exists()
-    with open_schema13(data) as source:
-        report = custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=False)
-    assert report.evidence_count == 1
-    assert report.evidence_outbox_depth == 0
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_requires_enabled_attic_for_pending_evidence(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data = copied_custody_catalogue("move-pending").paths.data
-    assert not (data / ATTIC_FILENAME).exists()
-    with open_schema13(data) as source:
-        assert (
-            custody.verify_source_custody(
-                source, INSTANCE_ID, attic_enabled=True
-            ).evidence_outbox_depth
-            == 1
-        )
-        with pytest.raises(SourceError, match="^custody_attic_disabled$"):
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=False)
-    _move_refuses_source(
-        data, tmp_path, monkeypatch, "custody_attic_disabled", attic_enabled=False
-    )
-
-
-@pytest.mark.sqlite_only
-@pytest.mark.parametrize("has_main", [True, False], ids=["overlap", "unpaired"])
-def test_move_source_custody_checks_the_attic_wal(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    tmp_path: Path,
-    has_main: bool,
-) -> None:
-    data = copied_custody_catalogue("move-wal").paths.data
-    live = tmp_path / "live-attic"
-    live.mkdir()
-    attic = SqliteAttic(live)
-    assert attic.store(_EXACT_EVIDENCE_ID, b"old payload") == PayloadStored()
-    with closing(sqlite3.connect(live / ATTIC_FILENAME)) as connection:
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        with connection:
-            connection.execute(
-                "UPDATE payloads SET payload = ?, digest = ?",
-                (_EVIDENCE_PAYLOAD, hashlib.sha256(_EVIDENCE_PAYLOAD).digest()),
-            )
-        for name in (ATTIC_FILENAME, f"{ATTIC_FILENAME}-wal"):
-            shutil.copy2(live / name, data / name)
-
-    assert (data / f"{ATTIC_FILENAME}-wal").stat().st_size > 0
-    if not has_main:
-        (data / ATTIC_FILENAME).unlink()
-        with pytest.raises(SourceError, match="^attic_file_invalid$") as refused:
-            with open_schema13(data) as source:
-                custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-        assert refused.value.__cause__ is None
-        assert refused.value.__context__ is None
-        return
-
-    def contents() -> dict[str, tuple[bytes, int]]:
-        return {
-            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-            for path in data.iterdir()
-        }
-
-    before = contents()
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    with open_schema13(data, scratch_parent=scratch) as source:
-        (copy,) = scratch.iterdir()
-        assert copy.stat().st_mode & 0o777 == 0o700
-        assert source._connection.execute("PRAGMA temp_store").fetchone() == (2,)
-        assert (
-            custody.verify_source_custody(
-                source, INSTANCE_ID, attic_enabled=True
-            ).evidence_outbox_depth
-            == 1
-        )
-        source._connection.execute("PRAGMA query_only = OFF")
-        with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            source._connection.execute("DELETE FROM move_attic.payloads")
-        assert contents() == before
-    assert list(scratch.iterdir()) == []
-    assert contents() == before
-
-
-@pytest.mark.sqlite_only
-def test_move_source_custody_keeps_sqlite_sorts_out_of_the_source(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    config = copied_custody_catalogue("move-temp-store")
-    data = config.paths.data
-    assert (
-        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
-        == PayloadStored()
-    )
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    connect = sqlite3.connect
-    sort = (
-        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048) "
-        "SELECT count(*) FROM (SELECT printf('%4096d', i) AS value FROM n ORDER BY value)"
-    )
-    catalogue_temp_stores: list[int] = []
-    scratch_temp_stores: list[int] = []
-    reference_temp_stores: list[int] = []
-    force_sort = False
-    interrupt_verifier = False
-
-    class SortConnection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-            if sql == "PRAGMA integrity_check" and not force_sort:
-                catalogue_temp_stores.append(
-                    super().execute("PRAGMA temp_store").fetchone()[0]
-                )
-            if force_sort and sql.startswith(
-                "SELECT type, name, tbl_name, sql FROM sqlite_schema"
-            ):
-                scratch_temp_stores.append(
-                    super().execute("PRAGMA temp_store").fetchone()[0]
-                )
-                super().execute("PRAGMA cache_size = 8")
-                # Force spill at the real schema sort with this small fixture.
-                assert super().execute(sort).fetchone() == (2048,)
-            cursor = super().execute(sql, parameters)
-            if interrupt_verifier and sql == "PRAGMA temp_store = MEMORY":
-                raise KeyboardInterrupt
-            return cursor
-
-    class ReferenceConnection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-            if sql.startswith("SELECT type, name, tbl_name, sql FROM sqlite_schema"):
-                reference_temp_stores.append(
-                    super().execute("PRAGMA temp_store").fetchone()[0]
-                )
-            return super().execute(sql, parameters)
-
-    def connect_for_sort(
-        database: str | Path, *args: Any, **kwargs: Any
-    ) -> sqlite3.Connection:
-        if database == ":memory:":
-            # Reference builds keep SQLite's default; only their setting is read.
-            return cast(
-                "sqlite3.Connection",
-                connect(database, *args, **kwargs, factory=ReferenceConnection),
-            )
-        connection = connect(database, *args, **kwargs, factory=SortConnection)
-        if force_sort:
-            connection.execute("PRAGMA temp_store = FILE")
-        return connection
-
-    monkeypatch.setattr(sqlite3, "connect", connect_for_sort)
-    assert verify_catalogue(config).evidence_outbox_depth == 1
-    assert catalogue_temp_stores == [0]
-    assert reference_temp_stores == [0]
-
-    # SQLite may cache TMPDIR, so point its temporary files into the source
-    # explicitly. The directory mtime catches files SQLite immediately unlinks.
-    directory = str(data).replace("'", "''")
-    old_time = 1_000_000_000
-    with closing(connect(":memory:")) as control:
-        control.execute(f"PRAGMA temp_store_directory = '{directory}'")
-        try:
-            monkeypatch.setenv("TMPDIR", str(data))
-            control.execute("PRAGMA temp_store = FILE")
-            control.execute("PRAGMA cache_size = 8")
-            os.utime(data, (old_time, old_time))
-            before_probe = data.stat().st_mtime_ns
-            assert control.execute(sort).fetchone() == (2048,)
-            assert data.stat().st_mtime_ns != before_probe
-
-            force_sort = True
-            os.utime(data, (old_time, old_time))
-            before = sorted(data.iterdir()), data.stat().st_mtime_ns
-            with open_schema13(data, scratch_parent=scratch) as source:
-                report = custody.verify_source_custody(
-                    source, INSTANCE_ID, attic_enabled=True
-                )
-            assert report.evidence_outbox_depth == 1
-            assert (sorted(data.iterdir()), data.stat().st_mtime_ns) == before
-            assert list(scratch.iterdir()) == []
-            assert scratch_temp_stores == [2, 2]
-        finally:
-            control.execute("PRAGMA temp_store_directory = ''")
-
-    force_sort = False
-    assert verify_catalogue(config).evidence_outbox_depth == 1
-    assert catalogue_temp_stores == [0, 0]
-
-    with pytest.raises(KeyboardInterrupt):
-        with open_schema13(data, scratch_parent=scratch) as source:
-            # Interrupt at the scratch verifier's entry, after it sets its pragma.
-            interrupt_verifier = True
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-    interrupt_verifier = False
-    assert list(scratch.iterdir()) == []
-    reference_temp_stores.clear()
-    assert verify_catalogue(config).evidence_outbox_depth == 1
-    assert catalogue_temp_stores == [0, 0, 0]
-    assert reference_temp_stores == [0]
-
-
-@pytest.mark.sqlite_only
-@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
-def test_move_source_custody_drops_payload_diagnostics_on_hash_failure(
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    failure: type[BaseException],
-) -> None:
-    data = copied_custody_catalogue("move-hash-failure").paths.data
-    assert (
-        SqliteAttic(data).store(_EXACT_EVIDENCE_ID, _EVIDENCE_PAYLOAD)
-        == PayloadStored()
-    )
-    canary = _EVIDENCE_PAYLOAD.decode()
-
-    def fail_hash(payload: bytes) -> None:
-        assert payload == _EVIDENCE_PAYLOAD
-        raise failure(canary)
-
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    monkeypatch.setattr(custody, "sha256", fail_hash)
-    with pytest.raises(
-        KeyboardInterrupt if failure is KeyboardInterrupt else SourceError
-    ) as refused:
-        with open_schema13(data, scratch_parent=scratch) as source:
-            custody.verify_source_custody(source, INSTANCE_ID, attic_enabled=True)
-    assert refused.value.__cause__ is None
-    assert refused.value.__context__ is None
-    assert refused.value.args == (
-        () if failure is KeyboardInterrupt else ("source_read_failed",)
-    )
-    for frame in refused.traceback:
-        if frame.frame.f_globals.get("__name__", "").startswith("cairn."):
-            assert all(canary not in repr(value) for value in frame.locals.values())
-    assert list(scratch.iterdir()) == []
 
 
 # --- custody tamper kit ------------------------------------------------------
@@ -2580,7 +2028,7 @@ _INTACT_INVALIDATION: dict[str, object] = {
     "reason": tamper.utf8("no longer believed"),
 }
 
-# A principal whose identity passes migration 0002's shape CHECK and still
+# A principal whose identity passes the identifier's shape CHECK and still
 # cannot be parsed — needed by any case pointing a custody column at it,
 # since those columns carry a foreign key to a real principals row.
 _MALFORMED_PRINCIPAL = _row(
@@ -2592,22 +2040,6 @@ _MALFORMED_PRINCIPAL = _row(
         "created_at": _LATER,
     },
 )
-
-
-def _undecodable_text(
-    table: str, baseline: dict[str, object], column: str, octets: bytes
-) -> Step:
-    """SQLite only: the row with ``column`` a TEXT value holding ``octets``,
-    which need not be UTF-8. A PostgreSQL text column cannot hold them."""
-    values = {**baseline, column: octets}
-    columns = ", ".join(values)
-    placeholders = ", ".join(
-        "CAST(? AS TEXT)" if name == column else "?" for name in values
-    )
-    return (
-        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
-        tuple(values.values()),
-    )
 
 
 def _add_other_realm(catalogue: Catalogue, config: CairnConfig) -> None:
@@ -2724,7 +2156,7 @@ _NO_INSTANT = "9999-99-99T99:99:99.999999Z"
     ("name", "statements", "check"),
     [
         # Needs no bypass at all: the canonical-UUID CHECK is shape-only, so
-        # SQLite stores this happily and UUID() raises on it.
+        # The catalogue accepts the value, but UUID() raises on it.
         (
             "assertion-identity-unparseable",
             (_row("assertions", _INTACT_ASSERTION, assertion_id=_MALFORMED_UUID),),
@@ -3142,114 +2574,6 @@ def test_custody_non_canonical_json_is_detected(
     _assert_code(catalogue, config, "custody_json_not_canonical")
 
 
-@pytest.mark.parametrize(
-    ("name", "column", "octets"),
-    [
-        # The strongest case in this kit, and the only one needing no bypass
-        # and no malformed shape: json_valid() returns 1 for an invalid UTF-8
-        # byte inside a JSON string literal, so the column holds octets the
-        # driver refuses to decode. Selecting it as TEXT raises inside sqlite3
-        # before any check could run; reading it as a BLOB keeps the verdict
-        # here.
-        (
-            "scope-segments-undecodable-octets",
-            "scope_segments",
-            b'[{"id":"\xff","kind":"job"}]',
-        ),
-        ("metadata-undecodable-octets", "metadata", b'{"k":"\xff"}'),
-    ],
-)
-@pytest.mark.sqlite_only
-def test_custody_non_canonical_json_of_undecodable_octets_is_detected(
-    catalogue: Catalogue,
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-    name: str,
-    column: str,
-    octets: bytes,
-) -> None:
-    """The undecodable cases of the test above. Both columns are text on
-    PostgreSQL, which holds no invalid UTF-8."""
-    config = copied_custody_catalogue(f"custody-json-{name}")
-    _tamper(
-        catalogue,
-        config,
-        "ordinary",
-        (_undecodable_text("assertions", _INTACT_ASSERTION, column, octets),),
-    )
-
-    _assert_code(catalogue, config, "custody_json_not_canonical")
-
-
-@pytest.mark.sqlite_only
-def test_undecodable_octets_do_not_mask_another_problem(
-    catalogue: Catalogue,
-    copied_custody_catalogue: Callable[[str], CairnConfig],
-) -> None:
-    """A row of undecodable octets must not stop the verifier finding the rest.
-
-    Reading these columns as TEXT would raise inside the sqlite3 driver at the
-    fetch — before a single row is examined — so one such row would collapse
-    the whole run into the generic ``catalogue_invalid`` and hide every other
-    problem in the catalogue behind it. A tool whose job is finding corruption
-    must not be stoppable by the corruption it is looking for.
-
-    Here the undecodable row sorts *after* an unrelated non-canonical
-    ``metadata`` value. The verifier must report the metadata.
-
-    The earlier fault is deliberately one whose code differs from the code a
-    failed read produces. Reading the column as TEXT raises ``sqlite3.Error``
-    at the fetch, which this phase's own guard converts to
-    ``custody_value_invalid`` — so an earlier fault carrying *that* code would
-    let the test pass whether the masking was fixed or not.
-
-    SQLite only: ``assertions.scope_segments`` is text on PostgreSQL, which
-    holds no invalid UTF-8.
-    """
-    config = copied_custody_catalogue("custody-undecodable-does-not-mask")
-    _tamper(
-        catalogue,
-        config,
-        "ordinary",
-        (
-            _row(
-                "assertions",
-                _INTACT_ASSERTION,
-                assertion_id=str(_SECOND_TAMPER_ID),
-                metadata='{"b":1,"a":2}',
-            ),
-            _undecodable_text(
-                "assertions",
-                _INTACT_ASSERTION,
-                "scope_segments",
-                b'[{"id":"\xff","kind":"job"}]',
-            ),
-        ),
-    )
-
-    # The premise, pinned rather than asserted: the driver really does refuse
-    # this column as TEXT, and really does hand over the raw octets as a BLOB.
-    # If a future change reads these columns as TEXT again, this fails here
-    # rather than silently degrading detection to catalogue_invalid.
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            connection.execute(
-                "SELECT scope_segments FROM assertions ORDER BY assertion_id"
-            ).fetchall()
-        assert (
-            b"\xff"
-            in connection.execute(
-                "SELECT CAST(scope_segments AS BLOB) FROM assertions "
-                "WHERE assertion_id = ?",
-                (str(_TAMPER_ID),),
-            ).fetchone()[0]
-        )
-    finally:
-        connection.close()
-
-    _assert_code(catalogue, config, "custody_json_not_canonical")
-
-
 def test_an_unreadable_body_does_not_stop_a_later_phase(
     catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
@@ -3269,13 +2593,7 @@ def test_an_unreadable_body_does_not_stop_a_later_phase(
     """
     config = copied_custody_catalogue("custody-unreadable-body")
     _add_other_realm(catalogue, config)
-    # The body is TEXT on SQLite, written as these octets by a cast, and
-    # bytea on PostgreSQL, which takes them as they are.
-    body: Step = (
-        _undecodable_text("facts", _INTACT_FACT, "body", b"\xff")
-        if catalogue.backend == "sqlite"
-        else _row("facts", _INTACT_FACT, body=b"\xff")
-    )
+    body = _row("facts", _INTACT_FACT, body=b"\xff")
     _tamper(
         catalogue,
         config,
@@ -3595,7 +2913,7 @@ def test_custody_orphan_rows_are_caught_by_the_foreign_key_phase(
 
     ``_verify_custody`` deliberately holds no duplicate of these: a second
     check of the same thing could not be proven by deleting it, because
-    ``PRAGMA foreign_key_check`` would fail the catalogue either way. Pinning
+    the foreign-key phase would refuse either way. Pinning
     the codes here is what makes that division a decision rather than an
     omission.
     """
@@ -3603,30 +2921,6 @@ def test_custody_orphan_rows_are_caught_by_the_foreign_key_phase(
     _tamper(catalogue, config, "data", (statement,))
 
     _assert_code(catalogue, config, "foreign_key_failed")
-
-
-@pytest.mark.sqlite_only
-def test_a_failure_building_the_reference_schema_is_a_closed_code(
-    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The reference schema is built in an in-memory database. If the
-    driver cannot open one, verification still answers with a closed
-    code, as it did before the SQLite half moved to its own module."""
-    from cairn.catalogue import sqlite_verifier
-
-    catalogue.extend(TEST_SHAPES, SITE)
-    catalogue.create("c", INSTANCE_ID, NOW)
-    config = catalogue.config("c", INSTANCE_ID)
-
-    class _Unopenable:
-        Error = sqlite3.Error
-
-        @staticmethod
-        def connect(*args: object, **kwargs: object) -> None:
-            raise sqlite3.OperationalError("unable to open database file")
-
-    monkeypatch.setattr(sqlite_verifier, "sqlite3", _Unopenable)
-    _assert_failure(config, "catalogue_invalid")
 
 
 # --- supersession loops: reported, never a finding (v2.0.2) -------------------

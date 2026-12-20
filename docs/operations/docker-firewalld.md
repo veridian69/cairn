@@ -2,7 +2,7 @@
 
 Use this runbook when the Compose connectivity preflight fails. A successful
 DNS lookup alone does not prove that containers can connect to one another.
-If two disposable containers fail the same TCP check without Cairn or FalkorDB,
+If two disposable containers fail the same TCP check without Cairn running,
 resolve the host networking problem before continuing installation. Preserve
 existing configuration, credentials and volumes.
 
@@ -127,9 +127,7 @@ PYTHON
 
 Both services must remain active. The gate requires every existing Docker bridge
 in the Docker zone, no unrelated interface or source range in that ACCEPT zone,
-and the expected forwarding policy. Then rerun the [container-to-container preflight](../../deploy/compose/README.md#container-to-container-connectivity-preflight).
-The preflight creates a fresh bridge, so it also checks whether Docker registers
-new networks correctly. If integration is still absent, stop and retain the
+and the expected forwarding policy. Then rerun the installer's prerequisite checks. If integration is still absent, stop and retain the
 logs for the Docker/firewalld administrator; repeated restarts are not a diagnosis.
 
 Do not disable firewalld, move physical interfaces into a trusted zone, set a

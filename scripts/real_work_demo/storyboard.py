@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from scripts.real_work_demo import agents, logs
+from scripts.real_work_demo.verify import SNAPSHOT, Catalogue
 
 # Canonical chapter indices: excerpts.json keys, rail timing and wall times use
 # these. A scene's "chapter" is its position among the chapters actually shown.
@@ -116,14 +115,12 @@ def _logs_text(out: Path, turns: list[dict[str, Any]]) -> str:
 
 def chips(catalogue: Path, principals: dict[str, str]) -> list[Chip]:
     names = {v: k for k, v in principals.items()}
-    with closing(sqlite3.connect(f"file:{catalogue}?mode=ro", uri=True)) as con:
-        facts = con.execute(
-            "SELECT f.fact_id, f.trust, f.derived_from, f.promoted_by, a.principal_id "
-            "FROM facts f LEFT JOIN assertions a ON a.assertion_id = f.assertion_id ORDER BY f.rowid"
-        ).fetchall()
-        disagreements = con.execute(
-            "SELECT relationship_id, left_fact_id, principal_id FROM memory_disagreements ORDER BY rowid"
-        ).fetchall()
+    # Both in mutation order, by ID within one mutation (``verify.snapshot``).
+    with Catalogue(catalogue) as cat:
+        facts = [(f["fact_id"], f["trust"], f["derived_from"], f["promoted_by"],
+                  f["principal_id"]) for f in cat.facts()]  # fmt: skip
+        disagreements = [(d["relationship_id"], d["left_fact_id"], d["principal_id"])
+                         for d in cat.disagreements()]  # fmt: skip
     out: list[Chip] = []
     for fact_id, trust, derived_from, promoted_by, author in facts:
         who = names.get(promoted_by or author, "?")
@@ -162,7 +159,7 @@ def build(out: Path) -> list[dict[str, Any]]:
         (out / "excerpts.json").read_text()
     )
     summaries: dict[str, str] = json.loads((out / "summaries.json").read_text())
-    events = chips(out / "snapshot" / "cairn" / "catalogue.sqlite3", meta["principals"])
+    events = chips(out / SNAPSHOT, meta["principals"])
     born = created_in(out, meta["turns"], {c.fact_id for c in events})
     events = [replace(c, chapter=born.get(c.fact_id)) for c in events]
     # A real run records more than the rail fits; an optional rail.json names the

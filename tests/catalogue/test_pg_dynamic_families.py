@@ -3,7 +3,7 @@ addendum point 1: a statement built from a table name or an optional
 clause is one shape per text it can take).
 
 The families are enumerated from the code in ``support.pg_families``, and
-the tool's ``generate`` registers every member beside the captured shapes,
+the tool's ``generate-pg`` registers every member beside the captured shapes,
 so a family's completeness does not depend on which tests ran. Here every
 member of every family must be registered at its producer site, and the
 families must be exactly the dynamic sites the syntax tree shows, less the
@@ -35,9 +35,9 @@ from support.pg_families import (
 from cairn.catalogue.pg_statements import load_document, packaged_registry
 from cairn.catalogue.sql_scan import Shape, normalise
 
-REGISTRY = packaged_registry("sqlite")
+REGISTRY = packaged_registry()
 SITES = {
-    Shape(tuple(entry.get("sqlite_text") or entry["text"])): set(entry["sites"])
+    Shape(tuple(entry["text"])): set(entry["sites"])
     for entry in load_document()["statements"]
 }
 

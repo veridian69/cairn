@@ -23,7 +23,6 @@ from test_retrieval import (
     _SIBLING_JOB,
     _agent_actor,
     _authority,
-    _config,
     _ingest_facts,
     _ingest_with_evidence,
     _rows,
@@ -36,7 +35,6 @@ from cairn.authority import memory, recall_pipeline
 from cairn.authority.custody import IngestedProvenance, PromotedProvenance, SourceType
 from cairn.authority.mutations import InvalidateFacts, PromoteFacts
 from cairn.catalogue.audit import Classification, Scope, TrustClass
-from cairn.catalogue.sqlite import CURRENT_SCHEMA_VERSION, _open_write_connection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -46,7 +44,6 @@ from cairn.catalogue.transactions import (
 )
 from cairn.catalogue.verification import (
     VerificationReport,
-    verify_catalogue,
     verify_store,
 )
 from cairn.projection.partition import canonical_segments_json
@@ -92,15 +89,13 @@ def _recall(
 
 
 def _verify(catalogue: Catalogue, path: Path) -> VerificationReport:
-    """The offline verifier on the catalogue at ``path``: the config entry
-    point on SQLite, the store's on PostgreSQL."""
-    if catalogue.backend == "sqlite":
-        return verify_catalogue(_config(path))
+    """Run the offline verifier on the catalogue at ``path``."""
+
     return verify_store(catalogue_store(path), _INSTANCE_ID)
 
 
 def _schema_version(catalogue: Catalogue) -> int:
-    return CURRENT_SCHEMA_VERSION if catalogue.backend == "sqlite" else 1
+    return 1
 
 
 def test_candidates_are_attributed_and_strong_cues_resurface_old_memory(
@@ -174,8 +169,8 @@ def test_recall_batches_unique_assertions_across_the_chunk_boundary(
                 "classification, ?, recorded_at FROM facts WHERE fact_id = ?",
                 (
                     str(fact),
-                    # PostgreSQL stores a body as bytea, SQLite as text.
-                    body.encode() if catalogue.backend == "postgres" else body,
+                    # PostgreSQL stores the body as UTF-8 octets.
+                    (body.encode()),
                     str(assertion),
                     str(first),
                 ),
@@ -195,11 +190,8 @@ def test_recall_batches_unique_assertions_across_the_chunk_boundary(
     # SELECTION_DEPTH facts in order, one statement, each assertion once.
     writer_read, *reads = _attribution_reads(sent)
     assert len(set(writer_read)) == len(writer_read) <= recall_pipeline.SELECTION_DEPTH
-    if catalogue.backend == "postgres":
-        assert list(map(len, reads)) == ([400] if unique == 400 else [400, 1])
-        assert len({identity for read in reads for identity in read}) == unique
-    else:
-        assert list(map(len, reads)) == [1] * (unique + 1)
+    assert list(map(len, reads)) == ([400] if unique == 400 else [400, 1])
+    assert len({identity for read in reads for identity in read}) == unique
 
 
 def test_recall_preserves_missing_and_hidden_assertion_disclosure(
@@ -448,7 +440,8 @@ def test_secret_reasons_and_queries_never_reach_custody_or_audit(
 ) -> None:
     _seed(tmp_path)
     left, right = _ingest_facts(tmp_path, bodies=("left", "right"))
-    secret = "-----BEGIN RSA PRIVATE KEY-----"
+    material = "MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+    secret = f"-----BEGIN RSA PRIVATE KEY----- {material}"
     assert isinstance(_disagree(tmp_path, left, right, reason=secret), Rejected)
     assert isinstance(
         _memory(tmp_path).recall(
@@ -459,7 +452,8 @@ def test_secret_reasons_and_queries_never_reach_custody_or_audit(
         Rejected,
     )
     assert _rows(tmp_path, "SELECT * FROM memory_disagreements") == []
-    assert secret not in repr(_rows(tmp_path, "SELECT * FROM audit_events"))
+    audit = repr(_rows(tmp_path, "SELECT * FROM audit_events"))
+    assert secret not in audit and material not in audit
 
 
 def test_recall_does_not_disclose_future_invalidation(
@@ -690,7 +684,7 @@ def test_replay_is_reauthorised_inside_transaction_after_concurrent_revocation(
     outcome = service.disagree(
         _agent_actor(), command, idempotency_key=key, correlation_id=_CORRELATION_ID
     )
-    assert fires == [1 if catalogue.backend == "postgres" else 0]
+    assert fires == [(1)]
     assert isinstance(outcome, Rejected)
     assert len(_rows(tmp_path, "SELECT * FROM memory_disagreements")) == 1
 
@@ -741,9 +735,7 @@ def test_promoted_chain_shares_the_visible_origin_assertion(
     assert all(hit.source_type is SourceType.AGENT_CLAIM for hit in hits.values())
     # The first read is ranking's writer read for folding: only the source
     # fact is ingested, so it alone has an asserting writer.
-    assert list(map(len, _attribution_reads(sent))) == [1] + (
-        [1] if catalogue.backend == "postgres" else [1, 1, 1]
-    )
+    assert list(map(len, _attribution_reads(sent))) == [1] + ([1])
 
 
 def test_promoted_fact_remains_readable_without_hidden_source_provenance(
@@ -823,32 +815,12 @@ def test_relationship_rows_are_immutable_and_key_conflicts_write_nothing(
     tmp_path: Path,
 ) -> None:
     """The product's part, on both backends. The rows' immutability
-    triggers are SQLite's in the test below; on PostgreSQL cairn_app holds
+    the catalogue trigger suite checks immutability. The serving role holds
     neither DELETE nor UPDATE on the table, so the privilege refuses first,
     and the trigger is tests/catalogue/test_pg_triggers.py's."""
     conflict = _disagreed_twice_with_one_key(tmp_path)
     assert isinstance(conflict, Rejected)
     assert conflict.failure.code.value == "idempotency_conflict"
-    assert len(_rows(tmp_path, "SELECT * FROM memory_disagreements")) == 1
-
-
-@pytest.mark.sqlite_only
-def test_relationship_rows_refuse_delete_and_update_by_sqlite_trigger(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    import sqlite3
-
-    assert isinstance(_disagreed_twice_with_one_key(tmp_path), Rejected)
-    for sql in (
-        "DELETE FROM memory_disagreements",
-        "UPDATE memory_disagreements SET reason = 'changed'",
-    ):
-        with _open_write_connection(tmp_path, create=False) as connection:
-            with pytest.raises(
-                sqlite3.IntegrityError, match="immutable_memory_relationship"
-            ):
-                connection.execute(sql)
     assert len(_rows(tmp_path, "SELECT * FROM memory_disagreements")) == 1
 
 
@@ -1175,7 +1147,7 @@ def test_relationship_timestamp_is_the_fresh_transaction_instant(
 ) -> None:
     from test_mutations import _GrantRaceTransactions
 
-    from cairn.catalogue.sqlite import canonical_timestamp
+    from cairn.catalogue.timestamps import canonical_timestamp
 
     _seed(tmp_path)
     left, right = _ingest_facts(tmp_path, bodies=("left", "right"))

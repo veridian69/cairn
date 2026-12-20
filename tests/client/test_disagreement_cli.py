@@ -22,7 +22,7 @@ from test_memory_cli import (
 )
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client import MemoryClient
 from cairn.client.cli_input import FIELDS, parse
 from cairn.client.errors import MemoryOperationFailure
@@ -294,12 +294,11 @@ async def test_suggestion_explicit_disagreement_history_and_replay(
         assert code == 0 and suggestion["result"]["items"]
         assert inventory(instance) == before
         if mode == "grant-loss":
-            with _open_write_connection(instance.data_path, create=False) as connection:
+            with instance.write() as connection:
                 connection.execute(
                     "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                     (canonical_timestamp(instance.clock()), str(principal)),
                 )
-                connection.commit()
             before = inventory(instance)
         body = {**command(), "left_fact_id": left, "right_fact_id": right}
         transport = Boundary(

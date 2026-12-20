@@ -33,7 +33,7 @@ from test_store_postgres import (
 from test_transactions import _draft
 
 from cairn.catalogue import pg_lease, pg_migration, postgres_store
-from cairn.catalogue.migration import Created, Current
+from cairn.catalogue.migration_common import Created, Current
 from cairn.catalogue.pg_lease import Ownership, PostgresLease
 from cairn.catalogue.pg_migration import (
     LEASE_KEY,
@@ -755,28 +755,20 @@ POSTGRES_CONNECTIONS = {
         "the backup role's read-only snapshot, held until pg_dump exits"
     ),
     ("operations/pg_restore.py", "_control", "connect"): (
-        "read-only restore and move preflight and outcome checks on the dedicated target"
+        "read-only restore preflight and outcome checks on the dedicated target"
     ),
     ("operations/pg_restore.py", "_write_owner_transaction", "connect"): (
         "restore-only transactions as the owner on the dedicated target: "
         "grants and gate seed prove the held lease; activation takes the lease "
         "and locks the verified gate before inserting the receipt"
     ),
-    ("operations/move.py", "_write_move_transaction", "connect"): (
-        "the move's private owner writer on the dedicated target: baseline, "
-        "load and grants prove the held lease; activation holds the lease and "
-        "locks the verified gate before inserting the receipt; closed, never "
-        "rolled back over the wire, when a phase fails before COMMIT"
-    ),
 }
 
 # Every place that opens a write transaction on the seam, a resolution's
-# included, or begins a further one on a write connection. On PostgreSQL
-# each goes through _admit.
+# included, or begins a further one on a write connection. Each goes
+# through _admit.
 SEAM_WRITES = {
-    ("catalogue/extraction_cache.py", "ExtractionCacheStore._write", "write"),
     ("catalogue/postgres_verifier.py", "_admitted", "write"),
-    ("catalogue/sqlite_verifier.py", "open_verification_connection", "write"),
     ("catalogue/transactions.py", "CatalogueTransactions.append_audit", "write"),
     ("catalogue/transactions.py", "CatalogueTransactions.mutate_idempotent", "write"),
     ("catalogue/transactions.py", "CatalogueTransactions.execute_compound", "write"),
@@ -795,7 +787,6 @@ SEAM_WRITES = {
 NOT_THE_SEAM = {
     # Path.resolve() on the secrets directory, a filesystem call.
     ("catalogue/pg_secrets.py", "check_directory", "resolve"),
-    ("projection/graphiti.py", "GraphitiIndex._contain_tasks", "begin"),
 }
 # The server's handle (runtime/ownership.py, ServingStore): each forwards a
 # block of the bound store, opened only once the handle's own block is
@@ -805,27 +796,12 @@ PASS_THROUGH = {
     ("runtime/ownership.py", "_forward_resolve", "resolve"),
 }
 
-# Every construction of a store or a lease in src/cairn (plan slice 4, PR D,
-# Steps 2 and 3). The server's lifespan and the offline commands take
-# theirs from the store factory. Any other construction needs a reason.
-CONSTRUCTED = ("SqliteStore", "DataDirectoryLease", "PostgresStore", "PostgresLease")
+# The server's lifespan and the offline commands take their store and
+# lease from the factory. Any other construction needs a reason.
+CONSTRUCTED = ("PostgresStore", "PostgresLease")
 CONSTRUCTIONS = {
-    ("legacy_sqlite/schema13.py", "_open_reader", "SqliteStore"): (
-        "verification of the private SQLite scratch copy, under the caller's "
-        "source lease, with no store opened on the source"
-    ),
-    ("operations/move.py", "_take_source_lease", "DataDirectoryLease"): (
-        "the move's offline source lease, held before making the private copy "
-        "through receipt handling"
-    ),
     ("operations/pg_restore.py", "_owner_lease", "PostgresLease"): (
-        "the restore and move owner tenures on a dedicated target, with no store opened"
-    ),
-    ("runtime/ownership.py", "Owner._acquire_sqlite", "DataDirectoryLease"): (
-        "the factory's SQLite lease, before its store, as before"
-    ),
-    ("runtime/ownership.py", "Owner._acquire_sqlite", "SqliteStore"): (
-        "the factory's SQLite store, built once the lease is held"
+        "the restore's owner tenures on a dedicated target, with no store opened"
     ),
     ("runtime/ownership.py", "Owner._acquire_postgres", "PostgresLease"): (
         "the factory's PostgreSQL lease, one per generation, with a fresh "
@@ -942,15 +918,15 @@ def test_every_postgres_connection_and_every_seam_write_is_a_reviewed_one() -> N
             1,
         ),
         (
-            "operations/move.py",
-            "    raw = pg_restore._RestoreConnection.connect(\n",
+            "operations/pg_restore.py",
+            "    raw = _RestoreConnection.connect(\n",
             "    pg_restore._RestoreConnection.connect()\n",
             "connections",
             1,
         ),
         (
-            "operations/move.py",
-            "    raw = pg_restore._RestoreConnection.connect(\n",
+            "operations/pg_restore.py",
+            "    raw = _RestoreConnection.connect(\n",
             "    Other_RestoreConnection.connect()\n",
             "connections",
             0,
@@ -1011,8 +987,8 @@ def test_every_store_and_lease_construction_is_a_reviewed_one() -> None:
 @pytest.mark.parametrize(
     "addition",
     [
-        "    SqliteStore(config.paths.data)\n",
-        "    lease.DataDirectoryLease(config.paths.data, config.instance_id)\n",
+        "    PostgresStore(login, lease=lease)\n",
+        "    pg_lease.PostgresLease(login, run_id=run_id, role=role)\n",
     ],
 )
 def test_a_construction_outside_the_list_is_noticed(addition: str) -> None:

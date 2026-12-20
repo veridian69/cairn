@@ -23,6 +23,7 @@ from .core import (
     open_context,
     open_read_context,
     read_owned,
+    refuse_removed_record,
     secure_directory,
     sync_regular_file,
 )
@@ -47,31 +48,11 @@ def _archive_tools() -> ModuleType:
         sys.path.remove(directory)
 
 
-def _check(ctx: Context, *, output: Path | None = None) -> None:
-    if ctx.mode == "kubernetes":
-        raise InstallError(
-            "Kubernetes garden-backup arrives in a later release", "invalid_arguments"
-        )
-    if ctx.mode == "garden-server":
-        if output is not None:
-            raise InstallError(
-                "--output is not valid for garden-server; backups use backup_hook.export_dir",
-                "invalid_arguments",
-            )
-        if not ctx.state["server"]["backup_hook"]:
-            raise InstallError(
-                "garden-server backup requires backup_hook", "invalid_arguments"
-            )
-        upgrade = ctx.state["garden"].get("upgrade")
-        if isinstance(upgrade, dict) and upgrade.get("phase") != "complete":
-            raise InstallError(
-                f"Garden upgrade is in progress; run garden-upgrade --name {ctx.name} again"
-            )
-        return
-    if ctx.mode not in {"native", "docker"}:
-        raise InstallError(
-            "Garden backup needs native or docker mode", "invalid_arguments"
-        )
+def _check(ctx: Context) -> None:
+    # Refuse a removed mode before open_context, as that would refuse it too.
+    refuse_removed_record(ctx.state)
+    if ctx.mode != "docker":
+        raise InstallError("Garden backup needs docker mode", "invalid_arguments")
     garden = ctx.state.get("garden")
     if not isinstance(garden, dict):
         raise InstallError("No managed Garden installation to back up")
@@ -126,19 +107,13 @@ def _generations(ctx: Context, adapter: GardenAdapter) -> dict[str, str]:
 
 
 def _deployment(ctx: Context) -> dict[str, Path]:
-    from .native import _unit_directory
-
     root = ctx.root / "garden"
     files = {
         name: root / name for name in ("host.json", "tls/server.crt", "tls/server.key")
     }
     if (root / "tls/ca.crt").exists() or (root / "tls/ca.crt").is_symlink():
         files["tls/ca.crt"] = root / "tls/ca.crt"
-    if ctx.mode == "native":
-        name = f"cairn-install-{ctx.name}-garden.service"
-        files[f"unit/{name}"] = _unit_directory() / name
-    else:
-        files["compose.yaml"] = ctx.root / "compose.yaml"
+    files["compose.yaml"] = ctx.root / "compose.yaml"
     for path in files.values():
         ctx.check_file(path)
     return files
@@ -273,7 +248,7 @@ def _backup(ctx: Context, output: Path) -> dict[str, Any]:
         backup["phase"] != "complete" or backup.get("retry_complete")
     )
     try:
-        hooks = workflow._garden_adapter(ctx, adapter)
+        hooks = workflow._garden_adapter(adapter)
         if backup is None or (
             backup["phase"] == "complete" and not backup.get("retry_complete")
         ):
@@ -409,28 +384,18 @@ def _backup(ctx: Context, output: Path) -> dict[str, Any]:
 def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
     """Confirm the outage, then continue the durable backup journal."""
     from .cli import _absolute_safe_path, _confirm_garden_change, _required
+    from .garden import warn_recorded_cidrs
 
     name = _required(
         args.name, "--name", "Installation name: ", non_interactive=args.non_interactive
     )
     with open_read_context(state_root, name) as ctx:
-        _check(ctx, output=args.output)
+        warn_recorded_cidrs(ctx.state)
+        _check(ctx)
     with open_context(state_root, name) as ctx:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
-        _check(ctx, output=args.output)
-        if ctx.mode == "garden-server":
-            from . import garden_server
-
-            _confirm_garden_change(
-                operation="garden-backup",
-                announcements=[
-                    "Garden will be unavailable while its stopped data is snapshotted."
-                ],
-                non_interactive=args.non_interactive,
-                yes=args.yes,
-            )
-            return garden_server.backup(ctx)
+        _check(ctx)
         backup = ctx.state["garden"].get("backup")
         pending = backup is not None and (
             backup.get("phase") != "complete" or backup.get("retry_complete", False)

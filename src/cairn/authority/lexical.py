@@ -2,9 +2,9 @@
 
 ``words`` splits text into distinct raw words exactly as v0.11.6 did:
 casefolded ``\\w+`` runs, no stop list, no folding and no compounds. When a
-grading semantic source answered, recall (cairn.authority.recall_pipeline,
-``fused/v1``) treats a fact sharing one with the query as relevant; otherwise
-it needs a shared content token. On both paths an identifier shared with the
+grading semantic source answered (fused/v1 or fused/v2), recall
+(cairn.authority.recall_pipeline) treats a fact sharing one with the query as
+relevant; otherwise it needs a shared content token. On both paths an identifier shared with the
 query also makes a fact relevant, and so does the semantic evidence: a grade
 or membership, except on the staged PostgreSQL source, where a fact must hold
 one of the body-vector list's 256 places (``LIST_DEPTH``) to count. Content
@@ -12,8 +12,6 @@ tokens, described below, feed the
 pipeline's body-word list (``tokens`` and ``counts``). ``overlap`` counts
 shared content tokens; it serves the PostgreSQL word scan of the retrieve
 command and the legacy score that ``history`` still discloses.
-``word_overlap`` counts shared raw words; only ``semantic_ranking.rank``
-uses it, and recall no longer calls that.
 
 The raw count keeps v0.11.6's quirks on purpose: a possessive leaves a stray
 ``s`` word, ``0.5.9`` is three words, and a shared common word such as ``the``
@@ -285,8 +283,3 @@ _RAW_WORD = re.compile(r"\w+")
 def words(text: str) -> frozenset[str]:
     """The distinct raw words of a query or a fact body, as v0.11.6 split them."""
     return frozenset(_RAW_WORD.findall(text.casefold()))
-
-
-def word_overlap(body: str, query: str) -> int:
-    """How many distinct raw words the fact body shares with the query."""
-    return len(words(body) & words(query))

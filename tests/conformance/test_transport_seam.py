@@ -140,8 +140,8 @@ def test_a_failure_carries_its_code_and_no_receipts() -> None:
 
 def test_a_licensed_detail_survives_the_seam() -> None:
     detail = {
-        "policy": "cairn.secret/v1",
-        "rule": "cairn.secret/v1/upstream/AWSKeyDetector",
+        "policy": "cairn.secret/v2",
+        "rule": "cairn.secret/v2/provider-token",
         "field_path": "facts[0].body",
     }
     document: dict[str, object] = {

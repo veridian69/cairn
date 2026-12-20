@@ -10,12 +10,10 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from cairn.catalogue.audit import Classification
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    parse_timestamp,
-)
+from cairn.catalogue.audit import CLEARANCE_ORDER as CLEARANCE_ORDER
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.timestamps import parse_timestamp
 
 _SECRET_ENTROPY_BYTES = 32
 _DUMMY_VERIFIER = hashlib.sha256(b"cairn-authority-dummy-verifier").digest()
@@ -48,12 +46,6 @@ DATA_OPERATIONS: frozenset[GrantOperation] = frozenset(
         GrantOperation.INVALIDATE,
     }
 )
-
-CLEARANCE_ORDER: dict[Classification, int] = {
-    Classification.PUBLIC: 0,
-    Classification.INTERNAL: 1,
-    Classification.RESTRICTED: 2,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,14 +129,6 @@ class CredentialAuthenticator:
 
         principal_id_text, _, expires_at = row
         if expires_at is not None:
-            # ck_credentials_expires_at pins the *shape* — 27 characters
-            # matching the canonical GLOB — and nothing checks that the
-            # instant exists, so '2026-13-45T99:99:99.000000Z' is a row SQLite
-            # accepts. parse_timestamp answers that with CatalogueStorageError,
-            # which would escape authenticate as a raw exception on the
-            # authentication path of every request rather than as a denial.
-            # Its own code is reused as the reason, mirroring
-            # cairn.authority.gate._stored_grant_timestamp.
             try:
                 expiry = parse_timestamp(expires_at)
             except CatalogueStorageError as error:
@@ -160,12 +144,6 @@ class CredentialAuthenticator:
         if revoked is not None:
             return AuthenticationDenied("credential_is_revoked")
 
-        # credentials.principal_id carries no CHECK of its own (migration
-        # 0002), only a foreign key to principals.principal_id — whose CHECK
-        # is the same shape-only GLOB cairn.authority.gate._stored_grant_uuid
-        # proved non-total. So a row every constraint admits can still hold
-        # '0000000--0000-4000-8000-000000000000', on which UUID() raises a
-        # raw ValueError out of the authentication path.
         try:
             principal_id = UUID(principal_id_text)
         except ValueError:

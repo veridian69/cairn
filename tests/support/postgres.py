@@ -49,8 +49,11 @@ import pytest
 if TYPE_CHECKING:
     from cairn.catalogue.pg_migration import PgLogin
 
-# The statement registry's completeness plugin loads wherever this one does.
-pytest_plugins = ["support.sql_shapes", "support.catalogue_fixture"]
+# Catalogue and served-memory fixtures share this PostgreSQL test rig.
+pytest_plugins = [
+    "support.catalogue_fixture",
+    "support.memory_catalogue",
+]
 
 IMAGE = (
     "pgvector/pgvector@sha256:"
@@ -81,7 +84,7 @@ MAINTENANCE_DB = "postgres"
 TEMPLATE = "cairn_template"
 BUILDING = "cairn_template_building"
 FIXTURES = frozenset(
-    {"postgres_server", "postgres_database", "postgres_empty_database"}
+    {"catalogue", "postgres_server", "postgres_database", "postgres_empty_database"}
 )
 
 Reason = Literal["docker_unavailable", "image_absent", "start_failed", "not_ready"]
@@ -1144,6 +1147,12 @@ def _distributes(config: pytest.Config) -> bool:
     )
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    from support.pg_statements import add_generator_options
+
+    add_generator_options(parser.getgroup("cairn statement registry"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # libpq reads every keyword a connection string omits from PG* variables
     # and from a service file named by PGSERVICE; the test process uses none
@@ -1317,9 +1326,10 @@ def _available(config: pytest.Config) -> Server:
 
 
 def server_for(config: pytest.Config, fixture: str) -> Server:
-    """The server, for a fixture outside ``FIXTURES`` that needs databases
-    of its own (``support.catalogue_fixture``); the requesting test must
-    carry the marker, as for the fixtures here."""
+    """The server for a fixture that manages its own databases.
+
+    The requesting test must carry the PostgreSQL marker.
+    """
     _require_marker(config, fixture)
     return _available(config)
 

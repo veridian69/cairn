@@ -28,13 +28,12 @@ from cairn.catalogue.audit import _HASH_DOMAIN
 from cairn.catalogue.verification import VerificationError, verify_catalogue
 from cairn.runtime.config import CairnConfig
 
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"  # provenance: tests/transports/v1/test_auth.py
-ATTIC_FILENAME = "attic.sqlite3"
-# A write of custody, in the text either store sends: an INSERT into the
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"  # provenance: tests/transports/v1/test_auth.py
+# A write of custody, in a statement the store sends: an INSERT into the
 # assertion, its evidence record, the outbox or the Attic's table.
 _CUSTODY_WRITE = re.compile(
     r"insert\s+into\s+(?:cairn\.)?"
-    r"(?:assertions|evidence_records|evidence_outbox|attic_payloads|payloads)\b",
+    r"(?:assertions|evidence_records|evidence_outbox|attic_payloads)\b",
     re.IGNORECASE,
 )
 _AUDIT_INSERT = re.compile(r"insert\s+into\s+(?:cairn\.)?audit_events\b", re.IGNORECASE)
@@ -49,7 +48,7 @@ async def test_evidence_04_secret_material_never_reaches_the_attic(
 ) -> None:
     """Suspected secret material in an exact-evidence payload is rejected
     before any durable Attic write: no assertion, no evidence record, no
-    outbox row, no Attic payload, no secret bytes on disk, and nothing the
+    outbox row, no Attic payload, no secret bytes in committed rows, and nothing the
     server's store sent for the request, a statement or a bound value,
     carries it. The recording runs inside the started server, around the
     ingest alone, and must hold the request's own denial: the audit
@@ -85,9 +84,6 @@ async def test_evidence_04_secret_material_never_reaches_the_attic(
     assert instance.count("evidence_outbox") == 0
     assert instance.attic_rows() == 0
     instance.assert_absent(AWS_EXAMPLE_KEY.encode())
-    attic_path = instance.data_path / ATTIC_FILENAME
-    if attic_path.exists():
-        assert AWS_EXAMPLE_KEY.encode() not in attic_path.read_bytes()
 
 
 @scenario("AUDIT-01")
@@ -254,8 +250,7 @@ async def test_audit_04_failed_mutation_leaves_no_orphan(
 
 
 def _copy(instance: Instance, label: str) -> tuple[str, CairnConfig]:
-    """A copy of the instance's catalogue, and the configuration that
-    names it: the file copied on SQLite, the database on PostgreSQL. The
+    """A copy of the instance's database and its configuration. The
     forgeries below are written through the fixture's ``data`` tampering,
     which sets the append-only triggers aside for the one statement and
     puts them back, so that the copy's definition is the original's and

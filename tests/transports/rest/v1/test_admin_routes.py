@@ -17,14 +17,11 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
@@ -64,6 +61,7 @@ def make_config(data_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=store_for(data, INSTANCE_ID, NOW),
     )
 
 
@@ -78,8 +76,7 @@ def add_manager_grant(
     delegable_operations: list[str],
     expires_at: str | None,
 ) -> None:
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, "
             "scope_segments, operations, read_clearance, "
@@ -101,7 +98,6 @@ def add_manager_grant(
                 TS,
             ),
         )
-        connection.commit()
 
 
 def seed(config: CairnConfig) -> tuple[str, str]:
@@ -110,11 +106,9 @@ def seed(config: CairnConfig) -> tuple[str, str]:
     envelope — internal clearance, ingest-only delegation, bounded expiry
     — for the envelope-violation rows. Returns (root token, scoped
     token)."""
-    migrate_catalogue(config, lambda: NOW)
     root = mint_token(ROOT_CREDENTIAL_ID, lambda count: bytes(range(count)))
     scoped = mint_token(SCOPED_CREDENTIAL_ID, lambda count: bytes(count))
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, TS),
@@ -140,7 +134,6 @@ def seed(config: CairnConfig) -> tuple[str, str]:
                 "VALUES (?, ?, ?, ?, ?)",
                 (str(credential_id), str(principal_id), verifier, TS, None),
             )
-        connection.commit()
     add_manager_grant(
         config,
         UUID("66666666-6666-4666-8666-666666666666"),
@@ -218,6 +211,7 @@ def grant_proposal(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_administration_chain_and_plaintext_once(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -231,102 +225,103 @@ async def test_the_administration_chain_and_plaintext_once(
     root, _ = seed(config)
     application = build_application(config, clock=lambda: NOW)
 
-    async with LifespanManager(application):
-        async with AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://t"
-        ) as client:
-            api = Api(client, root)
+    with catalogue_scan.recording(config.paths.data) as sent:
+        async with LifespanManager(application):
+            async with AsyncClient(
+                transport=ASGITransport(app=application), base_url="http://t"
+            ) as client:
+                api = Api(client, root)
 
-            created = await api.post(
-                "/v1/create-principal",
-                {"realm_id": REALM, "kind": "workload", "label": "deploy-bot"},
-            )
-            assert created.status_code == 200
-            principal_id = created.json()["result"]["principal_id"]
-            assert created.json()["result"]["kind"] == "workload"
+                created = await api.post(
+                    "/v1/create-principal",
+                    {"realm_id": REALM, "kind": "workload", "label": "deploy-bot"},
+                )
+                assert created.status_code == 200
+                principal_id = created.json()["result"]["principal_id"]
+                assert created.json()["result"]["kind"] == "workload"
 
-            issued = await api.post(
-                "/v1/issue-credential",
-                {"realm_id": REALM, "principal_id": principal_id},
-                idempotency_key="99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            )
-            assert issued.status_code == 200
-            token = issued.json()["result"]["plaintext"]
-            assert type(token) is str and token.startswith("cairn1.")
+                issued = await api.post(
+                    "/v1/issue-credential",
+                    {"realm_id": REALM, "principal_id": principal_id},
+                    idempotency_key="99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                )
+                assert issued.status_code == 200
+                token = issued.json()["result"]["plaintext"]
+                assert type(token) is str and token.startswith("cairn1.")
 
-            replay = await api.post(
-                "/v1/issue-credential",
-                {"realm_id": REALM, "principal_id": principal_id},
-                idempotency_key="99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            )
-            assert replay.json()["outcome"] == "replayed"
-            assert replay.json()["result"]["plaintext"] is None
+                replay = await api.post(
+                    "/v1/issue-credential",
+                    {"realm_id": REALM, "principal_id": principal_id},
+                    idempotency_key="99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                )
+                assert replay.json()["outcome"] == "replayed"
+                assert replay.json()["result"]["plaintext"] is None
 
-            granted = await api.post(
-                "/v1/create-grant",
-                {"realm_id": REALM, "grant": grant_proposal(principal_id)},
-            )
-            assert granted.status_code == 200
-            grant_id = granted.json()["result"]["grant_id"]
+                granted = await api.post(
+                    "/v1/create-grant",
+                    {"realm_id": REALM, "grant": grant_proposal(principal_id)},
+                )
+                assert granted.status_code == 200
+                grant_id = granted.json()["result"]["grant_id"]
 
-            ingested = await api.post(
-                "/v1/ingest",
-                {
-                    "scope": {"realm": REALM, "segments": [REPO]},
-                    "classification": "internal",
-                    "source_type": "agent-claim",
-                    "facts": [{"body": "the delegated worker can write"}],
-                },
-                token=token,
-            )
-            assert ingested.status_code == 200
+                ingested = await api.post(
+                    "/v1/ingest",
+                    {
+                        "scope": {"realm": REALM, "segments": [REPO]},
+                        "classification": "internal",
+                        "source_type": "agent-claim",
+                        "facts": [{"body": "the delegated worker can write"}],
+                    },
+                    token=token,
+                )
+                assert ingested.status_code == 200
 
-            revoked_grant = await api.post(
-                "/v1/revoke-grant",
-                {
-                    "realm_id": REALM,
-                    "grant_id": grant_id,
-                    "reason_code": "rotation_complete",
-                },
-            )
-            assert revoked_grant.status_code == 200
-            denied = await api.post(
-                "/v1/ingest",
-                {
-                    "scope": {"realm": REALM, "segments": [REPO]},
-                    "classification": "internal",
-                    "source_type": "agent-claim",
-                    "facts": [{"body": "after revocation"}],
-                },
-                token=token,
-            )
-            assert denied.status_code == 403
+                revoked_grant = await api.post(
+                    "/v1/revoke-grant",
+                    {
+                        "realm_id": REALM,
+                        "grant_id": grant_id,
+                        "reason_code": "rotation_complete",
+                    },
+                )
+                assert revoked_grant.status_code == 200
+                denied = await api.post(
+                    "/v1/ingest",
+                    {
+                        "scope": {"realm": REALM, "segments": [REPO]},
+                        "classification": "internal",
+                        "source_type": "agent-claim",
+                        "facts": [{"body": "after revocation"}],
+                    },
+                    token=token,
+                )
+                assert denied.status_code == 403
 
-            revoked_credential = await api.post(
-                "/v1/revoke-credential",
-                {
-                    "realm_id": REALM,
-                    "credential_id": issued.json()["result"]["credential_id"],
-                    "reason_code": "superseded",
-                },
-            )
-            assert revoked_credential.status_code == 200
-            unauthenticated = await api.post(
-                "/v1/ingest",
-                {
-                    "scope": {"realm": REALM, "segments": [REPO]},
-                    "classification": "internal",
-                    "source_type": "agent-claim",
-                    "facts": [{"body": "after credential revocation"}],
-                },
-                token=token,
-            )
-            assert unauthenticated.status_code == 401
+                revoked_credential = await api.post(
+                    "/v1/revoke-credential",
+                    {
+                        "realm_id": REALM,
+                        "credential_id": issued.json()["result"]["credential_id"],
+                        "reason_code": "superseded",
+                    },
+                )
+                assert revoked_credential.status_code == 200
+                unauthenticated = await api.post(
+                    "/v1/ingest",
+                    {
+                        "scope": {"realm": REALM, "segments": [REPO]},
+                        "classification": "internal",
+                        "source_type": "agent-claim",
+                        "facts": [{"body": "after credential revocation"}],
+                    },
+                    token=token,
+                )
+                assert unauthenticated.status_code == 401
 
-            metrics = await client.get("/metrics")
+                metrics = await client.get("/metrics")
 
-    catalogue_bytes = (config.paths.data / CATALOGUE_FILENAME).read_bytes()
-    assert token.encode() not in catalogue_bytes
+    assert catalogue_scan.scan(config.paths.data).find(token) == []
+    assert sent.find(token) == []
     assert token not in metrics.text
     captured = capsys.readouterr()
     assert token not in captured.out
@@ -355,6 +350,7 @@ async def test_the_administration_chain_and_plaintext_once(
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_delegation_beyond_the_envelope_is_rejected(
     tmp_path: Path,
     proposal_override: dict[str, object],
@@ -389,6 +385,7 @@ async def test_delegation_beyond_the_envelope_is_rejected(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_malformed_grant_segment_names_the_field(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     root, _ = seed(config)
@@ -413,6 +410,7 @@ async def test_a_malformed_grant_segment_names_the_field(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_recovery_and_stranger_revocation_split(
     tmp_path: Path,
 ) -> None:
@@ -472,6 +470,7 @@ async def test_recovery_and_stranger_revocation_split(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_key_reuse_with_a_different_command_conflicts_without_detail(
     tmp_path: Path,
 ) -> None:

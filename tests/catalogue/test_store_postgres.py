@@ -2,8 +2,7 @@
 Task C2, Task C3 Steps 4 to 6 as amended by the registry addendum, the
 addendum's run-time acceptance tests, and the gate race PR A requires).
 
-The first block mirrors ``test_store_sqlite.py`` case for case; each test
-names the SQLite case it mirrors. Every store connects as ``cairn_app``.
+Every store connects as ``cairn_app``.
 Statements a test needs beyond the packaged registry are registered
 through the tool (``support.pg_statements.build_document``), under the
 same policy, on the test's own clone. "Nothing was sent" is shown by the
@@ -54,7 +53,6 @@ from cairn.catalogue.pg_statements import (
 )
 from cairn.catalogue.postgres_store import OWN_STATEMENTS, PostgresStore
 from cairn.catalogue.sql_scan import normalise, to_numbered
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import (
     StoreCommitUnknown,
     StoreConnection,
@@ -66,6 +64,7 @@ from cairn.catalogue.store import (
     StoreUnavailable,
     Utf8Text,
 )
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactionError, _GuardedTransaction
 
 PG = pytest.mark.postgres
@@ -330,15 +329,14 @@ def _cause_state(error: BaseException) -> str | None:
     return getattr(error, "sqlstate", None)
 
 
-# --- Mirrors of test_store_sqlite.py ---------------------------------------------
+# --- Store transactions ---------------------------------------------
 
 
 @PG
 def test_read_sees_one_snapshot_whatever_commits_meanwhile(
     store: PostgresStore,
 ) -> None:
-    """Mirrors the SQLite case of the same name; also Task C2's read
-    isolation: REPEATABLE READ."""
+    """The read transaction retains its REPEATABLE READ snapshot."""
     _add_realm(store, "alpha")
     with store.read() as connection:
         assert _realms(connection) == ["alpha"]
@@ -350,8 +348,7 @@ def test_read_sees_one_snapshot_whatever_commits_meanwhile(
 
 @PG
 def test_read_cannot_write(store: PostgresStore) -> None:
-    """Mirrors test_read_cannot_write: READ ONLY refuses with 25006, which
-    is StoreError (SQLite: OperationalError)."""
+    """The read-only transaction refuses a write with SQLSTATE 25006."""
     with store.read() as connection, pytest.raises(StoreError) as caught:
         connection.execute(INSERT_REALM, ("alpha", AT))
     assert _cause_state(caught.value) == "25006"
@@ -400,7 +397,7 @@ def test_constraint_failure_is_the_seam_exception(store: PostgresStore) -> None:
 def test_immutability_trigger_is_typed_with_its_code(
     instance: PostgresDatabase, store: PostgresStore
 ) -> None:
-    """Mirrors the SQLite case. cairn_app holds no DELETE on
+    """The application role holds no DELETE on
     schema_migrations, so this clone grants it to reach the trigger."""
     with _admin(instance) as admin:
         admin.execute("GRANT DELETE ON cairn.schema_migrations TO cairn_app")
@@ -415,7 +412,7 @@ def test_immutability_trigger_is_typed_with_its_code(
 
 @PG
 def test_second_writer_times_out_as_contention(make_store: Make) -> None:
-    """Mirrors the SQLite case: 55P03 at the gate lock in write()."""
+    """Timing out on the write gate returns SQLSTATE 55P03."""
     holder, waiter = make_store(), make_store(lock_timeout_ms=100)
     with holder.write():
         with pytest.raises(StoreContention) as caught, waiter.write():
@@ -674,7 +671,7 @@ def test_a_writer_cannot_run_a_statement_after_its_own_rollback(
 def test_an_attempt_undoes_only_its_own_rows_on_a_violation(
     store: PostgresStore, sent: list[Sent]
 ) -> None:
-    """Mirrors the SQLite case. The statement after the failed attempt
+    """The statement after the failed attempt
     succeeds: no 25P02, and no recorded failure refuses it."""
     _add_realm(store, "alpha")
     with store.write() as connection:
@@ -1111,7 +1108,7 @@ def test_a_failed_transaction_is_rolled_back_on_exit(store: PostgresStore) -> No
 
 
 @PG
-def test_result_values_are_sqlites(store: PostgresStore) -> None:
+def test_boolean_result_values_are_integers(store: PostgresStore) -> None:
     _add_realm(store, "alpha")
     with store.read() as connection:
         found = connection.execute(EXISTS, ("alpha",)).fetchone()[0]
@@ -1577,7 +1574,9 @@ def test_a_batch_whose_last_row_is_wrong_sends_nothing(
 
 
 @PG
-def test_the_value_cap_is_sqlites(store: PostgresStore, sent: list[Sent]) -> None:
+def test_the_value_cap_applies_before_send(
+    store: PostgresStore, sent: list[Sent]
+) -> None:
     with store.read() as connection:
         values = [checks._uuid(n) for n in range(MAX_VALUES)]
         sql = FACT_IN_LIST.format(", ".join("?" * MAX_VALUES))
@@ -3351,8 +3350,15 @@ def test_the_stores_own_statements_are_the_listed_ones() -> None:
         assert len(loads) >= 2, name
 
 
-def test_the_packaged_registry_is_the_default() -> None:
-    assert packaged_registry("postgres").dialect == "postgres"
+@PG
+def test_the_packaged_registry_is_the_default(
+    instance: PostgresDatabase, lease: PostgresLease
+) -> None:
+    store = PostgresStore(instance.app.login(), lease=lease)
+    try:
+        assert store._registry is packaged_registry()
+    finally:
+        store.close()
 
 
 # --- Costs (Task C6 Step 1) -------------------------------------------------------------

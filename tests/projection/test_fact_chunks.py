@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from graphiti_core.embedder.openai import OpenAIEmbedder
 
+from cairn.projection.embedding import BatchEmbedder
 from cairn.projection.fact_chunks import chunk_spans, embed_local
 from cairn.projection.fact_vectors import FactRepresentation, FactVectorError
 
@@ -33,7 +33,7 @@ class ControlledEmbedder:
 
 
 def representation(e: ControlledEmbedder) -> FactRepresentation:
-    return FactRepresentation(cast(OpenAIEmbedder, e))
+    return FactRepresentation(cast(BatchEmbedder, e))
 
 
 def positions(body: str) -> list[tuple[int, int, int]]:

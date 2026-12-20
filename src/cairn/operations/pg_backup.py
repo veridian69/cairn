@@ -39,9 +39,9 @@ from cairn.catalogue.pg_migration import (
     load_pg_migration_set,
 )
 from cairn.catalogue.postgres_verifier import STORE_MARKER
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.operations import pg_tools
-from cairn.operations.backup import (
+from cairn.operations.backup_common import (
     MANIFEST_FILENAME,
     AuditChainHead,
     BackupError,
@@ -49,7 +49,7 @@ from cairn.operations.backup import (
     _create_bundle_directory,
     _fsync_directory,
 )
-from cairn.operations.move_inventory import TARGET_TABLES
+from cairn.operations.pg_tables import TARGET_TABLES
 from cairn.runtime.config import CairnConfig, ConfigError
 from cairn.runtime.ownership import build_login
 
@@ -234,8 +234,6 @@ def _create_backup(
     password_file: Path,
     clock: Callable[[], datetime],
 ) -> PgBackupResult:
-    if config.store is None:
-        raise PgBackupError("store_value_invalid")
     baseline = load_pg_migration_set()
     login = build_login(
         config.store.model_copy(

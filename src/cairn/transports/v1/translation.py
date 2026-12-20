@@ -65,7 +65,7 @@ from cairn.catalogue.audit import (
     TrustClass,
     canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import Committed, Replayed
 from cairn.transports.v1.parsing import WireRejection, validation_rejection
 from cairn.transports.v1.requests import (

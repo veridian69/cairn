@@ -50,7 +50,6 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import SqliteAttic
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics
@@ -234,9 +233,7 @@ def test_invalid_text_is_corrupt_even_if_digest_matches(
 def test_reopened_real_attic_preserves_exact_utf8(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    """The backend's Attic stores the copy through ``store()`` and another
-    instance of it reads it back: SQLite's file reopened, or a second
-    ``PostgresAttic`` on the fixture's store."""
+    """A second Attic on the same store reads the committed copy."""
     evidence_id = seed(catalogue, tmp_path)
     store = catalogue_store(tmp_path)
     assert (
@@ -429,11 +426,7 @@ def transactions_on(store: CatalogueStore) -> CatalogueTransactions:
 
 
 def real_attic(catalogue: Catalogue, path: Path, store: CatalogueStore) -> Any:
-    """The backend's own Attic: SQLite's file beside the catalogue, or
-    ``PostgresAttic`` reading through ``store``."""
-    if catalogue.backend == "postgres":
-        return PostgresAttic(transactions_on(store))
-    return SqliteAttic(path)
+    return PostgresAttic(transactions_on(store))
 
 
 def tracked(
@@ -470,11 +463,7 @@ def delivering(
     scope counter."""
     attic = real_attic(catalogue, path, store)
     courier_transactions = transactions_on(catalogue_store(path))
-    courier = (
-        PostgresAttic(courier_transactions)
-        if catalogue.backend == "postgres"
-        else SqliteAttic(path)
-    )
+    courier = PostgresAttic(courier_transactions)
 
     def answer(evidence_id: UUID, call: int) -> object:
         result = attic.fetch(evidence_id)
@@ -529,7 +518,7 @@ def test_a_delivery_between_the_absent_fetch_and_the_lookup_returns_the_payload(
     # own read, one at a time; no read open at either fetch or the audit.
     assert scopes.at_fetch == [0, 0] and scopes.at_write == [0]
     assert scopes.most == 1
-    assert scopes.opened == (4 if catalogue.backend == "postgres" else 2)
+    assert scopes.opened == (4)
 
 
 @pytest.mark.parametrize(

@@ -1,11 +1,8 @@
-"""The PostgreSQL-specific half of catalogue verification (plan slice 3,
-PR D, Task D1).
+"""Schema, row-integrity and ownership checks for catalogue verification.
 
-It offers the names ``sqlite_verifier`` offers, and ``verification``
-chooses between the two by the store's dialect. The store it is given is
-built for a published ownership lease (``pg_lease``), and a run ends by
-confirming that the lease was still held: ``confirm_owned`` for a
-verification, ``confirm_owned_write`` for a rebuild.
+The store is constructed for a published ownership lease. Each run
+confirms that the lease still holds through ``confirm_owned`` for verification
+or ``confirm_owned_write`` for a scope-index rebuild.
 
 **Two connections.** The logical checks run through the store, as
 ``cairn_app``, inside one ``read()`` (or, for the scope-index rebuild, one
@@ -144,7 +141,7 @@ from typing import Any, Final, cast
 import psycopg
 from psycopg import sql
 
-from cairn.catalogue.migration import MigrationError
+from cairn.catalogue.migration_common import MigrationError
 from cairn.catalogue.pg_definition import SCHEMAS, definition_digest
 from cairn.catalogue.pg_migration import (
     PgMigrationError,
@@ -155,6 +152,7 @@ from cairn.catalogue.postgres_store import (
     CLIENT_ENCODING,
     DEFAULT_TIMEOUT_MS,
     PostgresStore,
+    _Connection,
 )
 from cairn.catalogue.store import StoreConnection, StoreError, StoreFenced
 
@@ -166,16 +164,6 @@ STORE_MARKER: Final = 0x43414952
 INTEGRITY_FAILED: Final = "postgres_integrity_failed"
 FOREIGN_KEY_FAILED: Final = "foreign_key_failed"
 CHANGED: Final = "catalogue_changed"
-
-# PostgreSQL refuses a definition that differs before it opens the store,
-# and reports the engine checks after the history; see above.
-ENGINE_CHECKS_FIRST = False
-# The Attic's payloads are the catalogue's own table, attic_payloads, so the
-# shared custody phase verifies their custody here, in the one snapshot,
-# and reads every payload-carrying table in pages (slice 5, design note 2).
-ATTIC_IN_CATALOGUE = True
-# Recall v2's descriptor tables exist only in the PostgreSQL baseline.
-DESCRIPTORS_IN_CATALOGUE = True
 
 _BEGIN: Final = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 _SET_SEARCH_PATH: Final = "SET LOCAL search_path = pg_catalog, pg_temp"
@@ -266,10 +254,6 @@ class PostgresUnavailable(Exception):
     """The engine connection or the store's transaction could not be
     opened: ``catalogue_unavailable``. It carries the SQLSTATE at most,
     never the server's message, which can hold the login's keywords."""
-
-
-# What failing to open the catalogue raises: catalogue_unavailable.
-UNAVAILABLE: tuple[type[Exception], ...] = (PostgresUnavailable,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +364,7 @@ def _entered(block: Any) -> StoreConnection:
         failure = OWNERSHIP_LOST
     if failure is not None:
         raise PostgresUnavailable(failure)
+    cast(_Connection, connection)._allow_invalid_utf8()
     return connection
 
 

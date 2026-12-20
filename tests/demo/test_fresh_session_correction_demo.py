@@ -2,8 +2,11 @@
 
 Every shell block in ``docs/fresh-session-correction-demo.md`` after the
 prerequisites runs unchanged except for the port and the cleanup step, which
-keeps a copy of the saved outputs. The instance is disposable and synthetic;
-no provider, semantic backend or live service is used.
+keeps a copy of the saved outputs. The instance is disposable and synthetic,
+its catalogue in a disposable PostgreSQL that the walkthrough starts itself
+(``tests/support/disposable.py``); no provider, semantic backend or live
+service is used. Without Docker or the pinned image the tests skip, or fail
+under ``CAIRN_REQUIRE_POSTGRES=1``, as every PostgreSQL test does.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support import postgres
 
 ROOT = Path(__file__).parents[2]
 GUIDE = ROOT / "docs" / "fresh-session-correction-demo.md"
@@ -53,6 +57,9 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="module")
 def walkthrough(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
+    found = postgres.find_docker()
+    if isinstance(found, postgres.Unavailable):
+        postgres.refuse(found)
     blocks = _doc_blocks.shell_blocks(GUIDE.read_text(encoding="utf-8"))
     headings = [block.heading for block in blocks]
     assert headings == [*EXCUSED, *EXECUTED], "every block is executed or excused"
@@ -98,6 +105,7 @@ def _check(directory: Path) -> tuple[int, dict[str, Any]]:
     return completed.returncode, json.loads(completed.stdout)
 
 
+@pytest.mark.postgres
 def test_walkthrough_passes_its_check(walkthrough: tuple[str, Path]) -> None:
     stdout, kept = walkthrough
     assert '"status": "passed"' in stdout
@@ -145,6 +153,7 @@ def _second_mutation(result: dict[str, Any], kept: Path) -> None:
     result["status"] = "committed"
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("name", "tamper", "reason"),
     [

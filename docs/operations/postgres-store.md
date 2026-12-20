@@ -1,8 +1,8 @@
 # Cairn on PostgreSQL
 
 This runbook covers running the server and the offline commands against a
-PostgreSQL catalogue, configured by the optional `store:` block. Without that
-block nothing here applies: the catalogue is SQLite's under `paths.data`.
+PostgreSQL catalogue, configured by the `store:` block. Cairn v3 refuses a
+configuration without it (`store_required`).
 
 > From v3.0.0 PostgreSQL is the only store and the `store:` block is
 > required: see
@@ -33,7 +33,8 @@ store:
   is built; an empty or unreadable file is `credentials_unavailable`.
 - No value in the block may hold a control character (`store_value_invalid`):
   libpq ends a value at a NUL, which would drop the settings after it.
-- With `store:` set, the SQLite Attic and Graphiti cannot be enabled.
+- `attic.enabled` enables exact-evidence storage and search in PostgreSQL.
+  A legacy `graphiti:` block is refused with `graphiti_removed`.
 
 A DNS name is resolved once per process, and every connection of that
 process uses the one address, with the name kept for certificate checks.
@@ -137,6 +138,13 @@ ownership is one case; a verification read that cannot be made while
 ownership still holds is another), and every other finding is its own
 code, exit 4.
 
+In v3.0.0, a read that encounters invalid UTF-8 in a fact body or an
+invalidation reason fails with `store_value_unreadable`. A successful
+`cairn verify` does not guarantee that these values are valid UTF-8.
+Verification does not handle fact bodies, and its custody checks only
+measure the byte length of bodies and invalidation reasons. An SQL validity
+check in `cairn verify` is planned after v3.0.0.
+
 When custody has verified, `verify` on PostgreSQL also checks the Attic's
 search rows against the payloads, and adds to its `"status": "ok"` line
 an `attic_search` object: its `outcome`, then the payload rows counted
@@ -154,8 +162,46 @@ session's role (`store_role_mismatch`) and encoding
 (`server_encoding_not_utf8`), another owner (`already_locked`), then the
 preflight (`store_role_invalid`; `catalogue_definition_mismatch` for an
 object another role owns, an unexpected access method or a drifted
-definition; `catalogue_not_migrated`; then the database checks above;
-`store_not_activated` if the activation receipt is absent), then verification.
+definition; `catalogue_not_migrated`; `catalogue_schema_behind` or
+`catalogue_schema_ahead` for a catalogue at another schema version, below;
+then the database checks above; `store_not_activated` if the activation
+receipt is absent), then verification.
+
+### Schema versions
+
+A catalogue holds a schema version: the baseline is version 1, and each
+ordered migration step a release packages after it adds one. This release
+packages no step yet, so its head is version 1. `cairn store migrate`
+applies every pending step in one transaction and prints, on success,
+`"outcome"` `created` (an empty database built to the head), `current`
+(already at the head) or `migrated` (with `"previous_schema_version"` and
+`"applied"`, the steps' names in order), always with `"schema_version"`,
+the version the catalogue now holds. A refused or interrupted migration
+rolls back to the version it found; running it again is safe. Serving
+never migrates, and `cairn store migrate` refuses while Cairn or another
+command owns the database (`catalogue_in_use`), as it refuses while a
+session such as a running backup holds a lock on a Cairn table past its
+lock timeout.
+
+Start-up (`serve`, `verify`, `bootstrap`, `recover`, `rebuild-index`,
+`repair-index`) compares the catalogue's definition with each packaged
+version's. Each refusal is exit 3, printed by `serve`, `rebuild-index` and
+`repair-index` as
+`{"code": "data_unavailable", "detail": "<code>", "status": "error"}` and by
+`verify`, `bootstrap` and `recover` as
+`{"code": "catalogue_unavailable", "detail": "<code>", "status": "error"}`.
+
+| Code | Meaning | Remedy | `cairn store migrate` |
+|---|---|---|---|
+| `catalogue_schema_behind` | the definition is an earlier version's of this release | stop Cairn and take a backup with the release that last served this database, before switching to this release (this release's `cairn backup` refuses a catalogue behind it); then run `cairn store migrate` with this release | applies the pending steps |
+| `catalogue_schema_ahead` | the recorded history holds this release's versions and claims one past its head | this database was migrated by a later Cairn release: run that release. Downgrade is not supported; to go back, restore a backup taken before the upgrade, with the release that took it | refused the same way, exit 4, its `hint` naming both versions |
+| `catalogue_definition_mismatch` | the definition is no version of this release: it was changed outside the migration runner | restore a backup, or recreate the database | refused the same way, exit 4 |
+
+`serve` prints
+`{"code": "data_unavailable", "detail": "catalogue_schema_behind", "status": "error"}`
+for a catalogue behind, and `verify`
+`{"code": "catalogue_unavailable", "detail": "catalogue_schema_ahead", "status": "error"}`
+for one ahead.
 
 Provisioning writes the activation receipt in the transaction that first
 creates the instance metadata. A loaded catalogue awaiting activation is
@@ -314,8 +360,8 @@ embedding space:
   retry writes or deletes first and asks the provider only once that
   succeeds.
 - **No references and no indexed vector of the space** (a new store, the
-  first start after `rebuild-index`, a store restored from a backup or moved
-  from SQLite, none of which carries the index's data): two rounds, the
+  first start after `rebuild-index`, or a restored store whose backup
+  excludes index data): two rounds, the
   second starting one request later. If they agree (lowest cosine at least
   0.9999), the first is stored as the references and Cairn logs
   `embedding_references_taken`; otherwise it stores nothing and the start is
@@ -427,8 +473,7 @@ deletes them, and while the index holds vectors of the old space it refuses
 `embedding_space_rebuild_required` as before.
 
 What stays unguarded is a start that takes references: a new store, a store
-restored from a backup or moved from SQLite, the first start after
-`rebuild-index`, and a space with no indexed vector whose references cannot
+restored from a backup, the first start after `rebuild-index`, and a space with no indexed vector whose references cannot
 be used. Each takes its references from the provider as it is at that
 start.
 
@@ -454,16 +499,24 @@ start.
 
 ### Upgrading a store made before these tables
 
-There is no in-place upgrade of a PostgreSQL database made on an earlier
-baseline, without `cairn_index.embedding_reference` and
-`cairn_index.embedding_drift`. Start-up refuses it with
+A PostgreSQL database made on the preview baseline that lacked
+`cairn_index.embedding_reference` and `cairn_index.embedding_drift` matches
+no schema version of this release. Start-up refuses it with
 `catalogue_definition_mismatch` before any drift check, and `rebuild-index`
 and `repair-index` are refused the same way, as for the preview databases
-above. A PostgreSQL backup made on the earlier baseline is refused by this
-release's restore, whose definition digest differs. Recreate the database
-with this release's provisioner and load it again with `store-move` from
-the stopped SQLite installation or the v0.11 SQLite backup it came from;
-the first start then takes references with an empty index, as above.
+above. A PostgreSQL backup made on that baseline is refused by this
+release's restore, whose definition digest differs. This release has no
+`store-move`: on Cairn v2.0.x, recreate the database and load it again
+with `cairn store-move` from the stopped SQLite installation or the v0.11
+SQLite backup it came from, then upgrade; the first start then takes
+references with an empty index, as above.
+
+A PostgreSQL database on the v2.0.6 baseline opens on v3.0.0 in place without
+a schema migration. Before running `cairn derive-descriptors` on a database
+with v2.0.6's original grants, run `cairn store migrate` to apply the
+descriptor writer's grant. Future schema versions also use
+`cairn store migrate` (see "Schema versions"). No migration step is packaged
+in v3.0.0.
 
 ## Semantic search: question vectors
 
@@ -544,8 +597,8 @@ value). It makes libpq read a service file, which can supply settings that
 have no neutral value, a SCRAM key pair that takes precedence over the
 configured password among them. Unset it for the Cairn process.
 
-Other `PG*` variables are not refused, so Kubernetes service links such as
-`PG_CAIRN_SERVICE_HOST` are harmless. `PGTZ`, `PGDATESTYLE` and `PGGEQO`
+An unrelated ambient variable such as `PG_EXAMPLE_HOST` has no effect.
+`PGTZ`, `PGDATESTYLE` and `PGGEQO`
 still reach the session as settings: Cairn depends on none of them (the
 schema has no date or time type), but an invalid value of any of them stops
 every connection.
@@ -560,8 +613,8 @@ every connection.
   `--output` or `--bundle`, an unknown option) exits 2 with
   `invalid_arguments` before the configuration is read; then the
   configuration is read, and a configuration refusal exits 2 with its own
-  code, as for `verify`; then, with `store:` set, a missing password file
-  exits 2 with `invalid_arguments`. None of these carries `recovery`, and
+  code, as for `verify`; then a missing password-file argument exits 2 with
+  `invalid_arguments`. None of these carries `recovery`, and
   nothing but the configuration file has been read. Every later line is an
   engine refusal (for `restore` with the `recovery` to follow) or one of the
   command's own codes: `internal_error`, `backup_interrupted`,
@@ -571,9 +624,8 @@ every connection.
   [PostgreSQL backup and restore](backup-restore.md#postgresql-backup-and-restore).
   Stop the original instance before starting Cairn on a restored database:
   both carry the same instance ID, and each database has its own lease.
-- Not supported on PostgreSQL, and refused with `not_supported_on_postgres`
-  (exit 4) before the store is opened: `migrate` (on PostgreSQL the schema is
-  migrated by `cairn store migrate`).
+- Use `cairn store migrate` for PostgreSQL schema migrations. The old
+  `cairn migrate` command returns `invalid_arguments` (exit 2).
 - `rebuild-index` and `repair-index` run on PostgreSQL with Cairn stopped.
   Under the instance lease they only stage durable work and never call the
   embedding provider; the serving instance embeds it once Cairn starts.

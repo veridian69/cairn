@@ -1,11 +1,13 @@
 # Install Garden with Cairn
 
-On Linux, add `--garden-config /absolute/path/garden.json` to a new native, Docker or
-Kubernetes installation. Garden becomes part of the named installation's
-`status`, `resume`, `rollback` and `blitz` lifecycle. Disposable mode remains a
-Cairn-only smoke test. This option does not adopt an existing Garden installation.
-**Garden is not supported on macOS.** Run Garden on Linux. macOS native mode
-supports Cairn catalogue memory and Attic without Garden.
+Add `--garden-config /absolute/path/garden.json` to a new installation; the
+installer makes Docker installations only, on Linux. Garden becomes part of
+the named installation's `status`, `resume`, `rollback` and `blitz` lifecycle.
+This option does not adopt an existing Garden installation.
+**Garden is not supported on macOS**, and neither is the installer. The
+installer's native mode, which built Garden on the host, was removed in v3.0.0;
+see
+[Disposable and native modes were removed](guided-installation.md#disposable-and-native-modes-were-removed).
 
 ## Configure HTTPS and participants
 
@@ -44,7 +46,7 @@ for example `scripts/generate-garden-tls garden.example.net "$HOME/garden-tls-2"
 Pass the file itself to the installer:
 
 ```sh
-./cairn-install --mode docker --garden-config "$HOME/garden-tls/garden.json"
+./cairn-install --garden-config "$HOME/garden-tls/garden.json"
 ```
 
 Existing certificates, keys and `garden.json` are never overwritten. Run
@@ -86,32 +88,16 @@ it does not extend expiry, undo revocation or mint replacement credentials behin
 your back. If a one-time credential response is lost before protected capture,
 installation stops with recovery information rather than claiming success.
 
-## Native and Docker
+## Docker installation
 
-From the trusted Cairn checkout, choose one:
+From the trusted Cairn checkout:
 
 ```sh
-./cairn-install --non-interactive --mode native --name team \
-  --garden-config "$HOME/garden-tls/garden.json"
-
-./cairn-install --non-interactive --mode docker --name team-docker \
+./cairn-install --non-interactive --name team \
   --garden-config "$HOME/garden-tls/garden.json"
 ```
 
-Native mode builds Garden from the included `garden` Go module and needs its Go
-toolchain dependencies. The build stamps the release version from
-`pyproject.toml` (`instance/garden/bin/garden --version`), and keeps Go's build
-and module caches under `instance/garden/go-build` and
-`instance/garden/go-mod` in the installation state directory, so `blitz`
-removes them with everything else. The Go toolchain's own telemetry directory
-(under the user's config directory) is outside installer control; disable it
-with `go telemetry off` if your policy requires. Native mode installs a
-separate systemd user unit alongside Cairn's unit. Both use the existing
-dedicated installer account; separate directories do not provide an
-operating-system security boundary between those same-user processes. The
-ordinary native lingering/login requirements apply.
-
-Docker builds a separate Garden image and stamps the release version from
+The installer builds a separate Garden image and stamps the release version from
 `pyproject.toml`. Guided builds record `io.cairn.source.digest` as the source
 fingerprint; a clean checkout also records its Git commit under
 `org.opencontainers.image.revision`. Dirty or history-free sources do not claim
@@ -119,201 +105,61 @@ a VCS revision. Garden shares Cairn's network namespace,
 so credential diagnosis goes to `127.0.0.1:8000`; it receives its own data and
 TLS/configuration mounts. Garden's TLS port is published by the Cairn container,
 which owns that namespace. Cairn's own host publication remains loopback-only.
-Permit the Garden port through the host firewall and route the configured DNS
-name to it. The installer does not alter your firewall or public DNS.
+Route the configured DNS name to the host address that serves Garden. Manage
+public DNS and firewall policy separately from the installer.
+
+### Restrict access to Garden
+
+Set `listen_address` in `garden.json` to a specific host IPv4 or IPv6 address
+to bind Garden's published port to that address. The default is `0.0.0.0`.
+The bind selects the destination address. Source IP restrictions require
+forwarding rules, and an IPv6 `listen_address` needs them for IPv6 as well.
+
+Ordinary ufw or firewalld `INPUT` rules do not filter traffic forwarded to
+Garden's Docker-published port. Docker redirects published traffic before
+ufw's `INPUT` rules. With firewalld integration enabled, Docker puts its
+bridges in the `docker` zone with target `ACCEPT` and adds a policy permitting
+forwarding to that zone. See Docker's [Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/).
+
+To restrict access by source IP or subnet, filter Garden's forwarded traffic
+in Docker's `DOCKER-USER` chain with the iptables backend, or in a base chain
+with the `forward` hook in a separate table with the nftables backend. See
+Docker's guidance for [iptables](https://docs.docker.com/engine/network/firewall-iptables/#restrict-external-connections-to-containers)
+and [nftables](https://docs.docker.com/engine/network/firewall-nftables/#example-restricting-external-connections-to-containers).
 
 ## Kubernetes
 
-Use the existing [Kubernetes installer prerequisites](guided-installation.md).
-Garden supports either a registry-published image or a locally built image
-staged into the eligible nodes' containerd caches. Both paths require an
-immutable image digest. `--kube-preloaded-image` controls Cairn only; Garden's
-local path requires its own `--kube-garden-receipt`.
+Cairn v3.0.0 removed the installer's Kubernetes mode, including managed
+Garden on Kubernetes and the `image`-based Garden configuration it used. The
+installer refuses `kubernetes_service_type` and `allowed_cidrs` on new
+`install` and `garden-add` input. Docker never enforced either option. An
+`allowed_cidrs` list applied no restriction. See
+[Restrict access to Garden](#restrict-access-to-garden).
 
-For a registry, build `garden/Dockerfile` with `garden/` as its context, publish through
-your normal image pipeline, and arrange node pull access. Without a Garden
-receipt the installer uses `imagePullPolicy: Always`.
+Existing Docker records retain their saved options. When resupplying a Garden
+configuration for an existing installation, you can omit both retired fields.
+If you supply them, their values must match the record. For a Docker record
+with a non-empty `allowed_cidrs` list, `status` includes a warning in its
+output. `resume`, same-name `install`, `garden-add`, `garden-upgrade`,
+`garden-backup` and `garden-remove` warn on stderr.
 
-### Build and stage Garden without a registry
+The installer also refuses a `garden.json` with a Garden `image`. Every
+changing operation refuses a Cairn 2.x Kubernetes record with
+`mode_removed`; roll it back or blitz it with the `cairn-install` from
+Cairn 2.x. To keep its data, move it to PostgreSQL on v2.0.x and verify a
+backup there first: v3.0.0 cannot open its SQLite catalogue. See
+[Kubernetes mode was removed](guided-installation.md#kubernetes-mode-was-removed).
 
-Run from the trusted Cairn checkout on Linux/amd64 with Docker, Python 3,
-`kubectl`, SSH and the [node staging prerequisites](../../deploy/falkordb/README.md).
-Nodes must be Ready, schedulable Linux/amd64 containerd nodes, with no
-`NoSchedule` or `NoExecute` taints. The storage class must support
-`ReadWriteOncePod` and use `WaitForFirstConsumer`. Select nodes that can mount
-the instance's volumes. The installer constrains Cairn and Garden placement to
-these nodes before creating or binding their storage.
+## Garden server
 
-Set the actual context and Kubernetes-node-to-SSH mapping; the names need not
-match. Add a separate `--node NODE=SSH_ALIAS` argument for every eligible node
-you select. Each SSH alias needs the documented non-interactive sudo access.
-The example uses `reference` for both names; replace it for another cluster.
-
-```bash
-set -eu
-kube_context=kubernetes-admin@kubernetes
-kube_node=reference
-node_ssh=reference
-if test -n "$(git status --porcelain --untracked-files=all)"; then
-  printf 'Build from a clean trusted checkout so the image revision is accurate.\n' >&2
-  exit 2
-fi
-garden_version="$(uv run --locked python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-docker build --build-arg VERSION="$garden_version" \
-  --build-arg REVISION="$(git rev-parse HEAD)" \
-  --tag cairn-garden:local --file garden/Dockerfile garden
-garden_digest="$(docker image inspect cairn-garden:local --format '{{.Id}}')"
-garden_tag="cairn.local/garden:build-${garden_digest#sha256:}"
-garden_image="cairn.local/garden@$garden_digest"
-mkdir -p build
-garden_stage_dir="$(mktemp -d "$PWD/build/garden-image-stage.XXXXXX")"
-docker image tag cairn-garden:local "$garden_tag"
-docker image save --output "$garden_stage_dir/image.tar" "$garden_tag"
-python3 scripts/kubernetes_image_stage.py \
-  --context "$kube_context" --archive "$garden_stage_dir/image.tar" \
-  --image "$garden_image" --node "$kube_node=$node_ssh" \
-  --output "$garden_stage_dir/kubernetes-receipt.json"
-printf 'Garden staging directory: %s\n' "$garden_stage_dir"
-```
-
-Each run creates a fresh staging directory; keep its printed path in your installation record.
-Keep the archive and receipt. The staging helper verifies the archive, imports
-it into each selected node's containerd `k8s.io` namespace, verifies the exact
-image and records the node names and UIDs. It does not publish an image.
-The receipt is private and must not be writable by group or others; do not
-hand-edit it. At installation and resume, the installer checks current node
-identity and eligibility and executes the exact Garden image on each recorded
-node with `imagePullPolicy: Never`. It rejects missing caches or replaced nodes
-before proceeding. The stored archive checksum records staging provenance;
-installation does not re-read the archive.
-
-### Complete the configuration and install
-
-Add these fields to the Garden configuration using the
-resulting immutable digest (`$garden_image` for local staging) and the actual
-client/ingress source networks:
-
-```json
-{
-  "image": "registry.example.net/garden@sha256:REPLACE_WITH_64_HEX_DIGEST",
-  "kubernetes_service_type": "LoadBalancer",
-  "allowed_cidrs": ["192.0.2.0/24"]
-}
-```
-
-These are additional fields in the same JSON document, not a second document.
-`192.0.2.0/24` is a documentation network; replace it. Choose `ClusterIP` when
-using an existing ingress or TCP proxy instead. That choice alone does not make
-Garden reachable from another machine. Forward TLS without dropping end-to-end
-certificate verification, and configure policy CIDRs for the source addresses
-the cluster actually observes.
-
-For the locally staged path, the block below adds all three fields to the
-existing TLS configuration: the exact image reference from the receipt, the
-Service type and the allowed source networks. Set `garden_stage_dir` to the
-staging directory the previous block printed; it is a fresh `mktemp` path, so
-it cannot be retyped from this guide. Give `garden_allowed_cidrs` as a
-comma-separated list of the source networks the cluster observes.
-
-```bash
-garden_config="$HOME/garden-tls/garden.json"
-garden_stage_dir='REPLACE_WITH_PRINTED_STAGING_DIRECTORY'
-garden_service_type=ClusterIP
-garden_allowed_cidrs='192.0.2.0/24'
-case "$garden_stage_dir:$garden_allowed_cidrs" in
-  *REPLACE_WITH_*|*192.0.2.0/24*)
-    printf 'Set the printed staging directory and the real client source networks before running\n' >&2
-    exit 2
-    ;;
-esac
-test -s "$garden_stage_dir/kubernetes-receipt.json"
-python3 - "$garden_config" "$garden_stage_dir/kubernetes-receipt.json" \
-  "$garden_service_type" "$garden_allowed_cidrs" <<'PYCONFIG'
-import json
-import os
-from pathlib import Path
-import sys
-
-config = Path(sys.argv[1])
-value = json.loads(config.read_text())
-value["image"] = json.loads(Path(sys.argv[2]).read_text())["image"]
-value["kubernetes_service_type"] = sys.argv[3]
-value["allowed_cidrs"] = [cidr.strip() for cidr in sys.argv[4].split(",") if cidr.strip()]
-os.chmod(config, 0o600)
-config.write_text(json.dumps(value, indent=2) + "\n")
-PYCONFIG
-```
-
-Set the remaining site values, then choose **one** installation command below:
-
-```sh
-kube_context='YOUR_CONTEXT'
-kube_namespace='YOUR_PREPARED_NAMESPACE'
-kube_storage_class='YOUR_RWOP_STORAGE_CLASS'
-kube_image='YOUR_CAIRN_IMAGE_WITH_SHA256_DIGEST'
-# Local staging: kube_image="$cairn_image" from the guided guide's staging block.
-case "$kube_context:$kube_namespace:$kube_storage_class:$kube_image" in
-  *YOUR_*)
-    printf 'Replace every Kubernetes value with a reviewed site value before running\n' >&2
-    exit 2
-    ;;
-esac
-```
-
-For a registry-published Garden image:
-
-```sh
-./cairn-install --non-interactive --mode kubernetes --name team-k8s \
-  --kube-context "$kube_context" --kube-namespace "$kube_namespace" \
-  --kube-storage-class "$kube_storage_class" \
-  --kube-image "$kube_image" \
-  --garden-config "$HOME/garden-tls/garden.json"
-```
-
-For local staging, after setting the Kubernetes values above and completing
-`garden.json`, run the full command with the receipt:
-
-```sh
-./cairn-install --non-interactive --mode kubernetes --name team-k8s \
-  --kube-context "$kube_context" --kube-namespace "$kube_namespace" \
-  --kube-storage-class "$kube_storage_class" \
-  --kube-image "$kube_image" --kube-preloaded-image \
-  --garden-config "$garden_config" \
-  --kube-garden-receipt "$garden_stage_dir/kubernetes-receipt.json"
-```
-
-This example assumes Cairn was also staged using the linked Kubernetes guide,
-whose Cairn preloaded path requires exactly one schedulable node. On a
-multi-node cluster use a registry-accessible Cairn image; Garden can still use
-its independently staged image and multi-node receipt.
-Omit `--kube-preloaded-image` when Cairn itself comes from a registry. Add the
-semantic and FalkorDB receipt arguments from that guide if semantic retrieval
-is required; the Garden receipt does not replace them.
-
-The `image` in `garden.json` must exactly match the receipt. This selects
-`Never` for Garden independently of Cairn's pull policy. Resume reuses the
-saved receipt when the argument is omitted and refuses a different supplied
-receipt. If a recorded node loses its cache, restage the retained archive to
-the same node identity, writing any new receipt to a fresh output path, then
-resume. A recreated node has a different UID and requires a new installation;
-do not modify the recorded state to bypass that check. Rollback and blitz do
-not erase shared node image caches. An administrator may remove staged images
-only after checking that no remaining workload needs them.
-
-Garden runs in Cairn's Pod and diagnoses credentials over loopback. It has a
-separate retained PVC, TLS Secret, configuration, Service and ingress policy.
-Cairn starts first so enrolment can finish before the installer adds Garden.
-The offline Cairn bootstrap holder never receives Garden storage or TLS keys.
-
-Garden-enabled pods use `fsGroupChangePolicy: OnRootMismatch` to preserve strict
-private file modes across restarts. CSI drivers that implement
-`VOLUME_MOUNT_GROUP` override Kubernetes' permission handling; validate an actual
-restart with that driver. The installer does not automatically repair altered
-file permissions or rebind existing Garden data. See the [Kubernetes volume
-permission policy](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#configure-volume-permission-and-ownership-change-policy-for-pods).
-
-The installer needs namespace permission to manage these additional resources
-and patch its owned StatefulSet; it does not provision cluster infrastructure.
+Cairn v3.0.0 removed the installer's `garden-server` mode, which installed
+Garden as system services against an existing Cairn server, and its
+`--server-config` option. An installation recorded in that mode by Cairn 2.x
+is refused by every changing operation, including `garden-upgrade` and
+`garden-backup`, with `mode_removed`; remove or upgrade its Garden with the `cairn-install`
+from Cairn 2.x, which also backs it up when the record has a backup hook. A
+hand upgrade makes those 2.x operations refuse afterwards. See
+[Garden server mode was removed](guided-installation.md#garden-server-mode-was-removed).
 
 ## Remote adapters and verification
 
@@ -329,10 +175,9 @@ participant directory's README sets up the Garden home (`~/.garden`, or a new
 participant's `agent.token`, and installs the host plugin from
 `garden/plugins/<host>` in the Cairn checkout: a Claude Code or Codex plugin
 marketplace entry, or `garden.ts` copied to `.opencode/plugins/` for OpenCode.
-The profile examples beside it remain for `garden doctor` below. Only native
-installation supplies a host-side binary at `instance/garden/bin/garden` under the
-named installation state directory. Docker and Kubernetes installations run
-Garden in a container; install the adapter binary separately on the machine
+The profile examples beside it remain for `garden doctor` below. The
+installation runs Garden in a container and supplies no host-side binary;
+install the adapter binary separately on the machine
 where you run the verification command, including the installation host if
 you choose to verify there. Host-local
 paths need to refer to that machine. Codex additionally requires the
@@ -376,9 +221,7 @@ distributed; each adapter still needs its own DNS, route and firewall test.
 
 ## Add, upgrade, back up and remove Garden
 
-These operations work on a verified native or Docker installation. Kubernetes
-refuses them for now; for a Garden server against an existing Cairn, see the
-[guided installation guide](guided-installation.md#install-garden-against-an-existing-cairn-server).
+These operations work on a verified Docker installation.
 Each one records a journal in the installation state. An interrupted
 `garden-add` is finished with `resume --name team`; an interrupted upgrade,
 backup or removal continues when you run the same command again, and while it
@@ -409,31 +252,6 @@ generation. It needs free space of twice the data size and refuses data over
 8 GiB. A downgrade is refused, the same release is a no-op, and the same version
 with different Garden sources is announced as a rebuild. The previous release
 and the last two cold copies are kept.
-
-#### Upgrade a garden-server installation
-
-> **Experimental.** Upgrading a garden-server installation has been tested
-> against fakes only; it has not yet been run on a real host. Take your own
-> backup of `/var/lib/garden` and `/etc/garden` first, and be ready to finish or
-> roll back by hand. Until a real-host rehearsal is recorded, the hand procedure
-> remains the reference.
-
-The same commands work for `--mode garden-server`. Before Garden stops, the
-installer rewrites `garden-server.sudoers` and asks `sudo -n -l` about every
-command it will run; if any is not granted it refuses, and you install the new
-snippet with `visudo` and run the command again. The release files (binaries,
-deploy files, the install manifest and both units) move together; `garden.json`,
-TLS files, `config.yaml`, the requires drop-in and the backup hook are kept.
-During the change `/etc/garden/upgrade-in-progress` exists, so the backup hook
-exits 1 and its alert fires instead of touching Garden; the upgrade refuses
-while `garden-backup.service` is running. Both units are disabled while Garden
-is stopped, so a reboot mid-change leaves Garden down rather than half
-upgraded; run the command again to finish. The cold copy is taken and restored
-by the Garden account itself (`sudo -u garden tar`), never by root, and lands
-under `instance/garden-upgrades/` as for other modes. `--restore-data` moves the
-current data to `/var/lib/garden/.garden/data.pre-restore`; a second restore is
-refused until you move that away. A hook installed before v0.8.0 lacks the flag
-check and is refused: upgrade that Garden by hand.
 
 To go back to the previous release:
 
@@ -469,8 +287,7 @@ the diagnose path the new release requires from that release's
 `garden/internal/gardenauth/diagnose_path.txt`; a release without that file
 must show the earlier `/memory/v1/diagnose` check in `auth.go` and nothing
 else, or the upgrade is refused. When the required path differs from the one
-in the owned Garden configuration (`host.json`, or `/etc/garden/garden.json`
-for garden-server, whose installed copy is also checked), it refuses with
+in the owned Garden configuration (`host.json`), it refuses with
 `memory_cutover_required` before any work on Garden. With no unfinished
 upgrade, Garden is still running and no journal is written. An unfinished
 upgrade left by an installer without this check is refused at every phase,
@@ -478,30 +295,26 @@ and the message names the way back: `garden-upgrade --name team --rollback`,
 with `--restore-data` once the new release has been started. Rollback is not
 checked, and returns the earlier release with its unchanged configuration.
 The new release may have changed Garden's data before its gateway refused the
-configuration: on garden-server, for example, the daemon starts and opens its
-store first. `--restore-data` brings back the cold copy taken before the
+configuration. `--restore-data` brings back the cold copy taken before the
 upgrade and sets the live data aside for recovery, as `data.pre-restore-<id>`
-beside the data directory, or `/var/lib/garden/.garden/data.pre-restore` for
-garden-server, as described above. Run
+beside the data directory. Run
 `garden-upgrade` from a checkout of this release or later, because older
 installers lack the check.
 
 Use the installer checkout an installation was made from for its ordinary
-`resume`. On a verified native or Docker installation made before this
+`resume`. On a verified Docker installation made before this
 release, `resume` from this release's checkout reaches participant enrolment,
 which calls `/memory/v2/diagnose` on a Cairn that serves only `/memory/v1`, and
 fails there before it reaches the Garden configuration. On an installation
 that was never verified, it stops Garden for the bootstrap before failing the
 same way, and leaves Garden stopped.
 
-For native and Docker installations made before this release, Cairn stays at
+For Docker installations made before this release, Cairn stays at
 the release it was installed from, which serves only `/memory/v1`, and this
 installer does not upgrade an existing installation. Keep Garden on a release before memory v2,
 where `garden-upgrade` works as before, or create a new installation from this
 release; the installer does not move Cairn's catalogue or Garden's data into
-it. For garden-server, Cairn is a separate server, but the installer cannot
-change the recorded `garden.json`, and editing it by hand makes `resume` and
-later upgrades refuse the changed file. There is no supported in-place cutover
+it. There is no supported in-place cutover
 for an existing installation yet.
 
 ### Back up Garden
@@ -570,18 +383,13 @@ again with a corrected configuration:
 # Fix garden.json: a future expires_at, and the same endpoint/participants
 # unless you intend a new deployment identity.
 ./cairn-install blitz --name team
-./cairn-install --non-interactive --mode native --name team \
+./cairn-install --non-interactive --name team \
   --garden-config "$HOME/garden-tls/garden.json"
 ```
 
 `blitz` deletes Garden history and inbox state along with Cairn's catalogue,
 and the reinstall enrols fresh principals, credentials and grants. Distribute
 the new participant bundles; the previous tokens and profiles stop working.
-
-If an interrupted Kubernetes run reports that `pod/cairn-bootstrap` is still
-terminating, wait for that Pod to disappear in the recorded context/namespace,
-then rerun `resume`. The installer refuses to replace a still-terminating UID;
-do not force-delete the holder or alter its ownership journal.
 
 `blitz` is the destructive removal operation:
 
@@ -591,7 +399,7 @@ do not force-delete the holder or alter its ownership journal.
 
 It removes proved-owned Garden runtime resources and storage together with Cairn,
 including the catalogue containing Garden's principals/grants. It does not remove
-externally managed DNS, certificates, namespace or infrastructure. Interrupted
-deletion retains its recovery journal; rerun the same command. A replaced unit,
-container, PVC or Kubernetes object is not adopted or deleted merely because its
+externally managed DNS, certificates or infrastructure. Interrupted
+deletion retains its recovery journal; rerun the same command. A replaced
+container is not adopted or deleted merely because its
 name matches.

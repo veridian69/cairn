@@ -7,5 +7,14 @@ http:
 paths:
   data: /tmp/cairn-test/data
   credentials: /tmp/cairn-test/credentials
+# Cairn v3 refuses a configuration without store:. A loopback server needs
+# no TLS; check-config loads this file without connecting.
+store:
+  host: 127.0.0.1
+  port: 5432
+  database: cairn
+  user: cairn_app
+  password_file: /tmp/cairn-test/store-password
+  sslmode: disable
 attic:
   enabled: false

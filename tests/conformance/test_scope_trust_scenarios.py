@@ -20,11 +20,10 @@ from conftest import (
 from support import catalogue_scan
 from support.catalogue_fixture import Catalogue
 
-# The canonical AWS documentation example key — a synthetic positive that
-# trips cairn.secret/v1/upstream/AWSKeyDetector (see
-# tests/transports/v1/test_auth.py for provenance), never a real
-# credential.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+# A fabricated AWS-shaped key from tests/screening/secret-corpus.json — a
+# synthetic positive that trips cairn.secret/v2/provider-token (see
+# tests/transports/v1/test_auth.py), never a real credential.
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 
 @scenario("SCOPE-06")
@@ -219,17 +218,16 @@ async def test_trust_06_suspected_secret_is_rejected_not_classified(
 
     assert outcome.failure_code == "secret_rejected"
     assert outcome.detail == {
-        "policy": "cairn.secret/v1",
-        "rule": "cairn.secret/v1/upstream/AWSKeyDetector",
+        "policy": "cairn.secret/v2",
+        "rule": "cairn.secret/v2/provider-token",
         "field_path": "facts[0].body",
     }
     assert instance.count("assertions") == 0
     assert instance.count("facts") == 0
     deny = instance.events("realm")[-1]
     assert deny["outcome"] == "deny"
-    assert deny["reason_code"] == "secret_upstream_awskeydetector"
-    # Nothing reached custody: the key is in no committed row, on SQLite
-    # in no byte of the catalogue's files, and in nothing the server's
-    # store sent to the database, a statement's text or a bound value.
+    assert deny["reason_code"] == "secret_provider_token"
+    # Nothing reached custody: check committed rows, statement text and
+    # bound values sent by the server's store.
     instance.assert_absent(AWS_EXAMPLE_KEY.encode())
     assert sent.find(AWS_EXAMPLE_KEY.encode()) == []

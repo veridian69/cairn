@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ SCRIPT = ROOT / "scripts/pre-blind"
 def shell(body: str, work: Path) -> subprocess.CompletedProcess[str]:
     # Load function definitions only, excluding all top-level setup and dispatch.
     source = SCRIPT.read_text().split("# --- configuration table", 1)[1]
-    source = "# --- configuration table" + source.split("trap 'forward_stop", 1)[0]
+    source = "# --- configuration table" + source.split("\ntrap '", 1)[0]
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", source + "\n" + body],
         cwd=ROOT,
@@ -36,18 +37,19 @@ def test_gops_matrix_listing_simulation(tmp_path: Path) -> None:
     result = shell(
         r"""
 PRE_BLIND_STAGES=matrix
-PRE_BLIND_CONFIGS="nat-gops dock-gops"
+PRE_BLIND_CONFIGS="dock-attic dock-gops"
 GARDEN_DOMAIN=example.test
 run_dir=$SIM_WORK
 printf 'SIMULATION stages=%s configs=%s\n' "$PRE_BLIND_STAGES" "$PRE_BLIND_CONFIGS"
 for name in $PRE_BLIND_CONFIGS; do
   printf '%s %s %s %s %s %s\n' "$name" "$(config_mode "$name")" "$(config_feature "$name")" "$(config_port "$name")" "$(config_garden_port "$name")" "$(config_garden_host "$name")"
-  [[ $(install_args "$name") != *--garden-config* ]]
-  [[ $(config_garden_dir "$name") == "$HOME/garden-tls-$name" ]]
-  garden_configured "$name"
+  [[ $(install_args "$name") == "--non-interactive --mode docker --name $name --port $(config_port "$name")" ]]
 done
+[[ $(config_garden_dir dock-gops) == "$HOME/garden-tls-dock-gops" ]]
+garden_configured dock-gops
+if garden_configured dock-attic; then exit 1; fi
 any_garden_configured
-for fn in garden_configured any_garden_configured garden_operations_source garden_state garden_container garden_python garden_version garden_data_has garden_messages garden_message_checks garden_refusal garden_backup_config garden_operations_config garden_interruption_config kubernetes_garden_refusals garden_token_status garden_remove_config; do
+for fn in garden_configured any_garden_configured garden_operations_source garden_state garden_container garden_python garden_version garden_data_has garden_messages garden_message_checks garden_refusal garden_backup_config garden_operations_config garden_interruption_config garden_token_status garden_remove_config; do
   declare -F "$fn"
 done
 installer() { echo 'unexpected installer call' >&2; return 99; }
@@ -62,20 +64,58 @@ matrix
 """,
         tmp_path,
     )
-    assert (
-        "nat-gops native attic 8214 8414 garden-nat-gops.example.test" in result.stdout
-    )
+    assert "dock-attic docker attic 8221  " in result.stdout
     assert (
         "dock-gops docker attic 8224 8424 garden-dock-gops.example.test"
         in result.stdout
     )
-    for name in ("nat-gops", "dock-gops"):
-        assert f"lifecycle {name}\nGarden operations {name}" in result.stdout
+    assert "lifecycle dock-attic\nverify dock-gops" in result.stdout
+    assert "lifecycle dock-gops\nGarden operations dock-gops" in result.stdout
     assert "garden_remove_config" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "config,mode",
+    [
+        ("disp-attic", "disposable"),
+        ("nat-gops", "native"),
+        ("kube-attic", "Kubernetes"),
+    ],
+)
+def test_removed_mode_configurations_are_refused_first(
+    tmp_path: Path, config: str, mode: str
+) -> None:
+    # The refusal comes before any output, run directory or host check. Should
+    # it ever be lost, this must not become a real rehearsal: only the removed
+    # name is selected, no stage matches, and PATH holds nothing but dirname,
+    # so neither Docker, sudo nor the installer can be reached.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    dirname = shutil.which("dirname")
+    bash = shutil.which("bash")
+    assert dirname and bash
+    (tools / "dirname").symlink_to(dirname)
+    result = subprocess.run(
+        [bash, str(SCRIPT)],
+        cwd=tmp_path,
+        env={
+            "PATH": str(tools),
+            "HOME": str(tmp_path),
+            "PRE_BLIND_CONFIGS": config,
+            "PRE_BLIND_STAGES": "none",
+        },
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert f"removed with cairn-install's {mode} mode (v3.0.0)" in result.stderr
+    assert result.stdout == ""
+
+
 @pytest.mark.parametrize("mutate,expected", [(False, "passed"), (True, "failed")])
-def test_kubernetes_refusal_detects_state_mutation(
+def test_refusal_check_detects_state_mutation(
     tmp_path: Path, mutate: bool, expected: str
 ) -> None:
     result = shell(
@@ -84,28 +124,27 @@ run_dir=$SIM_WORK
 state_root=$SIM_WORK/state
 checks=$SIM_WORK/checks.jsonl
 failed=0
-mkdir -p "$run_dir/logs" "$state_root/kube-attic"
-echo '{"status":"verified"}' >"$state_root/kube-attic/state.json"
+mkdir -p "$run_dir/logs" "$state_root/dock-gops"
+echo '{"status":"verified"}' >"$state_root/dock-gops/state.json"
 installer() {
   echo "$*" >>"$SIM_WORK/calls"
-  if [[ MUTATE == yes ]]; then echo ' ' >>"$state_root/kube-attic/state.json"; fi
-  echo 'error [invalid_arguments]: Kubernetes operation refused'
+  if [[ MUTATE == yes ]]; then echo ' ' >>"$state_root/dock-gops/state.json"; fi
+  echo 'error [data_choice_required]: choose what happens to the data'
   return 2
 }
-kubernetes_garden_refusals
+garden_refusal dock-gops rollback-no-choice data_choice_required garden-upgrade --rollback
 cat "$checks"
 cat "$SIM_WORK/calls"
 """.replace("MUTATE == yes", f"{'yes' if mutate else 'no'} == yes"),
         tmp_path,
     )
     expected_observed = "yes" if not mutate else "no"
-    assert (
-        result.stdout.count(f'"observed":"{expected_observed}","outcome":"{expected}"')
-        >= 3
-    )
-    for operation in ("garden-add", "garden-upgrade", "garden-backup"):
-        assert f"{operation} " in result.stdout
-    assert "--garden-config" in result.stdout
+    assert result.stdout.count(
+        f'"observed":"{expected_observed}","outcome":"{expected}"'
+    ) == (1 if mutate else 2)
+    # Exit status and refusal code are recorded as passed either way.
+    assert result.stdout.count('"outcome":"passed"') == (3 if not mutate else 2)
+    assert "garden-upgrade --rollback --name dock-gops" in result.stdout
 
 
 def test_second_source_changes_version_and_garden_fingerprint(tmp_path: Path) -> None:
@@ -145,12 +184,12 @@ garden_state() {
 }
 record() { [[ $2 == "$3" ]]; }
 run_step() { echo "$*"; }
-garden_backup_config nat-gops
+garden_backup_config dock-gops
 """,
         tmp_path,
     )
-    assert "nat-gops-backup installer garden-backup" in result.stdout
-    assert "nat-gops-backup-verify python3 -I" in result.stdout
+    assert "dock-gops-backup installer garden-backup" in result.stdout
+    assert "dock-gops-backup-verify python3 -I" in result.stdout
 
 
 @pytest.mark.parametrize("version,proceeds", [("0.7.20", False), ("0.8.0", True)])
@@ -164,13 +203,13 @@ cd "$SIM_WORK"
 printf '[project]\nversion = "VERSION"\n' > pyproject.toml
 finding() { echo "finding: $1"; }
 run_step() { echo "step: $1"; return 1; }
-garden_operations_config nat-gops || true
+garden_operations_config dock-gops || true
 """.replace("VERSION", version),
         tmp_path,
     )
-    assert ("step: nat-gops-upgrade-source" in result.stdout) is proceeds
+    assert ("step: dock-gops-upgrade-source" in result.stdout) is proceeds
     assert (
-        "finding: nat-gops needs a 0.8.0+ checkout" in result.stdout
+        "finding: dock-gops needs a 0.8.0+ checkout" in result.stdout
     ) is not proceeds
 
 
@@ -188,7 +227,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-path = Path(os.environ["SIM_WORK"]) / "state/nat-gops/state.json"
+path = Path(os.environ["SIM_WORK"]) / "state/dock-gops/state.json"
 state = json.loads(path.read_text())
 if state["garden"]["upgrade"]["id"] == "old":
     state["garden"]["upgrade"] = {"id": "interrupted", "direction": "upgrade", "phase": "staged"}
@@ -220,19 +259,19 @@ check_dir=$PWD/tests/acceptance/installer
 garden_source_b=$SIM_WORK/source
 failed=0
 export SIM_REPLACE=REPLACE
-mkdir -p "$run_dir/logs" "$state_root/nat-gops"
-echo '{"garden":{"upgrade":{"id":"old"},"upgrades":[]}}' >"$state_root/nat-gops/state.json"
+mkdir -p "$run_dir/logs" "$state_root/dock-gops"
+echo '{"garden":{"upgrade":{"id":"old"},"upgrades":[]}}' >"$state_root/dock-gops/state.json"
 installer() { "$SIM_WORK/cairn-install" "$@"; }
 garden_messages() { :; }
 garden_message_checks() { :; }
-garden_interruption_config nat-gops G0
+garden_interruption_config dock-gops G0
 cat "$checks"
 """.replace("SIM_REPLACE=REPLACE", f"SIM_REPLACE={'yes' if replacement else 'no'}"),
         tmp_path,
     )
     expected = "failed" if replacement else "passed"
     lines = result.stdout.splitlines()
-    check = next(line for line in lines if '"name":"nat-gops rerun retains' in line)
+    check = next(line for line in lines if '"name":"dock-gops rerun retains' in line)
     assert f'"outcome":"{expected}"' in check
 
 
@@ -241,17 +280,18 @@ def test_missing_or_malformed_message_never_matches(
     tmp_path: Path, content: str | None
 ) -> None:
     if content is not None:
-        (tmp_path / "messages/nat-gops").mkdir(parents=True)
-        (tmp_path / "messages/nat-gops/M1.json").write_text(content)
+        (tmp_path / "messages/dock-gops").mkdir(parents=True)
+        (tmp_path / "messages/dock-gops/M1.json").write_text(content)
     result = shell(
         r"""
 run_dir=$SIM_WORK
 state_root=$SIM_WORK/state
-mkdir -p "$state_root/nat-gops/instance/garden/data"
-printf 'any stored bytes\n' >"$state_root/nat-gops/instance/garden/data/state.db"
-config_mode() { echo native; }
-echo "nonce=[$(message_nonce nat-gops M1)]"
-echo "found=$(garden_data_has nat-gops data "$(message_nonce nat-gops M1)")"
+mkdir -p "$state_root/dock-gops/instance/garden/data"
+printf 'any stored bytes\n' >"$state_root/dock-gops/instance/garden/data/state.db"
+# The real probe, run on local files instead of the Garden data volume.
+garden_python() { local probe=$2; shift 3; python3 -c "$probe" "$SIM_WORK/state/dock-gops/instance/garden" "$@"; }
+echo "nonce=[$(message_nonce dock-gops M1)]"
+echo "found=$(garden_data_has dock-gops data "$(message_nonce dock-gops M1)")"
 """,
         tmp_path,
     )
@@ -264,13 +304,13 @@ def test_participant_token_removed_when_garden_remove_fails(tmp_path: Path) -> N
         r"""
 run_dir=$SIM_WORK
 state_root=$SIM_WORK/state
-mkdir -p "$state_root/nat-gops/instance/garden/profiles/spike"
-printf 'token' >"$state_root/nat-gops/instance/garden/profiles/spike/agent.token"
-printf '{"garden":{"options":{}}}' >"$state_root/nat-gops/state.json"
+mkdir -p "$state_root/dock-gops/instance/garden/profiles/spike"
+printf 'token' >"$state_root/dock-gops/instance/garden/profiles/spike/agent.token"
+printf '{"garden":{"options":{}}}' >"$state_root/dock-gops/state.json"
 garden_token_status() { stat -c 'mode=%a' "$2"; }
 record() { echo "record $1 -> $3"; }
-run_step() { [[ $1 != nat-gops-garden-remove ]]; }
-status=0; garden_remove_config nat-gops || status=$?
+run_step() { [[ $1 != dock-gops-garden-remove ]]; }
+status=0; garden_remove_config dock-gops || status=$?
 echo "status=$status"
 ls "$run_dir" | grep -c old-participant || true
 """,

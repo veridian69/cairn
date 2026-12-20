@@ -24,11 +24,14 @@ def test_completed_capture_is_salvaged_without_second_bootstrap(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
     ) as ctx:
+        # The store stage runs before bootstrap.
+        ctx.state["steps"]["store"] = "complete"
         token = "cairn1.12345678-1234-4234-8234-123456789abc." + "a" * 43
         capture = ctx.root / "credentials" / "bootstrap.json"
         ctx.write_file(
@@ -71,11 +74,14 @@ def test_uncertain_committed_bootstrap_refuses_to_mint_credentials(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
     ) as ctx:
+        # The store stage runs before bootstrap.
+        ctx.state["steps"]["store"] = "complete"
         calls: list[str] = []
 
         def command(argv: list[str], **kwargs: Any) -> str:
@@ -104,11 +110,14 @@ def test_wrong_instance_is_never_bootstrapped(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
     ) as ctx:
+        # The store stage runs before bootstrap.
+        ctx.state["steps"]["store"] = "complete"
         monkeypatch.setattr(
             ctx,
             "command",

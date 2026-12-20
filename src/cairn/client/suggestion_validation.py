@@ -23,7 +23,7 @@ from cairn.client.validation import (
     validate_history,
 )
 
-# Every fused/v1 string recall can produce under relevant_only.
+# Every fused/v1 and fused/v2 string recall can produce under relevant_only.
 _FUSED_POLICIES = fused_policies()
 _RESULT_FIELDS = frozenset(
     {"items", "budget_consumed", "budget_exhausted", "semantic_degraded", "policy"}

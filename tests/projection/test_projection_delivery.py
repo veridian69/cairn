@@ -1,5 +1,5 @@
-"""P-40: the projection deliverer, and P-39's other half — that a
-graphiti-disabled instance queues no projection work at all.
+"""P-40: the projection deliverer, and P-39's other half — that an
+instance without a retrieval index queues no projection work at all.
 
 Scaffolding mirrors ``tests/evidence/test_delivery.py``: a real migrated
 catalogue, a real realm and ingester seeded directly, and real ingest /
@@ -20,6 +20,8 @@ from typing import cast
 from uuid import UUID
 
 import pytest
+from support import catalogue_rows
+from support.memory_catalogue import catalogue_at, restarted
 from support.store import catalogue_store
 
 from cairn.authority.credentials import GrantOperation, PrincipalKind
@@ -31,8 +33,7 @@ from cairn.authority.mutations import (
     InvalidateFacts,
 )
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment, TrustClass
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.projection.adapter import (
@@ -49,7 +50,6 @@ from cairn.projection.delivery import (
     deliver_projection_outbox,
 )
 from cairn.projection.partition import canonical_partition, canonical_segments_json
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import LogEvent, configure_logging
 from cairn.screening import SecretScreen
 
@@ -159,16 +159,6 @@ class StrangeResultIndex:
 # --- scaffolding -------------------------------------------------------
 
 
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 def _uuid_seq(start: int) -> Callable[[], UUID]:
     counter = itertools.count(start)
 
@@ -187,9 +177,8 @@ def _json_column(value: object) -> str:
 
 
 def _seed_catalogue(data_path: Path) -> None:
-    migrate_catalogue(_config(data_path), lambda: _NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    catalogue_at(data_path, _INSTANCE_ID, _NOW)
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (_REALM, canonical_timestamp(_NOW)),
@@ -245,7 +234,6 @@ def _seed_catalogue(data_path: Path) -> None:
                 canonical_timestamp(_NOW),
             ),
         )
-        connection.commit()
 
 
 def _transactions(
@@ -327,15 +315,15 @@ def _invalidate(
 
 
 def _outbox_rows(data_path: Path) -> list[tuple[object, ...]]:
-    with _open_write_connection(data_path, create=False) as connection:
-        return connection.execute(
-            "SELECT sequence, work_id, kind, fact_id, attempts, last_attempt_at, "
-            "last_failure_code FROM projection_outbox ORDER BY sequence"
-        ).fetchall()
+    return catalogue_rows.rows(
+        data_path,
+        "SELECT sequence, work_id, kind, fact_id, attempts, last_attempt_at, "
+        "last_failure_code FROM projection_outbox ORDER BY sequence",
+    )
 
 
 def _audit_event_count(data_path: Path) -> int:
-    with _open_write_connection(data_path, create=False) as connection:
+    with catalogue_rows.write(data_path) as connection:
         row = connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()
         return cast(int, row[0])
 
@@ -343,6 +331,7 @@ def _audit_event_count(data_path: Path) -> int:
 # --- P-39: no index, no queued work ------------------------------------
 
 
+@pytest.mark.postgres
 def test_a_disabled_index_queues_no_projection_work(tmp_path: Path) -> None:
     """P-39: with no index there is no deliverer, so rows would only
     accumulate. The catalogue is authoritative and rebuild-index
@@ -357,6 +346,7 @@ def test_a_disabled_index_queues_no_projection_work(tmp_path: Path) -> None:
     assert _outbox_rows(tmp_path) == []
 
 
+@pytest.mark.postgres
 def test_an_enabled_index_queues_one_row_per_fact(tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
 
@@ -370,6 +360,7 @@ def test_an_enabled_index_queues_one_row_per_fact(tmp_path: Path) -> None:
 # --- P-40: delivery ----------------------------------------------------
 
 
+@pytest.mark.postgres
 def test_delivery_of_an_empty_outbox_reports_zero(tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     index = RecordingIndex()
@@ -382,6 +373,7 @@ def test_delivery_of_an_empty_outbox_reports_zero(tmp_path: Path) -> None:
     assert index.projected == []
 
 
+@pytest.mark.postgres
 def test_a_pending_row_projects_current_state_and_is_confirmed(
     tmp_path: Path,
 ) -> None:
@@ -408,6 +400,7 @@ def test_a_pending_row_projects_current_state_and_is_confirmed(
     )
 
 
+@pytest.mark.postgres
 def test_a_fact_invalidated_after_enqueue_projects_as_invalidated(
     tmp_path: Path,
 ) -> None:
@@ -430,6 +423,7 @@ def test_a_fact_invalidated_after_enqueue_projects_as_invalidated(
     assert _outbox_rows(tmp_path) == []
 
 
+@pytest.mark.postgres
 def test_rows_deliver_in_sequence_order_and_the_limit_bounds_one_run(
     tmp_path: Path,
 ) -> None:
@@ -450,6 +444,7 @@ def test_rows_deliver_in_sequence_order_and_the_limit_bounds_one_run(
     assert [row[3] for row in remaining] == [str(second[0])]
 
 
+@pytest.mark.postgres
 def test_a_raising_index_records_a_retryable_attempt_and_retains_the_row(
     tmp_path: Path,
 ) -> None:
@@ -468,6 +463,7 @@ def test_a_raising_index_records_a_retryable_attempt_and_retains_the_row(
     assert row[6] == "index_unavailable"
 
 
+@pytest.mark.postgres
 def test_a_typed_refusal_keeps_its_own_code(tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _ingest(tmp_path, ("the build is green",), 1)
@@ -481,6 +477,7 @@ def test_a_typed_refusal_keeps_its_own_code(tmp_path: Path) -> None:
     assert row[6] == "index_rebuilding"
 
 
+@pytest.mark.postgres
 def test_an_unstorable_refusal_code_is_replaced_not_dropped(
     tmp_path: Path,
 ) -> None:
@@ -501,6 +498,7 @@ def test_an_unstorable_refusal_code_is_replaced_not_dropped(
     assert row[6] == "index_refused"
 
 
+@pytest.mark.postgres
 def test_an_unrecognised_result_is_treated_as_unavailable_not_delivered(
     tmp_path: Path,
 ) -> None:
@@ -518,6 +516,7 @@ def test_an_unrecognised_result_is_treated_as_unavailable_not_delivered(
     assert row[6] == "index_unavailable"
 
 
+@pytest.mark.postgres
 def test_pending_work_survives_restart_and_completes_on_a_second_run(
     tmp_path: Path,
 ) -> None:
@@ -527,6 +526,8 @@ def test_pending_work_survives_restart_and_completes_on_a_second_run(
         _transactions(tmp_path), RaisingIndex(), clock=lambda: _NOW
     )
 
+    # A real restart: a new store, the lease released and taken anew.
+    restarted(tmp_path)
     index = RecordingIndex()
     report = deliver_projection_outbox(
         _transactions(tmp_path), index, clock=lambda: _NOW
@@ -537,6 +538,7 @@ def test_pending_work_survives_restart_and_completes_on_a_second_run(
     assert _outbox_rows(tmp_path) == []
 
 
+@pytest.mark.postgres
 def test_a_row_another_deliverer_won_is_skipped_not_double_counted(
     tmp_path: Path,
 ) -> None:
@@ -550,10 +552,8 @@ def test_a_row_another_deliverer_won_is_skipped_not_double_counted(
         def project(
             self, state: ProjectedFactState
         ) -> FactProjected | ProjectionFailed:
-            with _open_write_connection(tmp_path, create=False) as connection:
-                connection.execute("BEGIN IMMEDIATE")
+            with catalogue_rows.write(tmp_path) as connection:
                 connection.execute("DELETE FROM projection_outbox")
-                connection.commit()
             return FactProjected()
 
         def project_many(
@@ -576,6 +576,7 @@ def test_a_row_another_deliverer_won_is_skipped_not_double_counted(
     assert report == DeliveryReport(delivered=0, failed=0, remaining=0)
 
 
+@pytest.mark.postgres
 def test_an_unreadable_row_is_skipped_logged_and_left_in_place(
     tmp_path: Path,
 ) -> None:
@@ -583,8 +584,7 @@ def test_an_unreadable_row_is_skipped_logged_and_left_in_place(
     the index: there is no identity left to trust it with."""
     _seed_catalogue(tmp_path)
     fact_ids = _ingest(tmp_path, ("the build is green",), 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute("DELETE FROM projection_outbox")
         connection.execute(
             "INSERT INTO projection_outbox (work_id, kind, fact_id, mutation_id, "
@@ -596,7 +596,6 @@ def test_an_unreadable_row_is_skipped_logged_and_left_in_place(
                 canonical_timestamp(_NOW),
             ),
         )
-        connection.commit()
     stream = StringIO()
     logger = configure_logging(stream)
     index = RecordingIndex()
@@ -614,6 +613,7 @@ def test_an_unreadable_row_is_skipped_logged_and_left_in_place(
     )
 
 
+@pytest.mark.postgres
 def test_a_row_whose_stored_scope_is_meaningless_is_unreadable_not_crashing(
     tmp_path: Path,
 ) -> None:
@@ -627,8 +627,7 @@ def test_a_row_whose_stored_scope_is_meaningless_is_unreadable_not_crashing(
     # which is also the more honest shape: this is what a catalogue
     # restored from a pre-STRICT schema could actually hold.
     hostile_fact_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute("DELETE FROM projection_outbox")
         connection.execute(
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
@@ -649,7 +648,6 @@ def test_a_row_whose_stored_scope_is_meaningless_is_unreadable_not_crashing(
                 canonical_timestamp(_NOW),
             ),
         )
-        connection.commit()
     index = RecordingIndex()
 
     report = deliver_projection_outbox(
@@ -660,6 +658,7 @@ def test_a_row_whose_stored_scope_is_meaningless_is_unreadable_not_crashing(
     assert index.projected == []
 
 
+@pytest.mark.postgres
 def test_delivery_appends_no_audit_event(tmp_path: Path) -> None:
     """Delivery is operational work (P-40)."""
     _seed_catalogue(tmp_path)
@@ -673,6 +672,7 @@ def test_delivery_appends_no_audit_event(tmp_path: Path) -> None:
     assert _audit_event_count(tmp_path) == before
 
 
+@pytest.mark.postgres
 def test_metrics_report_depth_and_age_for_the_projection_queue(
     tmp_path: Path,
 ) -> None:
@@ -694,6 +694,7 @@ def test_metrics_report_depth_and_age_for_the_projection_queue(
     assert f'queue="{OutboxQueue.EVIDENCE.value}"' not in body
 
 
+@pytest.mark.postgres
 def test_the_completion_log_carries_only_safe_counts(tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _ingest(tmp_path, ("the build is green",), 1)
@@ -734,6 +735,7 @@ def test_a_future_dated_row_clamps_to_zero_rather_than_going_negative() -> None:
     assert _oldest_age_seconds(ahead, _NOW) == 0.0
 
 
+@pytest.mark.postgres
 def test_a_corrupt_created_at_costs_the_age_gauge_not_the_report(
     tmp_path: Path,
 ) -> None:
@@ -742,8 +744,7 @@ def test_a_corrupt_created_at_costs_the_age_gauge_not_the_report(
     because COUNT(*) parses nothing."""
     _seed_catalogue(tmp_path)
     fact_ids = _ingest(tmp_path, ("the build is green",), 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute("DELETE FROM projection_outbox")
         connection.execute(
             "INSERT INTO projection_outbox (work_id, kind, fact_id, mutation_id, "
@@ -755,7 +756,6 @@ def test_a_corrupt_created_at_costs_the_age_gauge_not_the_report(
                 "9999-99-99T99:99:99.999999Z",
             ),
         )
-        connection.commit()
     metrics = Metrics()
     stream = StringIO()
     logger = configure_logging(stream)
@@ -863,10 +863,8 @@ class _StealThenFail:
         self._raise_it = raise_it
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
-        with _open_write_connection(self._data_path, create=False) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with catalogue_rows.write(self._data_path) as connection:
             connection.execute("DELETE FROM projection_outbox")
-            connection.commit()
         if self._raise_it:
             raise RuntimeError("index unreachable")
         return ProjectionFailed(code="index_rebuilding")
@@ -885,6 +883,7 @@ class _StealThenFail:
         raise NotImplementedError
 
 
+@pytest.mark.postgres
 def test_the_conditional_write_defence_skips_a_stolen_row_on_the_raise_path(
     tmp_path: Path,
 ) -> None:
@@ -900,6 +899,7 @@ def test_the_conditional_write_defence_skips_a_stolen_row_on_the_raise_path(
     assert report == DeliveryReport(delivered=0, failed=0, remaining=0)
 
 
+@pytest.mark.postgres
 def test_the_conditional_write_defence_skips_a_stolen_row_on_the_refusal_path(
     tmp_path: Path,
 ) -> None:
@@ -915,13 +915,13 @@ def test_the_conditional_write_defence_skips_a_stolen_row_on_the_refusal_path(
     assert report == DeliveryReport(delivered=0, failed=0, remaining=0)
 
 
+@pytest.mark.postgres
 def test_an_unreadable_age_without_a_logger_still_completes(tmp_path: Path) -> None:
     """The logger is optional throughout; losing the age gauge must not
     depend on there being somewhere to say so."""
     _seed_catalogue(tmp_path)
     fact_ids = _ingest(tmp_path, ("the build is green",), 1)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(tmp_path) as connection:
         connection.execute("DELETE FROM projection_outbox")
         connection.execute(
             "INSERT INTO projection_outbox (work_id, kind, fact_id, mutation_id, "
@@ -933,7 +933,6 @@ def test_an_unreadable_age_without_a_logger_still_completes(tmp_path: Path) -> N
                 "9999-99-99T99:99:99.999999Z",
             ),
         )
-        connection.commit()
 
     report = deliver_projection_outbox(
         _transactions(tmp_path),
@@ -1102,6 +1101,7 @@ def _delivery_fixture[IndexT: IndexAdapter](
     return _transactions(tmp_path), index
 
 
+@pytest.mark.postgres
 def test_the_default_chunk_size_never_calls_project_many(tmp_path: Path) -> None:
     transactions, index = _delivery_fixture(
         tmp_path, facts=3, index=BulkRecordingIndex()
@@ -1110,6 +1110,7 @@ def test_the_default_chunk_size_never_calls_project_many(tmp_path: Path) -> None
     assert report.delivered == 3 and index.bulk == [] and len(index.single) == 3
 
 
+@pytest.mark.postgres
 def test_a_chunked_pass_projects_through_project_many_and_confirms_every_row(
     tmp_path: Path,
 ) -> None:
@@ -1124,6 +1125,7 @@ def test_a_chunked_pass_projects_through_project_many_and_confirms_every_row(
     assert [len(states) for states in index.bulk] == [2, 2, 1]
 
 
+@pytest.mark.postgres
 def test_a_broken_bulk_call_demotes_the_chunk_to_the_per_fact_path(
     tmp_path: Path,
 ) -> None:
@@ -1135,6 +1137,7 @@ def test_a_broken_bulk_call_demotes_the_chunk_to_the_per_fact_path(
     assert len(index.bulk) == 1 and len(index.single) == 3
 
 
+@pytest.mark.postgres
 def test_a_misaligned_bulk_result_also_demotes(tmp_path: Path) -> None:
     class ShortIndex(BulkRecordingIndex):
         def project_many(
@@ -1150,6 +1153,7 @@ def test_a_misaligned_bulk_result_also_demotes(tmp_path: Path) -> None:
     assert report.delivered == 2 and len(index.single) == 2
 
 
+@pytest.mark.postgres
 def test_an_invalid_result_element_demotes_the_chunk(tmp_path: Path) -> None:
     """An aligned tuple carrying anything that is not an explicit
     ``FactProjected``/``ProjectionFailed`` is not a per-state answer: the
@@ -1173,6 +1177,7 @@ def test_an_invalid_result_element_demotes_the_chunk(tmp_path: Path) -> None:
     assert len(index.bulk) == 1 and len(index.single) == 2
 
 
+@pytest.mark.postgres
 def test_a_demoted_chunk_emits_the_bulk_demoted_event(tmp_path: Path) -> None:
     """P-82 gate-4 ruling (25 August 2026): demotion must be observable.
     A chunk that falls back to the per-fact path emits one safe event
@@ -1219,6 +1224,7 @@ class BulkCodedBrokenIndex(BulkRecordingIndex):
         raise _CodedError(self._code)
 
 
+@pytest.mark.postgres
 def test_a_demotion_by_a_coded_adapter_error_carries_the_safe_code(
     tmp_path: Path,
 ) -> None:
@@ -1228,7 +1234,7 @@ def test_a_demotion_by_a_coded_adapter_error_carries_the_safe_code(
     stream = StringIO()
     logger = configure_logging(stream)
     transactions, index = _delivery_fixture(
-        tmp_path, facts=3, index=BulkCodedBrokenIndex("graphiti_timeout")
+        tmp_path, facts=3, index=BulkCodedBrokenIndex("index_store_failed")
     )
 
     deliver_projection_outbox(
@@ -1242,7 +1248,7 @@ def test_a_demotion_by_a_coded_adapter_error_carries_the_safe_code(
         if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
     ]
     assert len(demoted) == 1
-    assert demoted[0]["adapter_code"] == "graphiti_timeout"
+    assert demoted[0]["adapter_code"] == "index_store_failed"
 
 
 @pytest.mark.parametrize(
@@ -1250,6 +1256,7 @@ def test_a_demotion_by_a_coded_adapter_error_carries_the_safe_code(
     ["Secret Value!", "x" * 65, 42, None],
     ids=["not-an-identifier", "too-long", "not-a-string", "absent"],
 )
+@pytest.mark.postgres
 def test_a_demotion_never_emits_an_unsafe_adapter_code(
     tmp_path: Path, unsafe_code: object
 ) -> None:
@@ -1298,6 +1305,7 @@ def _demotion_event(
     return cast(dict[str, object], demoted[0])
 
 
+@pytest.mark.postgres
 def test_a_misaligned_bulk_result_names_the_length_mismatch(tmp_path: Path) -> None:
     """P-82 gate-4 ruling: the event names the chunk size *and* a
     partition-free failure shape. A malformed answer has no exception to
@@ -1317,6 +1325,7 @@ def test_a_misaligned_bulk_result_names_the_length_mismatch(tmp_path: Path) -> N
     assert demoted["failure_shape"] == "answer_length_mismatch"
 
 
+@pytest.mark.postgres
 def test_a_non_tuple_bulk_result_names_that_shape(tmp_path: Path) -> None:
     """A bulk answer that is not a tuple at all is a different adapter
     defect from a length mismatch and must read as one."""
@@ -1338,6 +1347,7 @@ def test_a_non_tuple_bulk_result_names_that_shape(tmp_path: Path) -> None:
     assert demoted["failure_shape"] == "answer_not_a_tuple"
 
 
+@pytest.mark.postgres
 def test_an_invalid_result_element_names_that_shape(tmp_path: Path) -> None:
     """An aligned tuple of the right length whose elements are not
     explicit results is the third malformed shape."""
@@ -1356,6 +1366,7 @@ def test_an_invalid_result_element_names_that_shape(tmp_path: Path) -> None:
     assert demoted["failure_shape"] == "answer_element_invalid"
 
 
+@pytest.mark.postgres
 def test_fallback_confirms_stay_conditioned_on_the_observed_row(
     tmp_path: Path,
 ) -> None:
@@ -1366,10 +1377,8 @@ def test_fallback_confirms_stay_conditioned_on_the_observed_row(
         def project(
             self, state: ProjectedFactState
         ) -> FactProjected | ProjectionFailed:
-            with _open_write_connection(tmp_path, create=False) as connection:
-                connection.execute("BEGIN IMMEDIATE")
+            with catalogue_rows.write(tmp_path) as connection:
                 connection.execute("DELETE FROM projection_outbox")
-                connection.commit()
             self.single.append(state)
             return FactProjected()
 
@@ -1383,6 +1392,7 @@ def test_fallback_confirms_stay_conditioned_on_the_observed_row(
     assert len(index.bulk) == 1 and len(index.single) == 2
 
 
+@pytest.mark.postgres
 def test_a_poison_fact_fails_alone_under_fallback(tmp_path: Path) -> None:
     """Bulk is always broken (``BulkBrokenIndex``), so the chunk demotes to
     the per-fact path; one fact's per-fact call also raises. The other two

@@ -31,7 +31,7 @@ pytestmark = pytest.mark.postgres
 
 LIST_LENGTHS = (1, 2, 9, 1000)
 DOCUMENT = load_document()
-REGISTRY = packaged_registry("postgres")
+REGISTRY = packaged_registry()
 
 
 def _texts(shape: Shape) -> list[str]:

@@ -48,8 +48,8 @@ def is_safe_outbox_identity(value: str) -> bool:
 # typical when the vector is already there, since it includes the caller's
 # own scheduling. The foundation middleware sets a fresh list per request
 # and logs the sum on ``request_completed``: present, 0.0 included, whenever
-# the request reached that wait; absent otherwise (semantic off, SQLite with
-# or without Graphiti, a refusal before the index step, or one of the index
+# the request reached that wait; absent otherwise (semantic off, a
+# refusal before the index step, or one of the index
 # refusals ``PostgresIndex._query_vector`` lists). A list, not a value: the
 # authority runs in an ``anyio.to_thread`` worker on a copy of the
 # request's context, which a set would not leave but an append does. Both
@@ -104,15 +104,6 @@ class LogEvent(StrEnum):
     # because the query could not be embedded.
     RETRIEVE_SEMANTIC_DEGRADED = "retrieve_semantic_degraded"
     RECALL_SEMANTIC_DEGRADED = "recall_semantic_degraded"
-    # P-90 remediation ruling R4 (29 August 2026): the projection cache's
-    # four events, carrying only the closed CacheKind/CacheReason enums
-    # and the bounded cache_hits/cache_misses/cache_rows counters.
-    PROJECTION_CACHE_MISS = "projection_cache_miss"
-    PROJECTION_CACHE_WRITE_DROPPED = "projection_cache_write_dropped"
-    PROJECTION_EXTRACTION_CACHE_BATCH = "projection_extraction_cache_batch"
-    PROJECTION_EMBEDDING_CACHE_BATCH = "projection_embedding_cache_batch"
-    EDGE_BATCH_ITEM_MISSING = "edge_batch_item_missing"
-    SEMANTIC_REBUILD_NEEDED = "semantic_rebuild_needed"
     SEMANTIC_INDEX_REFUSED = "semantic_index_refused"
     SEMANTIC_INDEX_RETRYING = "semantic_index_retrying"
     SEMANTIC_INDEX_RECOVERED = "semantic_index_recovered"
@@ -130,8 +121,6 @@ class LogEvent(StrEnum):
     EMBEDDING_DRIFT_UNCONFIRMED = "embedding_drift_unconfirmed"
     EMBEDDING_DRIFT_SUSPECTED = "embedding_drift_suspected"
     EMBEDDING_DRIFT_CHECK_FAILED = "embedding_drift_check_failed"
-    # I-101: the same search refusal while a projection is in flight.
-    SEMANTIC_PROJECTION_IN_FLIGHT = "semantic_projection_in_flight"
     PROJECTION_REPAIR_ENQUEUED = "projection_repair_enqueued"
     PROJECTION_REPAIR_OVER_CAP = "projection_repair_over_cap"
     PROJECTION_REPAIR_UNREPAIRABLE = "projection_repair_unrepairable"
@@ -264,26 +253,6 @@ class QueryEmbeddingCode(StrEnum):
     QUERY_EMBEDDING_UNRECOGNISED = "query_embedding_unrecognised"
 
 
-class CacheKind(StrEnum):
-    """Which P-90 projection cache an event is about (R4). A closed enum
-    precisely so no table name ever reaches a log line."""
-
-    EXTRACTION = "extraction"
-    EMBEDDING = "embedding"
-    TIMESTAMPS = "timestamps"
-
-
-class CacheReason(StrEnum):
-    """Why a P-90 cache read produced no completed answer (R4).
-    Release-controlled and partition-free, like every other closed enum
-    here — never derived from an exception's text."""
-
-    READ_FAILED = "read_failed"
-    PAYLOAD_INVALID = "payload_invalid"
-    TIMESTAMP_CALL_FAILED = "timestamp_call_failed"
-    TIMESTAMP_PARSE_FAILED = "timestamp_parse_failed"
-
-
 @dataclass(frozen=True, slots=True)
 class _LogPayload:
     event: str
@@ -309,14 +278,6 @@ class _LogPayload:
     evidence_id: str | None
     work_id: str | None
     candidate_id: str | None
-    cache_kind: str | None
-    cache_reason: str | None
-    cache_hits: int | None
-    cache_misses: int | None
-    cache_rows: int | None
-    item: int | None
-    size: int | None
-    answered: int | None
     similarity: float | None
     canary: int | None
     drift_state: str | None
@@ -383,14 +344,6 @@ class SafeLogger:
         evidence_id: UUID | None = None,
         work_id: str | None = None,
         candidate_id: UUID | None = None,
-        cache_kind: CacheKind | None = None,
-        cache_reason: CacheReason | None = None,
-        cache_hits: int | None = None,
-        cache_misses: int | None = None,
-        cache_rows: int | None = None,
-        item: int | None = None,
-        size: int | None = None,
-        answered: int | None = None,
         similarity: float | None = None,
         canary: int | None = None,
         drift_state: str | None = None,
@@ -456,16 +409,6 @@ class SafeLogger:
             raise TypeError("work_id must be a 36-character hex/dash identity")
         if candidate_id is not None and type(candidate_id) is not UUID:
             raise TypeError("candidate_id must be a UUID")
-        if cache_kind is not None and type(cache_kind) is not CacheKind:
-            raise TypeError("cache_kind must be a CacheKind")
-        if cache_reason is not None and type(cache_reason) is not CacheReason:
-            raise TypeError("cache_reason must be a CacheReason")
-        _validate_optional_count(cache_hits, "cache_hits")
-        _validate_optional_count(cache_misses, "cache_misses")
-        _validate_optional_count(cache_rows, "cache_rows")
-        _validate_optional_count(item, "item")
-        _validate_optional_count(size, "size")
-        _validate_optional_count(answered, "answered")
         if canary is not None and (
             type(canary) is not int or not 0 <= canary < CANARY_POSITIONS
         ):
@@ -485,86 +428,6 @@ class SafeLogger:
             or event is not LogEvent.EMBEDDING_DRIFT_HELD
         ):
             raise TypeError("drift_state is pending or confirmed, on the held event")
-        _validate_edge_batch_item_missing_shape(
-            event,
-            item=item,
-            size=size,
-            answered=answered,
-            unrelated=(
-                instance_id,
-                correlation_id,
-                operation,
-                transport,
-                outcome_code,
-                duration_ms,
-                query_embedding_wait_ms,
-                dependency,
-                failure_code,
-                detail,
-                failure_shape,
-                adapter_code,
-                retry_attempt,
-                exception_type,
-                stack_location,
-                delivered,
-                failed,
-                remaining,
-                chunk_size,
-                evidence_id,
-                work_id,
-                candidate_id,
-                cache_kind,
-                cache_reason,
-                cache_hits,
-                cache_misses,
-                cache_rows,
-            ),
-        )
-
-        # No partition, query, identity, vector or exception detail belongs in
-        # these search refusal signals. The event itself is the complete shape.
-        if event in (
-            LogEvent.SEMANTIC_REBUILD_NEEDED,
-            LogEvent.SEMANTIC_PROJECTION_IN_FLIGHT,
-        ) and any(
-            value is not None
-            for value in (
-                instance_id,
-                correlation_id,
-                operation,
-                transport,
-                outcome_code,
-                duration_ms,
-                query_embedding_wait_ms,
-                dependency,
-                failure_code,
-                detail,
-                failure_shape,
-                adapter_code,
-                retry_attempt,
-                exception_type,
-                stack_location,
-                delivered,
-                failed,
-                remaining,
-                chunk_size,
-                evidence_id,
-                work_id,
-                candidate_id,
-                cache_kind,
-                cache_reason,
-                cache_hits,
-                cache_misses,
-                cache_rows,
-                item,
-                size,
-                answered,
-                similarity,
-                canary,
-                drift_state,
-            )
-        ):
-            raise TypeError("semantic refusal events accept no payload fields")
 
         self._logger.log(
             level,
@@ -596,14 +459,6 @@ class SafeLogger:
                 evidence_id=str(evidence_id) if evidence_id is not None else None,
                 work_id=work_id,
                 candidate_id=(str(candidate_id) if candidate_id is not None else None),
-                cache_kind=cache_kind.value if cache_kind is not None else None,
-                cache_reason=(cache_reason.value if cache_reason is not None else None),
-                cache_hits=cache_hits,
-                cache_misses=cache_misses,
-                cache_rows=cache_rows,
-                item=item,
-                size=size,
-                answered=answered,
                 similarity=(round(similarity, 6) if similarity is not None else None),
                 canary=canary,
                 drift_state=drift_state,
@@ -633,24 +488,6 @@ def _validate_optional_count(value: int | None, field: str) -> None:
         raise TypeError(f"{field} must be a non-negative integer")
 
 
-def _validate_edge_batch_item_missing_shape(
-    event: LogEvent,
-    *,
-    item: int | None,
-    size: int | None,
-    answered: int | None,
-    unrelated: tuple[object | None, ...],
-) -> None:
-    counts = (item, size, answered)
-    if event is LogEvent.EDGE_BATCH_ITEM_MISSING:
-        if any(value is None for value in counts):
-            raise TypeError("edge_batch_item_missing requires item, size, and answered")
-        if any(value is not None for value in unrelated):
-            raise TypeError("edge_batch_item_missing refuses unrelated fields")
-    elif any(value is not None for value in counts):
-        raise TypeError("item, size, and answered require edge_batch_item_missing")
-
-
 def _validate_optional_stack_location(value: str | None) -> None:
     if value is None:
         return
@@ -670,20 +507,16 @@ def _validate_optional_stack_location(value: str | None) -> None:
 def contain_dependency_loggers() -> None:
     """Quarantine the dependencies that log outside Cairn's vocabulary.
 
-    graphiti-core logs outside Cairn's safe event vocabulary: its FalkorDB
-    driver includes arbitrary exception messages, Cypher and complete query
-    parameters, while other children emit unstructured warnings during
-    normal extraction. Parameters can contain fact bodies and retrieval
-    queries, and I-32 permits application-owned structured events only. The
-    OpenAI SDK and its transports log provider-controlled values: the
-    x-request-id, the reason phrase and the response headers. Each namespace
+    The OpenAI SDK and its transports log provider-controlled values: the
+    x-request-id, the reason phrase and the response headers, and I-32
+    permits application-owned structured events only. Each namespace
     root gets a NullHandler and stops propagating; a NullHandler alone is
     insufficient while propagation remains enabled. Children propagate to
     their contained root. A handler someone installs on a child logger
     directly is not removed: that is a deliberate act, not an accident.
     Idempotent, so whatever builds a dependency client may call it first.
     """
-    for name in ("graphiti_core", "openai", "httpx2", "httpcore2"):
+    for name in ("openai", "httpx2", "httpcore2"):
         dependency = logging.getLogger(name)
         dependency.handlers = [logging.NullHandler()]
         dependency.propagate = False

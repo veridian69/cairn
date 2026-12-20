@@ -1,14 +1,11 @@
-"""The statement registry's generator entry point (plan slice 3, "PR C
-addendum: the statement registry"). Run by ``support.pg_statements``'s
-``generate`` command, which fails unless this test ran and passed; it
-skips unless its option is given. Before any registry exists the command
-bootstraps, so this module reads no artefact at import.
+"""The registry generator invoked by ``support.pg_statements generate-pg``.
+
+Importing this test does not require an existing registry.
 """
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,21 +13,29 @@ import pytest
 from support import pg_statements as tool
 
 
+def _report(given: str | None) -> Path | None:
+    return None if given is None else Path(given)
+
+
 @pytest.mark.postgres
 def test_generate(pytestconfig: pytest.Config, postgres_database: Any) -> None:
-    directory = pytestconfig.getoption(tool.GENERATE_OPTION)
-    if directory is None:
-        pytest.skip(f"the generator runs with {tool.GENERATE_OPTION}=DIR")
     import psycopg
 
-    entries = tool.capture_entries(Path(directory))
-    shapes = tool.generation_shapes(entries)
+    directory = pytestconfig.getoption(tool.PG_GENERATE_OPTION)
+    if directory is None:
+        pytest.skip(f"the generator runs with {tool.PG_GENERATE_OPTION}=DIR")
+    output = pytestconfig.getoption(tool.OUTPUT_OPTION)
+    assert output is not None, f"{tool.PG_GENERATE_OPTION} needs {tool.OUTPUT_OPTION}"
     with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
-        document, refused = tool.build_document(connection, shapes)
-    unexpected = {
-        json.dumps(list(s.segments)): f"{r.rule}: {r.detail}"
-        for s, r in refused.items()
-    }
-    print(json.dumps(unexpected, indent=1), file=sys.stderr)
-    assert unexpected == {}
-    tool.REGISTRY_PATH.write_text(tool.dump(document), encoding="utf-8")
+        document = tool.generate_postgres(connection, Path(directory))
+    try:
+        packaged = json.loads(tool.REGISTRY_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        packaged = {"statements": []}
+    tool.checked_removals(
+        packaged,
+        document,
+        accept=pytestconfig.getoption(tool.ACCEPT_REMOVALS_OPTION),
+        report=_report(pytestconfig.getoption(tool.REPORT_OPTION)),
+    )
+    Path(output).write_text(tool.dump(document), encoding="utf-8")

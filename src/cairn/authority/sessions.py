@@ -55,8 +55,8 @@ from cairn.authority.session_types import (
     SessionSnapshot,
 )
 from cairn.catalogue.audit import ActionKind, AuditValueError, Classification, Outcome
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp
 from cairn.catalogue.store import CatalogueStore, Utf8Text
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CompoundTransaction,

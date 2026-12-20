@@ -16,8 +16,6 @@ import httpx
 import pytest
 from test_arrival_briefing import memory_support as memory_support
 
-from cairn.catalogue.sqlite import read_connection
-
 WORKER = Path(__file__).with_name("session_process_worker.py")
 
 
@@ -122,7 +120,7 @@ def test_fresh_server_and_client_resume_without_callback(
                 assert interrupted["callbacks"] == 0
                 assert interrupted["state"] == "pending"
                 assert doomed.wait(timeout=5) == 73
-            with read_connection(instance.data_path) as connection:
+            with instance.write() as connection:
                 gap_ids = [
                     row[0]
                     for row in connection.execute(
@@ -147,5 +145,5 @@ def test_fresh_server_and_client_resume_without_callback(
         with server(instance, listener):
             again = invoke("resume", packet)
             assert again == recovered
-        with read_connection(instance.data_path) as connection:
+        with instance.write() as connection:
             assert connection.execute("SELECT count(*) FROM facts").fetchone()[0] == 1

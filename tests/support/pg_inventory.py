@@ -82,66 +82,6 @@ CATALOGUE_SITES = {
     ("verification.py", "_verify_memory_receipt"): "slice 4",
 }
 
-# Registered sites that only SQLite runs: the registry holds them because
-# the SQLite capture issues them, and the registry is shared by both
-# dialects, so it cannot drop a site for one dialect alone. Each is reported apart, never as PostgreSQL work pending, and
-# a run of every package fails if one ran on PostgreSQL or left the registry.
-_SQLITE_DELIVERY = (
-    "evidence delivery's SQLite path; PostgreSQL delivers in one transaction "
-    "per row (design note 1) and never sends it"
-)
-SQLITE_ONLY_SITES = {
-    "src/cairn/evidence/delivery.py::_fetch_batch#1": _SQLITE_DELIVERY,
-    "src/cairn/evidence/delivery.py::_confirm_delivered.<locals>.work#1": (
-        _SQLITE_DELIVERY
-    ),
-    # Closed as replaced (plan slice 5, PR 5.1 step 4): PostgreSQL's retry
-    # record is _record_retry.<locals>.work#1 and _deliver_row.<locals>.work#3,
-    # which run there.
-    "src/cairn/evidence/delivery.py::_confirm_failure.<locals>.work#1": (
-        "replaced on PostgreSQL by the retry recorder of the one-transaction "
-        "delivery (design note 1), whose sites run there; evidence delivery's "
-        "SQLite path alone sends it"
-    ),
-    "src/cairn/catalogue/verification.py::_verify_evidence_outbox#1": (
-        "the custody verifier's SQLite scan of the evidence outbox, one "
-        "statement; PostgreSQL reads the queue in pages (design note 2) and "
-        "never sends it"
-    ),
-    **{
-        f"src/cairn/projection/rebuild.py::{site}": (
-            "rebuild-index's projecting pass, SQLite with Graphiti's; on "
-            "PostgreSQL the command only stages rows and the serving "
-            "delivery worker projects (slice 6, decision 11)"
-        )
-        for site in (
-            "_stored_facts#1",
-            "_stored_facts#2",
-            "_discharge.<locals>.work#1",
-            "_discharge_bulk.<locals>.work#1",
-        )
-    },
-    "src/cairn/authority/retrieval.py::_index_pending#1": (
-        "retrieve's I-83 check, made on SQLite with Graphiti alone; on "
-        "PostgreSQL pending projection work means not yet indexed and the "
-        "check is skipped by dialect (slice 6, ruling 4; note 3a, decision 5)"
-    ),
-}
-
-
-def sqlite_only_problems(ran: set[str], registered: set[str]) -> list[str]:
-    """What a run of every package may not show of ``SQLITE_ONLY_SITES``:
-    a listed site that ran on PostgreSQL, or one the registry no longer
-    names."""
-    return sorted(
-        [f"{site}: ran on PostgreSQL" for site in SQLITE_ONLY_SITES if site in ran]
-        + [
-            f"{site}: not in the registry"
-            for site in SQLITE_ONLY_SITES
-            if site not in registered
-        ]
-    )
-
 
 def shape_id(segments: list[str]) -> str:
     return hashlib.sha256(shape_key(Shape(tuple(segments))).encode()).hexdigest()[:12]
@@ -237,10 +177,8 @@ def inventory(directory: Path) -> str:
     add("")
     add("| Shape | Verb | Tables | Producer packages | Slice |")
     add("|---|---|---|---|---|")
-    # A shape whose every site is SQLite's alone is reported with them.
-    alone = [e for e in entries if set(e["sites"]) <= set(SQLITE_ONLY_SITES)]
     for e in sorted(entries, key=lambda e: shape_id(e["text"])):
-        if tuple(e["text"]) in shapes_run or e in alone:
+        if tuple(e["text"]) in shapes_run:
             continue
         packages = sorted({package(s) for s in e["sites"]})
         slices = sorted({slice_of(s) for s in e["sites"]})
@@ -260,22 +198,9 @@ def inventory(directory: Path) -> str:
     add("")
     add("| Site | Package | Slice |")
     add("|---|---|---|")
-    for site in sorted(registered_sites - set(sites_run) - set(SQLITE_ONLY_SITES)):
+    for site in sorted(registered_sites - set(sites_run)):
         add(f"| `{site}` | {package(site)} | {slice_of(site)} |")
     add("")
-    add("## Producer sites SQLite's alone")
-    add("")
-    add("| Site | Why |")
-    add("|---|---|")
-    for site, why in sorted(SQLITE_ONLY_SITES.items()):
-        ran = " (RAN ON POSTGRESQL)" if site in sites_run else ""
-        add(f"| `{site}`{ran} | {why} |")
-    add("")
-    add("| Shape of those sites alone | Verb | Tables |")
-    add("|---|---|---|")
-    for e in sorted(alone, key=lambda e: shape_id(e["text"])):
-        ran = " (RAN ON POSTGRESQL)" if tuple(e["text"]) in shapes_run else ""
-        add(f"| `{shape_id(e['text'])}`{ran} | {e['verb']} | {tables(e)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -384,21 +309,6 @@ def main(argv: list[str]) -> int:
         full = set(argv) == set(PACKAGES)
         logged = records(Path(fresh)) if full else []
         unpaired = missing_pairs(logged, postgres_only()) if full else []
-        resolver = Sites()
-        misplaced = (
-            sqlite_only_problems(
-                {logged_site(record["frames"], resolver) or "" for record in logged},
-                {
-                    site
-                    for entry in json.loads(REGISTRY_PATH.read_text("utf-8"))[
-                        "statements"
-                    ]
-                    for site in entry["sites"]
-                },
-            )
-            if full
-            else []
-        )
     sys.stdout.write(
         "## Run\n\n"
         f"- Commit: `{commit}`; working tree {'clean' if clean else 'NOT clean'}.\n"
@@ -429,11 +339,7 @@ def main(argv: list[str]) -> int:
         print("a declared PostgreSQL-only statement did not run:", file=sys.stderr)
         for pair in unpaired:
             print(f"  {pair}", file=sys.stderr)
-    if misplaced:
-        print("a site listed as SQLite's alone is misplaced:", file=sys.stderr)
-        for problem in misplaced:
-            print(f"  {problem}", file=sys.stderr)
-    failed = completed.returncode or unassigned or overdue or unproven or misplaced
+    failed = completed.returncode or unassigned or overdue or unproven
     return 1 if failed else 0
 
 

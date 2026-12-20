@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+# Recover administrator access to a Compose-run Cairn instance whose only
+# administrator token is lost: stop the cairn service, run
+# `cairn recover --label`, save the new token to an owner-only file and start
+# the project again. See deploy/compose/README.md, "Recover a lost
+# administrator token".
+set -euo pipefail
+# An exported CDPATH would make `cd -- DIR` act on another directory.
+unset CDPATH
+# Every file this script creates is owner-only from its first moment.
+umask 077
+
+readonly EXIT_USAGE=2
+readonly EXIT_REFUSED=3
+readonly EXIT_STOPPED=4
+readonly EXIT_START_FAILED=5
+
+program=${0##*/}
+script_path=$0
+
+usage() {
+  cat <<EOF
+Usage:
+  $program --realm REALM --label LABEL --credential-file PATH --project-dir DIR
+  $program --realm REALM --label LABEL --credential-file PATH -- COMPOSE...
+  $program --from-result FILE --realm REALM --credential-file PATH
+
+Mint a replacement administrator credential with 'cairn recover --label'.
+Recover adds one human principal named LABEL, one credential for it and one
+realm-root grant-manage grant. It restores and revokes nothing.
+
+Options:
+  --realm REALM            The existing Cairn realm. For a guided installation,
+                           use the recovery realm shown by 'cairn-install status',
+                           or 'local' when no recovery realm is shown.
+  --label LABEL            An unused principal label: 1-63 lowercase letters,
+                           digits or hyphens, starting with a letter and
+                           ending with a letter or digit.
+  --credential-file PATH   Absolute path of a new file for the token. It must
+                           not exist, not even as a symlink. Its directory is
+                           created with mode 0700 if missing; if it exists it
+                           must be the caller's and have no group or other
+                           permissions. It must not lie inside a Git work tree.
+  --project-dir DIR        The Compose guide's manual project, run from DIR as
+                             docker compose --env-file ../images.lock \\
+                               --env-file .env -f compose.yaml ...
+  -- COMPOSE...            Any other project: its whole Compose invocation,
+                           used unchanged for every call, for example
+                             -- docker compose --project-directory I \\
+                               --env-file I/compose.env -f I/compose.yaml \\
+                               -p cairn-install-NAME
+  --from-result FILE       Finish from a result an earlier run retained: check
+                           it and install its token into PATH without running
+                           recover again or touching Docker. FILE is deleted
+                           once its token is saved.
+  -h, --help               Show this help.
+
+Order: refuse what can be refused (formats, paths, Compose checks), create
+the credential file, 'stop cairn', 'run --rm cairn recover', save the token,
+print the identifiers, 'up -d --wait --wait-timeout 330'. Recover's own
+refusals, such as realm_unknown, come after the stop.
+
+The recover one-off runs without Docker logging: recover prints the token on
+its standard output, and any logging driver would keep a copy of it. The
+'run' call alone gets a private Compose override setting the cairn service's
+logging driver to 'none'. Before the stop, the script refuses unless the
+project rendered with that override equals the project without it apart from
+that one setting. Compose reads only the override when an invocation names no
+-f, so an invocation after -- must name the project's files with -f.
+
+A Garden-enabled installation is refused before the stop: if the project has
+a 'garden' service in any profile or a 'garden' container, this script does
+not handle it, and recovering one is not yet supported by a scripted
+procedure.
+
+Standard output on success, printed as soon as the token is saved:
+  principal_id=UUID
+  credential_id=UUID
+  credential_file=PATH
+
+Exit status:
+  0    Success; Cairn was started again (or, with --from-result, the token
+       was installed).
+  2    Usage error. Nothing was done.
+  3    Refused before the stop; at most a new credential directory exists.
+  4    Failed after the stop began; no credential was saved; Cairn is
+       stopped (if the stop itself failed, it may be stopped).
+  5    The credential was saved, but starting Cairn failed.
+  130  Interrupted (INT); 143 terminated (TERM). Clean-up as for 4; a
+       further INT or TERM during clean-up is ignored.
+  Any other status comes from an unexpected failed command.
+After the stop, every failure prints the exact command that starts Cairn.
+The recover one-off is named cairn-recover-<random>. If recover is cut off,
+the script removes that container with 'docker rm -f' and waits until it is
+gone before printing the start command; if it cannot, it names the container
+and the command that removes it, which must run before Cairn is started.
+EOF
+}
+
+usage_error() {
+  printf '%s: %s\n' "$program" "$1" >&2
+  printf "Run '%s --help' for usage.\n" "$program" >&2
+  exit "$EXIT_USAGE"
+}
+
+refuse() {
+  printf '%s: %s\n' "$program" "$1" >&2
+  exit "$EXIT_REFUSED"
+}
+
+realm=''
+label=''
+credential_file=''
+project_dir=''
+from_result=''
+have_invocation=0
+compose=()
+
+while (( $# > 0 )); do
+  case $1 in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --realm|--label|--credential-file|--project-dir|--from-result)
+      (( $# >= 2 )) || usage_error "$1 needs a value"
+      case $1 in
+        --realm) realm=$2 ;;
+        --label) label=$2 ;;
+        --credential-file) credential_file=$2 ;;
+        --project-dir) project_dir=$2 ;;
+        --from-result) from_result=$2 ;;
+      esac
+      shift 2
+      ;;
+    --)
+      shift
+      have_invocation=1
+      compose=("$@")
+      break
+      ;;
+    *)
+      usage_error "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ -n $realm ]] || usage_error 'missing --realm'
+[[ -n $credential_file ]] || usage_error 'missing --credential-file'
+if [[ -n $from_result ]]; then
+  if [[ -n $label || -n $project_dir ]] || (( have_invocation )); then
+    usage_error '--from-result takes only --realm and --credential-file'
+  fi
+else
+  [[ -n $label ]] || usage_error 'missing --label'
+  if [[ -n $project_dir ]] && (( have_invocation )); then
+    usage_error 'give either --project-dir or a Compose invocation after --, not both'
+  fi
+  if [[ -z $project_dir ]] && (( ! have_invocation )); then
+    usage_error 'missing --project-dir or a Compose invocation after --'
+  fi
+  if (( have_invocation )) && (( ${#compose[@]} == 0 )); then
+    usage_error 'empty Compose invocation after --'
+  fi
+fi
+
+# Stages, in order: init, created (credential file exists), stopping,
+# recovering, recovered, saved (the token is saved), starting, started.
+stage=init
+result_file=''
+work_dir=''
+compose_pid=''
+start_command=''
+docker_cli=()
+oneoff=''
+# 1 while a recover one-off may exist that its own --rm has not removed.
+oneoff_pending=0
+
+finish() {
+  local status=$?
+  trap - EXIT
+  # A second Ctrl-C must not cut the clean-up short.
+  trap '' INT TERM
+  # Recover was cut off if its Compose call was still running.
+  local cut_off=0
+  if [[ -n $compose_pid && $stage == recovering ]]; then
+    cut_off=1
+  fi
+  # A child still running would keep writing the result: end it first.
+  if [[ -n $compose_pid ]]; then
+    kill -TERM "$compose_pid" 2>/dev/null || true
+    wait "$compose_pid" 2>/dev/null || true
+  fi
+  # Ending the Compose client does not end the container it started. Remove
+  # the recover one-off by name before the result is judged or a start
+  # command is offered: it would otherwise hold the catalogue lease, and
+  # could commit a principal whose token nobody captures.
+  local oneoff_left=0
+  if (( oneoff_pending )); then
+    if ! remove_oneoff; then
+      oneoff_left=1
+    fi
+  fi
+  case $stage in
+    created|stopping|recovering|recovered)
+      rm -f -- "$credential_file"
+      ;;
+  esac
+  if [[ $stage == saved && -n $result_file && -s $result_file ]]; then
+    # The token is already in the credential file: the result is a second
+    # copy, so finish what the interrupted step was doing and remove it.
+    printf '%s: the credential is saved at %s\n' "$program" "$credential_file" >&2
+    print_ids "$result_file" || true
+    rm -f -- "$result_file"
+  fi
+  if [[ -n $result_file && -e $result_file ]]; then
+    if [[ -s $result_file ]]; then
+      printf '%s: the result of recover is kept, owner-only, at\n  %s\n' \
+        "$program" "$result_file" >&2
+      printf 'It may hold a live replacement token: do not open, print or copy it.\n' >&2
+      printf "Show it without the token with:\n  jq 'del(.token)' %q\n" \
+        "$result_file" >&2
+      printf 'If it is a valid result, install its token without running recover again:\n  %q --from-result %q --realm %q --credential-file NEW_ABSOLUTE_PATH\n' \
+        "$script_path" "$result_file" "$realm" >&2
+      printf 'Each recover run mints another principal and credential.\n' >&2
+    else
+      rm -f -- "$result_file"
+      if (( cut_off )); then
+        printf '%s: recover was stopped before it returned a result. If it had already committed, label %s now exists without a saved token: use a new label for the next run.\n' \
+          "$program" "$label" >&2
+      fi
+    fi
+  fi
+  if [[ -n $work_dir ]]; then
+    rm -rf -- "$work_dir"
+  fi
+  [[ -n $from_result ]] && exit "$status"
+  if (( oneoff_left )); then
+    printf '%s: the recover container %s could not be removed. Remove it before starting Cairn, with:\n  %s\n' \
+      "$program" "$oneoff" "$(printf '%q ' "${docker_cli[@]}")rm -f $oneoff" >&2
+  fi
+  case $stage in
+    stopping)
+      printf '%s: Cairn may be stopped. Start it with:\n  %s\n' \
+        "$program" "$start_command" >&2
+      ;;
+    recovering|recovered|saved)
+      printf '%s: Cairn is stopped. Start it with:\n  %s\n' \
+        "$program" "$start_command" >&2
+      ;;
+    starting)
+      printf '%s: Cairn did not start. Start it with:\n  %s\n' \
+        "$program" "$start_command" >&2
+      ;;
+  esac
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+name_pattern='^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+
+[[ $realm =~ $name_pattern ]] || refuse 'invalid Cairn realm identifier'
+if [[ -z $from_result ]]; then
+  [[ $label =~ $name_pattern ]] || refuse 'invalid Cairn recovery label'
+fi
+command -v jq >/dev/null || refuse 'jq is required'
+command -v timeout >/dev/null || refuse 'timeout (coreutils) is required'
+
+# The token's directory: absolute, private, and outside every Git work tree,
+# wherever this script itself was run from. A work tree is recognised by a
+# .git entry in the directory or any ancestor.
+[[ $credential_file == /* ]] || refuse 'credential path must be absolute'
+[[ $credential_file != */ ]] || refuse 'credential path must name a file'
+credential_dir=$(realpath -m -- "$(dirname -- "$credential_file")")
+probe=$credential_dir
+while :; do
+  if [[ -e $probe/.git ]]; then
+    refuse "credential directory must be outside a Git work tree: $probe"
+  fi
+  [[ $probe == / ]] && break
+  probe=$(dirname -- "$probe")
+done
+if [[ -e $credential_dir || -L $credential_dir ]]; then
+  [[ -d $credential_dir && ! -L $credential_dir ]] ||
+    refuse 'credential directory is not a directory'
+  [[ $(stat -c '%u' -- "$credential_dir") == "$(id -u)" ]] ||
+    refuse 'credential directory is not owned by the caller'
+  (( (8#$(stat -c '%a' -- "$credential_dir") & 8#077) == 0 )) ||
+    refuse 'credential directory has group or other permissions; choose a private directory'
+else
+  install -d -m 0700 -- "$credential_dir"
+fi
+credential_file=$credential_dir/$(basename -- "$credential_file")
+if [[ -e $credential_file || -L $credential_file ]]; then
+  refuse 'credential path already exists; refusing to overwrite it'
+fi
+
+# Exactly one JSON value: a successful recover of this realm by label.
+# shellcheck disable=SC2016  # $realm and $uuid are jq variables
+validate='
+  select(type == "array" and length == 1) | .[0] |
+  select(type == "object" and .status == "ok" and .operation == "recover" and
+         .realm_id == $realm and
+         (.principal_id | type == "string" and test("^" + $uuid + "$")) and
+         (.credential_id | type == "string" and test("^" + $uuid + "$"))) |
+  . as $result | .token |
+  select(type == "string" and
+    test("^cairn1\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.[A-Za-z0-9_-]{43}$") and
+    startswith("cairn1." + $result.credential_id + "."))'
+ids='.[0] | "principal_id=\(.principal_id)\ncredential_id=\(.credential_id)"'
+
+create_credential_file() {
+  if ! (set -C; : > "$credential_file") 2>/dev/null; then
+    refuse 'credential path already exists; refusing to overwrite it'
+  fi
+  stage=created
+  chmod 0600 -- "$credential_file"
+}
+
+# Writes the token of a valid result into the credential file; the token
+# never passes through a shell variable or an argument.
+save_token() {
+  jq -ers --arg realm "$realm" --arg uuid "$uuid" "$validate" \
+    "$1" > "$credential_file" 2>/dev/null &&
+    [[ -s $credential_file && $(stat -c '%a' -- "$credential_file") == 600 ]]
+}
+
+print_ids() {
+  jq -rs "$ids" "$1"
+  printf 'credential_file=%s\n' "$credential_file"
+}
+
+if [[ -n $from_result ]]; then
+  [[ -f $from_result && ! -L $from_result ]] ||
+    refuse 'retained result is not a regular file'
+  create_credential_file
+  if ! save_token "$from_result"; then
+    rm -f -- "$credential_file"
+    stage=init
+    refuse 'retained result is not a valid recover result for this realm; nothing was installed'
+  fi
+  stage=saved
+  print_ids "$from_result"
+  rm -f -- "$from_result"
+  stage=started
+  exit 0
+fi
+
+if [[ -n $project_dir ]]; then
+  [[ -d $project_dir ]] || refuse "not a directory: $project_dir"
+  cd -- "$project_dir"
+  compose=(docker compose --env-file ../images.lock --env-file .env
+    -f compose.yaml)
+fi
+start_command="cd $(printf '%q' "$PWD") && $(printf '%q ' "${compose[@]}")up -d --wait --wait-timeout 330"
+
+# The docker command of the invocation: the words before 'compose', so
+# that the one-off is removed through the same client, host and context.
+docker_cli=()
+for word in "${compose[@]}"; do
+  [[ $word == compose ]] && break
+  docker_cli+=("$word")
+done
+if (( ${#docker_cli[@]} == ${#compose[@]} || ${#docker_cli[@]} == 0 )); then
+  refuse "cannot find the docker command before 'compose' in the Compose invocation"
+fi
+oneoff=cairn-recover-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+[[ $oneoff =~ ^cairn-recover-[0-9a-f]{16}$ ]] ||
+  refuse 'could not choose a name for the recover container'
+
+# Lists a container named exactly $oneoff; fails if docker cannot answer.
+oneoff_exists() {
+  local names
+  # Bounded: during clean-up INT and TERM are ignored, so a daemon that has
+  # stopped answering must not hang the script.
+  names=$(timeout 15 "${docker_cli[@]}" ps -a --filter "name=^/${oneoff}\$" \
+    --format '{{.Names}}' < /dev/null) || return 2
+  [[ -n $names ]]
+}
+
+# Removes the one-off by name, once, and waits until it is gone.
+remove_oneoff() {
+  local tries
+  timeout 15 "${docker_cli[@]}" rm -f "$oneoff" < /dev/null > /dev/null 2>&1 || true
+  for (( tries = 0; tries < 20; tries++ )); do
+    if oneoff_exists; then
+      sleep 0.5
+    elif (( $? == 1 )); then
+      return 0
+    else
+      return 1
+    fi
+  done
+  return 1
+}
+
+# Runs one Compose call in the background so that INT and TERM are handled
+# at once; the EXIT trap ends a call still running.
+run_compose() {
+  local status=0
+  "${compose[@]}" "$@" < /dev/null &
+  compose_pid=$!
+  wait "$compose_pid" || status=$?
+  compose_pid=''
+  return "$status"
+}
+
+run_compose config -q >&2 || refuse 'the Compose project configuration was refused'
+
+work_dir=$(mktemp -d -- "$credential_dir/.recover-work.XXXXXXXX")
+
+# Garden shares the cairn container's network namespace; restarting Cairn
+# without it is the installer's job. A profiled service shows only with
+# --profile '*'; a container shows in 'ps -a' whatever the profiles.
+if ! run_compose --profile '*' config --services > "$work_dir/services" ||
+    ! run_compose ps -a --services > "$work_dir/containers"; then
+  refuse "could not list the project's services and containers"
+fi
+if grep -qx garden -- "$work_dir/services" "$work_dir/containers"; then
+  refuse 'this project has a Garden service or container: this script does not handle a Garden-enabled installation, and recovering one is not yet supported by a scripted procedure'
+fi
+
+# The recover one-off must not reach a Docker logging driver.
+no_logging=$work_dir/no-logging.yaml
+printf 'services:\n  cairn:\n    logging: !override\n      driver: none\n' \
+  > "$no_logging"
+# shellcheck disable=SC2016  # $model and $quiet are jq variables
+same_but_logging='
+  ($model | length) == 1 and ($quiet | length) == 1 and
+  $quiet[0].services.cairn.logging == {"driver": "none"} and
+  ($model[0] | del(.services.cairn.logging)) ==
+    ($quiet[0] | del(.services.cairn.logging))'
+if ! run_compose config --format json > "$work_dir/model.json" ||
+    ! run_compose -f "$no_logging" config --format json \
+      > "$work_dir/quiet.json" ||
+    ! jq -en --slurpfile model "$work_dir/model.json" \
+      --slurpfile quiet "$work_dir/quiet.json" "$same_but_logging" \
+      > /dev/null 2>&1; then
+  refuse 'cannot run recover without Docker logging for this Compose invocation; name the project'"'"'s files with -f'
+fi
+# The rendered models may hold interpolated values: keep them no longer.
+rm -f -- "$work_dir/model.json" "$work_dir/quiet.json"
+
+# The name is random, but a container already holding it would make the
+# run fail after the stop: refuse now instead.
+if oneoff_exists; then
+  refuse "a container named $oneoff already exists"
+elif (( $? != 1 )); then
+  refuse 'docker could not list containers'
+fi
+
+# Everything refusable has been refused. From here on, changes.
+create_credential_file
+result_file=$(mktemp -- "$credential_dir/.recover-result.XXXXXXXX")
+
+stage=stopping
+if ! run_compose stop cairn >&2; then
+  printf '%s: stopping the cairn service failed\n' "$program" >&2
+  exit "$EXIT_STOPPED"
+fi
+
+stage=recovering
+oneoff_pending=1
+if ! run_compose -f "$no_logging" run --rm --name "$oneoff" cairn recover \
+    --config /etc/cairn/config.yaml --realm "$realm" --label "$label" \
+    > "$result_file"; then
+  printf '%s: recover failed; any refusal code it gave is above\n' \
+    "$program" >&2
+  exit "$EXIT_STOPPED"
+fi
+# Compose's --rm removed the one-off when recover returned.
+oneoff_pending=0
+stage=recovered
+
+if ! save_token "$result_file"; then
+  printf '%s: the recover result is not a valid recover result for realm %s\n' \
+    "$program" "$realm" >&2
+  exit "$EXIT_STOPPED"
+fi
+# From here a complete credential exists: nothing removes it.
+stage=saved
+print_ids "$result_file"
+rm -f -- "$result_file"
+stage=starting
+if ! run_compose up -d --wait --wait-timeout 330 >&2; then
+  printf '%s: the credential is saved and valid, but starting Cairn failed\n' \
+    "$program" >&2
+  exit "$EXIT_START_FAILED"
+fi
+stage=started
+printf '%s: Cairn is started again\n' "$program" >&2

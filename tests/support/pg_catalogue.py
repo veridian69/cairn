@@ -72,9 +72,7 @@ def manifest() -> dict[str, Any]:
     return loaded
 
 
-# The columns that are TEXT in SQLite and bytea in PostgreSQL, because a raw
-# U+0000 can pass today's validation into them: design, "Caller text is
-# stored as bytes (D8)", revision 6. The manifest holds them.
+# The manifest names the columns that store UTF-8 text as bytea to admit U+0000.
 UTF8_BYTES_COLUMNS = frozenset(
     (entry["table"], entry["column"]) for entry in manifest()["utf8_bytes_columns"]
 )
@@ -161,10 +159,8 @@ def database_privilege_statements(name: str, arrangement: Arrangement) -> sql.Co
 
 def without_recorded_baseline(connection: Any) -> None:
     """Removes the row the runner recorded in the template's
-    ``schema_migrations``, and commits, so a clone's tables all start empty,
-    as ``sqlite_ddl.build_empty_catalogue`` builds SQLite's side of the
-    differential tests. As the bootstrap superuser, with the immutability
-    triggers held off for this one transaction."""
+    ``schema_migrations``, so a clone's tables all start empty. As the
+    bootstrap superuser, with immutability triggers held off for this transaction."""
     connection.execute("SET LOCAL session_replication_role = replica")
     connection.execute(
         sql.SQL("DELETE FROM {}.schema_migrations").format(sql.Identifier(SCHEMA))

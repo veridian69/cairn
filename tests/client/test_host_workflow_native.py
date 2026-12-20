@@ -254,9 +254,8 @@ def test_real_scoped_checkpoint_receipt_and_recovery(
     )
     # The fixture actor starts with no operations. Add a separate immutable,
     # internal-only synthetic grant using the existing fixture catalogue.
-    from cairn.catalogue.sqlite import _open_write_connection, read_connection
 
-    with _open_write_connection(instance.data_path, create=False) as con:
+    with instance.write() as con:
         con.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
             "operations, read_clearance, write_classifications, delegable_operations, "
@@ -266,7 +265,6 @@ def test_real_scoped_checkpoint_receipt_and_recovery(
             "WHERE principal_id = ?",
             (str(uuid4()), '["ingest","retrieve"]', '["internal"]', str(principal)),
         )
-        con.commit()
     skill = root / "work/.agents/skills/cairn-memory/SKILL.md"
     (root / "host-config/bridge.json").write_text(
         json.dumps(
@@ -353,7 +351,7 @@ def test_real_scoped_checkpoint_receipt_and_recovery(
             assert result.input_bytes > 0 and result.output_bytes > len(
                 skill.read_bytes()
             )
-            with read_connection(instance.data_path) as con:
+            with instance.write() as con:
                 assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
             # Same exact scope and profile/turn, explicitly new controller invocation.
             recovery = native().Invocation(

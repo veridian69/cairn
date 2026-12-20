@@ -9,9 +9,9 @@ This is the repository-local Cairn contract. It was extracted from section 6 of 
 Cairn is a standalone open-source product with its own repository, versioned API, and compatibility promise. The entire project — server, client SDKs, protocol definitions, specifications, documentation, tests, and deployment artefacts — is licensed under **Apache-2.0**. Drystane is its flagship consumer, not its owner. Everything in this section must hold for *any* consumer.
 
 Cairn's authoritative fact catalogue owns fact identity, scope, provenance,
-trust and temporal history. Extraction and semantic/graph search engines,
-including Graphiti, are rebuildable indexes behind a Cairn-owned adapter; they
-are never the authorisation or knowledge authority. An immutable assertion
+trust and temporal history. Extraction and semantic/graph search engines are
+rebuildable indexes behind a Cairn-owned adapter; they are never the
+authorisation or knowledge authority. An immutable assertion
 accepted into custody may produce one or more facts. Promotion and invalidation
 address those fact identities, not an extraction engine's episode identifiers.
 
@@ -125,6 +125,10 @@ Rules:
   realm-root grants only when the realm is empty. The same local path assigns
   or recovers non-delegable `grant-manage`. Every action enters immutable audit
   history. Credential material is emitted once; only its verifier is stored.
+  A local operator command with the same access (`cairn derive-descriptors`)
+  may write derived descriptors: its authority is that access, the principal
+  it names is attribution, and each row's audit event carries no credential
+  or grant.
 - Every request is associated with an authenticated principal. Server-side
   grants constrain that principal's operations, scope roots and permitted
   classifications; a caller-supplied scope is a request, not authority.
@@ -394,12 +398,11 @@ memory fact (in `recall`, `recall-page`, `history` and `suggest`) carries
 `supersedes`, at most 16 identities, sorted, of facts the caller may see that
 were invalidated with it as their replacement; absent when there are none, and
 counted in the response budget like every other field.
-The reverse index on `(superseded_by, fact_id)` exists only on PostgreSQL.
-SQLite scans the small predecessor table and stays at schema 13, the version
-accepted by the SQLite-to-PostgreSQL store move.
+The PostgreSQL reverse index on `(superseded_by, fact_id)` supports
+predecessor lookup.
 
-On a PostgreSQL store, each item of the memory surface's `remember` `facts`
-may also carry descriptors: `subject` (1 to 160 UTF-8 bytes), `questions` (at
+Each item of the memory surface's `remember` `facts` may also carry
+descriptors: `subject` (1 to 160 UTF-8 bytes), `questions` (at
 most 5, each 8 to 200 bytes, distinct after casefolding) and `identifiers` (at
 most 16, each 1 to 128 bytes, no control characters). The canonical JSON of a
 fact's descriptors is at most 2,048 bytes. Absent, null and an empty list mean
@@ -413,36 +416,37 @@ and an instance-chain `ingest` denial with reason `invalid_descriptors` and
 no fingerprint. Every descriptor string is then screened as fact bodies are,
 under the writer lock, with field paths `facts[i].subject`,
 `facts[i].questions[j]` and `facts[i].identifiers[j]`; a finding is
-`secret_rejected` and stores nothing. A SQLite store, which stays at schema 13
-and has no table for them, refuses well-formed descriptors after `ingest`
-standing is proven with `invalid_request` and a realm-chain `ingest` denial
-with reason `not_supported_on_sqlite`. The idempotency digest covers
+`secret_rejected` and stores nothing. The idempotency digest covers
 descriptors only when some fact carries them, so a remember without them
-keeps its digest. On PostgreSQL every newly committed `remember` result,
-a plain one included, carries `advice`: for each new fact saved without
-`questions`, its `fact_id` with the closed code `descriptors_absent`, and
-`[]` when every new fact has questions. It is absent on SQLite and on the
-contract `ingest` operation, which is unchanged. A replay returns the result
-as stored, so a result stored before `advice` existed replays without it.
+keeps its digest. Every newly committed `remember` result, a plain one
+included, carries `advice`: for each new fact saved without `questions`, its
+`fact_id` with the closed code `descriptors_absent`, and `[]` when every
+new fact has questions. The contract `ingest` operation omits `advice`.
+A replay returns the result as stored, including any historical omission
+of `advice`.
 The stored result of a `remember` with descriptors also records, per
 described fact, the SHA-256 of its stored descriptor bytes; it is not part
 of the public result. The verifier takes such a record only from an
 assertion result whose original audit event is a successful realm `ingest`
-naming exactly that result's assertion and facts, and refuses any such
-record on SQLite. It requires every `fact_descriptors` row to be at its
-fact's own `recorded_at` and to match a record exactly, every record to
-have its row, and `fact_descriptors` row content to obey the bounds above;
-it requires `fact_derived_descriptors` to be empty until its writer exists.
+naming exactly that result's assertion and facts. It requires every
+`fact_descriptors` row to be at its fact's own `recorded_at` and to match
+a record exactly, every record to have its row, and `fact_descriptors` row
+content to obey the bounds above.
 So a row is bound to the ingest whose hash-chained event names its fact.
 The digest itself lives in the stored result, which is not hash-chained:
 a writer able to rewrite a fact's row and its own ingest's
-stored result consistently is not detected. `history` lists, in `descriptors`, the
+stored result consistently is not detected. It requires every
+`fact_derived_descriptors` row to name a known recipe, hold a legal
+descriptor and be bound by exactly one `derive-descriptors` event of its
+fact's realm, at the realm's root scope and the row's `recorded_at`,
+naming the row's principal, whose digest covers the fact, recipe,
+principal and descriptor bytes. `history` lists, in `descriptors`, the
 descriptors of each disclosed fact that has any, with their author
 (`principal_id`, the fact's assertion principal) and `recorded_at`, after
 every other record and within the byte budget; absent when there are none.
 Descriptors never appear in a `recall`, `recall-page` or `suggest` hit. The
 tables `fact_descriptors` and `fact_derived_descriptors` exist only on
-PostgreSQL; the store move creates them empty and a backup carries them.
+PostgreSQL, and a backup carries them.
 
 The memory surface's `recall` accepts two optional request fields;
 either may be absent, and an explicit null is refused as `invalid_request`.
@@ -546,22 +550,57 @@ ignored), ISO dates that exist in the calendar, and words joined by `.`, `-`,
   its successor is returned and the predecessor fits the budget.
   `superseded_by` appears on no other hit.
 
-Recall's ranking policy is named in `policy`, in the `fused/v1` family:
-reciprocal rank fusion (k 60, equal weights) of up to three lists, each
-computed over the facts in scope that the caller may read and that pass
-`trust_filters`, and each keeping ranks up to 256 (facts sharing a rank are
-kept together): identifiers,
-active when the query has one; body words, active when the query has a
-content token (BM25 over the caller's facts when semantic evidence is
-present, otherwise a count of shared content tokens); and body vectors,
-active when semantic evidence is present. Ties go to the newer fact, then
+Recall's ranking policy is named in `policy`: `fused/v2` when PostgreSQL's
+staged semantic source answered, which supplies pooled whole-body grades (an
+answer holding none is still `fused/v2`, and its vector list then scores
+nothing), and `fused/v1` otherwise: no semantic source, a degraded one, a
+source that answers members only, or any other source. Both fuse up to three lists, each computed over the facts in
+scope that the caller may read and that pass `trust_filters`, and each
+keeping ranks up to 256 (facts sharing a rank are kept together):
+identifiers, active when the query has one; body words, active when the
+query has a content token (BM25 over the caller's facts when semantic
+evidence is present, otherwise a count of shared content tokens); and body
+vectors, active when semantic evidence is present. A fact's descriptors
+take part in ranking on the `fused/v2` path, read only for the facts the
+caller may read and that pass `trust_filters`: author and derived
+descriptors alike, their
+identifiers join the fact's identifier keys, and their subjects and
+questions join the fact's body-words document, so BM25 there reads body
+and descriptors as one text, with statistics over every such fact,
+described or not. On every other path (`fused/v1`, degraded, members only)
+no descriptor is read and ranking is exactly as for a store without
+descriptors. When the query has a content token and some such fact has a
+subject or question, the string names body words "over body and
+descriptors" and a descriptor-words list that confers eligibility (a
+content token of the query in a fact's descriptors) and orders nothing;
+when the query has an identifier and some such fact has descriptor
+identifiers, it names the identifier list "identifiers (body and
+descriptors)". Otherwise the string is the one without descriptors. A
+descriptor whose subject and questions repeat another of the same fact's
+(an author descriptor and an identical derived one) adds its identifiers
+only.
+Question vectors are not read by ranking. Descriptor text never appears in
+a hit and spends no budget. `fused/v2` fuses by a
+convex combination of each list's score over its best (shared identifier
+keys, BM25, and the pooled grade), weighted as the string states; a fact
+best in every list that scores scores 1. `fused/v2` keeps two vector lists
+apart. The body-vector list's 256 places (clause-graded facts and pooled
+members) decide membership and eligibility. Scoring uses the 256 best pooled
+whole-body grades among the facts the caller may read, chosen by grade
+quantised to millionths, then newest, then identity: a fact's vector score
+is its pooled grade less the lowest retained grade, over the best less that
+lowest grade. With fewer than 256 pooled grades the lowest retained one is
+the floor and scores 0; when every retained grade is equal, each scores in
+full. `fused/v1` fuses by
+reciprocal rank (k 60, equal weights). Ties go to the newer fact, then
 the lower identity. The string names the lists active for the request (a
 list can be active and hold no hit) and the identifier tier when it
 applies. With `relevant_only` true, a fact is eligible only if
 it shares an identifier with the query, is a graded fact or member of the
 semantic evidence (on PostgreSQL, only if it holds one of the body-vector
-list's 256 places), or shares a word with the query: any raw word when a grading semantic
-source answered, otherwise a content token. The filter is therefore broad:
+list's 256 places), shares a word with the query: any raw word when a grading semantic
+source answered, otherwise a content token, or, on the `fused/v2` path, has
+descriptors that share a content token with the query. The filter is therefore broad:
 the ranking and the byte budget decide what a caller sees. `relevance_score` is the displayed
 score in [0, 1], and it does not rise down the hits of a `recall` response.
 
@@ -632,10 +671,10 @@ conformance test.
 
 `INDEX-01`–`INDEX-04` use a controlled hostile-index adapter inside a fully
 started Cairn instance. The external transport, authentication, grant
-enforcement and real SQLite catalogue remain in use while the adapter returns
-deterministic forbidden or stale identities. Each release also runs an
-integration smoke test against the supported production index; that smoke test
-cannot replace the deterministic attack cases.
+enforcement and PostgreSQL catalogue remain in use while the test adapter
+returns deterministic forbidden or stale identities. Each release also runs
+an integration smoke test against the supported production index; that
+smoke test cannot replace the deterministic attack cases.
 
 Conformance runs use dedicated, explicitly configured Cairn instances, never
 the productive Cairn. Each instance has its own catalogue, custody journal,

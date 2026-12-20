@@ -8,7 +8,9 @@ caller may read, admitted and trust-filtered. Then no fact outside that set
 can move a score or an order.
 
 The one piece of state is the body profile cache (``profile``). It is keyed
-by a namespace and the body text, and holds only what that text determines:
+by a namespace and a text (a body, a fact's descriptor text or one of its
+descriptor identifiers, each read the same way), and holds only what that
+text determines:
 its content-token counts and length, its raw words and its identifier keys.
 A hit returns exactly what a miss computes, so the cache can change no
 output; it holds no population statistic, so nothing about one caller's
@@ -20,18 +22,34 @@ The steps:
 
 1. Query reading: the caller's intent hint, else fixed English rules.
 2. Candidate lists, each keeping ranks up to ``LIST_DEPTH`` (facts sharing
-   a rank kept together): identifiers, body words
+   a rank kept together): identifiers (the body's keys and those of the
+   fact's descriptor identifiers), body words
    (BM25 with vectors present, main's content-token count without), and
-   body vectors (grade rank; ungraded members share the next rank).
-3. Reciprocal rank fusion, k 60, equal weights, in integer arithmetic. In
-   ``lookup``, facts in the identifier list form a first tier.
+   body vectors (grade rank; ungraded members share the next rank). On the
+   fused/v2 path a described fact's words document is its body and its
+   descriptor text (``Candidate.descriptor_text``: subjects and questions)
+   together, with BM25's N, df and average length over every allowed
+   fact; an undescribed fact's is its body alone, as before. A
+   descriptor-words list (BM25 over the descriptor texts alone) then names
+   the facts whose descriptors share a content token with the query; it
+   confers relevance and orders nothing.
+3. Fusion, in integer arithmetic. When the staged PostgreSQL source
+   answered (``VectorEvidence.pooled`` is a mapping, possibly empty;
+   fused/v2): a convex combination of each list's score over its best
+   (identifier keys shared, BM25, and the pooled whole-body grade above
+   the floor, the lowest retained of the ``LIST_DEPTH`` best pooled grades
+   the caller may read), weighted ``W_IDENTIFIERS``, ``W_WORDS`` and
+   ``W_VECTORS``; clause grades then only confer membership. Otherwise
+   (fused/v1: no source, degraded, members only, or any other source):
+   reciprocal rank fusion, k 60, equal weights. In ``lookup``, facts in
+   the identifier list form a first tier.
 4. Set selection: near duplicates by the same writer folded, at most three
    hits per subject in the first ten (the rest moved after the tenth), and
    in ``history`` the predecessors of the first three hits placed after them.
 5. Displayed scores that never rise down the list (``_displayed``).
 
 Order is decided by integers only: BM25 and grades are quantised before
-they are compared, fused scores are exact integer quotients, and ties fall
+they are compared, fused scores are exact integers or integer quotients, and ties fall
 to the newest fact, then the fact id. Permuting the input never changes the
 output.
 """
@@ -55,7 +73,25 @@ Intent = Literal["current", "history", "lookup"]
 INTENTS: frozenset[str] = frozenset({"current", "history", "lookup"})
 
 # Fixed parameters of the ranking; every result depends on them.
+# Reciprocal rank fusion orders the words-only path (fused/v1).
 RRF_K = 60
+# Convex fusion with pooled grades (fused/v2): each list's score over its
+# best, weighted. Measured on 18 December 2026 with recorded BGE-M3 vectors
+# on a synthetic corpus and a private store copy; the rule was fixed before
+# measuring. Among words to vectors 2:3, 1:1, 3:2, 2:1 and 3:1, tuned on the
+# synthetic development split and the store's 29 trial questions: no shape
+# may lose recall@10 or delivered against fused/v1 by more than one query,
+# and of those passing (1:1, 3:2) the highest mean MRR over question and
+# statement shapes wins (3:2 0.4501, 1:1 0.4499, fused/v1 0.3913). 2:3 had
+# the highest MRR (0.4829) but lost two delivered trial questions.
+W_WORDS = 3
+W_VECTORS = 2
+# Shared identifier keys outside the lookup tier: 0 against 3 (the words
+# weight), on the synthetic development split only: 0 was as good or
+# better on every shape (question MRR 0.5305 against 0.5259, statement
+# 0.5237 against 0.5099, lookup and history equal). At 0 the identifier
+# list still forms the lookup tier and confers relevance; it adds no score.
+W_IDENTIFIERS = 0
 K1 = 1.2
 B = 0.75
 LIST_DEPTH = 256
@@ -93,8 +129,9 @@ MAX_SPLIT_PARTS = 12
 
 IDENTIFIERS = "identifiers"
 BODY_WORDS = "body words"
+DESCRIPTOR_WORDS = "descriptor words"
 BODY_VECTORS = "body vectors"
-LIST_ORDER = (IDENTIFIERS, BODY_WORDS, BODY_VECTORS)
+LIST_ORDER = (IDENTIFIERS, BODY_WORDS, DESCRIPTOR_WORDS, BODY_VECTORS)
 
 _BM25_SCALE = 1_000_000_000
 _GRADE_SCALE = 1_000_000
@@ -106,7 +143,10 @@ TIER_FLOOR = UNIT_SCALE // 2
 
 @dataclass(frozen=True, slots=True)
 class Candidate:
-    """One fact of the request's allowed set."""
+    """One fact of the request's allowed set. ``identifiers`` are the
+    identifiers its descriptors give; ``descriptor_text`` is its
+    descriptors' subjects and questions, one per line (empty for an
+    undescribed fact). Both are search keys: no hit carries them."""
 
     fact_id: UUID
     body: str
@@ -114,19 +154,32 @@ class Candidate:
     writer: UUID | None
     subject: str | None = None
     identifiers: tuple[str, ...] = ()
+    descriptor_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class VectorEvidence:
     """Semantic evidence already validated and reconciled against the
-    allowed set: grades by fact, and every semantic member. ``graded`` is
-    false for a source that answers members only and never grades (the
-    legacy index); a graded source may still return no grades."""
+    allowed set: clause grades by fact, every semantic member, and the
+    pooled whole-body grades of members (``pooled``), which then order the
+    vector side (fused/v2). ``pooled`` is None for a source that supplies
+    no pooled grades (any source but PostgreSQL's staged one); its clause
+    grades order the vector side as before (fused/v1). ``graded`` is false
+    for a source that answers members only and never grades (the legacy
+    index); a graded source may still return no grades."""
 
     grades: Mapping[UUID, float]
     members: Set[UUID]
     graded: bool = True
     bounded_membership: bool = False
+    pooled: Mapping[UUID, float] | None = None
+
+
+def fused_v2(vectors: VectorEvidence | None) -> bool:
+    """Whether ``rank`` takes the fused/v2 path for this evidence (the
+    staged PostgreSQL source answered, with pooled grades): the one path on
+    which descriptors take part in ranking."""
+    return vectors is not None and vectors.graded is True and vectors.pooled is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,21 +393,84 @@ def identifiers(text: str, *, body: bool) -> frozenset[str]:
     return frozenset(found)
 
 
-def _author_keys(given: Sequence[str]) -> frozenset[str]:
+def _author_keys(
+    given: Sequence[str], namespace: str = SHARED_CACHE_NAMESPACE
+) -> frozenset[str]:
+    """Each given identifier's casefolded text and its own keys, the keys
+    read through the profile cache (an identifier's profile holds exactly
+    ``identifiers(text, body=True)``), so that a fact's sixteen descriptor
+    identifiers are expanded once, not on every identifier query."""
     keys: set[str] = set()
     for text in given:
         keys.add(text.casefold())
-        keys.update(identifiers(text, body=True))
+        keys.update(profile(text, namespace).keys)
     return frozenset(keys)
+
+
+# Every key ``identifiers(text, body=True)`` yields, and the casefolded text
+# itself, is a substring of ``text.casefold()``, apart from three forms: a
+# hex key (``hex:`` and a substring) and a date key (``date:`` and a
+# substring), whose rest after the prefix is one; and a numbered reference
+# (``#`` and digits normalised), which is one of the text's own numbered
+# references, found as ``identifiers`` finds them.
+_KEY_PREFIXES = ("hex:", "date:")
+
+
+@dataclass(frozen=True, slots=True)
+class _Probes:
+    """What a descriptor identifier must hold, casefolded, to have any of
+    the query's keys among its own: one of ``cores`` as a substring, or one
+    of ``references`` (the query's numbered-reference keys) among its own
+    numbered references. A necessary condition: an identifier that meets it
+    is expanded and intersected as before."""
+
+    cores: tuple[str, ...]
+    references: frozenset[str]
+
+
+def _probes(query_keys: Set[str]) -> _Probes:
+    references = frozenset(key for key in query_keys if key.startswith("#"))
+    cores: list[str] = []
+    for key in sorted(query_keys - references):
+        for prefix in _KEY_PREFIXES:
+            if key.startswith(prefix):
+                key = key[len(prefix) :]
+                break
+        cores.append(key)
+    return _Probes(tuple(cores), references)
+
+
+def _may_name(probes: _Probes, text: str) -> bool:
+    """False only if no query key is among ``text``'s own keys (its
+    casefolded text and ``identifiers(text, body=True)``)."""
+    folded = text.casefold()
+    if any(core in folded for core in probes.cores):
+        return True
+    return bool(probes.references) and any(
+        _reference(number) in probes.references for number in _NUMBERED.findall(folded)
+    )
+
+
+def _named_keys(
+    probes: _Probes, given: Sequence[str], namespace: str = SHARED_CACHE_NAMESPACE
+) -> frozenset[str]:
+    """``_author_keys`` of only those of ``given`` that may hold a query
+    key: its intersection with the query's keys is exactly that of
+    ``_author_keys(given)``, but an identifier that cannot match is neither
+    expanded nor cached, so an identifier query costs a substring test per
+    descriptor identifier, not a profile each."""
+    return _author_keys([t for t in given if _may_name(probes, t)], namespace)
 
 
 def fact_keys(
     candidate: Candidate, cache_namespace: str = SHARED_CACHE_NAMESPACE
 ) -> frozenset[str]:
     """A fact's identifier keys: its body's, and for each identifier its
-    writer supplied, the casefolded text and its own keys."""
+    descriptors give, the casefolded text and its own keys."""
     keys = profile(candidate.body, cache_namespace).keys
-    return keys | _author_keys(candidate.identifiers) if candidate.identifiers else keys
+    if not candidate.identifiers:
+        return keys
+    return keys | _author_keys(candidate.identifiers, cache_namespace)
 
 
 # ---------------------------------------------------------------- body profiles
@@ -573,16 +689,18 @@ def _read_body(
     cue_set: Set[str],
     query_keys: Set[str],
     query_words: Set[str] | None,
+    probes: _Probes,
+    named: Sequence[str],
 ) -> _BodyRead:
-    """One body read through its profile, which is released on return."""
+    """One body read through its profile, which is released on return.
+    ``named`` are the descriptor identifiers that take part (none off the
+    fused/v2 path)."""
     found = profile(candidate.body, namespace)
     held = {t: found.counts[t] for t in _held(found.counts, cues, cue_set)}
     shared = 0
     if query_keys:
         keys = (
-            found.keys | _author_keys(candidate.identifiers)
-            if candidate.identifiers
-            else found.keys
+            found.keys | _named_keys(probes, named, namespace) if named else found.keys
         )
         shared = len(query_keys & keys) if keys else 0
     words = query_words is not None and _shares(found.words, query_words)
@@ -624,6 +742,32 @@ def _ranks_at(
     return {position: n for n, position in enumerate(ordered[:LIST_DEPTH], 1)}
 
 
+def _convex(
+    components: Sequence[tuple[int, Mapping[int, int], int]],
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Each position's exact convex score and its units. A component is
+    ``(weight, values, best)`` with every value in ``[0, best]`` and
+    ``best`` positive. The exact score is ``sum(weight * value * D /
+    best)`` with ``D`` the product of the bests, an integer that orders as
+    the true score does; the units are ``10^6 * exact / (D * sum of
+    weights)``, rounded half up, so a position best in every component
+    scores 10^6."""
+    total = sum(weight for weight, _, _ in components)
+    scale = math.prod(best for _, _, best in components)
+    exact: dict[int, int] = {}
+    for weight, values, best in components:
+        factor = weight * (scale // best)
+        for position, value in values.items():
+            if value:
+                exact[position] = exact.get(position, 0) + factor * value
+    denominator = 2 * total * scale
+    units = {
+        p: (2 * UNIT_SCALE * score + total * scale) // denominator
+        for p, score in exact.items()
+    }
+    return exact, units
+
+
 def _displayed(fused: Sequence[int], tiers: Sequence[int]) -> list[int]:
     """Scores that follow the order. In a lookup a first-tier score is
     ``TIER_FLOOR + fused // 2`` and any other ``fused // 2``; otherwise the
@@ -646,10 +790,20 @@ _LIST_TEXT = MappingProxyType(
     {
         IDENTIFIERS: "identifiers",
         BODY_VECTORS: f"body vectors (grade rank, depth {LIST_DEPTH})",
+        DESCRIPTOR_WORDS: "descriptor words (relevance only)",
     }
 )
+_POOLED_TEXT = f"body vectors (pooled cosine, depth {LIST_DEPTH})"
+_NAMED_TEXT = "identifiers (body and descriptors)"
 _BM25_TEXT = f"body words (BM25 k1 {K1} b {B}, scope statistics)"
 _COUNT_TEXT = "body words (content-token count)"
+_JOINED_TEXT = (
+    f"body words (BM25 k1 {K1} b {B} over body and descriptors, scope statistics)"
+)
+_CONVEX_TEXT = (
+    "; convex fusion of scores over each list's best, weights "
+    f"identifiers {W_IDENTIFIERS} words {W_WORDS} vectors {W_VECTORS}"
+)
 RELEVANT_SUFFIX = "; relevant_only: word, identifier or semantic-member match"
 UNFILTERED_SUFFIX = "; no cutoff or reinforcement"
 SEMANTIC_UNAVAILABLE = "; semantic-unavailable"
@@ -662,16 +816,43 @@ def policy(
     lookup_tier: bool,
     relevant_only: bool,
     degraded: bool,
+    convex: bool = False,
+    descriptor_identifiers: bool = False,
 ) -> str:
-    """The ``fused/v1`` string naming the active lists, in fixed order."""
+    """The string naming the active lists, in fixed order: ``fused/v2``
+    when the staged PostgreSQL source answered (``convex``), else
+    ``fused/v1``. Descriptor words exist only on the fused/v2 path, and
+    then the body-words text says that descriptors join the document.
+    ``descriptor_identifiers`` (fused/v2 with an identifier list only)
+    says that some fact's descriptor identifiers joined the identifier
+    keys. A request in which no descriptor took part has the string it had
+    before."""
+    if DESCRIPTOR_WORDS in lists and not convex:
+        raise ValueError("invalid_rank_input")
+    if descriptor_identifiers and not (convex and IDENTIFIERS in lists):
+        raise ValueError("invalid_rank_input")
     names = [
-        (_COUNT_TEXT if words_count else _BM25_TEXT)
+        (
+            _JOINED_TEXT
+            if DESCRIPTOR_WORDS in lists
+            else _COUNT_TEXT
+            if words_count
+            else _BM25_TEXT
+        )
         if name == BODY_WORDS
+        else _NAMED_TEXT
+        if descriptor_identifiers and name == IDENTIFIERS
+        else _POOLED_TEXT
+        if convex and name == BODY_VECTORS
         else _LIST_TEXT[name]
         for name in LIST_ORDER
         if name in lists
     ]
-    text = "fused/v1: " + (", ".join(names) or "no lists") + f"; RRF k {RRF_K}"
+    listed = ", ".join(names) or "no lists"
+    if convex:
+        text = "fused/v2: " + listed + _CONVEX_TEXT
+    else:
+        text = "fused/v1: " + listed + f"; RRF k {RRF_K}"
     if lookup_tier:
         text += "; identifier tier first, in the upper half of scores"
     text += "; ties newest then id"
@@ -680,30 +861,44 @@ def policy(
 
 
 def fused_policies(*, relevant_only: bool = True) -> frozenset[str]:
-    """Every string ``rank`` can produce, for a closed client check."""
+    """Every string ``rank`` can produce, for a closed client check.
+    Descriptor words need body words (both need a content token of the
+    query) and the fused/v2 path; descriptor identifiers need the
+    identifier list and the fused/v2 path."""
     found: set[str] = set()
     for has_ids in (False, True):
         for has_words in (False, True):
             for has_vectors in (False, True):
-                lists = [
-                    name
-                    for name, on in zip(
-                        LIST_ORDER, (has_ids, has_words, has_vectors), strict=True
-                    )
-                    if on
-                ]
                 count = not has_vectors and WORDS_ONLY_ORDER == "count"
                 for tier in (False, True) if has_ids else (False,):
                     for degraded in (False,) if has_vectors else (False, True):
-                        found.add(
-                            policy(
-                                lists,
-                                words_count=count,
-                                lookup_tier=tier,
-                                relevant_only=relevant_only,
-                                degraded=degraded,
-                            )
-                        )
+                        for convex, described in (
+                            ((False, False), (True, False), (True, True))
+                            if has_vectors and has_words
+                            else ((False, False), (True, False))
+                            if has_vectors
+                            else ((False, False),)
+                        ):
+                            flags = (has_ids, has_words, described, has_vectors)
+                            lists = [
+                                name
+                                for name, on in zip(LIST_ORDER, flags, strict=True)
+                                if on
+                            ]
+                            for named in (
+                                (False, True) if convex and has_ids else (False,)
+                            ):
+                                found.add(
+                                    policy(
+                                        lists,
+                                        words_count=count,
+                                        lookup_tier=tier,
+                                        relevant_only=relevant_only,
+                                        degraded=degraded,
+                                        convex=convex,
+                                        descriptor_identifiers=named,
+                                    )
+                                )
     return frozenset(found)
 
 
@@ -788,7 +983,11 @@ def rank(
     facts = list(candidates)
     position_of: dict[UUID, int] = {}
     for position, candidate in enumerate(facts):
-        if type(candidate) is not Candidate or candidate.fact_id in position_of:
+        if (
+            type(candidate) is not Candidate
+            or candidate.fact_id in position_of
+            or type(candidate.descriptor_text) is not str
+        ):
             raise ValueError("invalid_candidate")
         position_of[candidate.fact_id] = position
     size = len(facts)
@@ -797,6 +996,7 @@ def rank(
     order_ids = [c.fact_id.int for c in facts]
     query_tokens = lexical.tokens(query)
     query_keys = identifiers(query, body=False)
+    probes = _probes(query_keys)
     cues = sorted(query_tokens)
     cue_set = frozenset(cues)
     # Each path keeps its earlier reach: with graded evidence a shared raw word,
@@ -812,22 +1012,53 @@ def rank(
     # positions holding it and alongside them the counts, not a copy of
     # them per body.
     words_count = vectors is None and WORDS_ONLY_ORDER == "count"
+    # Descriptors take part on the fused/v2 path alone: there a described
+    # fact's words document is its body and its descriptor text together
+    # (decided by measurement: a separate descriptor list favours described
+    # facts whatever the query), and its descriptor identifiers join its
+    # identifier keys. On every other path ranking reads no descriptor.
+    convex = fused_v2(vectors)
     lengths: list[int] = []
     word_scores: dict[int, int] = {}
     postings: dict[str, list[int]] = {t: [] for t in cues}
     frequencies: dict[str, list[int]] = {t: [] for t in cues}
     shared_keys: dict[int, int] = {}
     word_match: set[int] = set()
+    # Each described fact's descriptor length and query-token counts.
+    described: dict[int, tuple[int, dict[str, int]]] = {}
     for position, candidate in enumerate(facts):
         read = _read_body(
-            candidate, cache_namespace, cues, cue_set, query_keys, query_words
+            candidate,
+            cache_namespace,
+            cues,
+            cue_set,
+            query_keys,
+            query_words,
+            probes,
+            candidate.identifiers if convex else (),
         )
-        lengths.append(read.length)
-        if read.held:
-            if words_count:
-                word_scores[position] = len(read.held)
+        doc_held = dict(read.held)
+        length = read.length
+        if convex and candidate.descriptor_text:
+            extra = profile(candidate.descriptor_text, cache_namespace)
+            length += extra.length
+            descriptor_held = {
+                t: extra.counts[t] for t in _held(extra.counts, cues, cue_set)
+            }
+            if descriptor_held:
+                doc_held = {
+                    t: doc_held.get(t, 0) + descriptor_held.get(t, 0)
+                    for t in sorted(doc_held.keys() | descriptor_held.keys())
+                }
+                described[position] = (extra.length, descriptor_held)
             else:
-                for token, tf in read.held.items():
+                described[position] = (extra.length, {})
+        lengths.append(length)
+        if doc_held:
+            if words_count:
+                word_scores[position] = len(doc_held)
+            else:
+                for token, tf in doc_held.items():
                     postings[token].append(position)
                     frequencies[token].append(tf)
         if read.shared_keys:
@@ -836,6 +1067,7 @@ def rank(
             word_match.add(position)
 
     lists: dict[str, dict[int, int]] = {}
+    descriptor_scores: dict[int, int] = {}
     if query_keys:
         lists[IDENTIFIERS] = _ranks_at(shared_keys, micros, order_ids)
     if cues:
@@ -845,6 +1077,25 @@ def rank(
                 for p, score in _bm25_at(lengths, cues, postings, frequencies).items()
             }
         lists[BODY_WORDS] = _ranks_at(word_scores, micros, order_ids)
+        if described:
+            # Named and relevance only: BM25 over the descriptor texts alone.
+            described_order = sorted(described)
+            descriptor_postings: dict[str, list[int]] = {t: [] for t in cues}
+            descriptor_frequencies: dict[str, list[int]] = {t: [] for t in cues}
+            for index, position in enumerate(described_order):
+                for token, tf in described[position][1].items():
+                    descriptor_postings[token].append(index)
+                    descriptor_frequencies[token].append(tf)
+            descriptor_scores = {
+                described_order[index]: math.floor(score * _BM25_SCALE + 0.5)
+                for index, score in _bm25_at(
+                    [described[p][0] for p in described_order],
+                    cues,
+                    descriptor_postings,
+                    descriptor_frequencies,
+                ).items()
+            }
+            lists[DESCRIPTOR_WORDS] = _ranks_at(descriptor_scores, micros, order_ids)
     semantic: set[int] = set()
     if vectors is not None:
         grades: dict[int, int] = {}
@@ -882,6 +1133,26 @@ def rank(
         else:
             vector_ranks.update((p, tail) for p in ungraded)
         lists[BODY_VECTORS] = vector_ranks
+    # With pooled grades the vector side is ordered by the pooled
+    # whole-body grade, cut at LIST_DEPTH; clause grades only confer
+    # membership. Every pooled grade of the allowed set counts, including
+    # one whose fact holds no place in the bounded vector list: a full
+    # list of clause grades must not hide the best pooled grade.
+    pooled: dict[int, int] = {}
+    if convex:
+        assert vectors is not None and vectors.pooled is not None
+        for identity, grade in vectors.pooled.items():
+            pooled_at = position_of.get(identity)
+            if pooled_at is None:
+                continue
+            if (
+                type(grade) is not float
+                or not math.isfinite(grade)
+                or not 0 <= grade <= 1
+            ):
+                raise ValueError("invalid_grade")
+            pooled[pooled_at] = math.floor(grade * _GRADE_SCALE + 0.5)
+    pooled_ranks = _ranks_at(pooled, micros, order_ids)
 
     active = len(lists)
     names = tuple(name for name in LIST_ORDER if name in lists)
@@ -889,29 +1160,62 @@ def rank(
     identifier_ranks = lists.get(IDENTIFIERS, {})
     vector_ranks = lists.get(BODY_VECTORS, {})
     fused = [0] * size
+    # What orders the result: the fused units on the words-only path, the
+    # exact convex score with pooled grades.
+    exact = fused
     held: list[tuple[str, ...]] = [()] * size
     for position in {p for ranks in lists.values() for p in ranks}:
         these = tuple(name for name in names if position in lists[name])
         held[position] = these
-        fused[position] = rrf_units([lists[n][position] for n in these], active)
+        if not convex:
+            fused[position] = rrf_units([lists[n][position] for n in these], active)
+    if convex:
+        components: list[tuple[int, Mapping[int, int], int]] = []
+        for weight, name, scores in (
+            (W_IDENTIFIERS, IDENTIFIERS, shared_keys),
+            (W_WORDS, BODY_WORDS, word_scores),
+        ):
+            values = {p: scores[p] for p in lists.get(name, {})}
+            best = max(values.values(), default=0)
+            if weight and best > 0:
+                components.append((weight, values, best))
+        if pooled_ranks:
+            ceiling = max(pooled[p] for p in pooled_ranks)
+            floor = min(pooled[p] for p in pooled_ranks)
+            if ceiling > floor:
+                values = {p: pooled[p] - floor for p in pooled_ranks}
+                components.append((W_VECTORS, values, ceiling - floor))
+            else:
+                # Every pooled grade in depth is the best one.
+                components.append((W_VECTORS, dict.fromkeys(pooled_ranks, 1), 1))
+        scores_exact, units = _convex(components)
+        exact = [0] * size
+        for position, score in scores_exact.items():
+            exact[position] = score
+            fused[position] = units[position]
     # A shared raw word or content token (as read above), an identifier, and
     # a semantic member. Staged PostgreSQL advice requires a vector rank;
     # legacy advice can confer membership beyond the list's ranking depth.
     word_relevant = word_match if raw_words else set(word_scores)
+    # A content token shared with a fact's descriptors also makes it
+    # relevant (not a raw word: questions are full of common words).
     relevant = [
-        position in word_relevant or position in shared_keys or position in semantic
+        position in word_relevant
+        or position in shared_keys
+        or position in semantic
+        or position in descriptor_scores
         for position in range(size)
     ]
     ordered = sorted(
         (p for p in range(size) if relevant[p] or not relevant_only),
         key=lambda p: (
             0 if tier and p in identifier_ranks else 1,
-            -fused[p],
+            -exact[p],
             -micros[p],
             order_ids[p],
         ),
     )
-    del word_scores, postings, frequencies, word_match
+    del word_scores, postings, frequencies, word_match, descriptor_scores
     # Selection reads content tokens only for near-duplicate checks within
     # the first SELECTION_DEPTH, so it fetches those profiles when it asks.
     window_tokens: dict[int, KeysView[str]] = {}
@@ -1043,5 +1347,9 @@ def rank(
             lookup_tier=tier,
             relevant_only=relevant_only,
             degraded=degraded,
+            convex=convex,
+            descriptor_identifiers=convex
+            and IDENTIFIERS in lists
+            and any(c.identifiers for c in facts),
         ),
     )

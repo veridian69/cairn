@@ -1,13 +1,11 @@
 import json
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from scripts.real_work_demo import transcript  # noqa: E402
+from scripts.real_work_demo import transcript, verify  # noqa: E402
 
 LONG_BODY = "Fix in b8e4848: " + "number_to_string guard. " * 300
 
@@ -71,23 +69,25 @@ def run_dir(tmp_path: Path) -> Path:
     (out / "verification-ruling-a1.json").write_text(json.dumps(
         {"checks": checks, "evidence_valid": True, "demo_usable": True,
          "beats": {"worker_disagreement": True}}))  # fmt: skip
-    db = out / "snapshot" / "cairn"
-    db.mkdir(parents=True)
-    with closing(sqlite3.connect(db / "catalogue.sqlite3")) as con:
-        con.executescript(
-            "CREATE TABLE facts (fact_id, trust, assertion_id, derived_from, promoted_by, evidence_id, body);"
-            "CREATE TABLE assertions (assertion_id, principal_id);"
-            "CREATE TABLE evidence_records (evidence_id, assertion_id);"
-            "CREATE TABLE memory_disagreements (relationship_id, left_fact_id, right_fact_id, principal_id, reason);"
-            "CREATE TABLE memory_resolutions (relationship_id, disagreement_id, selected_fact_id, evidence_id, principal_id, reason);"
-            "INSERT INTO assertions VALUES ('a1','p-spike');"
-            "INSERT INTO evidence_records VALUES ('ev-1','a1');"
-            "INSERT INTO facts VALUES ('fact-1','candidate','a1',NULL,NULL,NULL,'" + LONG_BODY + "'),"
-            "('fact-2','validated',NULL,'fact-1','p-ver','ev-9','promoted copy');"
-            "INSERT INTO memory_disagreements VALUES ('dis-1','fact-1','fact-2','p-spike','10 of 30 fail');"
-            "INSERT INTO memory_resolutions VALUES ('res-1','dis-1','fact-1','ev-9','p-ver','own rerun');"
-        )  # fmt: skip
-        con.commit()
+    verify.write_snapshot(out / verify.SNAPSHOT, {
+        "facts": [
+            {"fact_id": "fact-1", "trust": "candidate", "principal_id": "p-spike",
+             "derived_from": None, "promoted_by": None, "evidence_id": None,
+             "body": LONG_BODY},
+            {"fact_id": "fact-2", "trust": "validated", "principal_id": None,
+             "derived_from": "fact-1", "promoted_by": "p-ver", "evidence_id": "ev-9",
+             "body": "promoted copy"},
+        ],
+        "evidence_by_fact": {"fact-1": "ev-1", "fact-2": "ev-9"},
+        "evidence_ids": ["ev-1"],
+        "disagreements": [{"relationship_id": "dis-1", "left_fact_id": "fact-1",
+                           "right_fact_id": "fact-2", "principal_id": "p-spike",
+                           "reason": "10 of 30 fail"}],
+        "resolutions": [{"relationship_id": "res-1", "disagreement_id": "dis-1",
+                         "selected_fact_id": "fact-1", "evidence_id": "ev-9",
+                         "principal_id": "p-ver", "reason": "own rerun"}],
+        "audit": [],
+    })  # fmt: skip
     (out / "workspaces" / "t7-spike-cold").mkdir(parents=True)
     (out / "workspaces" / "t7-spike-cold" / "PR.md").write_text(
         "# Fix deepdiff #550\n\nCites fact-2.\n"

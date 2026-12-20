@@ -1,41 +1,32 @@
-"""``support.catalogue_rows`` and the catalogue fixture's run-time check,
-proven before the converted packages rely on them (plan slice 4, PR C,
-"Rules for the conversion")."""
+"""Catalogue row and runtime admission checks for the PostgreSQL fixture."""
 
 from __future__ import annotations
 
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
-import warnings
 import xml.etree.ElementTree as ElementTree
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from sqlite3 import connect
 from typing import Any
 from uuid import UUID
 
 import pytest
 
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, read_connection
-from cairn.catalogue.sqlite_store import SqliteStore
 from support import (
     backend_faults,
     catalogue_fixture,
     catalogue_rows,
     pg_inventory,
-    sql_shapes,
     tamper,
 )
-from support.catalogue_fixture import Catalogue, SqliteRefused, admission_problem
+from support.catalogue_fixture import Catalogue, FileOpenRefused, admission_problem
 from support.catalogue_rows import utf8
 from support.pg_catalogue import UTF8_BYTES_COLUMNS
 from support.postgres import REQUIRE_ENV, RUN_ID_ENV
-from support.store import catalogue_store
+from support.store import Unregistered, catalogue_store
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
@@ -98,28 +89,20 @@ def test_text_and_binary_values_make_the_round_trip(
     assert found == (BODY,)
 
 
-def test_the_catalogue_is_the_fixtures_on_postgres_and_a_file_on_sqlite(
+def test_the_path_identifies_a_fixture_catalogue(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     path = tmp_path / "data"
     catalogue_rows.create_at(path, INSTANCE_ID, NOW)
-    assert (path / CATALOGUE_FILENAME).exists() == (catalogue.backend == "sqlite")
-    assert catalogue_store(path).describe().backend == catalogue.backend
+    assert list(path.iterdir()) == []
+    assert catalogue_store(path).describe().backend == "postgres"
     tables = catalogue_rows.tables(path)
     assert {"facts", "audit_events", "grants"} <= set(tables)
-    assert ("instance_gate" in tables) == (catalogue.backend == "postgres")
+    assert "instance_gate" in tables
     assert tables == sorted(tables)
 
 
-def test_a_path_outside_any_fixture_is_sqlites(tmp_path: Path) -> None:
-    catalogue_rows.create_at(tmp_path, INSTANCE_ID, NOW)
-    _seed(tmp_path)
-    assert (tmp_path / CATALOGUE_FILENAME).is_file()
-    assert catalogue_rows.rows(tmp_path, "SELECT body FROM facts") == [(BODY,)]
-
-
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_wrong_bind_is_refused(catalogue: Catalogue, tmp_path: Path) -> None:
     """Text for a ``bytea`` column outside the seven, bytes for a text
     column, ``utf8()`` for a text column and ``utf8()`` for a ``bytea``
@@ -258,14 +241,11 @@ def test_a_utf8_parameter_is_taken_only_in_the_one_form() -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_bytea_result_with_no_origin_is_refused(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     """A ``UNION`` of one of the seven reports no origin, so its value
-    would come back as bytes here and as text on SQLite: refused. The
-    column selected plainly is text, and a ``bytea`` column outside the
-    seven with an origin stays bytes."""
+    cannot be decoded by provenance. Plain columns keep their type."""
     path = tmp_path / "data"
     catalogue_rows.create_at(path, INSTANCE_ID, NOW)
     _seed(path)
@@ -280,7 +260,6 @@ def test_a_bytea_result_with_no_origin_is_refused(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_refused_result_takes_its_statement_back(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -339,7 +318,6 @@ def test_a_read_decodes_by_column_and_strictly() -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_fixtures_own_set_up_is_no_admission(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -361,28 +339,6 @@ def test_the_fixtures_own_set_up_is_no_admission(
     assert catalogue.admissions == 0
     catalogue_store(path).describe()
     assert catalogue.admissions == 1
-
-
-def test_a_table_is_sqlites_own_by_its_exact_prefix_only() -> None:
-    """``tables`` leaves out what SQLite keeps for itself and nothing an
-    application could name: ``sqliteproof`` is an application's table."""
-    connection = sqlite3.connect(":memory:")
-    try:
-        for name in ("sqliteproof", "facts"):
-            connection.execute(f"CREATE TABLE {name} (x)")
-        # AUTOINCREMENT makes SQLite's own sqlite_sequence.
-        connection.execute("CREATE TABLE t (x INTEGER PRIMARY KEY AUTOINCREMENT)")
-        every = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        names = [row[0] for row in connection.execute(catalogue_rows._SQLITE_TABLES)]
-    finally:
-        connection.close()
-    assert "sqlite_sequence" in every
-    assert names == ["facts", "sqliteproof", "t"]
 
 
 def test_a_case_that_sends_nothing_fails_unless_the_inventory_says_so(
@@ -421,174 +377,46 @@ def test_the_check_governs_the_three_packages_and_two_modules_only() -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
-def test_a_helper_that_falls_back_to_sqlite_is_refused(
+def test_a_helper_requires_a_registered_catalogue(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    """Regression 2's rule: inside a PostgreSQL case, a helper handed a
-    path that is no catalogue of the fixture's, here a SQLite catalogue
-    beside it, reaches SQLite, and each way it does so fails where it
-    happens and is kept for teardown."""
     path = tmp_path / "data"
     catalogue_rows.create_at(path, INSTANCE_ID, NOW)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    migrate_catalogue(catalogue_fixture._config(elsewhere, INSTANCE_ID), lambda: NOW)
-    with SqliteRefused([tmp_path]) as refusal:
-        _seed(path)
-        assert catalogue_rows.rows(path, "SELECT body FROM facts") == [(BODY,)]
-        with pytest.raises(pytest.fail.Exception, match="sqlite3.connect"):
-            catalogue_rows.rows(elsewhere, "SELECT 1")
-        # Refused before any connect: the write path opens the file itself.
-        with pytest.raises(pytest.fail.Exception, match="named as the catalogue"):
-            with catalogue_rows.write(elsewhere):
-                pass
-        with pytest.raises(pytest.fail.Exception, match="SqliteStore"):
-            catalogue_store(elsewhere)
-        assert catalogue_store(path).describe().backend == "postgres"
-    assert len(refusal.refused) == 3
-    # Undone with the block.
-    catalogue_store(elsewhere)
+    _seed(path)
+    assert catalogue_rows.rows(path, "SELECT body FROM facts") == [(BODY,)]
 
+    missing = tmp_path / "unregistered"
+    missing.mkdir()
+    with pytest.raises(Unregistered):
+        catalogue_rows.rows(missing, "SELECT 1")
+    with pytest.raises(Unregistered), catalogue_rows.write(missing):
+        pytest.fail("an unregistered write was admitted")
+    with pytest.raises(Unregistered):
+        catalogue_store(missing)
 
-def _swallowed(open_it: Callable[[], object]) -> None:
-    try:
-        opened = open_it()
-    except pytest.fail.Exception:
-        return
-    close = getattr(opened, "close", None)
-    if close is not None:
-        close()
-    raise AssertionError("not refused")
-
-
-def _positional_uri(database: str) -> sqlite3.Connection:
-    """``uri=True`` as the eighth positional argument, deprecated."""
-    with warnings.catch_warnings(action="ignore", category=DeprecationWarning):
-        return sqlite3.connect(
-            database, 5.0, 0, None, True, sqlite3.Connection, 128, True
-        )
-
-
-def test_every_way_of_opening_sqlite_is_refused(tmp_path: Path) -> None:
-    """The bypasses of the attribute patch the refusal was: each is
-    refused at the operation and recorded, a swallowed one too. Only
-    exactly ``""`` and ``":memory:"`` are in memory, and a file outside the
-    guarded directories that is not named as the catalogue is opened.
-    Every ``file:`` URI is refused by its prefix, a pathlib path's and an
-    in-memory one's too, and so is a name of any other type than exactly
-    ``str``, ``bytes`` or a pathlib path, without calling it."""
-    data = tmp_path / "data"
-    data.mkdir()
-    migrate_catalogue(catalogue_fixture._config(data, INSTANCE_ID), lambda: NOW)
-    file = data / CATALOGUE_FILENAME
-    other = tmp_path / "other.db"
-    calls: list[str] = []
-
-    class Stateful:
-        """A path-like object that names a scratch file to the hook it
-        is asked first by, and the guarded file afterwards."""
-
-        def __fspath__(self) -> str:
-            calls.append("__fspath__")
-            return ":memory:" if len(calls) == 1 else str(other)
-
-        def __repr__(self) -> str:
-            calls.append("__repr__")
-            return "Stateful()"
-
-        def __str__(self) -> str:
-            calls.append("__str__")
-            return ":memory:"
-
-    class Name(str):
-        def __repr__(self) -> str:
-            calls.append("Name.__repr__")
-            return "Name()"
-
-    # In memory and outside every guard, but for the URI prefix.
-    by_prefix: list[Callable[[], object]] = [
-        lambda: sqlite3.connect("file::memory:?cache=shared", uri=True),
-        lambda: sqlite3.connect("file:anything?mode=memory", uri=True),
-        lambda: sqlite3.connect(Path("file::memory:?cache=shared"), uri=True),
-        lambda: sqlite3.connect("file:/elsewhere/x.db?mode%0A=memory", uri=True),
-        lambda: sqlite3.connect(b"FiLe::memory:", uri=True),
-    ]
-    by_type: list[Callable[[], object]] = [
-        lambda: sqlite3.connect(Stateful()),
-        lambda: sqlite3.connect(Name(":memory:")),
-    ]
-    refused: list[Callable[[], object]] = [
-        *by_prefix,
-        *by_type,
-        lambda: connect(other),
-        lambda: sqlite3.dbapi2.connect(other),
-        lambda: sqlite3.Connection(str(other)),
-        lambda: sqlite3.connect(os.fsencode(other)),
-        lambda: _positional_uri(f"file:{other}"),
-        lambda: sqlite3.connect(f"FILE:{other}?vfs=unix&note=mode%3Dmemory", uri=True),
-        lambda: sqlite3.connect(f"file:{other}?mode=memory&mode=rwc", uri=True),
-        lambda: SqliteStore(data_path=data),
-        lambda: read_connection(data).__enter__(),
-    ]
-    with SqliteRefused([tmp_path]) as refusal:
-        for open_it in refused:
-            _swallowed(open_it)
-        for memory in (":memory:", "", b":memory:", Path(":memory:")):
-            sqlite3.connect(memory, uri=True).close()
-        assert not refusal.guards(Path("/elsewhere/other.db"))
-        assert refusal.guards(Path("/elsewhere") / CATALOGUE_FILENAME)
-    assert len(refusal.refused) == len(refused), refusal.refused
-    assert sum("named as the catalogue" in r for r in refusal.refused) == 1
-    assert all(
-        r.endswith(", a file: URI") for r in refusal.refused[: len(by_prefix)]
-    ), refusal.refused
-    assert refusal.refused[len(by_prefix) : len(by_prefix) + len(by_type)] == [
-        f"sqlite3.connect() of a {kind}, which is not exactly str, bytes or a "
-        "pathlib path"
-        for kind in ("Stateful", "Name")
-    ]
-    assert calls == []
-    assert refusal.refused[-2].startswith("SqliteStore(data_path=")
-    # Undone with the block, and the hook stays quiet.
-    connect(other).close()
-    assert len(refusal.refused) == len(refused)
-    assert file.is_file()
-
-
-def test_an_open_in_another_thread_is_refused_and_recorded(tmp_path: Path) -> None:
-    failures: list[BaseException] = []
-
-    def opening() -> None:
-        try:
-            sqlite3.connect(tmp_path / "x.db").close()
-        except BaseException as error:  # noqa: BLE001 - the refusal is the point
-            failures.append(error)
-
-    with SqliteRefused([tmp_path]) as refusal:
-        thread = threading.Thread(target=opening)
-        thread.start()
-        thread.join()
-    assert [type(f) for f in failures] == [pytest.fail.Exception]
-    assert len(refusal.refused) == 1
+    catalogue.release(str(path.resolve()))
+    with pytest.raises(Unregistered):
+        catalogue_rows.rows(path, "SELECT 1")
 
 
 def test_a_transient_file_under_a_scoped_directory_is_refused(tmp_path: Path) -> None:
     """``opens``: a file created, written and unlinked under the directory
     leaves it empty, which the old after-the-fact check accepted; each open
     is refused where it is made, in its own thread, and recorded though the
-    opener swallowed the failure. By path and by directory descriptor, as
-    ``SqliteAttic`` opens its file. Outside the directory nothing changes."""
+    opener swallowed the failure. Test path and descriptor-relative opens.
+    A sibling directory remains usable."""
     data, beside = tmp_path / "data", tmp_path / "beside"
     data.mkdir()
     beside.mkdir()
     failures: list[BaseException] = []
 
     def by_descriptor() -> Any:
-        directory = os.open(data, os.O_RDONLY | os.O_DIRECTORY)
+        directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             return os.fdopen(
-                os.open("scratch", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=directory),
+                os.open(
+                    "data/scratch", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=directory
+                ),
                 "w",
             )
         finally:
@@ -606,16 +434,14 @@ def test_a_transient_file_under_a_scoped_directory_is_refused(tmp_path: Path) ->
                 failures.append(error)
             (data / "scratch").unlink(missing_ok=True)
 
-    with SqliteRefused([], opens=[data]) as refusal:
+    with FileOpenRefused(data) as refusal:
         thread = threading.Thread(target=transient)
         thread.start()
         thread.join()
         (beside / "allowed").write_text("x")
     assert [type(f) for f in failures] == [pytest.fail.Exception] * 2
     assert len(refusal.refused) == 2
-    assert all(
-        "under a directory no file may be opened in" in r for r in refusal.refused
-    )
+    assert refusal.refused == [str(data / "scratch")] * 2
     assert list(data.iterdir()) == []
     # Undone with the block.
     (data / "after").write_text("x")
@@ -647,13 +473,10 @@ def test_a_name_relative_to_an_allowed_parent_is_judged_by_its_real_target(
     target is inside, and it is refused and recorded."""
     root = tmp_path / "root"
     (root / "data").mkdir(parents=True)
-    with SqliteRefused([], opens=[root / "data"]) as refusal:
+    with FileOpenRefused(root / "data") as refusal:
         failures = _through(root, "data/scratch")
     assert [type(f) for f in failures] == [pytest.fail.Exception]
-    assert refusal.refused == [
-        f"open({str(root / 'data' / 'scratch')!r}), under a directory no file "
-        "may be opened in"
-    ]
+    assert refusal.refused == [str(root / "data" / "scratch")]
     assert list((root / "data").iterdir()) == []
 
 
@@ -669,7 +492,7 @@ def test_a_name_relative_to_an_outside_parent_is_not_refused_by_its_spelling(
     (here / "data").mkdir(parents=True)
     (outside / "data").mkdir(parents=True)
     monkeypatch.chdir(here)
-    with SqliteRefused([], opens=[here / "data"]) as refusal:
+    with FileOpenRefused(here / "data") as refusal:
         assert _through(outside, "data/allowed") == []
         with pytest.raises(pytest.fail.Exception):
             open("data/plain", "w").close()  # noqa: SIM115 - refused before it opens
@@ -686,7 +509,7 @@ def test_a_link_then_parent_into_the_guarded_directory_is_refused(
     root = tmp_path / "root"
     (root / "data" / "inner").mkdir(parents=True)
     (root / "link").symlink_to(root / "data" / "inner")
-    with SqliteRefused([], opens=[root / "data"]) as refusal:
+    with FileOpenRefused(root / "data") as refusal:
         failures = _through(root, "link/../scratch")
     assert [type(f) for f in failures] == [pytest.fail.Exception]
     assert len(refusal.refused) == 1 and "link/../scratch" in refusal.refused[0]
@@ -705,23 +528,19 @@ def test_a_link_then_parent_out_of_the_guarded_spelling_is_allowed(
     (outside / "deep").mkdir(parents=True)
     (outside / "data").mkdir()
     (here / "link").symlink_to(outside / "deep")
-    with SqliteRefused([], opens=[here / "data"]) as refusal:
+    with FileOpenRefused(here / "data") as refusal:
         assert _through(here, "link/../data/allowed") == []
     assert refusal.refused == []
     assert list((here / "data").iterdir()) == []
 
 
 def test_os_open_is_wrapped_only_while_a_scoped_guard_is_entered() -> None:
-    """The descriptor resolution costs nothing outside a guard with
-    ``opens``: a guard without them leaves ``os.open`` alone, and the last
-    scoped guard to leave restores the very original."""
+    """The last scoped guard restores the original descriptor-relative open."""
     original = os.open
-    with SqliteRefused([]):
-        assert os.open is original
-    with SqliteRefused([], opens=[Path("/nonexistent-a")]):
+    with FileOpenRefused(Path("/nonexistent-a")):
         wrapped = os.open
         assert wrapped is not original
-        with SqliteRefused([], opens=[Path("/nonexistent-b")]):
+        with FileOpenRefused(Path("/nonexistent-b")):
             assert os.open is wrapped
         assert os.open is wrapped
     assert os.open is original
@@ -732,12 +551,8 @@ def test_os_open_is_wrapped_only_while_a_scoped_guard_is_entered() -> None:
 # One converted test of a checked package, its PostgreSQL case.
 CONVERTED = (
     "tests/authority/test_gate.py::"
-    "test_root_grant_manage_finds_the_live_realm_root_grant[postgres]"
+    "test_root_grant_manage_finds_the_live_realm_root_grant"
 )
-# A test not converted yet, which still writes its rows to SQLite.
-# The same test, by its inventory identity, and its SQLite case.
-IDENTITY = CONVERTED.split("[", 1)[0]
-ON_SQLITE = f"{IDENTITY}[sqlite]"
 
 
 def _inner_environment(extra: dict[str, str]) -> dict[str, str]:
@@ -753,7 +568,7 @@ def _inner_environment(extra: dict[str, str]) -> dict[str, str]:
         and key
         not in (
             REQUIRE_ENV,
-            sql_shapes.LOG_ENV,
+            catalogue_fixture.CAPTURE_MISSES_ENV,
             catalogue_fixture.COLLECTED_ENV,
             catalogue_fixture.STATEMENT_LOG_ENV,
             backend_faults.FAULT_ENV,
@@ -830,26 +645,14 @@ def _inner(
         (
             "fallback",
             "1 failed, 1 error",
-            # The helper's fallback reaches SQLite through the owner factory,
-            # whose first act on a catalogue is to build its store.
-            ["SqliteStore(PosixPath('", "this test may not reach SQLite"],
-            ["sent nothing"],
-        ),
-        (
-            "prebound",
-            "1 passed, 1 error",
-            [
-                "failed on teardown",
-                "sqlite3.connect(PosixPath('",
-                "/catalogue.sqlite3')",
-            ],
-            ["sent nothing", "named as the catalogue"],
+            ["outside every active PostgreSQL fixture", "sent nothing"],
+            [],
         ),
         (
             "skip-body",
             "1 passed, 1 error",
             ["failed on teardown", "sent nothing through the store it was handed"],
-            ["may not reach SQLite"],
+            [],
         ),
     ],
 )
@@ -861,14 +664,7 @@ def test_the_fixture_fails_a_converted_test_that_falls_back_or_sends_nothing(
     said: list[str],
     unsaid: list[str],
 ) -> None:
-    """Regressions 2 and 3, through the real fixture: one converted test of
-    ``tests/authority``, its PostgreSQL case, in an inner run. With no
-    fault it passes. With its helper falling back to SQLite it fails on the
-    refused open, where it is made and again at teardown; with a pre-bound
-    ``connect`` opening a catalogue file in its directory after a body
-    that ran and was admitted, the refusal swallowed, it fails at
-    teardown; with its body not run it fails as one that sent nothing."""
-    assert CATALOGUE_FILENAME == "catalogue.sqlite3"
+    """Exercise the actual fixture, an unregistered path, and an unused store."""
     completed, reported = _inner(
         CONVERTED, tmp_path, {} if fault is None else {backend_faults.FAULT_ENV: fault}
     )
@@ -886,7 +682,7 @@ def test_the_fixture_fails_a_converted_test_that_falls_back_or_sends_nothing(
 # it serves, so its server owns the database (``support.served``).
 SERVED = (
     "tests/conformance/test_auth_scenarios.py::"
-    "test_auth_01_valid_credential_and_matching_grant_permit[rest-postgres]"
+    "test_auth_01_valid_credential_and_matching_grant_permit[rest]"
 )
 
 
@@ -898,8 +694,8 @@ SERVED = (
         (
             "unserved",
             "1 failed, 1 error",
-            ["under a directory no file may be opened in"],
-            ["SqliteStore(PosixPath('"],
+            ["under a guarded directory"],
+            [],
         ),
         (
             "undriven",
@@ -908,11 +704,11 @@ SERVED = (
                 "failed on teardown",
                 "entered no block of its PostgreSQL store on the test's behalf",
             ],
-            ["may not reach SQLite"],
+            [],
         ),
     ],
 )
-def test_the_fixture_fails_a_served_test_composed_on_sqlite_or_not_driven(
+def test_the_fixture_fails_a_served_test_that_opens_data_or_is_not_driven(
     postgres_server: object,
     tmp_path: Path,
     fault: str | None,
@@ -920,16 +716,7 @@ def test_the_fixture_fails_a_served_test_composed_on_sqlite_or_not_driven(
     said: list[str],
     unsaid: list[str],
 ) -> None:
-    """The run-time check for a test that serves, through the real fixture
-    and a real conformance scenario in an inner run. With no fault it
-    passes. With its server composed without the ``store:`` block it fails
-    where that server first opens its data directory, before any SQLite
-    store is built (``served.nothing_opened_under``, which ``serve`` enters
-    on PostgreSQL), and again at teardown, as an application that was
-    never driven. With
-    nothing marked as the test's, so that the blocks its server entered
-    count for nobody, it passes its body and fails at teardown as one whose
-    application was not driven."""
+    """Exercise the serving data-path check and application admission check."""
     completed, reported = _inner(
         SERVED, tmp_path, {} if fault is None else {backend_faults.FAULT_ENV: fault}
     )
@@ -966,32 +753,26 @@ def test_a_served_case_is_judged_by_its_applications_alone(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("relabelled", [False, True], ids=["both", "store-free"])
-def test_a_test_relabelled_store_free_that_opens_sqlite_fails(
+@pytest.mark.parametrize("relabelled", [False, True], ids=["postgres", "store-free"])
+def test_a_test_relabelled_store_free_cannot_acquire_postgres(
     postgres_server: object, tmp_path: Path, relabelled: bool
 ) -> None:
-    """The store-free check, through the real fixture: the SQLite case
-    of a converted test writes its rows to SQLite and passes. In an
-    inventory that calls the test store-free, it fails on the refused
-    open. A converted test is used, not a pending one, so that the proof
-    outlives the conversions."""
+    """The store-free guard covers fixture setup in the actual test runner."""
     inventory = tmp_path / "inventory.txt"
     lines = catalogue_fixture.INVENTORY.read_text(encoding="utf-8").splitlines()
-    assert f"{IDENTITY} both" in lines
+    assert f"{CONVERTED} postgres" in lines
     if relabelled:
         lines = [
-            f"{IDENTITY} store-free" if line == f"{IDENTITY} both" else line
+            f"{CONVERTED} store-free" if line == f"{CONVERTED} postgres" else line
             for line in lines
         ]
     inventory.write_text("\n".join(lines) + "\n", encoding="utf-8")
     completed, reported = _inner(
-        ON_SQLITE, tmp_path, {backend_faults.INVENTORY_ENV: str(inventory)}
+        CONVERTED, tmp_path, {backend_faults.INVENTORY_ENV: str(inventory)}
     )
-    output = completed.stdout + completed.stderr
-    if not relabelled:
-        assert completed.returncode == 0, output
-        assert "1 passed" in completed.stdout and reported == "", output
-        return
-    assert completed.returncode == pytest.ExitCode.TESTS_FAILED, output
-    assert "this test may not reach SQLite" in reported, reported
-    assert "the inventory marks this test store-free" in reported, reported
+    expected = pytest.ExitCode.TESTS_FAILED if relabelled else pytest.ExitCode.OK
+    assert completed.returncode == expected, completed.stdout + completed.stderr
+    if relabelled:
+        assert "store use is refused by the store-free inventory entry" in reported
+    else:
+        assert "1 passed" in completed.stdout and reported == ""

@@ -1,40 +1,216 @@
 # Install Cairn
 
-**Semantic search requires an OpenAI API key.** Basic installation and Attic
-write/read checks need no OpenAI key. The key is separate from your Cairn
-administrator credential; follow your chosen guide's semantic setup to store
-it securely before enabling search.
-
-Choose one path before installing tools. Linux `x86_64`, including WSL with a
-native Linux checkout, supports the systemd native service and optional semantic
-search. macOS 26 Intel and Apple Silicon support catalogue memory and Attic
-through either a foreground process or a login-scoped launchd native service. Keep a
-Linux checkout, Python environment and data on Linux storage, not `/mnt/c`.
+Choose one path before installing tools. Every path here runs on Linux
+`x86_64`, including WSL with a native Linux checkout; macOS is not supported.
+Keep a Linux checkout, Python environment and data on Linux storage, not
+`/mnt/c`.
 
 Passing developer tests is separate from following these instructions as a new
-user. The Kubernetes path installs Cairn into an existing cluster; creating or
-repairing the cluster is separate work.
+user.
+
+## Kubernetes deployment was removed
+
+Cairn v3.0.0 runs on Docker Compose. The Kubernetes deployment path (the
+Kustomize manifests, their OpenShift overlay and the manual Kubernetes guides)
+was removed in v3.0.0 because it ran on SQLite only, and v3.0.0 removes SQLite.
+Cairn v2.0.x keeps that path. A Kubernetes deployment's catalogue is SQLite,
+which v3.0.0 cannot restore. To keep its data, follow the
+[upgrade preparation](#sqlite-v1-and-retired-installation-modes) before
+retiring it. An installation recorded
+in the guided installer's Kubernetes mode by Cairn 2.x must be rolled back or blitzed
+with the `cairn-install` from Cairn 2.x
+([guided installation](operations/guided-installation.md#kubernetes-mode-was-removed)).
 
 ## Deprecated: SQLite, Graphiti and FalkorDB
 
 The v2.0 line is the last to run on anything but PostgreSQL. Cairn v3.0.0
 removes, with no compatibility period:
 
-- **The SQLite catalogue.** A configuration without a `store:` block, which
-  today means SQLite under `paths.data`, will be refused. PostgreSQL with
-  pgvector becomes the only store ([Cairn on PostgreSQL](operations/postgres-store.md)).
+- **The SQLite catalogue.** Cairn 2.x used SQLite under `paths.data` when
+  `store:` was omitted. Cairn v3 refuses an omitted or null `store:` with
+  `store_required`, including when a `semantic:` block is present. Configure
+  [PostgreSQL with pgvector](operations/postgres-store.md).
 - **The Graphiti index and its FalkorDB service.** The `graphiti:` settings,
-  `compose.graphiti.yaml` and the FalkorDB component go. Semantic search is
-  served from PostgreSQL.
-- **Reading SQLite at all**, including by the migration tooling. v3.0.0 cannot
+  `compose.graphiti.yaml` and the FalkorDB component go. The index is derived
+  from the catalogue. See [PostgreSQL semantic search setup](operations/postgres-store.md)
+  and [index rebuild](operations/semantic-fact-search.md#rebuild-and-targeted-repair-i-99).
+- **Reading SQLite at all**, including by `cairn store-move`. v3.0.0 cannot
   open a SQLite catalogue to move it.
+- **The legacy migration tool** (`cairn_migrate`), which imported the
+  pre-Cairn system (its FalkorDB graph, Attic SQLite file and journals) into
+  Cairn over `/v1`, together with its `falkordb` and `redis` Python
+  dependencies. It remains in v2.0.x; run any legacy import from there.
 
-An instance still on SQLite must therefore move to PostgreSQL **while on
-v2.0.x**, with `cairn store-move`, and be verified there before upgrading.
+An instance still on SQLite must therefore
+[move to PostgreSQL while on v2.0.x](#sqlite-v1-and-retired-installation-modes)
+and be verified there before upgrading.
 There is no path from a SQLite catalogue straight to v3.0.0. Keep the last
 v2.0.x SQLite backup; v3.0.0 cannot restore it.
 
 Garden's own state database is not affected.
+
+## Upgrade from Cairn v2
+
+Cairn v3.0.0 runs on Linux with Docker Compose and PostgreSQL. This guide
+offers two routes for a v2.0.x PostgreSQL catalogue on the released baseline:
+
+- [Upgrade in place](#keep-the-postgresql-database) on an existing
+  PostgreSQL Compose deployment.
+- [Restore with `cairn-install`](#restore-into-a-new-guided-installation)
+  for catalogue custody and Attic only, with no semantic search. Use this
+  route for installer-managed deployments with a compatible bundle.
+
+Cairn v3.0.0 has no public procedure for preparing a fresh operator-managed
+Compose target, including one with semantic search. If you need semantic
+search or your bundle does not meet the guided restore requirements,
+upgrade your existing PostgreSQL Compose deployment in place.
+
+Before switching the server, upgrade consumers of the Python client to v3
+and check the [client upgrade order](clients.md#upgrade-order-for-memory-predecessors)
+for other callers. Check any relay, Garden or proxy that still uses
+`/memory/v1` against the [memory v2 client guide](clients.md#moving-to-the-memory-v2-surface).
+Existing valid Cairn credentials keep working. Test a known recall query
+before and after the switch. With semantic search active, `fused/v2` ranking
+can change which facts appear and in what order.
+
+Pause writers and background jobs that can change the source. Take and
+verify a PostgreSQL bundle with the source release using its backup and
+restore instructions. Keep it separately with the original image,
+Compose configuration and credential files until you accept v3.
+
+### Keep the PostgreSQL database
+
+Stop the v2 Cairn service, disable its automatic restart across Docker
+daemon restarts and suspend automation that could recreate it. Leave
+PostgreSQL running. Run `cairn verify` with v2 and save the result for
+comparison. Keep the existing PostgreSQL volume, instance identity, role
+configuration and embedding settings.
+
+Select the v3 image for Cairn in the same Compose project. Ensure the
+configuration has `store:` and remove any old `graphiti:` block, even if
+disabled. Keep Cairn stopped. Use a one-off `cairn` container with the
+project's existing configuration and volumes. Set `owner_password_file`
+to the absolute path of a protected copy of the owner password file with
+mode 0400, owned by UID 65532 as seen by the container. Keep the mount
+read-only.
+With the project's usual Compose options and `/etc/cairn/config.yaml`
+mounted, run:
+
+```sh
+docker compose run --rm --no-deps -T \
+  -v "$owner_password_file:/run/cairn-owner-password:ro" \
+  cairn store migrate --config /etc/cairn/config.yaml \
+  --owner-password-file /run/cairn-owner-password &&
+docker compose run --rm --no-deps -T \
+  cairn verify --config /etc/cairn/config.yaml
+```
+
+The PostgreSQL owner password is only needed for the migration. Expect
+`status: ok`, `outcome: current` and `schema_version: 1` from that command.
+There is no schema step. The migration adds `INSERT` on
+`cairn.fact_derived_descriptors` for `cairn_app`. Compare the offline verify
+result with v2, including custody counts and search health.
+
+If semantic search is enabled, run `cairn repair-index --config
+/etc/cairn/config.yaml --dry-run` in a one-off container as for `verify`,
+with Cairn still stopped. On a healthy index, `affected`, `targets`,
+`queued` and `unrepairable` should all be zero. Resolve any discrepancy
+before serving. With the same embedding settings, a healthy in-place index
+is reused without re-embedding. This was verified on a v2.0.3 index built
+with OpenAI `text-embedding-3-small`.
+
+With callers still paused, recreate Cairn with the Compose options that
+select the v3 image and configuration. Run
+`docker compose up -d --no-deps --force-recreate cairn`.
+`docker compose start cairn` starts the old container with its old image.
+Inspect the running container and confirm its image ID matches the selected
+v3 image. Check `/health/ready`, authenticate with an existing credential,
+and check history, recall and an Attic read if used. Verify a v3 backup
+before resuming callers and scheduled jobs.
+
+#### Return to v2
+
+Before either return path, pause callers and scheduled jobs and fence v3
+across daemon and host restarts. Disable the v3 Cairn container's restart
+policy with `docker update --restart=no CONTAINER`, stop it using the v3
+Compose options, and disable any service or automation that could restart
+or recreate it. Confirm that the v3 container is stopped with restart
+policy `no` before starting v2. The two databases in a separate-target
+return hold independent leases under the same instance ID.
+
+- **Same volume.** This return was rehearsed with ordinary v3 writes from
+  a v2.0.3 upgrade on a restored production-shaped store and from a v2.0.6
+  upgrade on a synthetic store. It requires the unchanged catalogue
+  baseline and no derived descriptors. Keep `cairn derive-descriptors` off
+  while you need this option. Restore the saved v2 Compose configuration,
+  image selection and credential mounts. With the v2 Compose options, run
+  `cairn verify` offline, then run the v2 owner migration using the
+  read-only password mount above to restore v2 grants. Verify again and run
+  `docker compose up -d --no-deps --force-recreate cairn` with the saved v2
+  options.
+- **Separate empty target.** If any derived descriptor was written, or v2
+  cannot verify the volume, keep the v3 volume and its service fenced.
+  Restore the pre-upgrade bundle with the original v2 image and the
+  PostgreSQL restore procedure from that release (see the
+  [v2.0.6 procedure](https://github.com/veridian69/cairn/blob/v2.0.6/docs/operations/backup-restore.md#the-target-a-dedicated-empty-database)
+  for an example). A restore returns to the backup boundary. Reconcile
+  later writes and revocations before promoting the restored instance.
+
+In either case, confirm the running image ID matches the saved v2 image,
+check readiness and authenticate while callers are still paused. Check the
+[client guide](clients.md#moving-to-the-memory-v2-surface) for releases
+that cannot read `cairn.audit/v2` before resuming callers.
+
+### Restore into a new guided installation
+
+Use the v3 `cairn-install install --restore-from` with a verified v2.0.x
+PostgreSQL 17 bundle that matches the v3 catalogue baseline and records
+`pgvector_version: "0.8.7"` and `pgvector_schema: "public"` in
+`manifest.json`. The guided installer provisions that version and schema.
+
+Follow the
+[restore procedure](operations/guided-installation.md#restore-from-a-backup)
+for `--attest-trusted-source`, target isolation and Garden restrictions. Use
+`--restore-realm NAME` if the bundle holds several realms. Keep the source
+fenced from serving, including after a daemon restart. The restored service
+holds the same instance identity. Use an isolated host or Docker daemon and a
+separate v3 `--state-root` to prove the restore while retaining the source
+installation. For a same-host replacement, fence the proof instance once
+verified and follow the
+[installer's replacement procedure](operations/guided-installation.md#replace-a-damaged-installation-on-the-same-host)
+with the original v2 installer and its original state root for `status`
+and `blitz`. Use the v3 installer and a fresh state root for the final
+restore. The v3 installer checks for legacy semantic search first
+(`semantic_removed`), then retired modes (`mode_removed`) and Docker records
+still marked SQLite (`store_removed`).
+
+### SQLite, v1 and retired installation modes
+
+There is no direct upgrade from v2 SQLite or a v1 installation. Bring a
+Cairn SQLite catalogue onto v2.0.x and follow
+[Moving a SQLite store to PostgreSQL](releases/v2.0.0.md#moving-a-sqlite-store-to-postgresql).
+Prepare a dedicated empty target with the PostgreSQL DBA guide from the
+v2 release running `cairn store-move`
+([v2.0.6 target preparation](https://github.com/veridian69/cairn/blob/v2.0.6/docs/operations/postgres-dba.md)).
+Create the database, roles and extension, then stop before the DBA guide's
+`cairn store migrate` step. The move creates the Cairn schemas. Supply a
+stopped SQLite `--source-dir` or a supported SQLite `--bundle`, the target
+configuration, an owner password file and a receipt directory as described
+in the move procedure. If the bundle will be restored by the v3 guided
+installer, provision pgvector 0.8.7 in `public` with schema usage for the
+three Cairn roles, as in the
+[empty-target `public` variant](operations/backup-restore.md#the-target-a-dedicated-empty-database).
+For pre-Cairn data, use the separate
+[legacy importer on v2](https://github.com/veridian69/cairn/blob/v2.0.6/docs/operations/migration.md).
+
+Verify the PostgreSQL catalogue and a bundle on v2. If the bundle meets the
+[guided restore requirements](#restore-into-a-new-guided-installation), use
+that route to move from Kubernetes, native or disposable deployments, or
+macOS, to Linux with Docker Compose.
+If the source is installer-managed, run its lifecycle commands with the
+original v2 installer and state root. Moving the catalogue leaves the
+installer record unchanged. Keep the old backup and verify the replacement
+before retiring the source with its original tools.
 
 ## Quick install with the guided installer
 
@@ -42,86 +218,52 @@ Most people should start here. `cairn-install` runs from a
 [trusted checkout](#obtain-a-trusted-checkout), checks prerequisites before
 preparing the runtime, installs one named Cairn, verifies it, and keeps private state
 so it can resume, roll back or remove exactly what it created. It does not
-upgrade or adopt an existing installation. Kubernetes mode installs one new
-instance into an administrator-prepared namespace; it does not provision or
-repair a cluster. The [installer reference](operations/guided-installation.md)
+upgrade or adopt an existing installation. The [installer reference](operations/guided-installation.md)
 covers every flag and recovery path.
 
-**Garden is not supported on macOS.** Run Garden on Linux.
+One mode: a persistent Docker Compose project with volumes, **Attic only**.
+Its Kubernetes mode was removed in v3.0.0, as was the
+[manual Kubernetes path](#kubernetes-deployment-was-removed): roll back or
+blitz an installation recorded in that mode with the `cairn-install` from
+Cairn 2.x. Its `disposable` and `native` modes and its macOS support were
+removed in v3.0.0 too
+([guided installation](operations/guided-installation.md#disposable-and-native-modes-were-removed)).
+Use the guided installer for a fresh Attic-only deployment.
 
 For centrally hosted agent chat, add the optional
 [managed Garden component](operations/managed-garden.md) with `--garden-config`.
-On Linux it supports native, Docker and Kubernetes installations, verified HTTPS for
-remote adapters, and Garden-aware resume, rollback and removal.
-
-Four modes, two feature choices:
-
-| Mode | What you get | Features |
-| --- | --- | --- |
-| `disposable` | Throwaway check on loopback; process stopped after verification (or kept in the foreground with `--keep-running`), data retained for inspection | Attic only |
-| `native` | Persistent `systemd --user` service on Linux, or per-user launchd service on macOS | Linux: Attic only or Attic plus semantic search; macOS: Attic only |
-| `docker` | Persistent Compose project with volumes | Attic only, or Attic plus semantic search |
-| `kubernetes` | One named instance in an existing, administrator-prepared namespace | Attic only, or Attic plus semantic search |
+It supports verified HTTPS for remote adapters, and Garden-aware resume,
+rollback and removal.
 
 Prerequisites, all of which the installer checks itself:
 
-- Linux modes: Linux `x86_64`, an ordinary non-root user, the checkout on a
-  native Linux filesystem, `python3` 3.12–3.14 to launch the installer, an
-  unused loopback port (default 8000) and access to the locked dependencies.
-- macOS memory/Attic modes: an ordinary macOS account, a trusted local checkout,
-  Python 3.12–3.14, an unused numeric-loopback port and the [macOS foreground
-  prerequisites](operations/macos-foreground.md#requirements).
-- Native modes: [uv 0.12.14](#get-missing-prerequisites). Linux persistent
-  native needs a systemd user manager; macOS native needs a logged-in user
-  launchd session.
-- Docker mode: Docker Engine 25.0 or newer, Compose 2.20.2 or newer and
-  trusted access to the Docker daemon.
-- Semantic search: an OpenAI API key in a protected file and outbound OpenAI
-  access. Native semantic mode also needs Docker for its FalkorDB index.
-- Kubernetes mode: `uv 0.12.14` for the locked YAML helper runtime; an explicit
-  kube context; a dedicated, labelled namespace; Ready Linux/amd64 capacity; a
-  `ReadWriteOncePod` CSI StorageClass; a digest-pinned Cairn image; CNI and
-  DNS; and, for semantic search, a healthy shared gateway. It needs
-  namespace-scoped mutation permissions for its documented resources and
-  cluster-scoped read access to Namespace, Nodes, StorageClass and CSIDriver
-  for preflight. The administrator owns these cluster prerequisites; the
-  installer never mutates cluster prerequisites.
+- Linux `x86_64`, an ordinary non-root user, the checkout on a native Linux
+  filesystem, `python3` 3.12–3.14 to launch the installer, an unused loopback
+  port (default 8000) and access to the locked dependencies.
+- Docker Engine 25.0 or newer, Compose 2.20.2 or newer and trusted access to
+  the Docker daemon. The PostgreSQL store, the only one, also needs rootful
+  Docker without user-namespace remapping.
 
 Run from the root of the checkout. `./cairn-install` alone asks each question
-interactively; the non-interactive forms below make the same choices explicit
-(port 8000 and Attic only are the defaults):
+interactively; the non-interactive form below makes the same choices explicit
+(port 8000 is the default):
 
 ```sh
-./cairn-install --non-interactive --mode disposable --name trial
-./cairn-install --non-interactive --mode native --name notes --port 8123
-./cairn-install --non-interactive --mode docker --name notes-docker --port 8124
+./cairn-install --non-interactive --name notes --port 8123
 ```
 
-For semantic Kubernetes, first complete the administrator
-[early gateway check](operations/guided-installation.md#check-the-shared-gateway-before-building-images).
-For semantic installs, then [build FalkorDB locally](../deploy/falkordb/README.md).
-Pass the resulting `--falkordb-runtime` descriptor for Docker/native installs,
-or prepare the Kubernetes nodes and pass `--kube-falkordb-receipt`. Cairn ships
-the recipe; each operator retains their built image and its digest.
-
-For **Attic plus semantic search**, add `--semantic` to a Linux native or docker
-command. macOS native supports Attic only. On its first run the installer creates an empty owner-only key file
-under `~/.local/state/cairn-install/NAME/openai-api-key` and stops; put the
-key on one line in that file with a local editor, then run
-`./cairn-install resume --name NAME`. Never pass the key on the command line
-or paste it into a transcript. The
-[key-file procedure](operations/guided-installation.md#supply-the-openai-key-without-exposing-it)
-also shows how to supply a file you protected yourself.
+An installation keeps its catalogue in PostgreSQL, which the installer
+provisions in the same Compose project. PostgreSQL is its only store: the
+SQLite store was removed in v3.0.0, and an installation recorded on SQLite by
+Cairn 2.x is refused with `store_removed`
+([guided installation](operations/guided-installation.md#the-sqlite-store-was-removed)).
 
 A successful run prints each stage, then a summary that begins with
-`Status: verified` and lists the endpoint (for Kubernetes, a port-forward
-command), the state file and the administrator credential path, followed by
+`Status: verified` and lists the endpoint, the state file and the administrator credential path, followed by
 one `Transcript:` line. Verified means the authenticated identity, the exact Attic
-bytes, semantic retrieval when chosen, and retention across a restart all
-passed. A fresh write can still return `503 evidence_pending` on its first
+bytes and retention across a restart all passed. A fresh write can still return `503 evidence_pending` on its first
 read while delivery is queued; retry after the indicated `Retry-After` delay.
-Persistent modes are left running on `http://127.0.0.1:PORT`;
-disposable mode stops its process. Continue with the
+The installation is left running on `http://127.0.0.1:PORT`. Continue with the
 [client guide](clients.md) using the credential file it named. On any failure,
 fix the reported problem and resume:
 
@@ -138,26 +280,15 @@ owns and keeps data, volumes, credentials and evidence, so `resume` later
 restores the same instance. `blitz` is destructive: it permanently deletes every
 file, container and volume owned by that name after you type the name to
 confirm, and it cannot be undone. Retry `blitz` if deletion is interrupted. Take a
-[backup](operations/backup-restore.md) first if the data matters. Persistent
-Linux native services start before login only with user lingering, which the
-installer does not set; see [login and reboot behaviour](operations/native-installation.md#login-and-reboot-behaviour).
-macOS native services are login-scoped LaunchAgents: they start at login and
-stop at logout; see [macOS native installation](operations/macos-native.md).
+[backup](operations/backup-restore.md) first if the data matters.
 
-## Manual procedures
+## Manual procedures were removed
 
-The manual procedures below and in the linked guides remain the complete,
-reproducible reference for each path. Use them to understand or reproduce what
-the installer does, to deploy to Kubernetes, or to develop Cairn.
-
-| Purpose | Follow this procedure | What remains afterwards |
-| --- | --- | --- |
-| Reproduce the disposable check by hand | [Manual disposable script](quickstart.md#manual-disposable-script) | Nothing: the script stops the server and deletes its temporary data and credential. |
-| Keep a Linux native instance | [Persistent Linux native installation](operations/native-installation.md) | Stable identity, owner-controlled data and credential, a systemd user service and backup procedure. |
-| Keep a macOS native instance | [macOS native installation](operations/macos-native.md) | Login-scoped LaunchAgent with catalogue memory and Attic; validated on macOS 26 Intel and Apple Silicon. |
-| Run Cairn with Attic and optional semantic search | [Docker Compose installation](../deploy/compose/README.md) | Persistent volumes, protected credentials and a managed container stack. |
-| Deploy Cairn to an existing cluster | [Kubernetes installation](#kubernetes-installation) | A dedicated namespace, persistent claims, restricted workloads and network policies. |
-| Develop Cairn | [Full developer validation](#full-developer-validation) | A development environment; this does not install a persistent service. |
+Cairn v3.0.0 removed the manual procedures: the persistent native systemd
+installation, the manual disposable script and the manual Docker Compose
+procedure. They ran on SQLite, which v3.0.0 refuses. Cairn v2.0.x keeps them.
+To develop Cairn, follow the [full developer validation](#full-developer-validation);
+it does not install a persistent service.
 
 ## Obtain a trusted checkout
 
@@ -197,38 +328,17 @@ The Compose and developer paths also need `make` and `sed`:
 sudo apt-get install --yes make sed
 ```
 
-Install `openssl` only for optional semantic retrieval:
+Install `openssl` only for managed Garden, whose TLS helper
+`scripts/generate-garden-tls` uses it:
 
 ```sh
 sudo apt-get install --yes openssl
 ```
 
 For another Linux distribution, have its administrator install the equivalent
-packages through its normal package policy. Native service installation also
-requires systemd user services and `loginctl`; installing a package alone does
-not enable a user manager on a host without systemd. The native guide checks
-that manager before writing configuration.
+packages through its normal package policy.
 
-For native paths, install uv 0.12.14 using the
-[uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/)
-with that pinned version. For example, after reviewing the downloaded script:
-
-```sh
-uv_installer="$(mktemp)"
-curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://astral.sh/uv/0.12.14/install.sh -o "$uv_installer"
-# Read the downloaded installer before executing it.
-cat "$uv_installer"
-sh "$uv_installer"
-rm -f "$uv_installer"
-export PATH="$HOME/.local/bin:$PATH"
-uv --version
-```
-
-Expect `uv 0.12.14`. Add `$HOME/.local/bin` to your shell's normal startup PATH
-if it is not already there. The commands above set it for the current session.
-The disposable path can use `uv python install 3.14` for Cairn's managed
-runtime. The source installer itself accepts the host's `python3` when it is
+The source installer accepts the host's `python3` when it is
 Python 3.12–3.14; do not replace the system interpreter.
 
 Docker users should follow the official
@@ -236,251 +346,15 @@ Docker users should follow the official
 [Compose plugin installation](https://docs.docker.com/compose/install/linux/)
 for their distribution. Access to the Docker socket is effectively root access.
 Have an administrator grant it only to a trusted operator; do not blindly add
-users to a privileged group. The Compose guide describes its required `sudo`
-file-ownership operations before first boot.
+users to a privileged group.
 
-## Disposable native quickstart prerequisites
-
-Required: Linux x86_64, Bash, Git, coreutils (including `mktemp`, `chmod`,
-`sha256sum`, `tr` and `rm`), curl 8.4.0 or newer, jq 1.6 or newer, a system
-Python 3.12–3.14 available as `python3`, and uv 0.12.14 with Cairn’s managed
-Python 3.14 runtime. You need a writable checkout and `/tmp`, an unused loopback port
-8000, and network access for locked dependency installation. You do not need
-Go, Bubblewrap, kubectl, Docker or administrator access to run the quickstart.
-
-```sh
-test "$(uname -s)" = Linux
-test "$(uname -m)" = x86_64
-for tool in bash git mktemp chmod sha256sum tr rm curl jq python3 uv; do
-  command -v "$tool" || exit 1
-done
-curl --version
-jq --version
-python3 --version
-uv --version
-uv python find 3.14
-test -w .
-test -w /tmp
-python3 - <<'PY'
-import socket
-
-with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 8000))
-PY
-```
-
-Expect an executable path for every tool, curl 8.4.0 or newer, jq 1.6 or newer,
-and uv `0.12.14`. `python3 --version` reports the system Python and may show
-`3.14.x`; it is used here only for the standard-library socket check.
-`uv python find 3.14` must report a Python 3.14 interpreter discoverable by
-uv. Do not replace the system interpreter. On a distribution whose system
-Python is already 3.14, that system path is expected and acceptable. Expect writable-directory checks
-and successful loopback binding to produce no output. A bind error means
-port 8000 is already in use. Both documented native procedures use port 8000;
-resolve the conflict before continuing, or use the Docker Compose procedure,
-which documents its `cairn_port` setting. Resolve missing tools using
-[missing prerequisites](#get-missing-prerequisites), then repeat the checklist
-before following the [manual disposable script](quickstart.md#manual-disposable-script). If locked package
-installation cannot reach its configured indexes, ask the network or repository
-administrator for the approved access or cache. The runtime installation uses
-only locked runtime dependencies; developer tools are a separate path.
-
-## Persistent native prerequisites
-
-Use the disposable checklist plus `python3`, systemd with user service
-support, `systemctl`, `systemd-analyze`, `loginctl`, `awk`, `grep`, `df`, `id`,
-`stat`, `install`, `cp`, `mv` and `tar`. These are supplied by the standard
-Linux userland/systemd packages. You need an ordinary non-root account, at least
-1 GiB free for a small installation, writable owner-controlled home directories,
-and separately protected backup storage. Only optional startup before login
-requires administrator/polkit authority. The [native guide](operations/native-installation.md#requirements)
-provides exact checks and expected results before installation.
-The inline Attic check uses the same curl 8.4.0 minimum as the disposable
-checklist. Its standard-library helper supports Python 3.12–3.14 as `python3`.
-
-## Docker Compose installation
-
-Required: Linux x86_64 with systemd, Engine 25.0 or newer, Compose plugin 2.20.2
-or newer, Bash, Git, make, `systemctl`, `sed`, GNU coreutils (`sha256sum`,
-`install`, `realpath`, `stat` and `tr`), curl 8.4.0+, jq 1.6+ and Python 3.12–3.14
-as `python3` for the standard-library verification helper. Cairn itself uses
-its pinned Python 3.14 runtime inside the image; the helper does not import
-Cairn or its installed dependencies. Keep the host's system interpreter: Python
-3.14 does not need replacing. Curl 8.4.0 is required because its
-[`--max-filesize`](https://curl.se/docs/manpage.html#--max-filesize) limit also
-guards unknown-length responses during transfer. Semantic retrieval additionally needs
-OpenSSL, a provider API key, outbound provider access, the FalkorDB image and
-privilege through `sudo` or an existing root session for numeric file ownership.
-Provider calls may incur charges; the base Attic-enabled stack does not call a
-model provider. Go, uv, Bubblewrap and kubectl are not host prerequisites here.
-
-You need trusted Docker daemon access and administrator authority for the
-explicit numeric UID ownership changes. Container data lives in persistent
-volumes; configuration and credential files remain on the host. The
-[Compose prerequisite checks](../deploy/compose/README.md#compose-prerequisites-and-local-image)
-verify daemon access and versions before changing files. Follow that guide
-from beginning to end, including its choice of base or semantic lifecycle
-commands. `down` and volume deletion have different retention consequences.
-
-## Kubernetes installation
-
-For a new instance in an existing prepared namespace, use Kubernetes mode in
-the guided installer. The [Kubernetes guided-installation reference](operations/guided-installation.md#install-to-an-existing-kubernetes-namespace)
-has the exact non-interactive semantic command, its protected provider-key
-handling, resume/status/rollback/blitz behaviour and the strict ownership
-boundary. It does not reproduce the manual procedure here.
-
-### Manual deployment procedure
-
-**For semantic search, have an OpenAI API key ready.** Supply it through the
-protected credential Secret described in [credentials and retrieval egress](operations/deployment.md#credentials-and-retrieval-egress).
-The base Kubernetes installation and inline Attic check need no OpenAI key.
-
-
-Use this path to install Cairn into an **existing conformant Kubernetes cluster**.
-It includes Attic, with semantic retrieval optional. Cluster creation, CNI/CSI
-installation and cluster repair are administrator prerequisites. OpenShift has a
-separate overlay and requires its own admission, SCC, storage and network-policy
-validation; do not assume the Kubernetes result proves OpenShift support.
-
-### Prerequisites and access
-
-- A Linux x86_64 operator checkout and Linux workers able to run the reviewed
-  image. The recorded reference deployment used Kubernetes 1.35.0 with Cilium
-  1.19.6. The repository pins kubectl 1.35.8 for rendering and application while
-  retaining Kubernetes 1.35.0 as the recorded target; other target
-  versions need their own compatibility and admission checks.
-- Bash, Git, GNU coreutils, `awk`, curl 8.4.0+, jq 1.6+, Python 3.14 and uv 0.12.14.
-  The locked Python environment supplies YAML support for generating and checking
-  manifests. Go and Bubblewrap are not installation requirements. Docker and make
-  are needed locally only if you build the Cairn image yourself.
-- A reviewed Cairn image available to the workers by immutable digest, including
-  any registry pull credentials under the cluster's normal policy. The checkout's
-  `CAIRN_IMAGE` tag in `deploy/images.lock` is a local build tag, not a published
-  registry image. The guided installer also supports its documented, single-node
-  preloaded-image exception; the manual procedure below remains registry-only.
-  See the [image boundary](operations/deployment.md).
-- A dedicated namespace and an approved CSI StorageClass supporting
-  `ReadWriteOncePod`, reliable POSIX locks and `fsync`. NFS and other shared or
-  network filesystems are unsuitable for the SQLite WAL catalogue.
-- A CNI that enforces the rendered NetworkPolicies and functioning cluster DNS.
-  The installer needs namespace-scoped mutation permissions for the documented
-  workloads, ConfigMaps, Secrets, Services, ServiceAccounts, PVCs and policies;
-  bootstrap also requires Pod create/delete, rollout/scale and `pods/exec`
-  access. It also needs cluster-scoped read access to Namespace, Nodes,
-  StorageClass and CSIDriver for preflight only. Namespace creation and the
-  shared egress gateway may require separate administrator authority; the
-  installer never mutates cluster prerequisites.
-- For semantic retrieval: the pinned FalkorDB image, provider credentials supplied
-  as Secret files, the shared egress gateway with its approved provider allow-list,
-  and an existing owner-controlled site GitOps checkout for the gateway record.
-  The gateway procedure requires its six generated record files to be committed
-  with a clean worktree before deployment. Provider calls can incur charges. The
-  index-free path requires none of those semantic dependencies.
-
-Resolve missing local tools using [the prerequisite instructions](#get-missing-prerequisites).
-From the repository root, install the locked manifest tooling and put the pinned
-kubectl first on PATH for this terminal:
-
-```sh
-set -eu
-for tool in bash git awk curl jq uv sha256sum; do
-  command -v "$tool" || exit 1
-done
-uv --version
-curl --version
-jq --version
-uv sync --locked
-./scripts/fetch-kubectl
-export PATH="$PWD/build/tools:$PATH"
-kubectl version --client
-kubectl config current-context
-```
-
-Expect uv 0.12.14, curl at least 8.4.0, jq at least 1.6, and kubectl v1.35.8 with
-Kustomize v5.7.1. The final command must name the intended cluster context; stop
-if no context is configured or the selected context is wrong. Obtain a kubeconfig
-and the required permissions from the cluster administrator. Do not solve an
-RBAC refusal by granting yourself cluster-admin.
-
-### Installation sequence
-
-Run the [cluster preflight](operations/kubernetes-preflight.md) inventory first;
-it identifies missing prerequisites without repairing the cluster. Follow the
-[Kubernetes deployment procedure](operations/deployment.md#kubernetes-and-openshift)
-in this order. All site-specific values must be chosen before applying anything:
-
-1. Select `kubernetes` for Attic-backed custody without semantic search, or
-   `kubernetes-retrieval` for the complete FalkorDB and gateway path. Use the
-   [overlay inventory](../deploy/kustomize/overlays/README.md); `kind` is a test
-   environment, not the production installation path.
-2. Generate the [complete site overlay](operations/kubernetes-site.md) with the
-   dedicated namespace, stable instance UUID, registry-published image digest and
-   approved storage class, then complete namespace preparation and the
-   preflight probes. This manual path requires a registry image; for the guided
-   single-node preloaded-image exception, use the
-   [guided installation reference](operations/guided-installation.md#install-to-an-existing-kubernetes-namespace).
-   Use the
-   [targeted instance-label example](operations/deployment.md#customise-instance-labels-without-changing-external-destinations)
-   to replace existing labels. Verify DNS/gateway destination selectors and
-   namespace selectors remain intact and retain both default-deny directions.
-3. Supply the required credential Secret from protected files and, for retrieval,
-   follow the [exact shared gateway procedure](operations/kubernetes-gateway.md)
-   once per cluster, choosing its portable or Cilium variant as appropriate. Follow
-   [credentials and retrieval egress](operations/deployment.md#credentials-and-retrieval-egress).
-   Never put provider keys in a rendered manifest or Git.
-4. Render and inspect the complete site configuration, run server-side dry run,
-   then follow [first boot](operations/deployment.md#first-boot). That procedure
-   creates the persistent claim, runs migration, stops serving for exclusive
-   bootstrap, retains the one-time credential safely and restarts Cairn. Bootstrap
-   is not a normal restart step; retain the same UUID, claims and credential.
-5. Check authenticated instance identity and run the
-   [quick Attic write/read test](#quick-attic-writeread-test) below, including
-   its read after restarting the StatefulSet and restoring the port-forward.
-   From the repository root, use the namespace selected for the installation:
-
-   ```sh
-   build/tools/kubectl rollout restart -n "$namespace" statefulset/cairn
-   build/tools/kubectl rollout status -n "$namespace" statefulset/cairn --timeout=420s
-   ```
-
-   With semantic retrieval enabled,
-   perform the [bounded synthetic write/read check](clients.md#bounded-ingest-and-retrieval-verification).
-   A committed ingest proves custody; indexing can complete later. Retain the
-   saved fact ID for the same read-only check after a restart.
-6. Before relying on the instance, follow the [backup and recovery runbook](operations/backup-restore.md)
-   and record the site's restart, storage and policy results. Restarting Pods
-   preserves their claims; deleting a namespace or PVC is not a restart procedure
-   and can destroy data depending on the StorageClass reclaim policy.
-
-### Connect locally for verification
-
-The default Service is `ClusterIP`; it does not publish Cairn to the internet.
-In a separate terminal opened at the repository root, use the namespace and
-Service name from your reviewed
-render (the defaults below assume `cairn-example` and `cairn`):
-
-```sh
-export PATH="$PWD/build/tools:$PATH"
-namespace=cairn-example
-kubectl port-forward --address 127.0.0.1 -n "$namespace" service/cairn 8080:8000
-```
-
-Leave that terminal running. In the client terminal, set
-`base_url=http://127.0.0.1:8080` and `credential_file` to the owner-only file
-retained by first boot, then follow the [client credential setup](clients.md#credentials)
-and verification commands. Port forwarding also needs the administrator-approved
-`pods/portforward` permission. It provides a local API check, not proof of an
-external ingress path or cross-node CNI isolation. External publication remains
-an explicit TLS-only ingress/proxy configuration.
-
-### Quick Attic write/read test
+## Quick Attic write/read test
 
 After first boot, run the [client credential setup](clients.md#credentials)
-with the `base_url` and retained `credential_file` above, in the client terminal
-at the repository root. Keep the loopback port-forward running. These commands
-use that protected `curl_config` and the bootstrap administrator's grant at
-`local/repository:example`; no semantic provider is needed.
+with the instance's `base_url` and retained `credential_file`, in the client
+terminal at the repository root. These commands use that protected
+`curl_config` and the bootstrap administrator's grant at
+`local/repository:example`; no model provider is needed.
 
 Commit one small synthetic text payload and read it back byte-for-byte:
 
@@ -539,32 +413,49 @@ Expect `"status": "verified"` with the saved evidence ID and SHA-256. The helper
 checks exact UTF-8 bytes, byte length and digest. It retries only evidence reads,
 honours `Retry-After`, and fails after 120 seconds or 30 attempts. Corruption or
 mismatched bytes fail immediately. This proves Attic custody and recovery of
-this payload, not semantic indexing or factual truth.
+this payload, not factual truth.
 
-The payload remains in the persistent volume. Retain the printed directory.
-After the StatefulSet restart in step 5, restore the port-forward and rerun
-**only** the final `python3 scripts/verify-retrieval.py` command with the same
-saved ID and payload file. Do not repeat a committed ingest. If the ingest
+The payload remains in the persistent store. Retain the printed directory.
+After restarting the instance, rerun **only** the final
+`python3 scripts/verify-retrieval.py` command with the same saved ID and
+payload file. Do not repeat a committed ingest. If the ingest
 transport fails, its commit is uncertain: reuse the saved request and key as
 explained in the [full round-trip procedure](operations/evidence-verification.md).
 
 ## Full developer validation
 
 This path is for changing or validating Cairn, not a prerequisite for using it.
-It requires the native tools above, Python 3.12–3.14 (the repository defaults to
+It requires the host tools above, Python 3.12–3.14 (the repository defaults to
 3.14), uv 0.12.14, Go 1.26.12+, Node.js 22.18+ (OpenCode plugin tests), make,
-a C compiler for Go race tests, Docker with the Compose plugin, and curl for the
-pinned kubectl that `make check` fetches and verifies on demand. Bubblewrap at
+a C compiler for Go race tests, and Docker with the Compose plugin. Bubblewrap at
 `/usr/bin/bwrap` (verified with 0.9.0),
 `/usr/bin/python3`, merged-`/usr` and permitted unprivileged user/PID/mount
 namespaces are required for host-isolation tests. Do not disable host security
 policy to conceal a failed namespace check. Ask the host administrator for a
-supported test environment. No Kubernetes cluster access is required.
+supported test environment.
 
 On Ubuntu, the extra build tools are provided by `build-essential`, `golang-go`
 and `bubblewrap`. Check that the packaged Go version meets 1.22; otherwise use
 the [Go installation instructions](https://go.dev/doc/install). Docker/Compose
-installation is described above. From the repository root:
+installation is described above.
+
+Install uv 0.12.14 using the
+[uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/)
+with that pinned version. Review the downloaded script before running it:
+
+```sh
+uv_installer="$(mktemp)"
+curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  https://astral.sh/uv/0.12.14/install.sh -o "$uv_installer"
+cat "$uv_installer"
+sh "$uv_installer"
+rm -f "$uv_installer"
+export PATH="$HOME/.local/bin:$PATH"
+uv --version
+```
+
+Expect `uv 0.12.14`. Add `$HOME/.local/bin` to your shell's startup PATH
+if needed. From the repository root:
 
 ```sh
 for tool in git make cc go uv jq docker; do
@@ -581,9 +472,9 @@ make check
 ```
 
 Expect every prerequisite command to exit zero, the stated versions, and a
-successful `make check`. The render and Compose configuration gates are
-client-side and contact neither cluster nor Docker daemon. Tests, locked package
-installation and dependency auditing may need internet access. The default suite
-leaves the opt-in real database tests skipped; passing it does not claim those
-integrations or beginner installation acceptance. Record the actual summary,
-revision and environment rather than treating a historical test count as a gate.
+successful `make check`. Contract regeneration and Compose configuration
+validation run locally. `make check` requires the PostgreSQL tests to pass
+with Docker and the pinned database image. Tests, locked package installation
+and dependency auditing may need internet access. Record the actual summary,
+revision and environment. Run the installation separately to check the new
+user procedure.

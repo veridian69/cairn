@@ -19,7 +19,7 @@ Claude channel; `garden attend` handles Codex attention. OpenCode uses its plugi
 under `opencode --standalone`; the HTTP `garden attend` adapter for OpenCode was removed.
 
 For a new Cairn installation, [install Garden through `cairn-install`](operations/managed-garden.md)
-with `--garden-config`. Native, Docker and Kubernetes modes manage the foreground
+with `--garden-config`. The installer's Docker installation manages the
 `garden host` service, secure networking, separate storage, participant enrolment and
 the complete resume/rollback/removal lifecycle.
 
@@ -61,8 +61,8 @@ no provider credentials or running Garden daemon are required.
 
 Cairn's root `make check` remains the Cairn gate. Run the module check explicitly
 when changing Garden. Garden remains an independent Go application rather than
-part of the Cairn wheel or base service image. The guided installer builds or
-mounts it for supported Linux native, Docker and Kubernetes deployments.
+part of the Cairn wheel or base service image. The guided installer builds it
+into a separate image for Linux Docker installations.
 
 Optional installation, from the repository root:
 

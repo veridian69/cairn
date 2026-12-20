@@ -6,9 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
-import platform
 import re
-import selectors
 import shlex
 import signal
 import stat
@@ -16,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import TracebackType
@@ -24,6 +22,8 @@ from typing import Any, BinaryIO
 from uuid import uuid4
 
 NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?")
+# Cairn's realm ID grammar, also used to validate names from backup manifests.
+REALM_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # uv variables that select where the runtime lives or which interpreter runs
 # it; the installer owns both, so they never come from the shell.
 _OWNED_UV_VARIABLES = frozenset(
@@ -40,23 +40,28 @@ MAX_OUTPUT = 2 * 1024 * 1024
 
 
 class InstallError(Exception):
-    def __init__(self, message: str, code: str = "installation_failed") -> None:
+    def __init__(
+        self, message: str, code: str = "installation_failed", *, stderr: str = ""
+    ) -> None:
         self.code = code
+        # A failed command's redacted stderr, for callers that read a closed
+        # refusal from it; never shown beyond what Context.command shows.
+        self.stderr = stderr
         super().__init__(message)
 
 
+def installation_realm(state: Mapping[str, Any]) -> str:
+    # Fresh installs and records written before restore selection used local.
+    restored = state.get("restored_from", {})
+    realm = restored.get("realm", "local") if isinstance(restored, dict) else None
+    if not isinstance(realm, str) or not REALM_NAME.fullmatch(realm):
+        raise InstallError("Recorded recovery realm is invalid")
+    return realm
+
+
 def sync_regular_file(fd: int) -> None:
-    """Flush installer publications through Darwin's drive-cache barrier."""
+    """Flush an installer publication to stable storage."""
     os.fsync(fd)
-    if platform.system() == "Darwin":
-        # Apple XNU bsd/sys/fcntl.h defines F_FULLFSYNC as 51.
-        # https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h
-        try:
-            fcntl.fcntl(fd, getattr(fcntl, "F_FULLFSYNC", 51))
-        except OSError as error:
-            raise InstallError(
-                "macOS full file sync failed", "durability_failed"
-            ) from error
 
 
 @contextmanager
@@ -76,11 +81,6 @@ def defer_spawn_signals() -> Iterator[list[int]]:
 
 
 def _group_has_live_members(group: int) -> bool:
-    if platform.system() == "Darwin":
-        return any(
-            pgid == group and status != "Z"
-            for pgid, status in _darwin_processes().values()
-        )
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
@@ -94,81 +94,10 @@ def _group_has_live_members(group: int) -> bool:
     return False
 
 
-def _parse_darwin_processes(raw: bytes) -> dict[int, tuple[int, str]]:
-    # State flags documented by Apple's adv_cmds/ps/ps.1 (including legacy A/S).
-    try:
-        text = raw.decode("ascii")
-    except UnicodeError as error:
-        raise InstallError(
-            "Invalid Darwin process inventory", "cleanup_failed"
-        ) from error
-    result: dict[int, tuple[int, str]] = {}
-    for line in text.splitlines():
-        match = re.fullmatch(
-            r"\s*([0-9]+)\s+([0-9]+)\s+([HRISTUZ?])[<>AELNSs+VWX]*\s*", line
-        )
-        if match is None or int(match[1]) in result:
-            raise InstallError("Invalid Darwin process inventory", "cleanup_failed")
-        result[int(match[1])] = (int(match[2]), match[3])
-    if not result:
-        raise InstallError("Empty Darwin process inventory", "cleanup_failed")
-    return result
-
-
-def _darwin_processes() -> dict[int, tuple[int, str]]:
-    """Read bounded kernel process metadata; never execute a PATH-selected ps."""
-    process: subprocess.Popen[bytes] | None = None
-    try:
-        process = subprocess.Popen(
-            ["/bin/ps", "-axo", "pid=,pgid=,stat="],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            close_fds=True,
-        )
-        assert process.stdout is not None
-        output = bytearray()
-        deadline = time.monotonic() + 3
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise InstallError(
-                        "Darwin process inventory timed out", "cleanup_failed"
-                    )
-                block = os.read(process.stdout.fileno(), 65536)
-                if not block:
-                    break
-                output.extend(block)
-                if len(output) > 1024 * 1024:
-                    raise InstallError(
-                        "Darwin process inventory exceeds limit", "cleanup_failed"
-                    )
-        if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
-            raise InstallError("Darwin process inventory failed", "cleanup_failed")
-        return _parse_darwin_processes(bytes(output))
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise InstallError(
-            "Darwin process inventory unavailable", "cleanup_failed"
-        ) from error
-    finally:
-        if process is not None:
-            if process.returncode is None:
-                process.kill()
-                process.wait(timeout=3)
-            if process.stdout is not None:
-                process.stdout.close()
-
-
 def owned_child_running(process: subprocess.Popen[bytes]) -> bool:
     """Observe without reaping: the child PID must keep its group ID pinned."""
     if process.returncode is not None:
         return False
-    if platform.system() == "Darwin":
-        record = _darwin_processes().get(process.pid)
-        return record is not None and record[1] != "Z"
     try:
         value = (Path("/proc") / str(process.pid) / "stat").read_text()
         return value[value.rfind(")") + 2 :].split()[0] != "Z"
@@ -190,15 +119,9 @@ def stop_command_group(process: subprocess.Popen[bytes]) -> None:
 def _signal_command_group(group: int, number: int) -> None:
     try:
         os.killpg(group, number)
-    except (PermissionError, ProcessLookupError) as error:
-        # Darwin killpg1 excludes zombies and can return EPERM for a group
-        # whose unreaped leader is its only member. Never infer death from
-        # that errno: require the bounded, strict Darwin inventory to prove it.
-        if platform.system() == "Darwin":
-            if not _group_has_live_members(group):
-                return
-        elif isinstance(error, ProcessLookupError):
-            return
+    except ProcessLookupError:
+        return
+    except PermissionError as error:
         raise InstallError(
             "Cannot signal command group; live processes may remain",
             "cleanup_failed",
@@ -324,20 +247,11 @@ class Context:
 
     @property
     def instance_id(self) -> str:
-        if self.mode == "garden-server":
-            return str(self.state["server"]["cairn"]["instance_id"])
         return str(self.state["instance_id"])
 
     @property
     def run_id(self) -> str:
         return str(self.state["run_id"])
-
-    @property
-    def lock_fd(self) -> int:
-        """Share this open-file-description with an owned foreground child."""
-        if self._lock < 0:
-            raise InstallError("Installer lock is already closed")
-        return self._lock
 
     def __enter__(self) -> Context:
         return self
@@ -657,33 +571,15 @@ class Context:
         shown = f"{prefix} {shlex.join(command)}".strip()
         if stdout_path:
             shown += " > " + shlex.quote(str(stdout_path))
-        kubectl_args = iter(command[1:])
-        kubectl_verb = None
-        for part in kubectl_args:
-            if part in {"--context", "--namespace"}:
-                next(kubectl_args, None)
-            elif not part.startswith("-"):
-                kubectl_verb = part
-                break
         diagnostic = (
-            (
-                Path(command[0]).name == "docker"
-                and any(
-                    part in {"inspect", "ps", "ls", "info", "version"}
-                    for part in command[1:]
-                )
+            Path(command[0]).name == "docker"
+            and any(
+                part in {"inspect", "ps", "ls", "info", "version"}
+                for part in command[1:]
             )
-            or (
-                Path(command[0]).name == "systemctl"
-                and any(
-                    part == "show" or part.startswith("is-") for part in command[1:]
-                )
-            )
-            or (
-                Path(command[0]).name == "kubectl"
-                and kubectl_verb
-                in {"api-resources", "auth", "config", "get", "version", "wait"}
-            )
+        ) or (
+            Path(command[0]).name == "systemctl"
+            and any(part == "show" or part.startswith("is-") for part in command[1:])
         )
         long_command = len(shown) > 200 or "\n" in shown or "-c" in command
         hidden = (diagnostic or long_command) and not self.verbose
@@ -861,7 +757,10 @@ class Context:
                             + (f"\n{excerpt}" if excerpt else ""),
                             kind="error",
                         )
-                    raise InstallError(f"Command failed with exit {code}")
+                    raise InstallError(
+                        f"Command failed with exit {code}",
+                        stderr="" if stdin_path is not None else self.redact(errors),
+                    )
                 return output
         except OSError as error:
             raise InstallError(
@@ -893,11 +792,145 @@ def state_root_guard(state_root: Path, *, exclusive: bool = False) -> Iterator[N
         os.close(fd)
 
 
+def refuse_semantic_record(state: dict[str, Any]) -> None:
+    """Refuse to change an installation recorded with semantic search.
+
+    Cairn 3 removed Graphiti and FalkorDB, and this installer no longer owns
+    their containers, credentials or teardown. Every operation that changes
+    a recorded installation opens it through open_context, which calls this.
+    """
+    kubernetes = state.get("kubernetes")
+    if (
+        state.get("semantic")
+        or "falkordb_runtime" in state
+        or (isinstance(kubernetes, dict) and "falkordb_receipt" in kubernetes)
+    ):
+        raise InstallError(
+            f"Installation {state.get('name')} was recorded with semantic search "
+            "(Graphiti and FalkorDB), which this cairn-install no longer supports. "
+            "Roll it back or blitz it with the cairn-install from Cairn 2.x.",
+            "semantic_removed",
+        )
+
+
+# Installation modes earlier releases could record and this installer no
+# longer operates: all but docker were removed in v3.0.0. ls and status still
+# read such a record; every operation that changes one refuses it.
+REMOVED_MODES = frozenset({"disposable", "native", "kubernetes", "garden-server"})
+# Cairn 2.x offered rollback and blitz for disposable, native and Kubernetes
+# records, which the default remedy names. It never offered them for
+# garden-server; garden-remove was its only way to take one down. It also
+# keeps garden-upgrade and garden-backup for the mode.
+_REMOVED_MODE_REMEDY = {
+    "garden-server": (
+        "Use the cairn-install from Cairn 2.x: garden-remove takes its "
+        "Garden down, and garden-upgrade still works there, as does "
+        "garden-backup when the record has a backup hook. "
+        "That installer has no rollback or blitz for this mode."
+    ),
+}
+
+
+def removed_mode_message(state: dict[str, Any]) -> str:
+    """The refusal and its remedy for a record made in a removed mode."""
+    remedy = _REMOVED_MODE_REMEDY.get(
+        str(state.get("mode")),
+        "Roll it back or blitz it with the cairn-install from Cairn 2.x.",
+    )
+    return (
+        f"Installation {state.get('name')} was recorded with mode "
+        f"{state.get('mode')}, which this cairn-install no longer supports. " + remedy
+    )
+
+
+# A Docker record written before --store existed has no "store" field and is
+# a SQLite installation: that reading is fixed, whatever the default for new
+# installations is. SQLite is a store earlier releases could record and this
+# installer no longer operates: it was removed in v3.0.0.
+LEGACY_STORE = "sqlite"
+# A tuple, not a set: a malformed recorded value may be unhashable.
+REMOVED_STORES = ("sqlite",)
+
+
+def recorded_store(state: Mapping[str, Any]) -> object:
+    """The catalogue store a Docker record holds, read as it was written."""
+    return state.get("store", LEGACY_STORE)
+
+
+def removed_store_message(state: Mapping[str, Any]) -> str:
+    """The refusal and its remedy for a Docker record on a removed store."""
+    return (
+        f"Installation {state.get('name')} has a SQLite catalogue, which this "
+        "cairn-install no longer installs or operates. Use the cairn-install from "
+        "Cairn 2.x: rollback keeps the catalogue and blitz deletes it. To keep "
+        "its memories, move the catalogue to PostgreSQL with cairn store-move "
+        "on Cairn 2.0.x before any blitz (docs/install.md, "
+        '"Deprecated: SQLite, Graphiti and FalkorDB").'
+    )
+
+
+def refuse_removed_record(state: dict[str, Any]) -> None:
+    """Refuse to change an installation recorded in a removed mode or store.
+
+    Every operation that changes a recorded installation opens it through
+    open_context, which calls this after refuse_semantic_record. A removed
+    mode is reported before the store: such a record has no store to read.
+    """
+    if state.get("mode") in REMOVED_MODES:
+        raise InstallError(removed_mode_message(state), "mode_removed")
+    if state.get("mode") == "docker" and recorded_store(state) in REMOVED_STORES:
+        raise InstallError(removed_store_message(state), "store_removed")
+
+
+_GRAPHITI_BLOCK = re.compile(rb"^graphiti:", re.MULTILINE)
+
+
+def refuse_graphiti_configuration(path: Path) -> None:
+    """Refuse to rewrite a configuration that carries a ``graphiti:`` block.
+
+    Every configuration this installer wrote before Cairn 3 carried one, and
+    Cairn 3 refuses the block at load. Rewriting it would otherwise stop on
+    the owned-file hash with nothing to say why."""
+    if not (path.exists() or path.is_symlink()):
+        return
+    if _GRAPHITI_BLOCK.search(read_owned(path)):
+        raise InstallError(
+            f"The configuration {path} was written for Cairn 2.x and has a "
+            "graphiti: block, which Cairn 3 refuses (Graphiti was removed). "
+            "Roll the installation back or blitz it with the cairn-install "
+            "from Cairn 2.x.",
+            "graphiti_removed",
+        )
+
+
 def open_context(
-    state_root: Path, name: str, *, create: dict[str, Any] | None = None
+    state_root: Path,
+    name: str,
+    *,
+    create: dict[str, Any] | None = None,
+    check: Callable[[], None] | None = None,
+    require_existing: bool = False,
+    inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
+    check_record: Callable[[Context], None] | None = None,
 ) -> Context:
-    with state_root_guard(state_root):
-        return _open_context_locked(state_root, name, create=create)
+    """check, if given, runs with the state root locked exclusively, so no
+    other installer records or deletes an installation before this one's
+    record is published. require_existing keeps install's blitz refusal while
+    disallowing creation if the record disappeared after input validation.
+    inspect_record reports on locked state before mode and store validation.
+    check_record runs under the instance lock before preparing the instance
+    directory or saving state."""
+    with state_root_guard(state_root, exclusive=check is not None):
+        if check is not None:
+            check()
+        return _open_context_locked(
+            state_root,
+            name,
+            create=create,
+            require_existing=require_existing,
+            inspect_record=inspect_record,
+            check_record=check_record,
+        )
 
 
 def open_read_context(state_root: Path, name: str) -> Context:
@@ -1031,7 +1064,13 @@ def open_read_context(state_root: Path, name: str) -> Context:
 
 
 def _open_context_locked(
-    state_root: Path, name: str, *, create: dict[str, Any] | None = None
+    state_root: Path,
+    name: str,
+    *,
+    create: dict[str, Any] | None = None,
+    require_existing: bool = False,
+    inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
+    check_record: Callable[[Context], None] | None = None,
 ) -> Context:
     if not NAME.fullmatch(name):
         raise InstallError(
@@ -1042,7 +1081,7 @@ def _open_context_locked(
     journal = state_root.absolute() / f".{name}.blitz.json"
     recovery = None
     if journal.exists() or journal.is_symlink():
-        if create is not None:
+        if create is not None or require_existing:
             raise InstallError(
                 "This name has an unfinished blitz; run blitz again first"
             )
@@ -1058,7 +1097,11 @@ def _open_context_locked(
             or recovery.get("blitz_phase") != "resources_removed"
         ):
             raise InstallError("Invalid blitz recovery journal")
-    if not directory.exists() and create is None and recovery is None:
+    if (
+        not directory.exists()
+        and (create is None or require_existing)
+        and recovery is None
+    ):
         raise InstallError(f"No recorded installation named {name} in {state_root}")
     secure_directory(directory, private=True)
     lock = os.open(
@@ -1103,14 +1146,15 @@ def _open_context_locked(
                 or state.get("name") != name
             ):
                 raise InstallError("Unsupported or foreign installer state")
-        elif create is not None:
+        elif create is not None and not require_existing:
             state = dict(create)
             state.update(
                 schema=1,
                 owner_uid=os.getuid(),
                 name=name,
                 run_id=str(uuid4()),
-                instance_id=str(uuid4()),
+                # A restored installation takes the bundle's instance ID.
+                instance_id=str(create.get("instance_id") or uuid4()),
                 status="planned",
                 steps={},
                 owned_files={},
@@ -1119,7 +1163,14 @@ def _open_context_locked(
             )
         else:
             raise InstallError("Run record missing; cannot safely adopt existing files")
-        ctx = Context(directory, state, lock)
+        if inspect_record is not None:
+            inspect_record(state)
+        refuse_semantic_record(state)
+        refuse_removed_record(state)
+        ctx = Context(directory, state, lock, prepare_root=False)
+        if check_record is not None:
+            check_record(ctx)
+        secure_directory(ctx.root, private=True)
         ctx.save()
         return ctx
     except BaseException:

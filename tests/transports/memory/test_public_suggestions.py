@@ -13,11 +13,7 @@ from asgi_lifespan import LifespanManager
 from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.memory import MemoryClient
 from cairn.projection.memory import MemoryIndex
 from cairn.runtime.composition import build_application
@@ -29,15 +25,16 @@ def anyio_backend() -> str:
 
 
 def inventory(instance: Instance) -> dict[str, list[tuple[Any, ...]]]:
-    with read_connection(instance.data_path) as con:
-        names = [
-            row[0]
-            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        ]
+    names = instance.tables()
+    with instance.write() as con:
+        # Sorted: PostgreSQL returns a table's rows in no stated order.
         return {
-            name: [tuple(row) for row in con.execute(f'SELECT * FROM "{name}"')]
+            name: sorted(
+                (tuple(row) for row in con.execute(f'SELECT * FROM "{name}"')),
+                key=repr,
+            )
             for name in names
-            if not name.startswith("audit_") and name != "sqlite_sequence"
+            if not name.startswith("audit_")
         }
 
 
@@ -120,7 +117,7 @@ async def test_strict_suggestion_request_refusals(
         )
         assert result.get("failure", {}).get("code") == "invalid_request", result
         assert "private-input" not in str(result)
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert (
                 con.execute(
                     "SELECT count(*) FROM audit_events WHERE action_code='memory-suggest'"
@@ -277,18 +274,17 @@ async def test_hidden_siblings_grant_loss_secret_and_instance_refusal(
         )
         assert wrong["failure"]["code"] == "authorisation_denied"
         secret = await api.call(
-            "suggest", {**body, "observation": "AKIAIOSFODNN7EXAMPLE"}
+            "suggest", {**body, "observation": "AKIATTD4UVLFC705B0VV"}
         )
         assert secret["failure"]["code"] == "secret_rejected"
-        assert "AKIAIOSFODNN7EXAMPLE" not in str(secret)
+        assert "AKIATTD4UVLFC705B0VV" not in str(secret)
         keyed = await api.call("suggest", body, key=str(uuid4()))
         assert keyed["failure"]["code"] == "invalid_request"
-        with _open_write_connection(instance.data_path, create=False) as con:
+        with instance.write() as con:
             con.execute(
                 "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                 (canonical_timestamp(instance.clock()), str(owner)),
             )
-            con.commit()
         denied = await api.call("suggest", body)
         assert denied["failure"]["code"] == "authorisation_denied"
         assert visible not in str(denied)
@@ -296,7 +292,7 @@ async def test_hidden_siblings_grant_loss_secret_and_instance_refusal(
     assert (
         "Build uses port" not in logs
         and token not in logs
-        and "AKIAIOSFODNN7EXAMPLE" not in logs
+        and "AKIATTD4UVLFC705B0VV" not in logs
     )
     assert '"operation": "memory_suggest"' in logs
 
@@ -353,7 +349,7 @@ async def test_wire_body_refusal_is_audited_without_content(
         )
         assert response.status_code in {400, 413}
         assert "private-input" not in response.text
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert (
                 con.execute(
                     "SELECT count(*) FROM audit_events WHERE action_code='memory-suggest'"
@@ -379,12 +375,11 @@ async def test_controlled_index_candidates_and_revocation_during_read(
         ) -> tuple[UUID, ...]:
             assert query == "motorcar" and limit == 256 and partition_keys
             if self.revoke:
-                with _open_write_connection(instance.data_path, create=False) as con:
+                with instance.write() as con:
                     con.execute(
                         "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                         (canonical_timestamp(instance.clock()), str(principal)),
                     )
-                    con.commit()
             return self.identities
 
     index = ControlledIndex()

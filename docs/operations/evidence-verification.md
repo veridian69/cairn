@@ -7,12 +7,11 @@ checking the authenticated instance identity. Use the installation guide's
 creates an owner-only `curl_config` without placing the token in arguments.
 The prerequisites are Python 3.12–3.14 as `python3`, curl 8.4.0 or newer and jq.
 For native installations, Cairn's managed runtime Python can run the helper.
-For Kubernetes, keep the documented loopback port-forward running.
 
 This check needs Attic and a live `ingest`/`retrieve` grant at
 `local/repository:example` with `internal` write classification and read
 clearance. The installation's bootstrap administrator has that authority.
-Semantic retrieval, FalkorDB and provider credentials are **not required**.
+Semantic retrieval and provider credentials are **not required**.
 The synthetic evidence remains in custody; these commands do not delete data.
 
 ## Commit one known payload
@@ -108,9 +107,10 @@ outside the caller's scope or clearance.
 
 ## Verify retention across restart
 
-Restart using the native service, Compose or Kubernetes procedure, retaining
-its identity, data locations/volumes and credential. Wait for readiness, restart
-the Kubernetes port-forward if necessary, and rerun the identical read command.
+Restart the instance (for a guided installation, `cairn-install`'s `restart`
+stage, or the Compose project's `restart`), retaining
+its identity, data locations/volumes and credential. Wait for readiness, and
+rerun the identical read command.
 If using a new shell, explicitly set `evidence_check_dir` to the printed saved
 path and restore `base_url` and `credential_file` from the installation guide.
 Do not rerun the payload-generation or ingest blocks.

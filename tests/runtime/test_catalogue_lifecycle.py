@@ -1,7 +1,5 @@
 import asyncio
-import sqlite3
 import threading
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -9,45 +7,40 @@ from uuid import UUID
 import httpx
 import pytest
 from asgi_lifespan import LifespanManager
+from support.memory_catalogue import hand_over, store_for
+from support.postgres import PostgresDatabase
+from support.served import lease_free, store_block
 
 import cairn.runtime.composition as composition
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, CURRENT_SCHEMA_VERSION
-from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.pg_lease import PostgresLease
+from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.verification import (
-    VerificationError,
     VerificationReport,
     verify_store,
 )
-from cairn.runtime import ownership
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-from cairn.runtime.lease import DataDirectoryLease
+from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig, StoreConfig
+from cairn.runtime.lease import LeaseError
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
 
 
-def _config(data_path: Path, instance_id: UUID = INSTANCE_ID) -> CairnConfig:
+def _config(data_path: Path, store: StoreConfig) -> CairnConfig:
     return CairnConfig(
         schema_version="cairn.config/v1",
-        instance_id=instance_id,
+        instance_id=INSTANCE_ID,
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
+        store=store,
     )
 
 
-def _set_pragma(data_path: Path, pragma: str, value: int) -> None:
-    connection = sqlite3.connect(data_path / CATALOGUE_FILENAME)
-    connection.execute(f"PRAGMA {pragma} = {value}")
-    connection.close()
-
-
+@pytest.mark.postgres
 def test_exact_catalogue_becomes_ready_and_keeps_verified_state(
     tmp_path: Path,
 ) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
+    config = _config(tmp_path, store_for(tmp_path, INSTANCE_ID, NOW))
     application = composition.build_application(config)
 
     async def exercise() -> tuple[int, dict[str, str], VerificationReport, bool]:
@@ -70,17 +63,17 @@ def test_exact_catalogue_becomes_ready_and_keeps_verified_state(
     assert application.state.catalogue_state.closed
 
 
+@pytest.mark.postgres
 def test_catalogue_verification_runs_outside_the_event_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
+    config = _config(tmp_path, store_for(tmp_path, INSTANCE_ID, NOW))
     loop_thread = threading.get_ident()
     verification_threads: list[int] = []
     real_verify = verify_store
 
-    def observe(target: CatalogueStore, instance_id: UUID) -> VerificationReport:
+    def observe(target: PostgresStore, instance_id: UUID) -> VerificationReport:
         verification_threads.append(threading.get_ident())
         return real_verify(target, instance_id)
 
@@ -97,102 +90,46 @@ def test_catalogue_verification_runs_outside_the_event_loop(
     assert verification_threads[0] != loop_thread
 
 
-def test_absent_catalogue_fails_startup_and_releases_lease(tmp_path: Path) -> None:
-    config = _config(tmp_path)
+@pytest.mark.postgres
+def test_absent_postgres_catalogue_fails_startup_and_releases_lease(
+    tmp_path: Path, postgres_empty_database: PostgresDatabase
+) -> None:
+    config = _config(tmp_path, store_block(postgres_empty_database, tmp_path))
     application = composition.build_application(config)
 
     async def exercise() -> None:
-        with pytest.raises(VerificationError) as caught:
+        with pytest.raises(LeaseError) as caught:
             async with LifespanManager(application):
-                pass
-        assert caught.value.code == "catalogue_unavailable"
+                pytest.fail("startup admitted an empty database")
+        assert (caught.value.code, caught.value.detail) == (
+            "data_unavailable",
+            "catalogue_not_migrated",
+        )
 
     asyncio.run(exercise())
-    replacement = DataDirectoryLease(tmp_path, INSTANCE_ID)
-    replacement.acquire()
-    replacement.release()
+    lease_free(postgres_empty_database)
 
 
-@pytest.mark.parametrize(
-    ("name", "tamper", "instance_id", "code"),
-    [
-        (
-            "behind",
-            lambda path: _set_pragma(path, "user_version", 0),
-            INSTANCE_ID,
-            "schema_version_mismatch",
-        ),
-        (
-            "ahead",
-            lambda path: _set_pragma(path, "user_version", CURRENT_SCHEMA_VERSION + 1),
-            INSTANCE_ID,
-            "schema_version_mismatch",
-        ),
-        (
-            "corrupt",
-            lambda path: _set_pragma(path, "application_id", 7),
-            INSTANCE_ID,
-            "application_id_mismatch",
-        ),
-        (
-            "mismatch",
-            lambda _path: None,
-            UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-            "instance_mismatch",
-        ),
-    ],
-)
-def test_non_exact_catalogue_never_starts(
-    tmp_path: Path,
-    name: str,
-    tamper: Callable[[Path], None],
-    instance_id: UUID,
-    code: str,
+@pytest.mark.postgres
+def test_shutdown_closes_catalogue_state_before_releasing_postgres_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data_path = tmp_path / name
-    data_path.mkdir()
-    canonical = _config(data_path)
-    migrate_catalogue(canonical, lambda: NOW)
-    tamper(data_path)
-    application = composition.build_application(_config(data_path, instance_id))
-
-    async def exercise() -> None:
-        with pytest.raises(VerificationError) as caught:
-            async with LifespanManager(application):
-                pass
-        assert caught.value.code == code
-
-    asyncio.run(exercise())
-
-
-def test_shutdown_closes_catalogue_state_before_releasing_lease(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    events: list[str] = []
+    config = _config(tmp_path, store_for(tmp_path, INSTANCE_ID, NOW))
     application = composition.build_application(config)
+    real_release = PostgresLease.release
+    observed: list[bool] = []
 
-    class ObservedLease:
-        def acquire(self) -> None:
-            events.append("lease-acquired")
+    def release(lease: PostgresLease) -> None:
+        observed.append(application.state.catalogue_state.closed)
+        real_release(lease)
 
-        def release(self) -> None:
-            assert application.state.catalogue_state.closed
-            events.append("lease-released")
-
-    monkeypatch.setattr(
-        ownership,
-        "DataDirectoryLease",
-        lambda _path, _instance_id: ObservedLease(),
-    )
-    application = composition.build_application(config)
+    monkeypatch.setattr(PostgresLease, "release", release)
 
     async def exercise() -> None:
         async with LifespanManager(application):
-            events.append("running")
+            assert not application.state.catalogue_state.closed
+            assert observed == []
 
     asyncio.run(exercise())
-
-    assert events == ["lease-acquired", "running", "lease-released"]
+    assert observed == [True]
+    hand_over(tmp_path)

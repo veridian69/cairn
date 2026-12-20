@@ -1,89 +1,41 @@
-"""The PostgreSQL baseline against SQLite schema 13: tables, columns, keys
-and indexes (plan slice 3, Tasks A1 and A2).
+"""The provisioned PostgreSQL catalogue and its structural guarantees.
 
-SQLite's side is read by ``support.sqlite_ddl`` from a catalogue that the
-packaged migrations build at test time; PostgreSQL's from ``pg_catalog`` in a
-database cloned from the template that holds the baseline. No count is
-written here: every expectation is derived from one side and checked on the
-other.
-
-CHECK constraints are Task A3, in ``test_pg_checks.py``, and triggers Task
-A4, in ``test_pg_triggers.py``.
+CHECK and trigger behaviour are covered in test_pg_checks and test_pg_triggers.
 """
 
 from __future__ import annotations
 
 import ast
-import json
+import os
 import re
-import sqlite3
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import psycopg
 import pytest
 from psycopg import errors
-from support import pg_catalogue, sqlite_ddl
+from support import pg_catalogue
+from support.pg_schema_expectations import (
+    COLUMNS,
+    EXPLICIT_INDEXES,
+    FOREIGN_KEYS,
+    IDENTITIES,
+    PRIMARY_KEYS,
+    UNIQUE_CONSTRAINTS,
+    ForeignKey,
+)
 from support.postgres import PostgresDatabase
 
-from cairn.catalogue.sqlite import _open_write_connection
-from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
-from cairn.legacy_sqlite import open_schema13
-from cairn.legacy_sqlite._retained_sqlite import sqlite_verifier
-from cairn.legacy_sqlite.schema13 import (
-    UTF8_BYTES_COLUMNS,
-    schema13_migrations,
-)
-from cairn.operations.move_inventory import (
-    ATTIC_COPY,
-    CATALOGUE_COPIES,
-    CATALOGUE_EXCLUSIONS,
-    IDENTITY_COLUMNS,
-    TARGET_TABLES,
-    TableDigest,
-    digest_rows,
-    target_type,
-)
+from cairn.operations.pg_tables import CATALOGUE_COPIES, TARGET_TABLES
 
-SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "cairn"
-CHECK_CASES = Path(__file__).with_name("pg_check_cases.json")
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE_ROOT = ROOT / "src" / "cairn"
 SCHEMA = pg_catalogue.SCHEMA
-POSTGRES_ONLY = frozenset(
-    {
-        "store_marker",
-        "instance_gate",
-        "store_activation",
-        "attic_payloads",
-        # Recall v2's descriptors, which the SQLite backend refuses.
-        "fact_descriptors",
-        "fact_derived_descriptors",
-    }
-)
-# The identity columns and explicit indexes of PostgreSQL alone.
-POSTGRES_ONLY_IDENTITIES = frozenset({("attic_payloads", "id")})
-POSTGRES_ONLY_INDEXES = {
-    "ix_evidence_outbox_evidence": ("evidence_outbox", ("evidence_id",), False),
-    "ix_fact_invalidations_superseded_fact": (
-        "fact_invalidations",
-        ("superseded_by", "fact_id"),
-        False,
-    ),
-}
-
-
-def _sqlite() -> sqlite_ddl.Schema:
-    return sqlite_ddl.final_schema()
-
-
-def _tables() -> list[str]:
-    return sorted(_sqlite().tables)
-
-
-# --- PostgreSQL's side -----------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -275,16 +227,6 @@ def test_the_template_holds_both_schemas(pg: psycopg.Connection[Any]) -> None:
 # --- Tables ----------------------------------------------------------------------
 
 
-def test_move_inventory_covers_the_frozen_sqlite_schema() -> None:
-    schema = sqlite_verifier.expected_schema(schema13_migrations())
-    copied = set(CATALOGUE_COPIES)
-    assert len(copied) == len(CATALOGUE_COPIES)
-    assert copied.isdisjoint(CATALOGUE_EXCLUSIONS)
-    assert copied | CATALOGUE_EXCLUSIONS == {
-        name for kind, name, _, _ in schema if kind == "table"
-    }
-
-
 def test_move_inventory_copies_in_baseline_order() -> None:
     tables = re.findall(
         r"^CREATE TABLE (cairn(?:_index)?)\.(\w+)\s*\(",
@@ -295,36 +237,15 @@ def test_move_inventory_copies_in_baseline_order() -> None:
         tuple(
             table
             for schema, table in tables
-            if TARGET_TABLES.get((schema, table)) == "copied" and table != ATTIC_COPY[1]
+            if TARGET_TABLES.get((schema, table)) == "copied"
+            and table != "attic_payloads"
         )
         == CATALOGUE_COPIES
     )
 
 
-def test_move_inventory_matches_the_manifest_caller_text_columns() -> None:
-    assert UTF8_BYTES_COLUMNS == pg_catalogue.UTF8_BYTES_COLUMNS
-
-
-def test_move_row_digest_is_stable_across_sqlite_and_postgres_value_types() -> None:
-    sqlite = [(1, "café\0", b"\x00\xff", None), (2, "00ff", b"", -3)]
-    postgres = [
-        (1, "café\0", memoryview(b"\x00\xff"), None),
-        (2, "00ff", memoryview(b""), -3),
-    ]
-    golden = TableDigest(
-        2, "1de1868aab30c9fc4cdd7a1df6f1042b0be2e3be43529b903c0f0edb01a05dbb"
-    )
-    assert digest_rows(iter(sqlite)) == digest_rows(iter(postgres)) == golden
-    assert digest_rows(reversed(sqlite)) != golden
-    assert digest_rows([(b"00ff",)]) != digest_rows([("30306666",)])
-
-
-def test_cairn_holds_the_sqlite_tables_and_the_postgres_only_ones(
-    pg: psycopg.Connection[Any],
-) -> None:
-    assert "schema_migrations" in _sqlite().tables
-    assert not POSTGRES_ONLY & set(_sqlite().tables)
-    assert set(read_pg(pg).tables) == set(_sqlite().tables) | POSTGRES_ONLY
+def test_cairn_holds_exactly_the_catalogue_tables(pg: psycopg.Connection[Any]) -> None:
+    assert set(read_pg(pg).tables) == set(COLUMNS)
 
 
 def _in_index_schema(
@@ -597,45 +518,29 @@ def test_read_pg_of_cairn_index_refuses_its_cross_schema_key(
     assert "attic_search" not in read_pg(pg).tables
 
 
-def _pg_table(pg: psycopg.Connection[Any], table: str) -> PgTable:
-    found = read_pg(pg).tables.get(table)
-    assert found is not None, f"{table} is not in {SCHEMA}"
-    return found
-
-
-@pytest.mark.parametrize("table", _tables())
-def test_columns_nullability_and_primary_key_match(
-    table: str, pg: psycopg.Connection[Any]
+def test_column_order_types_nullability_collation_and_identity(
+    pg: psycopg.Connection[Any],
 ) -> None:
-    sqlite = _sqlite().tables[table]
-    postgres = _pg_table(pg, table)
-    assert [(c.name, c.not_null) for c in postgres.columns] == [
-        (c.name, c.not_null) for c in sqlite.columns
-    ]
-    assert postgres.primary_key == sqlite.primary_key
+    live = read_pg(pg).tables
+    assert {table: held.columns for table, held in live.items()} == {
+        table: tuple(
+            PgColumn(
+                column.name,
+                column.type,
+                column.not_null,
+                column.collation,
+                column.identity,
+            )
+            for column in columns
+        )
+        for table, columns in COLUMNS.items()
+    }
 
 
-def _expected_type(table: str, column: sqlite_ddl.Column) -> tuple[str, str | None]:
-    declared = column.declared_type.upper()
-    if declared == "TEXT":
-        if (table, column.name) in pg_catalogue.UTF8_BYTES_COLUMNS:
-            return ("bytea", None)
-        return ("text", "C")
-    if declared == "INTEGER":
-        return ("bigint", None)
-    if declared == "BLOB":
-        return ("bytea", None)
-    raise AssertionError(f"{table}.{column.name}: no rule for {declared!r}")
-
-
-@pytest.mark.parametrize("table", _tables())
-def test_column_types_follow_the_rule(table: str, pg: psycopg.Connection[Any]) -> None:
-    sqlite = _sqlite().tables[table]
-    postgres = {c.name: c for c in _pg_table(pg, table).columns}
-    expected = {c.name: _expected_type(table, c) for c in sqlite.columns}
+def test_primary_keys(pg: psycopg.Connection[Any]) -> None:
     assert {
-        name: (postgres[name].type, postgres[name].collation) for name in expected
-    } == expected
+        table: held.primary_key for table, held in read_pg(pg).tables.items()
+    } == PRIMARY_KEYS
 
 
 def _live_move_tables(pg: psycopg.Connection[Any]) -> set[tuple[str, str]]:
@@ -662,55 +567,12 @@ def test_move_inventory_detects_an_unclassified_partitioned_table(
     }
 
 
-def test_move_copied_columns_and_identity_columns_match_the_baseline(
-    tmp_path: Path, pg: psycopg.Connection[Any]
+def test_every_live_table_is_classified_for_backup_and_restore(
+    pg: psycopg.Connection[Any],
 ) -> None:
+    """The PostgreSQL backup and restore read every table's disposition
+    from ``TARGET_TABLES``; the baseline holds no table it leaves out."""
     assert _live_move_tables(pg) == set(TARGET_TABLES)
-    sqlite_ddl.build_catalogue(tmp_path)
-    postgres = read_pg(pg).tables
-    converted: set[tuple[str, str]] = set()
-    with open_schema13(tmp_path) as source:
-        for table in CATALOGUE_COPIES:
-            columns = source.tables[table].columns
-            expected = {
-                column.name: target_type(table, column.name, column.declared_type)
-                for column in columns
-            }
-            assert {column.name: column.type for column in postgres[table].columns} == (
-                expected
-            ), table
-            assert postgres[table].primary_key == source.tables[table].primary_key
-            converted.update(
-                (table, column.name)
-                for column in columns
-                if column.declared_type == "TEXT" and expected[column.name] == "bytea"
-            )
-    assert converted == pg_catalogue.UTF8_BYTES_COLUMNS
-
-    SqliteAttic(tmp_path).store(sqlite_ddl.INSTANCE_ID, b"\x00\xff")
-    source_table, target_table = ATTIC_COPY
-    with closing(sqlite3.connect(tmp_path / ATTIC_FILENAME)) as attic:
-        expected_attic = {
-            name: target_type(target_table, name, declared)
-            for _, name, declared, _, _, _ in attic.execute(
-                "SELECT * FROM pragma_table_info(?)", (source_table,)
-            )
-        }
-    assert {column.name: column.type for column in postgres[target_table].columns} == (
-        expected_attic
-    )
-    assert {
-        (SCHEMA, table): column.name
-        for table, definition in postgres.items()
-        for column in definition.columns
-        if column.identity
-    } == IDENTITY_COLUMNS
-
-
-def test_the_utf8_bytes_columns_are_text_in_sqlite() -> None:
-    tables = _sqlite().tables
-    for table, column in sorted(pg_catalogue.UTF8_BYTES_COLUMNS):
-        assert tables[table].column(column).declared_type.upper() == "TEXT"
 
 
 def test_every_collatable_column_has_collation_c(pg: psycopg.Connection[Any]) -> None:
@@ -732,50 +594,27 @@ def test_every_collatable_column_has_collation_c(pg: psycopg.Connection[Any]) ->
 # --- Generated values ------------------------------------------------------------
 
 
-def _autoincrement() -> list[tuple[str, str]]:
-    return [
-        (table.name, column)
-        for table in _sqlite().tables.values()
-        for column in table.autoincrement
-    ]
-
-
 def _integer_primary_keys() -> list[tuple[str, str]]:
-    """INTEGER PRIMARY KEY columns that SQLite fills in when an INSERT
-    leaves them out, other than the AUTOINCREMENT ones."""
+    """Integer keys that the application must provide."""
     return [
-        (table.name, table.primary_key[0])
-        for table in _sqlite().tables.values()
-        if len(table.primary_key) == 1
-        and table.column(table.primary_key[0]).declared_type.upper() == "INTEGER"
-        and table.primary_key[0] not in table.autoincrement
+        (table, columns[0])
+        for table, columns in PRIMARY_KEYS.items()
+        if len(columns) == 1
+        and any(
+            column.name == columns[0] and column.type == "bigint"
+            for column in COLUMNS[table]
+        )
+        and (table, columns[0]) not in IDENTITIES
+        and table not in {"store_marker", "instance_gate", "store_activation"}
     ]
-
-
-@pytest.mark.parametrize(("table", "column"), _autoincrement())
-def test_autoincrement_is_generated_always_as_identity(
-    table: str, column: str, pg: psycopg.Connection[Any]
-) -> None:
-    (found,) = [c for c in _pg_table(pg, table).columns if c.name == column]
-    assert found.identity == "a"
-
-
-def test_only_autoincrement_columns_are_identities(pg: psycopg.Connection[Any]) -> None:
-    identities = {
-        (table, column.name)
-        for table, held in read_pg(pg).tables.items()
-        for column in held.columns
-        if column.identity
-    }
-    assert identities == set(_autoincrement()) | POSTGRES_ONLY_IDENTITIES
 
 
 def _insert_sites(table: str) -> list[tuple[str, int, str | None]]:
     """Every INSERT into ``table`` in a string under ``src/cairn``: the
     module, the line and the column list, or None when it names none."""
     pattern = re.compile(
-        r"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+[\"`\[]?" + re.escape(table) + r"\b"
-        r"[\"`\]]?\s*(\([^)]*\))?",
+        rf'\bINSERT\s+INTO\s+(?:"?(?:cairn|cairn_index)"?\s*\.\s*)?'
+        rf'"?{re.escape(table)}\b"?\s*(\([^)]*\))?',
         re.IGNORECASE,
     )
     sites = []
@@ -808,7 +647,7 @@ def test_integer_primary_keys_are_named_in_every_insert(
         (module, line)
         for module, line, columns in sites
         if columns is None
-        or column not in [name.strip(' "`[]') for name in columns[1:-1].split(",")]
+        or column not in [name.strip().strip('"') for name in columns[1:-1].split(",")]
     ]
     assert unnamed == []
 
@@ -816,214 +655,103 @@ def test_integer_primary_keys_are_named_in_every_insert(
 # --- Keys and indexes ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("table", _tables())
-def test_unique_column_sets_match(table: str, pg: psycopg.Connection[Any]) -> None:
-    sqlite = Counter(
-        index.columns
-        for index in _sqlite().tables[table].indexes
-        if index.unique and index.origin != "pk"
-    )
-    postgres = Counter(
-        index.columns
-        for index in _pg_table(pg, table).indexes
-        if index.unique and not index.primary
-    )
-    assert postgres == sqlite
+def test_unique_column_sets(pg: psycopg.Connection[Any]) -> None:
+    assert {
+        table: Counter(
+            index.columns for index in held.indexes if index.constraint == "u"
+        )
+        for table, held in read_pg(pg).tables.items()
+        if any(index.constraint == "u" for index in held.indexes)
+    } == {table: Counter(columns) for table, columns in UNIQUE_CONSTRAINTS.items()}
 
 
-# Indexes PostgreSQL keys differently: a B-tree entry holds at most about
-# 2.7 KiB, and SQLite's key includes a text column no CHECK bounds, so a
-# valid row (16 segments of 255 characters, poorly compressible) is refused
-# with 54000 (test_pg_checks' regression tests). The column is keyed on
-# hashtextextended(), immutable and computed without OpenSSL, so usable where
-# OpenSSL runs in FIPS mode and md5() can raise; the index is not unique, so a
-# query using the digest still compares the column. Name: (column,
-# expression standing in for it, as pg_get_indexdef() writes it).
-INDEX_DEPARTURES = {
-    "memory_proposals_source": (
-        "scope_segments",
-        "hashtextextended(scope_segments, (0)::bigint)",
-    )
-}
+# Scope segments can exceed PostgreSQL's B-tree entry limit. The digest is
+# immutable and works with FIPS-mode OpenSSL. Queries still compare the full
+# scope because the digest can collide.
+SCOPE_INDEX_EXPRESSION = "hashtextextended(scope_segments, (0)::bigint)"
 
 
-def test_the_index_departures_use_immutable_functions_without_openssl(
+def test_the_scope_index_uses_immutable_functions_without_openssl(
     pg: psycopg.Connection[Any],
 ) -> None:
-    """Every function an index departure calls is immutable, as an index
-    expression needs, and none is md5(), which FIPS-mode OpenSSL can refuse."""
-    for _, stand_in in INDEX_DEPARTURES.values():
-        names = set(re.findall(r"(\w+)\(", stand_in))
-        assert names and "md5" not in names, stand_in
-        held = pg.execute(
-            "SELECT proname::text, provolatile::text FROM pg_proc "
-            "WHERE proname = ANY(%s)",
-            (sorted(names),),
-        ).fetchall()
-        assert {name for name, _ in held} == names, held
-        assert {volatile for _, volatile in held} == {"i"}, held
+    names = set(re.findall(r"(\w+)\(", SCOPE_INDEX_EXPRESSION))
+    assert names and "md5" not in names, SCOPE_INDEX_EXPRESSION
+    held = pg.execute(
+        "SELECT proname::text, provolatile::text FROM pg_proc WHERE proname = ANY(%s)",
+        (sorted(names),),
+    ).fetchall()
+    assert {name for name, _ in held} == names, held
+    assert {volatile for _, volatile in held} == {"i"}, held
 
 
 def test_explicit_indexes_match_by_name_columns_and_uniqueness(
     pg: psycopg.Connection[Any],
 ) -> None:
-    sqlite = {
-        index.name: (index.table, index.columns, index.unique)
-        for index in _sqlite().indexes()
-        if index.explicit
-    }
-    assert sqlite, "no explicit index found at all"
-    assert set(INDEX_DEPARTURES) <= set(sqlite)
-    postgres = {
+    live = read_pg(pg).tables
+    assert {
         index.name: (table, index.columns, index.unique)
-        for table, held in read_pg(pg).tables.items()
+        for table, held in live.items()
         for index in held.indexes
         if not index.constraint
-    }
-    expressions = {
+    } == EXPLICIT_INDEXES
+    assert {
         name.removeprefix(f"{SCHEMA}."): definition
-        for held in read_pg(pg).tables.values()
+        for held in live.values()
         for name, definition in held.expression_indexes
+    } == {
+        "memory_proposals_source": (
+            f"CREATE INDEX memory_proposals_source ON {SCHEMA}.memory_proposals "
+            f"USING btree (realm_id, {SCOPE_INDEX_EXPRESSION}, classification, proposal_id)"
+        )
     }
-    assert set(expressions) == set(INDEX_DEPARTURES)
-    for name, (column, stand_in) in INDEX_DEPARTURES.items():
-        table, columns, unique = sqlite.pop(name)
-        assert column in columns and not unique
-        keyed = ", ".join(stand_in if c == column else c for c in columns)
-        assert expressions[name] == (
-            f"CREATE INDEX {name} ON {SCHEMA}.{table} USING btree ({keyed})"
-        )
-    # A PostgreSQL-only name SQLite also used would be overwritten by the
-    # union and its drift hidden.
-    assert not set(POSTGRES_ONLY_INDEXES) & set(sqlite)
-    assert postgres == sqlite | POSTGRES_ONLY_INDEXES
 
 
-def _keys_in_cycles(schema: sqlite_ddl.Schema) -> set[sqlite_ddl.ForeignKey]:
-    """Keys whose parent reaches back to the child through foreign keys,
-    a key from a table to itself included."""
-    parents: dict[str, set[str]] = {}
-    for key in schema.foreign_keys():
-        parents.setdefault(key.table, set()).add(key.parent)
-
-    def reaches(start: str, goal: str) -> bool:
-        seen, pending = set(), [start]
-        while pending:
-            table = pending.pop()
-            if table == goal:
-                return True
-            if table not in seen:
-                seen.add(table)
-                pending.extend(parents.get(table, ()))
-        return False
-
-    return {key for key in schema.foreign_keys() if reaches(key.parent, key.table)}
-
-
-def _timing(key: sqlite_ddl.ForeignKey, cycles: set[sqlite_ddl.ForeignKey]) -> str:
-    if key.deferred:
-        return "DEFERRABLE INITIALLY DEFERRED"
-    if key in cycles:
-        return "DEFERRABLE INITIALLY IMMEDIATE"
-    return "NOT DEFERRABLE"
-
-
-@pytest.mark.parametrize("table", _tables())
-def test_foreign_keys_match_with_their_timing(
-    table: str, pg: psycopg.Connection[Any]
+def test_foreign_keys_with_their_actions_and_timing(
+    pg: psycopg.Connection[Any],
 ) -> None:
-    cycles = _keys_in_cycles(_sqlite())
-    sqlite = Counter(
-        (
-            key.columns,
-            key.parent,
-            key.parent_columns,
-            key.on_update,
-            key.on_delete,
-            _timing(key, cycles),
+    live = read_pg(pg).tables
+    for table, held in live.items():
+        actual = Counter(
+            (
+                key.columns,
+                key.parent,
+                key.parent_columns,
+                key.on_update,
+                key.on_delete,
+                key.deferrable,
+                key.deferred,
+            )
+            for key in held.foreign_keys
         )
-        for key in _sqlite().tables[table].foreign_keys
-    )
-    postgres = Counter(
-        (
-            key.columns,
-            key.parent,
-            key.parent_columns,
-            key.on_update,
-            key.on_delete,
-            "DEFERRABLE INITIALLY DEFERRED"
-            if key.deferred
-            else "DEFERRABLE INITIALLY IMMEDIATE"
-            if key.deferrable
-            else "NOT DEFERRABLE",
+        expected = Counter(
+            (
+                key.columns,
+                key.parent,
+                key.parent_columns,
+                key.on_update,
+                key.on_delete,
+                key.deferrable,
+                key.deferred,
+            )
+            for key in FOREIGN_KEYS
+            if key.table == table
         )
-        for key in _pg_table(pg, table).foreign_keys
-    )
-    assert postgres == sqlite
+        assert actual == expected, table
 
 
-# --- Behaviour on both backends ----------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Utf8:
-    """Caller text: a string on SQLite, its UTF-8 bytes on PostgreSQL."""
-
-    text: str
-
-
-class Backend(Protocol):
-    def begin(self) -> None: ...
-    def execute(self, sql: str, params: Sequence[object] = ()) -> list[Any]: ...
-    def commit(self) -> None: ...
-    def rollback(self) -> None: ...
-
-
-class SqliteBackend:
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        self.connection = connection
-
-    def begin(self) -> None:
-        self.connection.execute("BEGIN IMMEDIATE")
-
-    def execute(self, sql: str, params: Sequence[object] = ()) -> list[Any]:
-        values = [p.text if isinstance(p, Utf8) else p for p in params]
-        return self.connection.execute(sql, values).fetchall()
-
-    def commit(self) -> None:
-        self.connection.execute("COMMIT")
-
-    def rollback(self) -> None:
-        if self.connection.in_transaction:
-            self.connection.execute("ROLLBACK")
+# --- Foreign-key and identity behaviour ------------------------------------------
 
 
 class PostgresBackend:
     def __init__(self, connection: psycopg.Connection[Any]) -> None:
         self.connection = connection
 
-    def begin(self) -> None:
-        # psycopg opens the transaction with the first statement.
-        pass
-
     def execute(self, sql: str, params: Sequence[object] = ()) -> list[Any]:
-        values = [p.text.encode() if isinstance(p, Utf8) else p for p in params]
-        cursor = self.connection.execute(sql.replace("?", "%s"), values)
+        cursor = self.connection.execute(sql, params)
         return cursor.fetchall() if cursor.description else []
 
     def commit(self) -> None:
         self.connection.commit()
-
-    def rollback(self) -> None:
-        self.connection.rollback()
-
-
-@pytest.fixture
-def sqlite_backend(tmp_path: Path) -> Iterator[SqliteBackend]:
-    sqlite_ddl.build_catalogue(tmp_path)
-    with ExitStack() as stack:
-        connection = stack.enter_context(_open_write_connection(tmp_path, create=False))
-        yield SqliteBackend(connection)
 
 
 @pytest.fixture
@@ -1043,7 +771,7 @@ def _uuid(n: int) -> str:
 AT = "2026-11-26T12:00:00.000000Z"
 DIGEST = bytes(32)
 REALM = "default"
-INSTANCE = str(sqlite_ddl.INSTANCE_ID)
+INSTANCE = "11111111-1111-4111-8111-111111111111"
 PRINCIPAL = _uuid(1)
 EVENT = _uuid(2)
 ASSERTION = _uuid(3)
@@ -1061,6 +789,13 @@ OTHER_MUTATION = _uuid(23)
 _SERIAL = iter(range(100, 1_000_000))
 
 
+@pytest.fixture(autouse=True)
+def _serial_per_case() -> None:
+    """Give each case the same sequence of fixture identifiers."""
+    global _SERIAL
+    _SERIAL = iter(range(100, 1_000_000))
+
+
 def _idempotency(
     operation: str, key: str, mutation: str
 ) -> tuple[str, tuple[Any, ...]]:
@@ -1068,7 +803,7 @@ def _idempotency(
         "INSERT INTO idempotency_records (principal_id, operation, "
         "idempotency_key, command_digest, result_schema, result_bytes, "
         "result_digest, mutation_id, original_event_id, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             PRINCIPAL,
             operation,
@@ -1091,14 +826,14 @@ def _session_operation(operation: str) -> tuple[str, list[tuple[str, tuple[Any, 
         (
             "INSERT INTO memory_session_operations (mutation_id, principal_id, "
             "operation, idempotency_key, command_digest, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "VALUES (%s, %s, %s, %s, %s, %s)",
             (mutation, PRINCIPAL, operation, key, DIGEST, AT),
         ),
     ]
 
 
 def _world() -> tuple[list[tuple[str, tuple[Any, ...]]], str]:
-    """The parents every case needs, valid under SQLite's CHECKs and insert
+    """The parents every case needs, valid under PostgreSQL CHECKs and insert
     guards; and the preparation's mutation identifier."""
     opened, open_rows = _session_operation("session-open")
     begun, begin_rows = _session_operation("session-begin")
@@ -1107,51 +842,51 @@ def _world() -> tuple[list[tuple[str, tuple[Any, ...]]], str]:
     proposed = _uuid(next(_SERIAL))
     proposal_key = _uuid(next(_SERIAL))
     rows: list[tuple[str, tuple[Any, ...]]] = [
-        ("INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (REALM, AT)),
+        ("INSERT INTO realms (realm_id, created_at) VALUES (%s, %s)", (REALM, AT)),
         (
             "INSERT INTO principals (principal_id, kind, label, created_at) "
-            "VALUES (?, 'human', 'tester', ?)",
+            "VALUES (%s, 'human', 'tester', %s)",
             (PRINCIPAL, AT),
         ),
         (
             "INSERT INTO audit_events (chain_kind, chain_identity, sequence, "
             "event_id, recorded_at, previous_hash, event_hash, action_kind, "
             "action_code, outcome, reason_code, canonical_event) "
-            "VALUES ('instance', ?, 1, ?, ?, ?, ?, 'system', 'test', 'allow', "
-            "'test', ?)",
+            "VALUES ('instance', %s, 1, %s, %s, %s, %s, 'system', 'test', 'allow', "
+            "'test', %s)",
             (INSTANCE, EVENT, AT, DIGEST, DIGEST, b"{}"),
         ),
         (
             "INSERT INTO assertions (assertion_id, realm_id, scope_segments, "
             "classification, source_type, principal_id, observed_at, metadata, "
-            "recorded_at) VALUES (?, ?, '[]', 'internal', 'human', ?, NULL, "
-            "NULL, ?)",
+            "recorded_at) VALUES (%s, %s, '[]', 'internal', 'human', %s, NULL, "
+            "NULL, %s)",
             (ASSERTION, REALM, PRINCIPAL, AT),
         ),
         (
             "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
             "classification, assertion_id, derived_from, promoted_by, "
-            "evidence_id, valid_from, valid_to, recorded_at) VALUES (?, ?, '[]', "
-            "?, 'candidate', 'internal', ?, NULL, NULL, NULL, NULL, NULL, ?)",
-            (FACT, REALM, Utf8("a fact"), ASSERTION, AT),
+            "evidence_id, valid_from, valid_to, recorded_at) VALUES (%s, %s, '[]', "
+            "%s, 'candidate', 'internal', %s, NULL, NULL, NULL, NULL, NULL, %s)",
+            (FACT, REALM, b"a fact", ASSERTION, AT),
         ),
         *open_rows,
         (
             "INSERT INTO memory_sessions (session_id, instance_id, principal_id, "
             "realm_id, scope_segments, classification, mutation_id) "
-            "VALUES (?, ?, ?, ?, '[]', 'internal', ?)",
+            "VALUES (%s, %s, %s, %s, '[]', 'internal', %s)",
             (SESSION, INSTANCE, PRINCIPAL, REALM, opened),
         ),
         *begin_rows,
         (
             "INSERT INTO memory_session_turns (session_id, turn_id, attempt_id, "
-            "replaces_turn_id, mutation_id) VALUES (?, ?, ?, NULL, ?)",
+            "replaces_turn_id, mutation_id) VALUES (%s, %s, %s, NULL, %s)",
             (SESSION, TURN, ATTEMPT, begun),
         ),
         *prepare_rows,
         (
             "INSERT INTO memory_session_preparations (session_id, turn_id, "
-            "payload, payload_digest, mutation_id) VALUES (?, ?, ?, ?, ?)",
+            "payload, payload_digest, mutation_id) VALUES (%s, %s, %s, %s, %s)",
             (SESSION, TURN, b"{}", DIGEST, prepared),
         ),
         _idempotency("session-commit-claim", CLAIM_KEY, claim),
@@ -1159,7 +894,7 @@ def _world() -> tuple[list[tuple[str, tuple[Any, ...]]], str]:
             "INSERT INTO memory_session_commit_claims (principal_id, operation, "
             "idempotency_key, command_digest, session_id, turn_id, "
             "preparation_mutation_id, preparation_digest, mutation_id) "
-            "VALUES (?, 'session-commit-claim', ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (%s, 'session-commit-claim', %s, %s, %s, %s, %s, %s, %s)",
             (PRINCIPAL, CLAIM_KEY, DIGEST, SESSION, TURN, prepared, DIGEST, claim),
         ),
         _idempotency("memory-propose", proposal_key, proposed),
@@ -1169,13 +904,13 @@ def _world() -> tuple[list[tuple[str, tuple[Any, ...]]], str]:
             "INSERT INTO memory_proposals (proposal_id, source_fact_id, realm_id, "
             "scope_segments, target_segments, classification, reason, "
             "principal_id, operation, idempotency_key, command_digest, "
-            "mutation_id, recorded_at) VALUES (?, ?, ?, '[]', '[]', 'internal', "
-            "?, ?, 'memory-propose', ?, ?, ?, ?)",
+            "mutation_id, recorded_at) VALUES (%s, %s, %s, '[]', '[]', 'internal', "
+            "%s, %s, 'memory-propose', %s, %s, %s, %s)",
             (
                 PROPOSAL,
                 FACT,
                 REALM,
-                Utf8("why"),
+                b"why",
                 PRINCIPAL,
                 proposal_key,
                 DIGEST,
@@ -1205,7 +940,7 @@ CHILDREN: dict[str, Child] = {
         CHILD_KEY,
         "INSERT INTO memory_session_operations (mutation_id, principal_id, "
         "operation, idempotency_key, command_digest, recorded_at) "
-        "VALUES (?, ?, 'session-abandon', ?, ?, ?)",
+        "VALUES (%s, %s, 'session-abandon', %s, %s, %s)",
         lambda prepared: (CHILD_MUTATION, PRINCIPAL, CHILD_KEY, DIGEST, AT),
     ),
     "memory_session_commit_claims": Child(
@@ -1214,7 +949,7 @@ CHILDREN: dict[str, Child] = {
         "INSERT INTO memory_session_commit_claims (principal_id, operation, "
         "idempotency_key, command_digest, session_id, turn_id, "
         "preparation_mutation_id, preparation_digest, mutation_id) "
-        "VALUES (?, 'session-commit-claim', ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, 'session-commit-claim', %s, %s, %s, %s, %s, %s, %s)",
         lambda prepared: (
             PRINCIPAL,
             CHILD_KEY,
@@ -1235,7 +970,7 @@ CHILDREN: dict[str, Child] = {
         "preparation_mutation_id, preparation_digest, state, mutation_id, "
         "principal_id, operation, idempotency_key, command_digest, recorded_at, "
         "result, custody_mutation_id, custody_event_id, custody_assertion_id) "
-        "VALUES (?, ?, ?, ?, 'skipped', ?, ?, 'session-commit', ?, ?, ?, ?, "
+        "VALUES (%s, %s, %s, %s, 'skipped', %s, %s, 'session-commit', %s, %s, %s, %s, "
         "NULL, NULL, NULL)",
         lambda prepared: (
             SESSION,
@@ -1256,13 +991,13 @@ CHILDREN: dict[str, Child] = {
         "INSERT INTO memory_proposals (proposal_id, source_fact_id, realm_id, "
         "scope_segments, target_segments, classification, reason, principal_id, "
         "operation, idempotency_key, command_digest, mutation_id, recorded_at) "
-        "VALUES (?, ?, ?, '[]', '[]', 'internal', ?, ?, 'memory-propose', ?, ?, "
-        "?, ?)",
+        "VALUES (%s, %s, %s, '[]', '[]', 'internal', %s, %s, 'memory-propose', %s, %s, "
+        "%s, %s)",
         lambda prepared: (
             _uuid(11),
             FACT,
             REALM,
-            Utf8("another"),
+            b"another",
             PRINCIPAL,
             CHILD_KEY,
             DIGEST,
@@ -1276,7 +1011,7 @@ CHILDREN: dict[str, Child] = {
         "INSERT INTO memory_proposal_decisions (proposal_id, state, principal_id, "
         "operation, idempotency_key, command_digest, mutation_id, recorded_at, "
         "reason, evidence_id, promoted_fact_id, target_classification) "
-        "VALUES (?, 'rejected', ?, 'memory-proposal-reject', ?, ?, ?, ?, ?, "
+        "VALUES (%s, 'rejected', %s, 'memory-proposal-reject', %s, %s, %s, %s, %s, "
         "NULL, NULL, NULL)",
         lambda prepared: (
             PROPOSAL,
@@ -1285,7 +1020,7 @@ CHILDREN: dict[str, Child] = {
             DIGEST,
             CHILD_MUTATION,
             AT,
-            Utf8("no"),
+            b"no",
         ),
     ),
 }
@@ -1293,11 +1028,11 @@ MUTATION_KEY = ("mutation_id",)
 COMMAND_KEY = ("principal_id", "operation", "idempotency_key")
 
 
-def _deferred_keys() -> list[sqlite_ddl.ForeignKey]:
-    return [key for key in _sqlite().foreign_keys() if key.deferred]
+def _deferred_keys() -> list[ForeignKey]:
+    return [key for key in FOREIGN_KEYS if key.deferred]
 
 
-def _key_id(key: sqlite_ddl.ForeignKey) -> str:
+def _key_id(key: ForeignKey) -> str:
     return f"{key.table}({','.join(key.columns)})"
 
 
@@ -1313,10 +1048,9 @@ def test_every_deferred_key_has_a_behavioural_case() -> None:
         ), _key_id(key)
 
 
-def _write_world(backend: Backend) -> str:
+def _write_world(backend: PostgresBackend) -> str:
     """Commits the world and returns the preparation's mutation identifier."""
     rows, prepared = _world()
-    backend.begin()
     for sql, params in rows:
         backend.execute(sql, params)
     backend.commit()
@@ -1324,7 +1058,7 @@ def _write_world(backend: Backend) -> str:
 
 
 def _deferred_case(
-    backend: Backend, key: sqlite_ddl.ForeignKey, parent_later: bool
+    backend: PostgresBackend, key: ForeignKey, parent_later: bool
 ) -> None:
     """After the world, opens a transaction holding the child with only its
     *other* deferred key satisfied and, when ``parent_later``, then the
@@ -1338,43 +1072,22 @@ def _deferred_case(
     else:
         other = _idempotency(child.operation, OTHER_KEY, CHILD_MUTATION)
         parent = _idempotency(child.operation, child.key, OTHER_MUTATION)
-    backend.begin()
     backend.execute(*other)
     backend.execute(child.sql, child.params(prepared))
     if parent_later:
         backend.execute(*parent)
 
 
-def _children(backend: Backend, table: str) -> int:
+def _children(backend: PostgresBackend, table: str) -> int:
     (row,) = backend.execute(
-        f"SELECT count(*) FROM {table} WHERE mutation_id = ?", (CHILD_MUTATION,)
+        f"SELECT count(*) FROM {table} WHERE mutation_id = %s", (CHILD_MUTATION,)
     )
     return int(row[0])
 
 
 @pytest.mark.parametrize("key", _deferred_keys(), ids=_key_id)
-def test_deferred_key_child_before_parent_commits_on_sqlite(
-    key: sqlite_ddl.ForeignKey, sqlite_backend: SqliteBackend
-) -> None:
-    _deferred_case(sqlite_backend, key, parent_later=True)
-    sqlite_backend.commit()
-    assert _children(sqlite_backend, key.table) == 1
-
-
-@pytest.mark.parametrize("key", _deferred_keys(), ids=_key_id)
-def test_deferred_key_child_without_parent_fails_at_commit_on_sqlite(
-    key: sqlite_ddl.ForeignKey, sqlite_backend: SqliteBackend
-) -> None:
-    _deferred_case(sqlite_backend, key, parent_later=False)
-    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
-        sqlite_backend.commit()
-    sqlite_backend.rollback()
-    assert _children(sqlite_backend, key.table) == 0
-
-
-@pytest.mark.parametrize("key", _deferred_keys(), ids=_key_id)
 def test_deferred_key_child_before_parent_commits_on_postgres(
-    key: sqlite_ddl.ForeignKey, postgres_backend: PostgresBackend
+    key: ForeignKey, postgres_backend: PostgresBackend
 ) -> None:
     _deferred_case(postgres_backend, key, parent_later=True)
     postgres_backend.commit()
@@ -1383,81 +1096,84 @@ def test_deferred_key_child_before_parent_commits_on_postgres(
 
 @pytest.mark.parametrize("key", _deferred_keys(), ids=_key_id)
 def test_deferred_key_child_without_parent_fails_at_commit_on_postgres(
-    key: sqlite_ddl.ForeignKey, postgres_backend: PostgresBackend
+    key: ForeignKey, postgres_backend: PostgresBackend
 ) -> None:
-    connection = postgres_backend.connection
-    (name,) = [
-        held.name
-        for held in read_pg(connection).tables[key.table].foreign_keys
-        if held.columns == key.columns and held.parent == key.parent
-    ]
-    connection.commit()
     _deferred_case(postgres_backend, key, parent_later=False)
     with pytest.raises(errors.ForeignKeyViolation) as refused:
         postgres_backend.commit()
-    assert refused.value.diag.constraint_name == name
+    assert refused.value.diag.constraint_name == key.name
     assert _children(postgres_backend, key.table) == 0
 
 
-@pytest.mark.parametrize(("table", "column"), _autoincrement())
-def test_autoincrement_values_increase_on_both_backends(
-    table: str,
-    column: str,
-    sqlite_backend: SqliteBackend,
-    postgres_backend: PostgresBackend,
-) -> None:
-    assert (table, column) == ("projection_outbox", "sequence"), "no case written"
-    for backend in (sqlite_backend, postgres_backend):
-        _write_world(backend)
-        backend.begin()
-        values = []
-        for work in (_uuid(30), _uuid(31)):
-            backend.execute(
-                "INSERT INTO projection_outbox (work_id, kind, fact_id, "
-                "mutation_id, created_at, attempts) "
-                "VALUES (?, 'fact-rebuild', ?, NULL, ?, 0)",
-                (work, FACT, AT),
-            )
-            ((value,),) = backend.execute(
-                f"SELECT {column} FROM {table} WHERE work_id = ?", (work,)
-            )
-            values.append(value)
-        backend.commit()
-        assert values[0] < values[1], type(backend).__name__
-
-
-# --- CHECK identities (Task A3) --------------------------------------------------
-
-
-def test_check_identities_map_one_to_one(pg: psycopg.Connection[Any]) -> None:
-    """``pg_check_cases.json`` maps each SQLite CHECK's identity, its table
-    and name or for an unnamed CHECK its table and collapsed expression, to
-    one PostgreSQL constraint name. Each entry of ``checks`` is
-    ``{"table", "name" or "expression", "postgres"}``."""
-    document = json.loads(CHECK_CASES.read_text(encoding="utf-8"))
-    mapped = Counter(
-        (
-            entry["table"],
-            "name" if "name" in entry else "expression",
-            entry.get("name", entry.get("expression")),
+def test_projection_work_sequence_increases(postgres_backend: PostgresBackend) -> None:
+    _write_world(postgres_backend)
+    values = []
+    for work in (_uuid(30), _uuid(31)):
+        ((value,),) = postgres_backend.execute(
+            "INSERT INTO projection_outbox (work_id, kind, fact_id, "
+            "mutation_id, created_at, attempts) "
+            "VALUES (%s, 'fact-rebuild', %s, NULL, %s, 0) RETURNING sequence",
+            (work, FACT, AT),
         )
-        for entry in document["checks"]
-    )
-    sqlite = Counter(check.identity() for check in _sqlite().checks())
-    assert mapped == sqlite
-    postgres = Counter(
-        (table, name)
-        for table, held in read_pg(pg).tables.items()
-        if table not in POSTGRES_ONLY
-        for name in held.checks
-    )
-    targets = Counter(
-        (entry["table"], entry["postgres"]) for entry in document["checks"]
-    )
-    assert targets == postgres
+        values.append(value)
+    postgres_backend.commit()
+    assert values[0] < values[1]
 
 
-# --- The PostgreSQL-only tables --------------------------------------------------
+def _run_without_docker(tmp_path: Path, required: bool) -> str:
+    empty = tmp_path / ("required" if required else "ordinary")
+    empty.mkdir()
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("PYTEST_", "CAIRN_"))
+    }
+    # No docker client on PATH: the PostgreSQL plugin finds none
+    # (``docker_unavailable``).
+    environment["PATH"] = str(empty)
+    if required:
+        environment["CAIRN_REQUIRE_POSTGRES"] = "1"
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-cov",
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "0",
+            "-rA",
+            "tests/catalogue/test_pg_baseline.py::test_primary_keys",
+            "tests/catalogue/test_pg_baseline.py::test_every_deferred_key_has_a_behavioural_case",
+        ],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return run.stdout + run.stderr
+
+
+def test_required_postgres_changes_outcome_without_docker(
+    tmp_path: Path,
+) -> None:
+    ordinary = _run_without_docker(tmp_path, required=False)
+    required = _run_without_docker(tmp_path, required=True)
+    summary = ordinary.strip().splitlines()[-1]
+    assert " skipped" in summary and "error" not in summary, summary
+    assert " passed" in summary, summary
+    assert " failed" not in summary, summary
+    assert "docker_unavailable" in ordinary
+    summary = required.strip().splitlines()[-1]
+    assert " skipped" not in summary and (" failed" in summary or " error" in summary)
+    assert " passed" in summary, summary
+    assert "docker_unavailable" in required
+
+
+# --- Store singletons ------------------------------------------------------------
 
 
 def _singleton_rows(pg: psycopg.Connection[Any], table: str) -> list[tuple[Any, ...]]:

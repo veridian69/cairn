@@ -1,4 +1,4 @@
-"""Catalogue-owned validation and deterministic integer semantic ranking.
+"""Catalogue-owned validation and reconciliation of semantic evidence.
 
 Shape/query/resource checks precede catalogue admission. Body binding follows
 admission; excluded identities cannot turn a hidden stale binding into a signal.
@@ -6,29 +6,13 @@ admission; excluded identities cannot turn a hidden stale binding into a signal.
 
 import math
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
 from uuid import UUID
 
-from cairn.authority.lexical import word_overlap
 from cairn.authority.retrieval import RetrievedFact
 from cairn.catalogue.audit import Scope
 from cairn.projection import semantic_evidence as evidence
 from cairn.projection.models import EmbeddingRecipe
 from cairn.projection.partition import canonical_partition, canonical_segments_json
-
-
-def units(*, lexical: int, grade: float | None, member: bool) -> int:
-    if type(lexical) is not int or lexical < 0 or type(member) is not bool:
-        raise ValueError("invalid_rank_input")
-    if grade is not None:
-        if type(grade) is not float or not math.isfinite(grade) or not 0 <= grade <= 1:
-            raise ValueError("invalid_grade")
-        bonus = math.floor(grade * 1_000_000 + 0.5)
-    else:
-        bonus = 500_000 if member else 0
-    return lexical * 1_000_000 + bonus
-
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -60,6 +44,9 @@ def validate(
         or value.search_policy != policy
         or type(value.candidate_ids) is not tuple
         or type(value.partitions) is not tuple
+        or type(value.pooled) is not tuple
+        or (value.pooled and not postgres_recall)
+        or len(value.pooled) > len(partitions) * evidence.GRADE_LIMIT
         or (
             postgres_recall
             and len(value.candidate_ids) > 2 * len(partitions) * evidence.GRADE_LIMIT
@@ -68,7 +55,7 @@ def validate(
     ):
         raise evidence.SemanticEvidenceError()
     if not query.strip():
-        if value.partitions or value.candidate_ids:
+        if value.partitions or value.candidate_ids or value.pooled:
             raise evidence.SemanticEvidenceError()
         return value
     if not 1 <= len(value.partitions) == len(partitions) <= evidence.PARTITION_LIMIT:
@@ -111,6 +98,30 @@ def validate(
             ):
                 raise evidence.SemanticEvidenceError()
             seen.add(grade.fact_id)
+    members = set(value.candidate_ids)
+    pooled: set[UUID] = set()
+    # At most GRADE_LIMIT pooled grades per partition, as the producer binds
+    # them: an aggregate bound would let one partition carry more and move
+    # the pooled floor.
+    per_partition: dict[str, int] = {}
+    for grade in value.pooled:
+        if (
+            type(grade) is not evidence.FactGrade
+            or type(grade.fact_id) is not UUID
+            or grade.fact_id in pooled
+            or grade.fact_id not in members
+            or not partition_key(grade.partition_key)
+            or not _hash(grade.fingerprint)
+            or type(grade.score) is not float
+            or not math.isfinite(grade.score)
+            or not 0 <= grade.score <= 1
+            or per_partition.get(grade.partition_key, 0) >= evidence.GRADE_LIMIT
+        ):
+            raise evidence.SemanticEvidenceError()
+        pooled.add(grade.fact_id)
+        per_partition[grade.partition_key] = (
+            per_partition.get(grade.partition_key, 0) + 1
+        )
     return value
 
 
@@ -154,16 +165,33 @@ def reconcile(
     return grades
 
 
-@dataclass(frozen=True, slots=True)
-class Rank:
-    units: int
-    key: tuple[int, int, str]
-    relevant: bool
-
-
-def rank(fact: RetrievedFact, query: str, grade: float | None, member: bool) -> Rank:
-    lexical = word_overlap(fact.body, query)
-    value = units(lexical=lexical, grade=grade, member=member)
-    age = fact.recorded_at.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
-    micros = (age.days * 86400 + age.seconds) * 1_000_000 + age.microseconds
-    return Rank(value, (-value, -micros, str(fact.fact_id)), lexical > 0 or member)
+def reconcile_pooled(
+    value: evidence.SemanticEvidence,
+    admitted: dict[UUID, RetrievedFact],
+    discard: set[UUID],
+    *,
+    recipe: EmbeddingRecipe | None = None,
+) -> dict[UUID, float]:
+    """The admitted facts' pooled grades, bound as ``reconcile`` binds
+    clause grades: a partition mismatch raises, and a body fingerprint
+    mismatch adds the fact to ``discard`` and skips its grade."""
+    grades: dict[UUID, float] = {}
+    partitions: dict[Scope, str] = {}
+    representation = evidence.local_representation_sha256(recipe)
+    for grade in value.pooled:
+        fact = admitted.get(grade.fact_id)
+        if fact is None:
+            continue
+        key = partitions.get(fact.scope)
+        if key is None:
+            key = canonical_partition(
+                fact.scope.realm, canonical_segments_json(fact.scope.segments)
+            )
+            partitions[fact.scope] = key
+        if grade.partition_key != key:
+            raise evidence.SemanticEvidenceError()
+        if grade.fingerprint != evidence.body_fingerprint(fact.body, representation):
+            discard.add(fact.fact_id)
+            continue
+        grades[fact.fact_id] = grade.score
+    return grades

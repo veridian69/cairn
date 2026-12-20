@@ -8,8 +8,6 @@ pin their REST mapping, not re-derive them.
 """
 
 import json
-import sqlite3
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid1
@@ -18,14 +16,11 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import AtticConfig, CairnConfig, HttpConfig, PathConfig
 
@@ -39,7 +34,7 @@ TS = canonical_timestamp(NOW)
 FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 # See tests/transports/v1/test_auth.py for the provenance of this literal.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 REPO = {"kind": "repository", "identifier": "acme-repo"}
 BRANCH = {"kind": "branch", "identifier": "main"}
@@ -65,6 +60,7 @@ def make_config(data_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=store_for(data, INSTANCE_ID, NOW),
         # Exact evidence on: the payload-bearing ingest path is part of the
         # matrix. Delivery is not wired (Task 12), so outbox rows simply
         # accumulate, which is the documented at-least-once posture.
@@ -73,7 +69,7 @@ def make_config(data_path: Path) -> CairnConfig:
 
 
 def _seed_identity(
-    connection: sqlite3.Connection,
+    connection: catalogue_rows.Rows,
     principal_id: UUID,
     credential_id: UUID,
     verifier: bytes,
@@ -102,8 +98,7 @@ def add_grant(
     read_clearance: str = "restricted",
     write_classifications: list[str] | None = None,
 ) -> None:
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, "
             "scope_segments, operations, read_clearance, "
@@ -128,7 +123,6 @@ def add_grant(
                 TS,
             ),
         )
-        connection.commit()
 
 
 def seed(config: CairnConfig) -> tuple[str, str]:
@@ -136,11 +130,9 @@ def seed(config: CairnConfig) -> tuple[str, str]:
     full-capability grant at the repository segment for the first —
     returning (worker token, outsider token). The outsider has no grants
     until a test adds one."""
-    migrate_catalogue(config, lambda: NOW)
     worker = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
     outsider = mint_token(OUTSIDER_CREDENTIAL_ID, lambda count: bytes(count))
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, TS),
@@ -155,7 +147,6 @@ def seed(config: CairnConfig) -> tuple[str, str]:
         _seed_identity(
             connection, OUTSIDER_ID, OUTSIDER_CREDENTIAL_ID, outsider.verifier, "o"
         )
-        connection.commit()
     add_grant(
         config,
         UUID("66666666-6666-4666-8666-666666666666"),
@@ -227,19 +218,17 @@ EXTERNAL_EVIDENCE = {
 
 
 def fact_rows(config: CairnConfig) -> list[tuple[str, str, int]]:
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        return connection.execute(
-            "SELECT f.fact_id, f.trust, "
-            "EXISTS (SELECT 1 FROM fact_invalidations i "
-            "WHERE i.fact_id = f.fact_id) "
-            "FROM facts f ORDER BY f.fact_id"
-        ).fetchall()
+    return catalogue_rows.rows(
+        config.paths.data,
+        "SELECT f.fact_id, f.trust, "
+        "EXISTS (SELECT 1 FROM fact_invalidations i "
+        "WHERE i.fact_id = f.fact_id) "
+        "FROM facts f ORDER BY f.fact_id",
+    )
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_data_route_matrix(tmp_path: Path) -> None:
     """One app, one catalogue, the full positive flow: MUT-01/02/03/04,
     both evidence forms, the failed-approach path, and invalidation with
@@ -416,6 +405,7 @@ async def test_the_data_route_matrix(tmp_path: Path) -> None:
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_promotion_denials_map_to_their_fixed_statuses(
     tmp_path: Path,
     grant_operations: list[str],
@@ -458,6 +448,7 @@ async def test_promotion_denials_map_to_their_fixed_statuses(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_promotion_naming_unknown_evidence_is_denied_coarsely(
     tmp_path: Path,
 ) -> None:
@@ -488,6 +479,7 @@ async def test_promotion_naming_unknown_evidence_is_denied_coarsely(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_realm_root_writes_need_an_explicit_root_grant(
     tmp_path: Path,
 ) -> None:
@@ -516,6 +508,7 @@ async def test_realm_root_writes_need_an_explicit_root_grant(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_scope_grammar_and_depth_bounds_hold_at_the_wire(
     tmp_path: Path,
 ) -> None:
@@ -565,6 +558,7 @@ async def test_scope_grammar_and_depth_bounds_hold_at_the_wire(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_trust_and_classification_vocabularies_hold_at_the_wire(
     tmp_path: Path,
 ) -> None:
@@ -604,6 +598,7 @@ async def test_trust_and_classification_vocabularies_hold_at_the_wire(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_rejected_batch_leaves_no_partial_custody(tmp_path: Path) -> None:
     """Batch atomicity at the wire: a secret in the second fact refuses the
     whole batch — no assertion, fact, evidence or outbox row survives."""
@@ -611,30 +606,28 @@ async def test_a_rejected_batch_leaves_no_partial_custody(tmp_path: Path) -> Non
     worker, _ = seed(config)
     application = build_application(config)
 
-    async with LifespanManager(application):
-        async with AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://t"
-        ) as client:
-            api = Api(client, worker)
-            response = await api.ingest(
-                segments=[REPO],
-                bodies=["a clean fact", f"password={AWS_EXAMPLE_KEY}"],
-            )
+    with catalogue_scan.recording(config.paths.data) as sent:
+        async with LifespanManager(application):
+            async with AsyncClient(
+                transport=ASGITransport(app=application), base_url="http://t"
+            ) as client:
+                api = Api(client, worker)
+                response = await api.ingest(
+                    segments=[REPO],
+                    bodies=["a clean fact", f"password={AWS_EXAMPLE_KEY}"],
+                )
 
     assert response.status_code == 400
     assert response.json()["failure"]["code"] == "secret_rejected"
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        for table in ("assertions", "facts", "evidence_records", "evidence_outbox"):
-            count = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            assert count == 0, table
-    catalogue_bytes = (config.paths.data / CATALOGUE_FILENAME).read_bytes()
-    assert AWS_EXAMPLE_KEY.encode() not in catalogue_bytes
+    for table in ("assertions", "facts", "evidence_records", "evidence_outbox"):
+        count = catalogue_rows.rows(config.paths.data, f"SELECT COUNT(*) FROM {table}")
+        assert count[0][0] == 0, table
+    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY) == []
+    assert sent.find(AWS_EXAMPLE_KEY) == []
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_malformed_payload_digest_names_the_field(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     worker, _ = seed(config)
@@ -664,6 +657,7 @@ async def test_a_malformed_payload_digest_names_the_field(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_mixed_evidence_shape_names_the_field_without_class_names(
     tmp_path: Path,
 ) -> None:
@@ -720,6 +714,7 @@ async def test_a_mixed_evidence_shape_names_the_field_without_class_names(
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_invalidate_identity_refusals_name_the_field(
     tmp_path: Path,
     body: dict[str, object],
@@ -743,6 +738,7 @@ async def test_invalidate_identity_refusals_name_the_field(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_non_version_4_correlation_header_cannot_suppress_a_denial(
     tmp_path: Path,
 ) -> None:
@@ -803,11 +799,8 @@ async def test_a_non_version_4_correlation_header_cannot_suppress_a_denial(
         assert adopted.version == 4
         assert str(adopted) != submitted
     # The denial is durable, which is exactly what the defect destroyed.
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        denials = connection.execute(
-            "SELECT COUNT(*) FROM audit_events WHERE chain_kind = 'instance'"
-        ).fetchone()[0]
+    denials = catalogue_rows.rows(
+        config.paths.data,
+        "SELECT COUNT(*) FROM audit_events WHERE chain_kind = 'instance'",
+    )[0][0]
     assert denials == 1

@@ -152,6 +152,7 @@ def test_built_skill_sdk_lifecycle_and_real_lost_publication_replay(
                 evidence_payload="Synthetic publication evidence",
             )
             assert isinstance(result, dict)
+            instance.deliver_evidence()
             return result
 
     source = anyio.run(seed)["result"]
@@ -275,6 +276,11 @@ def test_built_skill_sdk_lifecycle_and_real_lost_publication_replay(
         published = inventory(instance)
         assert len(published["facts"]) == len(initial["facts"]) + 1
         with server(instance, listener):
+            before_replay = inventory(instance)
+            assert before_replay == {
+                **published,
+                "instance_gate": before_replay["instance_gate"],
+            }
             replay = exercise([request("proposal-accept", accept)])[0][
                 "proposal_receipt"
             ]
@@ -282,7 +288,7 @@ def test_built_skill_sdk_lifecycle_and_real_lost_publication_replay(
             assert replay["result"]["evidence_id"] == source["evidence_id"]
             assert replay["result"]["promotions"][0][0] == source["fact_ids"][0]
             assert len(replay["result"]["promotions"]) == 1
-            assert inventory(instance) == published
+            assert inventory(instance) == before_replay
             # Fixed staging is resealed; only the controller switches to a disposable
             # reader that can read the internal source proposal, not the restricted publication.
             (stage / "cli-config/credential").write_text(narrow_token)

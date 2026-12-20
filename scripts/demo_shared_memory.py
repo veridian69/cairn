@@ -1,8 +1,8 @@
-"""Synthetic shared-memory acceptance: no network, external data or model calls.
+"""Synthetic shared-memory acceptance with scripted callbacks.
 
 Run from the repository with ``uv run --locked python scripts/demo_shared_memory.py``.
-Every request uses the real composed ASGI application and a temporary catalogue.
-Agent labels describe scripted callbacks, not calls to those model providers.
+Requires local Docker and the pinned PostgreSQL image from deploy/images.lock.
+Requests use the composed ASGI app, backed by disposable PostgreSQL.
 """
 
 import asyncio
@@ -11,8 +11,6 @@ import secrets
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from asgi_lifespan import LifespanManager
@@ -20,7 +18,6 @@ from httpx import ASGITransport, AsyncClient
 
 from cairn.bootstrap.procedures import bootstrap_realm
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.verification import verify_catalogue
 from cairn.client import (
     DurableObservation,
@@ -31,7 +28,7 @@ from cairn.client import (
     TurnInput,
 )
 from cairn.runtime.composition import build_application
-from cairn.runtime.config import AtticConfig, CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import AtticConfig, CairnConfig
 
 
 class Clock:
@@ -42,20 +39,9 @@ class Clock:
         return self.now
 
 
-async def demonstrate(root: Path) -> dict:
+async def demonstrate(config: CairnConfig) -> dict:
     clock = Clock()
-    data, credentials = root / "data", root / "credentials"
-    data.mkdir()
-    credentials.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=uuid4(),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data, credentials=credentials),
-        attic=AtticConfig(enabled=True),
-    )
-    migrate_catalogue(config, clock)
+    config = config.model_copy(update={"attic": AtticConfig(enabled=True)})
     bootstrap = bootstrap_realm(
         config,
         realm_id="demo",
@@ -418,8 +404,10 @@ async def demonstrate(root: Path) -> dict:
 
 
 def main() -> None:
-    with TemporaryDirectory(prefix="cairn-shared-memory-demo-") as temporary:
-        report = asyncio.run(demonstrate(Path(temporary)))
+    from demo_postgres import disposable_postgres
+
+    with disposable_postgres() as config:
+        report = asyncio.run(demonstrate(config))
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
 
 

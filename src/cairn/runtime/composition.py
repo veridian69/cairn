@@ -8,7 +8,6 @@ import logging
 import os
 import sys
 import threading
-from _thread import LockType
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,7 +18,6 @@ from uuid import UUID, uuid4
 
 import anyio
 import anyio.lowlevel
-import graphiti_core.helpers as graphiti_helpers
 from fastapi import FastAPI
 from starlette.routing import Route
 
@@ -33,11 +31,7 @@ from cairn.authority.mutations import CairnAuthority
 from cairn.authority.proposals import CairnProposals
 from cairn.authority.recall_snapshots import SnapshotStore
 from cairn.authority.sessions import CairnSessions
-from cairn.catalogue.extraction_cache import ExtractionCacheStore
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreCommitUnknown,
@@ -45,14 +39,13 @@ from cairn.catalogue.store import (
     StoreError,
     StoreFenced,
 )
+from cairn.catalogue.timestamps import parse_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.catalogue.verification import (
     VerificationError,
     VerificationReport,
     verify_store,
 )
-from cairn.evidence.adapter import AtticAdapter
-from cairn.evidence.attic import SqliteAttic
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import DriftCheckOutcome, Metrics, OutboxQueue
 from cairn.projection.adapter import IndexAdapter
@@ -62,8 +55,6 @@ from cairn.projection.embedding import (
     EmbeddingError,
     open_openai_embedding,
 )
-from cairn.projection.graphiti import GraphitiIndex
-from cairn.projection.memory import build_memory_index
 from cairn.projection.models import resolve_embedding_recipe
 from cairn.projection.pg_index import (
     EMBEDDING_DRIFT,
@@ -180,11 +171,7 @@ def _contract_state() -> ContractState:
 
 
 # I-92/P-67: ``paths.credentials`` is the adapter-credential directory,
-# one secret per convention-named file. Kubernetes mounts a per-instance
-# Secret there read-only and Compose bind-mounts it read-only; these three
-# names are the whole vocabulary, and nothing else in the directory is read.
-FALKORDB_USERNAME_FILE = "falkordb-username"
-FALKORDB_PASSWORD_FILE = "falkordb-password"
+# one secret per named file. Compose bind-mounts the directory read-only.
 
 
 class AdapterCredentialError(Exception):
@@ -192,9 +179,7 @@ class AdapterCredentialError(Exception):
 
     ``credential`` is the convention file name and never its contents:
     I-32 applied to the one class of value that must not appear in a
-    failure, a log line or a traceback. The refusal exists so that a
-    production instance with a broken Secret mount stops, rather than
-    opening the unauthenticated FalkorDB connection I-92 closes.
+    failure, a log line or a traceback.
     """
 
     def __init__(self, code: str, credential: str) -> None:
@@ -203,19 +188,10 @@ class AdapterCredentialError(Exception):
         super().__init__(f"adapter credential error: {code} ({credential})")
 
 
-@dataclass(frozen=True, slots=True)
-class _AdapterCredentials:
-    falkordb_username: str | None
-    falkordb_password: str
-    openai_api_key: str
-
-
 def _read_credential(directory: Path, name: str) -> str | None:
     """One credential file's value, or ``None`` when it is absent.
 
-    An empty file is absence, not an empty secret (P-67) — a Secret key
-    projected with no value would otherwise become a blank password and
-    an authenticated-looking connection that is nothing of the sort.
+    Treat an empty file as absent to avoid passing a blank password.
     Exactly one trailing newline is stripped, because every tool that
     writes these files adds one; anything else in the file is the value,
     byte for byte.
@@ -264,10 +240,9 @@ def _credential_text(raw: bytes) -> tuple[str | None, bool]:
     except UnicodeDecodeError:
         return None, False
     if "\x00" in text:
-        # A NUL cannot survive the environment bridge — ``os.environ``
-        # assignment raises ``ValueError`` on one — and it is corruption in
-        # a file that holds a single credential. Refused here, by the one
-        # rule that governs all three files, so it arrives as P-67's typed
+        # A NUL is corruption in a file that holds a single credential.
+        # Refused here, by the one rule that governs every credential
+        # file, so it arrives as P-67's typed
         # refusal rather than as an untyped crash past every handler that
         # knows what a credential failure is.
         return None, False
@@ -281,97 +256,11 @@ def _require_credential(directory: Path, name: str) -> str:
     return value
 
 
-def _read_adapter_credentials(directory: Path) -> _AdapterCredentials:
-    return _AdapterCredentials(
-        falkordb_username=_read_credential(directory, FALKORDB_USERNAME_FILE),
-        falkordb_password=_require_credential(directory, FALKORDB_PASSWORD_FILE),
-        openai_api_key=_require_credential(directory, OPENAI_API_KEY_FILE),
-    )
-
-
-def _export_semaphore_limit(value: int) -> None:
-    """P-82, Operator's ruling of 25 August 2026: ``graphiti.semaphore_limit``
-    is the configured form of graphiti-core's ``SEMAPHORE_LIMIT`` dial,
-    so configuration stays the single authoritative layer (I-19) and any
-    ambient environment value is overridden, never layered under.
-
-    Setting the environment variable alone would be dead configuration:
-    the library bound it at import time, long before composition runs.
-    Every ``semaphore_gather`` resolves the constant from ``helpers``'
-    module globals at call time — nothing imports it by value — so
-    rebinding the attribute is the half that takes effect; the
-    environment write keeps the process description consistent for
-    anything that consults it afresh."""
-    os.environ["SEMAPHORE_LIMIT"] = str(value)
-    graphiti_helpers.SEMAPHORE_LIMIT = value
-
-
-def _default_index(
-    config: CairnConfig,
-    *,
-    store: CatalogueStore,
-    writer_gate: LockType,
-    safe_logger: SafeLogger | None = None,
-) -> tuple[IndexAdapter | None, GraphitiIndex | None]:
-    """The retrieval index this configuration asks for, and whichever
-    part of it composition must close.
-
-    Disabled is absence, not a null object (P-14). In test mode the
-    in-memory adapter stands in for Graphiti so a real instance can be
-    exercised end to end without FalkorDB or model providers; in
-    production ``graphiti.enabled`` means the real adapter and nothing
-    else, and ``build_memory_index`` refuses to be the substitute.
-
-    The second element is the adapter's *owner* half. Only the real
-    Graphiti adapter holds a resource — a FalkorDB driver and a dedicated
-    event-loop thread — and only the caller that constructed it may close
-    it. Returning it concretely rather than as an ``IndexAdapter`` is what
-    lets the lifespan close it without widening P-38's closed
-    four-operation protocol with a lifecycle method every other adapter
-    would implement as a no-op: ``close()`` is composition's business,
-    exactly as its own docstring says, so composition is where the
-    knowledge of what needs closing belongs.
-    """
-    if not config.graphiti.enabled:
-        return None, None
-    if config.mode == "test":
-        return build_memory_index(config.mode), None
-    credentials = _read_adapter_credentials(config.paths.credentials)
-    # I-92's environment bridge, and the reason it is drawn here rather
-    # than in the adapter: graphiti-core reads provider credentials from
-    # the environment and nowhere else, so the value has to reach
-    # ``os.environ`` before the first ``Graphiti`` is constructed. I-19
-    # stays intact either way — the Secret is a file, the manifest carries
-    # no secret environment variable, and only this process's own memory
-    # holds the value.
-    os.environ["OPENAI_API_KEY"] = credentials.openai_api_key
-    # graphiti-core enables third-party PostHog telemetry by default and creates
-    # a home-directory identifier as part of that path. Cairn is private and
-    # self-hosted, so production composition closes that path before the first
-    # adapter is constructed, even when an ambient environment asks to enable it.
-    os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
-    _export_semaphore_limit(config.graphiti.semaphore_limit)
-    cache = ExtractionCacheStore(store, writer_gate=writer_gate, logger=safe_logger)
-    owned = GraphitiIndex(
-        host=config.graphiti.host,
-        port=config.graphiti.port,
-        username=credentials.falkordb_username,
-        password=credentials.falkordb_password,
-        index_concurrency_limit=config.graphiti.index_concurrency_limit,
-        edge_batch_size=config.graphiti.edge_batch_size,
-        edge_batch_linger_ms=config.graphiti.edge_batch_linger_ms,
-        edge_batch_max_facts=config.graphiti.edge_batch_max_facts,
-        extraction_cache=cache,
-        safe_logger=safe_logger,
-    )
-    return owned, owned
-
-
 def postgres_index(
     config: CairnConfig, transactions: CatalogueTransactions
 ) -> PostgresIndex | None:
-    """The semantic index a ``store:`` configuration asks for, owned by the
-    caller, or ``None`` without ``semantic:`` (plan slice 6, decision 10).
+    """The configured semantic index, owned by the caller, or ``None``
+    when semantic search is disabled.
     Under ``mode: test`` the deterministic embedder, paired with the test
     space; in production the provider's embedder, paired with the
     production space, its key read from ``paths.credentials`` and passed
@@ -436,9 +325,8 @@ HEARTBEAT_INTERVAL_S: float = 5.0
 # The bound on /health/ready's round trip to the PostgreSQL store, in
 # seconds: inside the Compose healthcheck's 2 s request, so that an
 # unreachable store answers not-ready rather than a request that times out.
-# A Kubernetes probe left at its default 1 s reads a slower answer as a
-# failure, which is the same verdict. A pool with no free connection for
-# this long also answers not-ready: nothing restarts on that, routing stops.
+# A pool with no free connection for this long also answers not-ready.
+# Compose marks the container unhealthy and leaves it running.
 READY_PROBE_S: float = 1.5
 _READY_POLL_S: float = 0.01
 
@@ -506,17 +394,14 @@ def build_application(
     ``clock``: conformance injects its deterministic and hostile adapters
     through it. Omitted, the configuration decides.
 
-    The catalogue is owned through ``open_owner`` (plan slice 4, PR D),
-    on either backend, by the lifespan; the object graph holds a
-    ``ServingStore``, bound once to the store the lifespan acquires and
-    closed when it ends or, on PostgreSQL, when the lease is lost. One
-    application serves one generation: its lifespan runs once.
-    ``request_exit`` is called when the lease is lost (``serve`` asks
-    uvicorn to exit with it); without one, the process stays up with
-    every store call refused. With ``store:`` set the login is built
-    here, so its refusals are raised here: ``ConfigError``, a
-    ``LeaseError`` for a host that resolves to nothing and
-    ``PackagingError``, the last two logged as start failures.
+    The lifespan acquires the catalogue through ``open_owner`` and binds
+    its ``ServingStore``. The handle closes when the lifespan ends or the
+    lease is lost. One application serves one generation, with one
+    lifespan. On lease loss ``request_exit`` asks uvicorn to exit. Without
+    that callback the process stays up and refuses store calls.
+    The login is built here. A host resolution failure (``LeaseError``) or
+    an unreadable packaged migration set (``PackagingError``) is logged as
+    a start failure. Login configuration errors raise ``ConfigError``.
     ``freeze_after_start``, ``serve``'s alone: not for a process that
     builds many applications, as the tests do."""
     status = RuntimeStatus()
@@ -568,12 +453,9 @@ def build_application(
     # instance and therefore the same inner gate.
     uuid_factory: Callable[[], UUID] = uuid4
     writer_gate = threading.Lock()
-    # The one place the process learns which store it runs on. Everything
-    # below is handed this handle and never the data directory, except
-    # SQLite's Attic, which is files of its own. The lifespan binds it to
-    # the store it acquires; before that and after it every call is refused
-    # with StoreUnavailable("store_not_open") before anything reaches a store.
-    handle = ServingStore(owner.dialect)
+    # The lifespan binds this handle to its acquired store. Calls before
+    # binding or after closing it raise StoreUnavailable("store_not_open").
+    handle = ServingStore()
     store: CatalogueStore = handle
     transactions = CatalogueTransactions(
         store,
@@ -586,28 +468,15 @@ def build_application(
     # builds its deterministic and hostile adapters and expects them to
     # outlive the application — so composition closes only what it built
     # itself. ``owned_index`` is that and nothing else.
-    owned_index: GraphitiIndex | PostgresIndex | None = None
+    owned_index: PostgresIndex | None = None
     legacy_embedding_refusal: AdapterCredentialError | EmbeddingError | None = None
     if index_adapter is not None:
         index: IndexAdapter | None = index_adapter
     else:
         try:
-            if config.store is not None:
-                owned_index = postgres_index(config, transactions)
-                index = owned_index
-            else:
-                index, owned_index = _default_index(
-                    config, store=store, writer_gate=writer_gate, safe_logger=logger
-                )
+            owned_index = postgres_index(config, transactions)
+            index = owned_index
         except (AdapterCredentialError, EmbeddingError) as error:
-            if config.store is None:
-                logger.emit(
-                    LogEvent.RUNTIME_START_FAILED,
-                    transport=None,
-                    instance_id=config.instance_id,
-                    failure_code=RuntimeFailureCode.CREDENTIALS_UNAVAILABLE,
-                )
-                raise
             # The catalogue must first decide whether this start needs a
             # provider at all. Keep only the legacy refusal's closed fields.
             legacy_embedding_refusal = (
@@ -624,22 +493,9 @@ def build_application(
                 and config.semantic.question_vectors,
             )
             index = owned_index
-    # One Attic instance shared by the delivery loop's writes and
-    # retrieval's reads: neither adapter holds a connection between calls,
-    # so sharing costs nothing and keeps a single object answering for the
-    # store the way a single CatalogueTransactions answers for the
-    # catalogue. With ``store:`` the payloads are a table of the same
-    # database: PostgresAttic runs on the handle through these
-    # transactions, so it opens no connection or file of its own and every
-    # write it makes passes the fence. Without, SqliteAttic's file under
-    # the data directory, as before.
-    attic: AtticAdapter | None = None
-    if config.attic.enabled:
-        attic = (
-            PostgresAttic(transactions)
-            if config.store is not None
-            else SqliteAttic(config.paths.data)
-        )
+    # Delivery and retrieval share the Attic. Its payloads use the same
+    # database and its writes go through the catalogue's fence.
+    attic = PostgresAttic(transactions) if config.attic.enabled else None
     authority = CairnAuthority(
         store,
         transactions,
@@ -679,13 +535,7 @@ def build_application(
         uuid_factory,
         screen,
         index=index,
-        semantic_evidence=(
-            index.memory_evidence_source()
-            if isinstance(index, GraphitiIndex)
-            else index
-            if isinstance(index, PostgresIndex)
-            else None
-        ),
+        semantic_evidence=index if isinstance(index, PostgresIndex) else None,
         embedding_recipe=(
             index.embedding_recipe if isinstance(index, PostgresIndex) else None
         ),
@@ -749,8 +599,7 @@ def build_application(
         ends. It sets a flag and
         waits for no call. Once only, claimed before the call: a signal
         handler may call this while an earlier call holds the flag's lock,
-        which it must not wait for. Graphiti's own request is left where it
-        was, after the session managers close."""
+        which it must not wait for."""
         if isinstance(owned_index, PostgresIndex):
             try:
                 shutdown_pending.pop()
@@ -1166,8 +1015,7 @@ def build_application(
                             # times out at the lease's wait, before anything
                             # else is torn down.
                             async with anyio.create_task_group() as heartbeat_group:
-                                if owner.dialect == "postgres":
-                                    heartbeat_group.start_soon(heartbeat, owned)
+                                heartbeat_group.start_soon(heartbeat, owned)
                                 delivery_released.set()
                                 started = True
                                 if freeze_after_start:
@@ -1179,15 +1027,10 @@ def build_application(
                                     heartbeat_group.cancel_scope.cancel()
                 finally:
                     # I-20: mark shutdown on the adapter *before* waiting
-                    # for the delivery worker. On Graphiti an in-flight
-                    # index call cancels within one poll slice, so the wait
-                    # is bounded by that slice plus the pass's confirming
-                    # transactions, never by a call deadline. PostgresIndex
-                    # cancels nothing: its call in flight finishes or ends
-                    # on its own timeouts, and its request goes through
+                    # for the delivery worker. PostgresIndex cancels
+                    # nothing: its call in flight finishes or ends on its
+                    # own timeouts, and its request goes through
                     # ``begin_shutdown``, here for a start that never served.
-                    if isinstance(owned_index, GraphitiIndex):
-                        owned_index.request_close()
                     begin_shutdown()
                     delivery_scope.cancel()
             if probe_failure is not None:
@@ -1229,9 +1072,8 @@ def build_application(
         # request paths and query strings to whichever provider the process
         # has configured, and FASTAPI_OTEL_AUTO_CONFIGURE=true makes it build
         # OTLP exporters from OTEL_* variables at startup. Cairn is private
-        # and self-hosted, so composition closes that path, as it does for
-        # graphiti-core's telemetry, even when an ambient environment or a
-        # co-installed SDK asks to enable it.
+        # and self-hosted, so composition closes that path, even when an
+        # ambient environment or a co-installed SDK asks to enable it.
         telemetry={
             "tracing": False,
             "metrics": False,
@@ -1250,9 +1092,7 @@ def build_application(
         application,
         status=status,
         metrics=metrics,
-        reachable=(
-            readiness_probe(handle.reachable) if owner.dialect == "postgres" else None
-        ),
+        reachable=readiness_probe(handle.reachable),
     )
     # I-70's out-of-route boundary: an unknown path and a wrong method
     # answer in the I-26 envelope rather than Starlette's default body.
@@ -1561,7 +1401,7 @@ async def _shut_down(
     status: RuntimeStatus,
     catalogue_state: _CatalogueState | None,
     snapshots: SnapshotStore,
-    owned_index: GraphitiIndex | PostgresIndex | None,
+    owned_index: PostgresIndex | None,
     handle: ServingStore,
     owner: Owner,
     logger: SafeLogger,

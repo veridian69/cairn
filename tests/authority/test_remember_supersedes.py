@@ -37,7 +37,6 @@ from test_retrieval import (
     _SIBLING_JOB,
     _agent_actor,
     _authority,
-    _config,
     _ingest_facts,
     _rows,
     _seed_agent,
@@ -63,7 +62,6 @@ from cairn.authority.mutations import (
 )
 from cairn.catalogue.audit import Classification, Scope, TrustClass
 from cairn.catalogue.sql_scan import to_pyformat
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp, read_connection
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreConnection,
@@ -72,6 +70,7 @@ from cairn.catalogue.store import (
     StoreWriteConnection,
     Utf8Text,
 )
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
@@ -85,8 +84,6 @@ from cairn.catalogue.transactions import (
     _MutationRecord,
 )
 from cairn.catalogue.verification import VerificationError
-from cairn.operations.backup import create_backup
-from cairn.operations.restore import restore_bundle
 from cairn.screening import SecretScreen
 
 _KEY = UUID("77777777-9999-4777-8777-777777777777")
@@ -1306,37 +1303,6 @@ def test_verifier_rejects_child_time_moved_in_receipt_and_rows(
     assert caught.value.code == "idempotency_invalid"
 
 
-@pytest.mark.sqlite_only
-def test_sqlite_restore_checks_superseding_parent_receipts(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    _seed(tmp_path)
-    (old,) = _ingest_facts(
-        tmp_path,
-        bodies=("predecessor",),
-        requested_trust=TrustClass.CANDIDATE,
-    )
-    result = _remember(_authority(tmp_path), ("replacement",), ((old,),))
-    assert isinstance(result, Committed)
-
-    config = _config(tmp_path)
-    valid = create_backup(config, tmp_path / "valid", clock=lambda: _NOW)
-    restored = tmp_path / "restored-valid"
-    restored.mkdir()
-    assert (
-        restore_bundle(_config(restored), valid.bundle_path).report.invalidation_count
-        == 1
-    )
-
-    _corrupt_parent_supersession(catalogue, tmp_path, "missing-child")
-    corrupt = create_backup(config, tmp_path / "corrupt", clock=lambda: _NOW)
-    restored = tmp_path / "restored-corrupt"
-    restored.mkdir()
-    with pytest.raises(VerificationError) as rejected:
-        restore_bundle(_config(restored), corrupt.bundle_path)
-    assert rejected.value.code == "idempotency_invalid"
-
-
 @pytest.mark.parametrize(
     ("case", "code", "reason"),
     [
@@ -1573,37 +1539,28 @@ def test_predecessor_lookup_bounds_rows_in_sql_and_batches_the_page(
     ((query, parameters, returned),) = executed
     assert returned == len(replacements) * MAX_FACT_SUPERSEDES
     assert found == expected
-    if catalogue.backend == "postgres":
-        name = catalogue.name_of(tmp_path)
-        assert name is not None
-        database = catalogue.database(name)
-        with psycopg.connect(database.conninfo().reveal()) as pg:
-            pg.execute("SET LOCAL search_path = cairn, pg_catalog")
-            pg.execute("ANALYZE cairn.fact_invalidations")
-            pg.execute("ANALYZE cairn.facts")
-            # In this fixture each replacement owns half of a 560-row table,
-            # so a sequential scan with a hash join is the cheaper plan and
-            # the planner rightly takes it. The assertion is that the bounded
-            # plan exists: the reverse index carries both the replacement and
-            # the SQL cut, which is what a large table with ordinary
-            # selectivity gets.
-            pg.execute("SET LOCAL enable_seqscan = off")
-            pg.execute("SET LOCAL enable_hashjoin = off")
-            pg.execute("SET LOCAL enable_mergejoin = off")
-            plan = "\n".join(
-                row[0]
-                for row in pg.execute(
-                    "EXPLAIN (ANALYZE) " + to_pyformat(query), parameters
-                )
-            )
-        assert "ix_fact_invalidations_superseded_fact" in plan, plan
-        assert "Index Cond: ((superseded_by = r.fact_id) AND (fact_id <= " in plan, plan
-    else:
-        with read_connection(tmp_path) as sqlite:
-            plan = "\n".join(
-                row[3]
-                for row in sqlite.execute("EXPLAIN QUERY PLAN " + query, parameters)
-            )
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    database = catalogue.database(name)
+    with psycopg.connect(database.conninfo().reveal()) as pg:
+        pg.execute("SET LOCAL search_path = cairn, pg_catalog")
+        pg.execute("ANALYZE cairn.fact_invalidations")
+        pg.execute("ANALYZE cairn.facts")
+        # In this fixture each replacement owns half of a 560-row table,
+        # so a sequential scan with a hash join is the cheaper plan and
+        # the planner rightly takes it. The assertion is that the bounded
+        # plan exists: the reverse index carries both the replacement and
+        # the SQL cut, which is what a large table with ordinary
+        # selectivity gets.
+        pg.execute("SET LOCAL enable_seqscan = off")
+        pg.execute("SET LOCAL enable_hashjoin = off")
+        pg.execute("SET LOCAL enable_mergejoin = off")
+        plan = "\n".join(
+            row[0]
+            for row in pg.execute("EXPLAIN (ANALYZE) " + to_pyformat(query), parameters)
+        )
+    assert "ix_fact_invalidations_superseded_fact" in plan, plan
+    assert "Index Cond: ((superseded_by = r.fact_id) AND (fact_id <= " in plan, plan
     print(plan)
 
     lookups: list[tuple[UUID, ...]] = []
@@ -1879,7 +1836,7 @@ def test_a_secret_in_the_reason_is_refused_and_stores_nothing(
         ("body",),
         ((_OLD,),),
         scope=_SOURCE,
-        reason="-----BEGIN RSA PRIVATE KEY-----",
+        reason="-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
     )
     assert isinstance(result, Rejected)
     assert result.failure.code is FailureCode.SECRET_REJECTED

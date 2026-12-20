@@ -26,10 +26,9 @@ server joins into one literal); for ``U&''`` and ``U&""`` (decoded after
 the scanner); for any non-ASCII character outside a string literal, quoted
 identifier, dollar quote or comment; for any control character other than
 tab, line feed and carriage return; for a carriage return not immediately
-followed by a line feed in code or in a comment, because PostgreSQL ends a
-``--`` comment there and SQLite does not, so a SQLite capture would not
-have exercised what PostgreSQL reads; and for a ``;`` in code, because a
-store sends exactly one statement. A caller that looks a shape up treats a
+followed by a line feed in code or in a comment, to keep line boundaries
+explicit; and for a ``;`` in code, because a store sends exactly one
+statement. A caller that looks a shape up treats a
 refused text as a shape that is not registered.
 
 These lexical rules duplicate those of ``pg_migration``'s splitter

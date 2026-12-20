@@ -9,9 +9,8 @@ logs in as ``cairn_app``. The catalogue is provisioned and bootstrapped
 offline first; each offline command takes and releases its own lease, so
 none is held when the server takes its own.
 
-On SQLite, what the server's handle does once closed, as each transport
-renders it (C4), and the probe that holds admission and the delivery
-worker until it passes: these are the same code on both backends.
+The tests cover the admission probe, single-use lifespan, lease release
+under cancellation and how each transport renders a closed server handle (C4).
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import math
 import os
 import secrets
 import signal
@@ -33,7 +31,6 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
-from fractions import Fraction
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +59,7 @@ import cairn.runtime.composition as composition
 from cairn.authority import recall_pipeline
 from cairn.bootstrap.procedures import bootstrap_realm, recover_realm
 from cairn.catalogue import pg_migration, postgres_store
-from cairn.catalogue.migration import Current, migrate_catalogue
+from cairn.catalogue.migration_common import Current
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import LEASE_KEY, initialise_instance
 from cairn.catalogue.pg_privileges import apply_privileges
@@ -137,8 +134,8 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> Recorded:
     logger = configure_logging(found.log)
 
     class Handle(ServingStore):
-        def __init__(self, dialect: Any) -> None:
-            super().__init__(dialect)
+        def __init__(self) -> None:
+            super().__init__()
             found.handles.append(self)
 
     async def delivery_loop(*arguments: object, **options: object) -> None:
@@ -591,65 +588,71 @@ async def test_a_start_on_another_instances_database_publishes_nothing(
     _free(database)
 
 
-# --- One code path, on SQLite -------------------------------------------------------
+# --- Admission and lifespan reuse --------------------------------------------------
 
 
-def _sqlite_config(tmp_path: Path) -> CairnConfig:
-    data = tmp_path / "data"
-    data.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=INSTANCE,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data, credentials=tmp_path / "credentials"),
-    )
-    migrate_catalogue(config, lambda: NOW)
-    return config
-
-
+@pytest.mark.postgres
 @pytest.mark.anyio
-async def test_a_failed_probe_before_admission_refuses_the_start(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+async def test_a_failed_postgres_probe_before_admission_refuses_the_start(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ownership probed after the session managers started and before
-    anything is admitted: a failed probe is a start failure, the runtime
-    never becomes ready and the delivery worker never runs."""
-    checks: list[str] = []
+    real_check = Owned.check
+    terminated: list[int] = []
 
-    def lost(self: Owned) -> None:
-        checks.append("check")
-        raise LeaseError("data_unavailable")
+    def check(self: Owned) -> None:
+        pid = _lease_backend(admin)
+        assert pid is not None
+        assert admin.execute(
+            "SELECT pg_terminate_backend(%s, 5000)", (pid,)
+        ).fetchone() == (True,)
+        terminated.append(pid)
+        real_check(self)
 
-    monkeypatch.setattr(ownership.Owned, "check", lost)
-    application = composition.build_application(_sqlite_config(tmp_path))
-    with pytest.raises(LeaseError):
+    monkeypatch.setattr(Owned, "check", check)
+    application = composition.build_application(_config(tmp_path, database.app))
+    with pytest.raises(LeaseError) as caught:
         async with LifespanManager(application):
-            pass
-    assert checks == ["check"]
+            pytest.fail("The failed probe admitted the application")
+    assert caught.value.code == "data_unavailable"
+    assert len(terminated) == 1
     assert recorded.delivery == []
     assert recorded.named("runtime_started") == []
     assert [
         line["failure_code"] for line in recorded.named("runtime_start_failed")
     ] == ["data_unavailable"]
+    async with _client(application) as client:
+        assert (await client.get("/health/ready")).status_code == 503
+    _free(database)
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
-async def test_a_second_lifespan_run_is_refused_before_any_acquisition(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+async def test_a_second_postgres_lifespan_run_is_refused_before_any_acquisition(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    application = composition.build_application(_sqlite_config(tmp_path))
-    async with LifespanManager(application):
-        pass
-    acquired: list[str] = []
-    monkeypatch.setattr(
-        ownership.Owner, "acquire", lambda self: acquired.append("acquire")
-    )
+    application = composition.build_application(_config(tmp_path, database.app))
+    async with LifespanManager(application), _client(application) as client:
+        assert (await client.get("/health/ready")).status_code == 200
+    epoch = _epoch(admin)
+
+    def unexpected_acquisition(self: ownership.Owner) -> Owned:
+        pytest.fail("The second lifespan attempted to acquire the database")
+
+    monkeypatch.setattr(ownership.Owner, "acquire", unexpected_acquisition)
     with pytest.raises(LeaseError) as caught:
         async with LifespanManager(application):
-            pass
+            pytest.fail("The second lifespan was admitted")
     assert caught.value.code == "data_unavailable"
-    assert acquired == []
+    assert _epoch(admin) == epoch
+    _free(database)
 
 
 # --- The collector frozen for serve (slice 7 speed gate) ---------------------------
@@ -678,16 +681,20 @@ def _stub_collector(
     return calls
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 async def test_a_start_for_serve_freezes_the_collector_once_before_any_request(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With ``freeze_after_start``: one full collection, then the freeze,
     once the start has completed and before the lifespan hands over, so
     before the first request; nothing undone when serving ends. The
     lifespan's own frame, read at the freeze, shows the last start-up
     step done: ``started`` set, the delivery worker released."""
-    config = _sqlite_config(tmp_path)
+    config = _config(tmp_path, database.app)
     calls = _stub_collector(monkeypatch, recorded)
     stubbed = gc.freeze
     handover: list[tuple[str, bool, bool]] = []
@@ -712,14 +719,18 @@ async def test_a_start_for_serve_freezes_the_collector_once_before_any_request(
     assert handover == [("lifespan", True, True)]
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 async def test_an_application_built_as_the_tests_build_it_never_freezes(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without it, as every test and conformance server is built: a
     process that builds many applications must not pin each one's
     objects for the rest of its life."""
-    config = _sqlite_config(tmp_path)
+    config = _config(tmp_path, database.app)
     calls = _stub_collector(monkeypatch, recorded)
     application = composition.build_application(config)
     async with LifespanManager(application), _client(application) as client:
@@ -727,14 +738,19 @@ async def test_an_application_built_as_the_tests_build_it_never_freezes(
     assert calls == []
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 @pytest.mark.parametrize("failing", ["collect", "freeze"])
 async def test_a_failing_freeze_leaves_the_start_as_it_was(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch, failing: str
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
 ) -> None:
     """An optimisation: whichever call raises, the server starts, serves
     and logs no failure, and nothing of the exception is shown."""
-    config = _sqlite_config(tmp_path)
+    config = _config(tmp_path, database.app)
     calls = _stub_collector(monkeypatch, recorded, failing=failing)
     application = composition.build_application(config, freeze_after_start=True)
     async with LifespanManager(application), _client(application) as client:
@@ -758,10 +774,12 @@ class _ClosingOnWrite(ServingStore):
         return super().write()
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 @pytest.mark.parametrize("transport", ["rest", "mcp"])
 async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure(
     tmp_path: Path,
+    database: PostgresDatabase,
     recorded: Recorded,
     monkeypatch: pytest.MonkeyPatch,
     transport: str,
@@ -770,11 +788,11 @@ async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure
     operation, is a correlated HTTP 503 dependency_unavailable; inside an
     MCP tool handler it is an HTTP 200 tool error of the same code; both
     retry=after-delay, as any unreachable store."""
-    config = _sqlite_config(tmp_path)
+    config = _config(tmp_path, database.app)
     token = _bootstrap(config)
     monkeypatch.setattr(composition, "ServingStore", _ClosingOnWrite)
     monkeypatch.setattr(_ClosingOnWrite, "closing", False)
-    application = composition.build_application(config)
+    application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         monkeypatch.setattr(_ClosingOnWrite, "closing", True)
         if transport == "rest":
@@ -793,21 +811,28 @@ async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure
     assert disclosed["failure"]["retry"] == "after-delay"
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
-async def test_shutdown_releases_the_lease_through_native_cancellation(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+async def test_shutdown_releases_the_postgres_lease_through_native_cancellation(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _shutdown_through_native_cancellation(
+        _config(tmp_path, database.app), monkeypatch
+    )
+    _free(database)
+
+
+async def _shutdown_through_native_cancellation(
+    config: CairnConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """G3, the reviewer's reproduction: the shared thread limiter full, and
     the lifespan's task cancelled natively, twice, while the owner's release
     runs. The task ends only once the release has finished, with the
     cancellation the wait caught (the second), not a fresh one; the wait
     woke once per cancellation and once at the end; the lease is free."""
-    import asyncio
-    import threading
-
-    from cairn.runtime.lease import DataDirectoryLease
-
-    config = _sqlite_config(tmp_path)
     application = composition.build_application(config)
     gate = threading.Event()
     released: list[str] = []
@@ -838,7 +863,8 @@ async def test_shutdown_releases_the_lease_through_native_cancellation(
             raise
 
     task = asyncio.get_running_loop().create_task(serve())
-    await started.wait()
+    with anyio.fail_after(10):
+        await started.wait()
     limiter = anyio.to_thread.current_default_thread_limiter()
     borrowers = [object() for _ in range(int(limiter.total_tokens))]
     for borrower in borrowers:
@@ -860,9 +886,6 @@ async def test_shutdown_releases_the_lease_through_native_cancellation(
     assert released == ["entered", "done"]
     assert left == [("second",)]
     assert wakes == ["wait", "wait"]
-    rival = DataDirectoryLease(config.paths.data, INSTANCE)
-    rival.acquire()
-    rival.release()
 
 
 def _count_wakes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -878,26 +901,34 @@ def _count_wakes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return wakes
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
-async def test_shutdown_under_an_anyio_scope_cancellation_absorbs_its_own(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+async def test_shutdown_under_an_anyio_scope_cancellation_releases_the_postgres_lease(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _shutdown_under_anyio_cancellation(
+        _config(tmp_path, database.app), monkeypatch
+    )
+    _free(database)
+
+
+async def _shutdown_under_anyio_cancellation(
+    config: CairnConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An enclosing AnyIO scope cancelled while the lease is being released:
     the release finishes, the wait does not spin under AnyIO's repeated
     cancellation (one wake-up), and the cancellation that leaves is AnyIO's
     own, absorbed by the scope that issued it."""
-    import time as clock
-
-    from cairn.runtime.lease import DataDirectoryLease
-
-    config = _sqlite_config(tmp_path)
     application = composition.build_application(config)
     released: list[str] = []
     real_release = ownership.Owner.release
 
     def slow_release(self: ownership.Owner) -> None:
         released.append("entered")
-        clock.sleep(0.3)
+        time.sleep(0.3)
         real_release(self)
         released.append("done")
 
@@ -910,9 +941,6 @@ async def test_shutdown_under_an_anyio_scope_cancellation_absorbs_its_own(
     assert scope.cancelled_caught
     assert released == ["entered", "done"]
     assert wakes == ["wait"]
-    rival = DataDirectoryLease(config.paths.data, INSTANCE)
-    rival.acquire()
-    rival.release()
 
 
 # --- _settled: a worker thread outlives no cancellation -----------------------
@@ -1528,9 +1556,13 @@ class _LosingHandle(ServingStore):
         return Losing()
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 async def test_an_unknown_commit_with_the_handle_closed_is_commit_outcome_unknown(
-    tmp_path: Path, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """C4: a commit whose outcome is unknown, the handle closed before the
     resolver's ``resolve()`` is entered: the resolver's closed code is
@@ -1541,7 +1573,7 @@ async def test_an_unknown_commit_with_the_handle_closed_is_commit_outcome_unknow
         CatalogueTransactions,
     )
 
-    config = _sqlite_config(tmp_path)
+    config = _config(tmp_path, database.app)
     token = _bootstrap(config)
     codes: list[str] = []
     real = CatalogueTransactions._resolve_commit_ambiguity
@@ -1556,7 +1588,7 @@ async def test_an_unknown_commit_with_the_handle_closed_is_commit_outcome_unknow
     monkeypatch.setattr(CatalogueTransactions, "_resolve_commit_ambiguity", observed)
     monkeypatch.setattr(composition, "ServingStore", _LosingHandle)
     monkeypatch.setattr(_LosingHandle, "losing", False)
-    application = composition.build_application(config)
+    application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         monkeypatch.setattr(_LosingHandle, "losing", True)
         response = await _ingest(client, token)
@@ -1663,7 +1695,6 @@ class _PausingStore:
     def __init__(self, inner: Any, pause: _Pause) -> None:
         self._inner = inner
         self._pause = pause
-        self.dialect = inner.dialect
 
     def describe(self) -> Any:
         return self._inner.describe()
@@ -2056,7 +2087,7 @@ async def _custody_lifecycle(
         seen["tampered"] = connection.refusals
 
     # ``cairn verify`` takes ownership itself and finds it.
-    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "load_config", lambda path, **__: config)
     printed = StringIO()
     with redirect_stderr(printed):
         status = await anyio.to_thread.run_sync(
@@ -2109,7 +2140,6 @@ def _runtime_log(monkeypatch: pytest.MonkeyPatch) -> StringIO:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("transport", ["rest", "mcp"])
 def test_the_attic_on_postgres_holds_custody_across_a_restart_and_reports_damage(
     catalogue: Catalogue,
@@ -2132,7 +2162,7 @@ def test_the_attic_on_postgres_holds_custody_across_a_restart_and_reports_damage
     Both served generations are recorded with the fixture and each entered
     a store block for the test (``support.served``); the refused start is
     built outside it, since a failed lifespan drives nothing. The whole
-    exercise runs with no SQLite database and no file opened under the data
+    exercise runs with no file opened under the data
     directory (``served.nothing_opened_under``), which stays empty, and
     inside the leakage probe: the delivered canary is in no application
     log, the runtime's own included, which must hold the delivery's
@@ -2382,7 +2412,6 @@ def _delivered(path: Path) -> bool:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.anyio
 async def test_delivery_and_a_denial_commit_while_ten_attic_reads_hold_the_pool(
     catalogue: Catalogue,
@@ -2735,20 +2764,19 @@ _GRADED_POLICY = recall_pipeline.policy(
     lookup_tier=False,
     relevant_only=True,
     degraded=False,
+    convex=True,
 )
 
 
-def _fused(*ranks: int) -> float:
-    """The relevance score of a hit at ``ranks`` in the lists holding it,
-    recomputed from fused/v1 with two active lists: 10^6 * (60 + 1) / 2 *
-    the sum of 1 / (60 + rank), rounded half up, over 10^6. First in one
-    list alone is 0.5."""
-    exact = Fraction(10**6 * 61, 2) * sum(Fraction(1, 60 + r) for r in ranks)
-    return math.floor(exact + Fraction(1, 2)) / 10**6
+# fused/v2 scores (weights words 3, vectors 2, each list's score over its
+# best): best in every list that scores is 1.0; best in body words alone,
+# with a vector list that also scores, is 3 / 5.
+_BEST = 1.0
+_WORDS_ONLY = 0.6
 
 
 def _graded(answer: dict[str, Any]) -> dict[str, float]:
-    """Each hit's relevance score, after checking the fused/v1 policy."""
+    """Each hit's relevance score, after checking the fused/v2 policy."""
     assert answer["semantic_degraded"] is False, answer
     assert answer["policy"] == _GRADED_POLICY, answer
     return {hit["fact_id"]: hit["relevance_score"] for hit in answer["hits"]}
@@ -2791,14 +2819,15 @@ async def test_a_fact_reachable_only_by_meaning_is_recalled_suggested_and_retrie
         )
         retrieved = await _call(client, token, transport, "retrieve", _RETRIEVE)
     for answer in (recalled, page):
-        # No shared word: first in the vector list alone.
-        assert _graded(answer) == {fact: _fused(1)}
+        # No shared word: the only pooled grade, best in the one list
+        # that scores.
+        assert _graded(answer) == {fact: _BEST}
     assert suggested["semantic_degraded"] is False, suggested
     assert [
         [hit["fact_id"] for hit in item["facts"]] for item in suggested["items"]
     ] == [[fact]]
     assert suggested["policy"] == _GRADED_POLICY, suggested
-    assert suggested["items"][0]["facts"][0]["relevance_score"] == _fused(1)
+    assert suggested["items"][0]["facts"][0]["relevance_score"] == _BEST
     assert [hit["fact_id"] for hit in retrieved["hits"]] == [fact], retrieved
     lease_free(database)
 
@@ -3130,12 +3159,11 @@ async def test_an_unindexed_or_refused_fact_is_found_by_its_words_and_counted(
     await anyio.to_thread.run_sync(lease_free, database)
     assert set(scores) == {indexed, refused, pending}
     # Each shares only "sky" ("colour" is not "color"), so BM25 ties and
-    # body words rank newest first: pending, refused, indexed. Only the
-    # indexed fact is in the vector list, first.
+    # each is best in body words. Only the indexed fact has a pooled grade.
     assert scores == {
-        indexed: _fused(3, 1),
-        pending: _fused(1),
-        refused: _fused(2),
+        indexed: _BEST,
+        pending: _WORDS_ONLY,
+        refused: _WORDS_ONLY,
     }
     assert [(row[0], row[1]) for row in _rows(admin)] == [(refused, "fact-ingested")]
     assert 'cairn_outbox_depth{queue="projection"} 1.0' in metrics
@@ -3143,7 +3171,7 @@ async def test_an_unindexed_or_refused_fact_is_found_by_its_words_and_counted(
         line["failed"] >= 1 for line in logged.named("projection_delivery_completed")
     )
     capsys.readouterr()
-    assert cli._run_catalogue_command("verify", config) == 0
+    assert cli._run_verify(config) == 0
     verified = json.loads(capsys.readouterr().out)
     assert verified["semantic_index"] == {
         "outcome": "index_behind",
@@ -3326,13 +3354,13 @@ async def test_a_staged_rebuild_drains_while_ingest_and_search_complete(
         await _soon(lambda: _indexed(admin) == {*facts, added})
     await anyio.to_thread.run_sync(lease_free, database)
     assert indexed == {facts[0]}
-    # The sky and the sea each share one word whose BM25 ties, so the newer
-    # sea ranks first in body words; only the sky is in the vector list.
-    assert scores == {facts[0]: _fused(2, 1), facts[1]: _fused(1)}
+    # The sky and the sea each share one word whose BM25 ties, so both are
+    # best in body words; only the sky has a pooled grade.
+    assert scores == {facts[0]: _BEST, facts[1]: _WORDS_ONLY}
     chunks = "SELECT count(*) FROM cairn_index.fact_chunk WHERE fact_id = %s"
     admin.execute("DELETE FROM cairn_index.fact_chunk WHERE fact_id = %s", (facts[0],))
     capsys.readouterr()
-    assert cli._run_catalogue_command("verify", config) == 0
+    assert cli._run_verify(config) == 0
     verified = json.loads(capsys.readouterr().out)["semantic_index"]
     assert verified == {
         "outcome": "index_behind",
@@ -3393,8 +3421,8 @@ async def test_first_enabling_semantic_backfills_only_within_the_repair_cap(
         line["remaining"] for line in logged.named("projection_repair_over_cap")
     ] == [2]
     assert _rows(admin) == [] and _indexed(admin) == set()
-    # An empty vector list is still active: the sky is first in words alone.
-    assert under == {facts[0]: _fused(1)}
+    # An empty vector list scores nothing: the sky is best in words alone.
+    assert under == {facts[0]: _BEST}
     stub.refused = {"sea"}
     application = await _serving(
         _semantic_config(tmp_path, database.app, repair_cap=2), database
@@ -3410,8 +3438,8 @@ async def test_first_enabling_semantic_backfills_only_within_the_repair_cap(
         await _soon(lambda: _indexed(admin) == set(facts))
     await anyio.to_thread.run_sync(lease_free, database)
     assert [(row[0], row[1]) for row in queued] == [(facts[1], "fact-rebuild")]
-    # As in the batch test: words rank the newer sea first, vectors the sky.
-    assert over == {facts[0]: _fused(2, 1), facts[1]: _fused(1)}
+    # As in the batch test: words tie, only the sky has a pooled grade.
+    assert over == {facts[0]: _BEST, facts[1]: _WORDS_ONLY}
 
 
 def _questions(admin: psycopg.Connection[Any]) -> set[tuple[str, int]]:
@@ -3652,8 +3680,8 @@ async def test_a_space_change_requires_rebuild_and_serves_lexical_until_then(
         admin.execute("SELECT identity FROM cairn_index.fact_state").fetchone()
         != test_identity
     )
-    # No shared word: first in the vector list alone.
-    assert graded == {fact: _fused(1)}
+    # No shared word: the only pooled grade, best in the one list that scores.
+    assert graded == {fact: _BEST}
     assert stub.key_checks == [(True, True)]
     # After the index has closed as well; a boolean, so that a failure
     # cannot render the environment.
@@ -3715,7 +3743,7 @@ async def test_startup_retry_restores_graded_recall(
         recovered.set()
         await _soon(lambda: not _rows(admin))
         meaning = await _call(client, token, "rest", "recall", _recall("color"))
-        assert _graded(meaning) == {fact: _fused(1)}
+        assert _graded(meaning) == {fact: _BEST}
     assert [
         line["adapter_code"] for line in logged.named("semantic_index_retrying")
     ] == [code]
@@ -5131,11 +5159,14 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
             "expected_instance_id": str(INSTANCE),
             "observation": "colour",
         }
-        expected = dict(zip(fact_ids, (_fused(1), _fused(2), _fused(3)), strict=True))
         for operation in ("recall", "recall-page"):
             answer = await _call(client, token, "rest", operation, query)
-            assert _graded(answer) == expected
+            graded = _graded(answer)
             assert [hit["fact_id"] for hit in answer["hits"]] == fact_ids
+            # Three pooled grades: the best scores 1, the lowest (the floor)
+            # 0, the middle one between them.
+            first, middle, last = (graded[f] for f in fact_ids)
+            assert (first, last) == (_BEST, 0.0) and 0 < middle < 1
         answer = await _call(client, token, "rest", "suggest", suggestion)
         assert answer["semantic_degraded"] is False
         assert answer["policy"] == _GRADED_POLICY
@@ -5143,7 +5174,7 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
             hit["fact_id"]: hit["relevance_score"]
             for item in answer["items"]
             for hit in item["facts"]
-        } == expected
+        } == graded
         retrieved = await _call(
             client, token, "rest", "retrieve", {**_RETRIEVE, "query": "colour"}
         )
@@ -5155,13 +5186,16 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
         rejected_evidence = 0
 
         def corrupted_evidence(
-            self: PostgresIndex, scored: object, admitted: frozenset[UUID]
+            self: PostgresIndex,
+            scored: object,
+            admitted: frozenset[UUID],
+            recorded: Any = None,
         ) -> semantic_evidence.SemanticEvidence:
             nonlocal rejected_evidence
             rejected_evidence += 1
             if rejected_evidence % 2 == 0:
                 return object.__new__(semantic_evidence.SemanticEvidence)
-            advice = admitted_evidence(self, scored, admitted)
+            advice = admitted_evidence(self, scored, admitted, recorded)
             return replace(advice, representation_sha256="0" * 64)
 
         monkeypatch.setattr(PostgresIndex, "admitted_evidence", corrupted_evidence)
@@ -5513,6 +5547,95 @@ async def test_the_index_is_told_once_and_before_teardown(
 @pytest.mark.parametrize(
     "arguments", [["rebuild-index"], ["repair-index"], ["repair-index", "--dry-run"]]
 )
+def test_staging_refuses_while_a_server_holds_the_lease(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+) -> None:
+    """The index commands take the instance lease: while a server holds it,
+    each refuses ``already_locked``, exit 4, and stages nothing."""
+    config = _semantic_config(tmp_path, database.app)
+    path = _config_file(config, tmp_path)
+
+    async def refused_while_serving() -> int:
+        application = await _serving(config, database)
+        async with LifespanManager(application):
+            before = _rows(admin)
+            capsys.readouterr()
+            code = await anyio.to_thread.run_sync(
+                cli.main, [*arguments, "--config", path]
+            )
+            assert _rows(admin) == before
+        await anyio.to_thread.run_sync(lease_free, database)
+        return code
+
+    assert anyio.run(refused_while_serving) == 4
+    refusals = [
+        line
+        for line in map(json.loads, capsys.readouterr().err.splitlines())
+        if "status" in line
+    ]
+    assert refusals == [{"status": "error", "code": "already_locked"}]
+
+
+@pytest.mark.postgres
+def test_the_lifespan_closes_the_index_it_built_and_only_that(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Composition closes the ``PostgresIndex`` it built, once, when the
+    lifespan ends and not before; an index it was handed is never closed
+    (``close()`` is off the P-38 port, so lifecycle is composition's)."""
+    closes: list[object] = []
+    original = pg_index_module.PostgresIndex.close
+
+    def counted(self: Any) -> None:
+        closes.append(self)
+        original(self)
+
+    monkeypatch.setattr(pg_index_module.PostgresIndex, "close", counted)
+    built: list[object] = []
+    construct = composition.postgres_index
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        index = construct(*args, **kwargs)
+        built.append(index)
+        return index
+
+    monkeypatch.setattr(composition, "postgres_index", recorded)
+    config = _semantic_config(tmp_path, database.app)
+
+    async def cycle(handed: Any = None) -> None:
+        application = (
+            await _serving(config, database)
+            if handed is None
+            else composition.build_application(config, index_adapter=handed)
+        )
+        async with LifespanManager(application):
+            assert closes == []
+        await anyio.to_thread.run_sync(lease_free, database)
+
+    anyio.run(cycle)
+    assert len(built) == 1
+    assert closes == built
+
+    class Handed(MemoryIndex):
+        def close(self) -> None:
+            closes.append(self)
+
+    closes.clear()
+    anyio.run(cycle, Handed())
+    assert len(built) == 1
+    assert closes == []
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "arguments", [["rebuild-index"], ["repair-index"], ["repair-index", "--dry-run"]]
+)
 def test_staging_refuses_another_instances_database(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -5612,8 +5735,9 @@ def test_the_policy_strings_used_here_are_pinned_literally() -> None:
         "semantic-member match"
     )
     assert _GRADED_POLICY == (
-        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
-        "statistics), body vectors (grade rank, depth 256); RRF k "
-        "60; ties newest then id; relevant_only: word, identifier or "
+        "fused/v2: body words (BM25 k1 1.2 b 0.75, scope "
+        "statistics), body vectors (pooled cosine, depth 256); convex fusion "
+        "of scores over each list's best, weights identifiers 0 words 3 "
+        "vectors 2; ties newest then id; relevant_only: word, identifier or "
         "semantic-member match"
     )

@@ -27,7 +27,6 @@ from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import checkpoint, profile
 from test_memory_cli_process import server
 
-from cairn.catalogue.sqlite import read_connection
 from cairn.client.host_installation import install_host_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -918,8 +917,7 @@ def test_actual_jailed_sdk_bridge_and_nested_wheel_cli(
     principal, token = instance.add_actor(
         operations=["ingest", "retrieve"], segments=segments, read_clearance="internal"
     )
-    # Synthetic catalogue setup changes this worker's umask to 0007. Restore
-    # private staging before creating any subsequently sealed config/skill files.
+    # Keep the subsequently sealed config and skill files private.
     os.umask(0o077)
     receipts: list[str] = []
     fingerprints: list[str] = []
@@ -1079,7 +1077,7 @@ def test_actual_jailed_sdk_bridge_and_nested_wheel_cli(
             assert recovered.stderr == b""
             summary = json.loads(recovered.stdout)
             receipts.extend(summary["commands"][1]["receipt"]["result"]["fact_ids"])
-    with read_connection(instance.data_path) as connection:
+    with instance.write() as connection:
         actual = [
             row[0]
             for row in connection.execute("SELECT fact_id FROM facts ORDER BY fact_id")

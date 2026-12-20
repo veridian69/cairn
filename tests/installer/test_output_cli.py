@@ -59,7 +59,7 @@ def _result(state_root: Path) -> dict[str, object]:
     directory = state_root / "demo"
     return {
         "name": "demo",
-        "mode": "native",
+        "mode": "docker",
         "status": "verified",
         "instance_id": "11111111-1111-4111-8111-111111111111",
         "features": "Attic only",
@@ -87,7 +87,7 @@ def test_install_default_prints_a_concise_operational_summary(
         [
             "--non-interactive",
             "--mode",
-            "native",
+            "docker",
             "--name",
             "demo",
             "--state-root",
@@ -105,28 +105,6 @@ def test_install_default_prints_a_concise_operational_summary(
     assert f"Credential: {result['credential_file']}" in output
     assert '"instance_id"' not in output
     assert '"steps"' not in output
-
-
-def test_kubernetes_summary_labels_port_forward_command(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    result = _result(tmp_path) | {
-        "mode": "kubernetes",
-        "endpoint": (
-            "kubectl --context reference --namespace demo "
-            "port-forward service/cairn 8000:8000"
-        ),
-    }
-
-    cli._render_result(  # noqa: SLF001
-        result,
-        operation="install",
-        verbose=False,
-    )
-
-    output = capsys.readouterr().out
-    assert "Port-forward: kubectl --context reference" in output
-    assert "Endpoint:" not in output
 
 
 def test_verbose_prints_the_full_result_and_reaches_the_context(
@@ -150,7 +128,7 @@ def test_verbose_prints_the_full_result_and_reaches_the_context(
         [
             "--non-interactive",
             "--mode",
-            "native",
+            "docker",
             "--name",
             "demo",
             "--state-root",
@@ -183,7 +161,7 @@ def test_status_keeps_full_json_without_verbose(
             [
                 "--non-interactive",
                 "--mode",
-                "native",
+                "docker",
                 "--name",
                 "demo",
                 "--state-root",
@@ -221,7 +199,7 @@ def test_verbose_reaches_every_reopened_context(
             [
                 "--non-interactive",
                 "--mode",
-                "native",
+                "docker",
                 "--name",
                 "demo",
                 "--state-root",
@@ -282,7 +260,7 @@ def test_transcript_footer_is_last_and_file_notices_stay_in_transcript(
         [
             "--non-interactive",
             "--mode",
-            "native",
+            "docker",
             "--name",
             "demo",
             "--state-root",
@@ -324,7 +302,8 @@ def test_ls_displays_recorded_instance_without_rewriting_state(
         "notes",
         create={
             "source": str(tmp_path),
-            "mode": "native",
+            "mode": "docker",
+            "store": "postgres",
             "port": 8123,
             "semantic": False,
         },
@@ -333,7 +312,7 @@ def test_ls_displays_recorded_instance_without_rewriting_state(
     before = (state.read_bytes(), state.stat().st_mtime_ns)
     assert cli.main(["ls", "--state-root", str(root)]) == 0
     output = capsys.readouterr().out
-    for expected in ("notes", "native", "8123", "Attic only", "RECORDED STATUS"):
+    for expected in ("notes", "docker", "8123", "Attic only", "RECORDED STATUS"):
         assert expected in output
     assert "Transcript:" not in output
     assert (state.read_bytes(), state.stat().st_mtime_ns) == before
@@ -363,7 +342,7 @@ def test_unexpected_failure_sends_transcript_footer_to_stderr(
             [
                 "--non-interactive",
                 "--mode",
-                "native",
+                "docker",
                 "--name",
                 "demo",
                 "--state-root",
@@ -378,7 +357,7 @@ def test_unexpected_failure_sends_transcript_footer_to_stderr(
     )
 
 
-@pytest.mark.parametrize("mode", ["disposable", "native", "docker", "kubernetes"])
+@pytest.mark.parametrize("mode", ["docker"])
 @pytest.mark.parametrize("garden", [False, True])
 @pytest.mark.parametrize("operation", ["install", "resume", "rollback"])
 def test_summary_shape_is_identical_across_modes_and_features(
@@ -390,15 +369,10 @@ def test_summary_shape_is_identical_across_modes_and_features(
 ) -> None:
     """One summary table for every mode: same labels, same order, one label per line.
 
-    Blind acceptance found the Kubernetes summary printing a command under
-    ``Endpoint:``; the label set is now pinned for every mode and feature so a
-    later mode-specific branch cannot drift the shape again.
+    The label set is pinned for every mode and feature so a later
+    mode-specific branch cannot drift the shape.
     """
-    endpoint = (
-        "kubectl --context reference --namespace demo port-forward service/cairn 8000:8000"
-        if mode == "kubernetes"
-        else "http://127.0.0.1:8000"
-    )
+    endpoint = "http://127.0.0.1:8000"
     result = _result(tmp_path) | {"mode": mode, "endpoint": endpoint}
     if garden:
         result |= {
@@ -419,7 +393,7 @@ def test_summary_shape_is_identical_across_modes_and_features(
     expected = [
         heading,
         "  Status: verified",
-        f"  {'Port-forward' if mode == 'kubernetes' else 'Endpoint'}: {endpoint}",
+        f"  Endpoint: {endpoint}",
         f"  State: {result['state']}",
         f"  Credential: {result['credential_file']}",
     ]
@@ -429,10 +403,6 @@ def test_summary_shape_is_identical_across_modes_and_features(
             f"  Garden adapters: {result['garden_profiles']}",
         ]
     assert lines == expected
-    if mode == "kubernetes":
-        assert not any(line.startswith("  Endpoint:") for line in lines)
-    else:
-        assert all(line.split(":")[0].strip() != "Port-forward" for line in lines)
 
 
 @pytest.mark.parametrize(
@@ -456,7 +426,7 @@ def test_configuration_block_names_managed_garden(
     cli._show_configuration(
         operation="resume",
         name="demo",
-        mode="native",
+        mode="docker",
         port=8000,
         semantic=False,
         garden=True,

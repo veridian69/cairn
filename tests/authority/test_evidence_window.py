@@ -378,7 +378,7 @@ def test_secret_query_is_refused_before_attic(
 ) -> None:
     evidence = _seeded(tmp_path)
     attic = _ScriptedAttic()
-    query = "-----BEGIN RSA PRIVATE KEY-----"
+    query = "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
     command = EvidenceWindow(_SCOPE, evidence, query=query)
     result = _call(tmp_path, command, attic, enabled=enabled)
     assert isinstance(result, Rejected)
@@ -544,7 +544,11 @@ def test_an_evidence_window_reads_through_the_same_boundary(
     store = cast(CatalogueStore, TrackedStore(catalogue_store(tmp_path), scopes))
     attic = delivering(catalogue, tmp_path, store, scopes)
     authority = tracked(tmp_path, scopes, attic)
-    secret = EvidenceWindow(_SCOPE, evidence, query="-----BEGIN RSA PRIVATE KEY-----")
+    secret = EvidenceWindow(
+        _SCOPE,
+        evidence,
+        query="-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
+    )
     refused = authority.evidence_window(
         _agent_actor(), secret, correlation_id=_CORRELATION_ID
     )

@@ -12,13 +12,9 @@ from typing import Any
 from uuid import UUID
 
 from cairn.catalogue.audit import AuditEvent, Scope, ScopeSegment
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
-from cairn.catalogue.sqlite_store import as_connection
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import StoreConnection, StoreError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 _PROPOSE = "memory-propose"
 _ACCEPT = "memory-proposal-accept"
@@ -120,7 +116,7 @@ def verify_proposals(
 ) -> None:
     """Validate bidirectional inventories and each historical decision's custody."""
     try:
-        _History(as_connection(connection), instance_id, events).verify()
+        _History(connection, instance_id, events).verify()
     except ProposalVerificationError:
         raise
     except (
@@ -162,7 +158,7 @@ class _History:
             r["mutation_id"]: r
             for r in (*self.proposals.values(), *self.decisions.values())
         }
-        # Compare publication bodies inside SQLite; do not load unrelated fact
+        # Compare publication bodies inside the catalogue; do not load unrelated fact
         # content into an offline diagnostic process.
         self.facts = {
             r["fact_id"]: r

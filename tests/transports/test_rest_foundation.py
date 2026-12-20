@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import threading
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid1, uuid4
 
 import anyio
+import psycopg
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI, Request
@@ -17,13 +19,18 @@ from httpx import Response as HTTPXResponse
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from support import catalogue_rows
+from support.memory_catalogue import hand_over, store_for
+from support.pg_catalogue import Leases
+from support.postgres import PostgresDatabase
 from support.store import catalogue_store
 
 import cairn.runtime.composition as composition_module
 from cairn.authority.gate import INTERNAL_ERROR_MESSAGE
 from cairn.catalogue.audit import ActionKind, AuditDraft, ChainKind, Outcome
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection
+from cairn.catalogue.pg_migration import initialise_instance
+from cairn.catalogue.postgres_store import PostgresStore
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.runtime.composition import build_application
@@ -59,12 +66,13 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_live_and_startup_are_green_after_lifespan(tmp_path: Path) -> None:
     application = build_application(make_config(tmp_path))
 
@@ -83,6 +91,7 @@ async def test_live_and_startup_are_green_after_lifespan(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_ready_is_503_before_authority_and_green_after_verification(
     tmp_path: Path,
 ) -> None:
@@ -111,6 +120,7 @@ async def test_ready_is_503_before_authority_and_green_after_verification(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_response_has_canonical_correlation_uuid(tmp_path: Path) -> None:
     application = build_application(make_config(tmp_path))
 
@@ -128,6 +138,7 @@ async def test_response_has_canonical_correlation_uuid(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_valid_caller_correlation_uuid_is_adopted(tmp_path: Path) -> None:
     application = build_application(make_config(tmp_path))
 
@@ -145,6 +156,7 @@ async def test_valid_caller_correlation_uuid_is_adopted(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_invalid_caller_correlation_uuid_is_replaced(tmp_path: Path) -> None:
     application = build_application(make_config(tmp_path))
 
@@ -173,6 +185,7 @@ async def test_invalid_caller_correlation_uuid_is_replaced(tmp_path: Path) -> No
         pytest.param("00000000-0000-4000-0000-000000000000", id="reserved-ncs-variant"),
     ],
 )
+@pytest.mark.postgres
 async def test_a_canonical_but_not_version_4_correlation_uuid_is_replaced(
     tmp_path: Path, submitted: str
 ) -> None:
@@ -204,6 +217,7 @@ async def test_a_canonical_but_not_version_4_correlation_uuid_is_replaced(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_metrics_is_prometheus_text_and_contains_no_identity(
     tmp_path: Path,
 ) -> None:
@@ -223,6 +237,7 @@ async def test_metrics_is_prometheus_text_and_contains_no_identity(
     assert str(INSTANCE_ID) not in response.text
 
 
+@pytest.mark.postgres
 def test_the_registered_routes_are_exactly_the_expected_set(tmp_path: Path) -> None:
     application = build_application(make_config(tmp_path))
 
@@ -387,16 +402,16 @@ def _seed_evidence_outbox_row(data_path: Path, *, created_at: datetime) -> None:
     mutation_id = uuid4()
     payload = b"payload"
     recorded_at = _canonical_ts(created_at)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
-            "INSERT OR IGNORE INTO realms (realm_id, created_at) VALUES (?, ?)",
+            "INSERT INTO realms (realm_id, created_at) VALUES (?, ?) "
+            "ON CONFLICT DO NOTHING",
             (realm_id, recorded_at),
         )
         connection.execute(
-            "INSERT OR IGNORE INTO audit_heads "
+            "INSERT INTO audit_heads "
             "(chain_kind, chain_identity, last_sequence, last_hash) "
-            "VALUES ('realm', ?, 0, ?)",
+            "VALUES ('realm', ?, 0, ?) ON CONFLICT DO NOTHING",
             (realm_id, bytes(32)),
         )
         connection.execute(
@@ -439,7 +454,6 @@ def _seed_evidence_outbox_row(data_path: Path, *, created_at: datetime) -> None:
                 recorded_at,
             ),
         )
-        connection.commit()
     _append_mutation_event(data_path, mutation_id, created_at)
 
 
@@ -487,9 +501,13 @@ def _append_mutation_event(
             safe_request_fingerprint=None,
         )
     )
+    # The server composed next takes the catalogue: the store used here
+    # gives up its lease first.
+    hand_over(data_path)
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_startup_samples_both_outbox_queues_after_verification(
     tmp_path: Path,
 ) -> None:
@@ -522,6 +540,7 @@ async def test_startup_samples_both_outbox_queues_after_verification(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_startup_survives_a_future_dated_outbox_row(tmp_path: Path) -> None:
     """A row written ahead of the sampling clock must not stop the service.
 
@@ -553,6 +572,7 @@ async def test_startup_survives_a_future_dated_outbox_row(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_second_application_cannot_start_on_same_data_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1421,6 +1441,7 @@ def assert_success_observability(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unknown_path_answers_in_the_failure_envelope(
     tmp_path: Path,
 ) -> None:
@@ -1449,6 +1470,7 @@ async def test_an_unknown_path_answers_in_the_failure_envelope(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_wrong_method_answers_invalid_request_with_405(
     tmp_path: Path,
 ) -> None:
@@ -1478,6 +1500,7 @@ async def test_a_wrong_method_answers_invalid_request_with_405(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_v1_failure_contract_stops_at_the_v1_boundary(
     tmp_path: Path,
 ) -> None:
@@ -1518,25 +1541,49 @@ def test_the_internal_error_message_is_one_message() -> None:
     assert INTERNAL_ERROR_MESSAGE == "The request could not be completed."
 
 
-def test_a_store_error_is_located_at_its_caller_not_in_the_store(
-    tmp_path: Path,
+@pytest.mark.anyio
+@pytest.mark.postgres
+async def test_postgres_store_error_logs_the_statement_caller(
+    postgres_database: PostgresDatabase, postgres_leases: Leases
 ) -> None:
-    """A driver error is re-raised inside the store implementation. The
-    safe location the middleware logs is still the line that issued the
-    statement, and the type name is still the driver's."""
-    from support.store import catalogue_store
-
-    from cairn.transports.rest.middleware import _safe_exception_details
-
-    config = make_config(tmp_path)
+    database = postgres_database
+    initialise_instance(database.owner.login(), uuid4(), NOW)
+    login = database.app.login()
+    store = PostgresStore(login, lease=postgres_leases.lease(login))
     try:
-        with catalogue_store(config.paths.data).read() as connection:
-            connection.execute("SELECT * FROM no_such_table")
-    except Exception as error:  # noqa: BLE001
-        exception_type, location = _safe_exception_details(error)
-    assert exception_type == "OperationalError"
-    assert location is not None
-    assert location.startswith("test_rest_foundation.py:")
+        with psycopg.connect(database.conninfo().reveal()) as admin:
+            admin.execute("REVOKE SELECT ON cairn.realms FROM cairn_app")
+
+        sql = "SELECT 1 FROM realms WHERE realm_id = ?"
+        parameter = "test-realm-parameter"
+        conninfo = "postgresql://example.invalid/test-database"
+        expected_location = ""
+        sqlstate = None
+
+        async def downstream(scope: Scope, receive: Receive, send: Send) -> None:
+            nonlocal expected_location, sqlstate
+            try:
+                with store.read() as connection:
+                    frame = inspect.currentframe()
+                    assert frame is not None
+                    expected_location = f"{Path(__file__).name}:{frame.f_lineno + 1}"
+                    connection.execute(sql, (parameter,))
+            except StoreError as error:
+                sqlstate = vars(error)["sqlstate"]
+                # Exercise the log boundary even if an error carries details.
+                error.args += (sql, parameter, conninfo)
+                raise
+
+        messages, log_stream, _ = await run_foundation_middleware(downstream)
+        assert sqlstate == "42501"
+        assert_fixed_asgi_internal_failure(messages)
+        line = log_stream.getvalue()
+        assert all(value not in line for value in (sql, parameter, conninfo, "42501"))
+        logged = json.loads(line)
+        assert logged["exception_type"] == "StoreError"
+        assert logged["stack_location"] == expected_location
+    finally:
+        store.close()
 
 
 def _health_application(status: Any, reachable: Any) -> FastAPI:

@@ -1,5 +1,4 @@
-"""Cairn Attic evidence custody: the adapter protocol, its real SQLite-backed
-implementation, outbox delivery and catalogue reconciliation."""
+"""Cairn Attic evidence custody, outbox delivery and reconciliation."""
 
 from cairn.evidence.adapter import (
     AtticAdapter,
@@ -8,7 +7,7 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import ATTIC_FILENAME, AtticStorageError, SqliteAttic
+from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.delivery import DeliveryReport, deliver_evidence_outbox
 from cairn.evidence.reconciliation import (
     DisclosedEvidence,
@@ -17,7 +16,6 @@ from cairn.evidence.reconciliation import (
 )
 
 __all__ = [
-    "ATTIC_FILENAME",
     "AtticAdapter",
     "AtticStorageError",
     "DeliveryReport",
@@ -27,7 +25,6 @@ __all__ = [
     "PayloadCorrupt",
     "PayloadStored",
     "ScopeDirection",
-    "SqliteAttic",
     "deliver_evidence_outbox",
     "reconcile_evidence",
 ]

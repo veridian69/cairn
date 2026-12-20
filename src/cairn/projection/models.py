@@ -1,9 +1,8 @@
 """The provider models Cairn's projection pins, in one place.
 
-Graphiti and the default PostgreSQL route keep their pinned embedding
-model and width. A configured PostgreSQL route has its own recipe and
-requires a rebuild when the embedding space changes. Graphiti's LLM roles retain
-the split measured on a fixed evaluation corpus.
+The default PostgreSQL route keeps its pinned embedding model and width.
+A configured PostgreSQL route has its own recipe and requires a rebuild
+when the embedding space changes.
 
 Retirement dates are tracked in ``docs/operations/pinned-models.md``; update
 that table with any change here.
@@ -16,21 +15,6 @@ from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from cairn.runtime.config import CairnConfig
-
-# Graphiti's medium role: extraction, and combined edge-dedup calls.
-LLM_MEDIUM_MODEL = "gpt-6-luna"
-
-# Graphiti's small role. The reranker inherits it but is never called: no Cairn
-# path selects a cross-encoder config (_SEARCH_CONFIG reranks by RRF), and
-# gpt-5.6-luna rejects OpenAIRerankerClient's request shape.
-LLM_SMALL_MODEL = "gpt-5.6-luna"
-
-# Reasoning effort. Every call runs with reasoning off except the combined
-# edge-dedup call, which judges up to ten unrelated items in one answer: with
-# reasoning off it retired unrelated facts and missed real contradictions, the
-# more of those the more items shared the call (I-102).
-LLM_REASONING = "none"
-LLM_COMBINED_EDGE_REASONING = "low"
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMENSION = 1024

@@ -81,8 +81,6 @@ jobs:
           uv run --locked python -B .github/ci/test_ci_split.py
       # uv build has no --locked option; build backends are pinned in pyproject.
       - run: uv build --wheel
-      # make check verifies pinned renders and client-only Compose config too.
-      - run: ./scripts/fetch-kubectl
       # make check fails, rather than skips, without the test PostgreSQL image
       # (tests/support/postgres.py pins the same reference), through the
       # socket the plugin uses.

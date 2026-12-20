@@ -12,6 +12,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests" / "transports" / "memory")]
 
+import pytest  # noqa: E402
 from memory_support import Api, Instance, serve  # noqa: E402
 
 from scripts.real_work_demo import actors, verify  # noqa: E402
@@ -99,27 +100,30 @@ def t4(ids: dict[str, str]) -> verify.Session:
     )
 
 
+@pytest.mark.postgres
 def test_good_run_passes_memory_checks(tmp_path: Path) -> None:
     instance, made, ids = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         assert verify.check_custody(cat, principals(made)).passed
         checks = verify.check_memory(cat, principals(made), [t4(ids)])
     assert [c.number for c in checks] == [2, 3, 4, 5]
     assert all(c.passed for c in checks), checks
 
 
+@pytest.mark.postgres
 def test_resolution_citing_non_verifier_evidence_fails(tmp_path: Path) -> None:
     instance, made, _ = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         checks = verify.check_memory(cat, principals(made), sessions=[])
     assert not next(c for c in checks if c.number == 4).passed
     assert not next(c for c in checks if c.number == 5).passed
 
 
+@pytest.mark.postgres
 def test_custody_fails_for_a_non_agent_mutation(tmp_path: Path) -> None:
     instance, made, _ = good_run(tmp_path)
     agents_only = {n: p for n, p in principals(made).items() if n != "verifier"}
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         assert not verify.check_custody(cat, agents_only).passed
 
 
@@ -185,9 +189,10 @@ def test_push_with_options_to_a_foreign_url_is_caught(tmp_path: Path) -> None:
     assert not verify.check_egress([ws], origin, sneaky).passed
 
 
+@pytest.mark.postgres
 def test_evidence_payloads_must_show_the_failure_and_the_pass(tmp_path: Path) -> None:
     instance, made, ids = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         evidence = cat.evidence_by_fact()
         good = {
             evidence[ids["failed"]]: "diff --git a/x b/x\n2 failed, 10 passed",
@@ -241,11 +246,12 @@ def test_branches_and_regression_test_come_from_git(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.postgres
 def test_citable_ids_cover_evidence_and_relationships_not_only_facts(
     tmp_path: Path,
 ) -> None:
     instance, _, ids = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         known = cat.citable_ids()
     assert {
         ids["fix"],
@@ -291,12 +297,13 @@ def _only_verifier_failed_approach(
     return instance, made, ids
 
 
+@pytest.mark.postgres
 def test_a_failed_approach_by_any_agent_counts_and_no_dispute_passes_check_4(
     tmp_path: Path,
 ) -> None:
     instance, made, ids = _only_verifier_failed_approach(tmp_path)
     payloads = {ids["failed_evidence"]: "diff --git a/x b/x\n3 failed, 1261 passed"}
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         checks = {
             c.number: c
             for c in verify.check_memory(cat, principals(made), [], payloads)
@@ -305,9 +312,10 @@ def test_a_failed_approach_by_any_agent_counts_and_no_dispute_passes_check_4(
     assert checks[4].passed and "no disagreement" in checks[4].detail
 
 
+@pytest.mark.postgres
 def test_an_unresolved_disagreement_still_fails_check_4(tmp_path: Path) -> None:
     instance, made, _ = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         checks = {c.number: c for c in verify.check_memory(cat, principals(made), [])}
     assert not checks[4].passed
 
@@ -328,6 +336,7 @@ def test_failed_commits_are_the_named_shas_that_exist_in_origin(tmp_path: Path) 
     assert verify.failed_commits(origin, texts) == [sha]
 
 
+@pytest.mark.postgres
 def test_a_named_existing_commit_stands_in_for_the_diff(tmp_path: Path) -> None:
     instance, made, ids = _only_verifier_failed_approach(tmp_path)
     src = tmp_path / "src"
@@ -340,7 +349,7 @@ def test_a_named_existing_commit_stands_in_for_the_diff(tmp_path: Path) -> None:
     subprocess.run(["git", "clone", "-q", "--bare", str(src), str(origin)], check=True)
     named = {ids["failed_evidence"]: f"repro at {sha[:7]}: 1 failed"}
     unnamed = {ids["failed_evidence"]: "repro: 1 failed"}
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         assert verify.check_memory(cat, principals(made), [], named, origin)[0].passed
         assert not verify.check_memory(cat, principals(made), [], unnamed, origin)[
             0
@@ -528,17 +537,19 @@ def _refusal_run(
     return instance, made, ids
 
 
+@pytest.mark.postgres
 def test_a_refusal_on_evidence_passes_check_5(tmp_path: Path) -> None:
     instance, made, ids = _refusal_run(tmp_path, resolve=True)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         five = verify.check_memory(cat, principals(made), [t4(ids)])[3]
     assert five.number == 5 and five.passed, five.detail
     assert "refused" in five.detail
 
 
+@pytest.mark.postgres
 def test_neither_promotion_nor_refusal_fails_check_5(tmp_path: Path) -> None:
     instance, made, ids = _refusal_run(tmp_path, resolve=False)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         five = verify.check_memory(cat, principals(made), [t4(ids)])[3]
     assert not five.passed
 
@@ -584,11 +595,12 @@ def t6(ids: dict[str, str], resolved: frozenset[str] = frozenset()) -> verify.Se
     )
 
 
+@pytest.mark.postgres
 def test_check_5_judges_the_last_verifier_session_on_its_own_evidence(
     tmp_path: Path,
 ) -> None:
     instance, made, ids = _loop_run(tmp_path, t6_cites="t6_evidence")
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         checks = {
             c.number: c
             for c in verify.check_memory(cat, principals(made), [t4(ids), t6(ids)])
@@ -598,17 +610,19 @@ def test_check_5_judges_the_last_verifier_session_on_its_own_evidence(
     assert checks[4].passed, checks[4].detail
 
 
+@pytest.mark.postgres
 def test_t4_evidence_cannot_justify_a_promotion_made_in_t6(tmp_path: Path) -> None:
     instance, made, ids = _loop_run(tmp_path, t6_cites="t4_evidence")
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         five = verify.check_memory(cat, principals(made), [t4(ids), t6(ids)])[3]
     assert not five.passed, five.detail
 
 
+@pytest.mark.postgres
 def test_a_t4_refusal_does_not_answer_for_a_t6_that_ran(tmp_path: Path) -> None:
     instance, made, ids = _refusal_run(tmp_path, resolve=True)
     idle = verify.Session("t6-verifier-recheck", frozenset(), frozenset())
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         checks = {
             c.number: c
             for c in verify.check_memory(cat, principals(made), [t4(ids), idle])
@@ -618,6 +632,7 @@ def test_a_t4_refusal_does_not_answer_for_a_t6_that_ran(tmp_path: Path) -> None:
     assert not checks[5].passed
 
 
+@pytest.mark.postgres
 def test_check_4_rejects_a_t6_resolution_on_t4_evidence(tmp_path: Path) -> None:
     instance, made, ids = _refusal_run(tmp_path, resolve=True)
     # The same resolution, attributed by the logs to T6, which ingested other evidence.
@@ -629,7 +644,7 @@ def test_check_4_rejects_a_t6_resolution_on_t4_evidence(tmp_path: Path) -> None:
             frozenset({ids["disagreement"]}),
         ),
     ]
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         four = verify.check_memory(cat, principals(made), moved)[2]
     assert not four.passed, four.detail
 
@@ -825,9 +840,10 @@ def test_a_push_behind_an_unknown_git_option_fails_closed() -> None:
     assert verify.push_targets("git --help push") == []
 
 
+@pytest.mark.postgres
 def test_a_failing_summary_is_not_passing_evidence(tmp_path: Path) -> None:
     instance, made, ids = good_run(tmp_path)
-    with verify.Catalogue(instance.data_path / "catalogue.sqlite3") as cat:
+    with verify.Catalogue.of(verify.snapshot(instance.rows)) as cat:
         evidence = cat.evidence_by_fact()
         failed = {evidence[ids["failed"]]: "diff --git a/x b/x\n2 failed, 10 passed"}
 
@@ -841,3 +857,38 @@ def test_a_failing_summary_is_not_passing_evidence(tmp_path: Path) -> None:
         assert not fix_check("30 failed, 1 passed")
         assert fix_check("0 failed, 10 passed")
         assert fix_check("before: 1 failed, 1269 passed\nafter: 1270 passed")
+
+
+def _rows_of(events: list[dict[str, Any]], facts: list[str]) -> Any:
+    """A stand-in for ``Instance.rows``: the data audit events and facts
+    given, in that order, and no relationships or evidence."""
+
+    def rows(sql: str, parameters: Any = ()) -> list[tuple[Any, ...]]:
+        if sql == verify._AUDIT:
+            return [("ingest", "allow", json.dumps(e).encode()) for e in events]
+        if sql == verify._FACTS:
+            return [(f, "candidate", None, None, None, "body", "p") for f in facts]
+        if sql == verify._COLUMNS:
+            return [("relationship_id",), ("mutation_id",)]
+        return []
+
+    return rows
+
+
+A, B, C, D = (f"{n}0000000-0000-4000-8000-000000000000" for n in "abcd")
+
+
+def test_snapshot_orders_one_mutations_facts_by_id_after_earlier_mutations() -> None:
+    taken = verify.snapshot(_rows_of(
+        [{"mutation_id": "m1", "affected_fact_ids": [D]},
+         {"mutation_id": "m2", "affected_fact_ids": [C, A]}],
+        [A, C, D],
+    ))  # fmt: skip
+    assert [f["fact_id"] for f in taken["facts"]] == [D, A, C]
+
+
+def test_snapshot_keeps_a_fact_no_audit_event_names_and_puts_it_last() -> None:
+    taken = verify.snapshot(_rows_of(
+        [{"mutation_id": "m1", "affected_fact_ids": [B]}], [A, B]
+    ))  # fmt: skip
+    assert [f["fact_id"] for f in taken["facts"]] == [B, A]

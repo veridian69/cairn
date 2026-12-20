@@ -3,9 +3,8 @@ EVIDENCE-01–03).
 
 Slice 6 makes these applicable. Each runs against a fully started
 instance — real transport, authentication, grants and catalogue — with the
-deterministic in-memory index behind the P-38 seam, because the real
-Graphiti adapter needs FalkorDB and model providers and P-39 forbids
-constructing it in CI. The index's weakness is not a gap in the proof:
+deterministic in-memory index behind the P-38 seam, because a real index
+needs a model provider. The index's weakness is not a gap in the proof:
 these scenarios ask what the *catalogue* discloses, and the adversarial
 cases where the index lies are `INDEX-01`–`04`, next door.
 """
@@ -34,7 +33,6 @@ from support.catalogue_fixture import Catalogue
 from transport import OperationOutcome
 
 from cairn.evidence.adapter import FetchedPayload
-from cairn.evidence.attic import SqliteAttic
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.projection.memory import MemoryIndex
 
@@ -301,15 +299,9 @@ async def test_trust_01_default_returns_validated_without_the_attic(
     transport: str,
     catalogue: Catalogue,
 ) -> None:
-    """TRUST-01's positive default result, on both backends, with the Attic
-    off: a default retrieval returns the validated fact and not the
-    candidate beside it.
-
-    The full scenario above stayed on SQLite until slice 5 (PR 5.2c),
-    when the Attic came to PostgreSQL, because its validated fact is
-    ingested with an exact evidence payload, which only the Attic accepts.
-    Here the validated fact is derived by promotion with an external
-    evidence URI. Promotion leaves a candidate source with the same body,
+    """TRUST-01's default excludes the candidate and returns the validated
+    fact with the Attic disabled. Promotion with an external evidence
+    URI derives the validated fact. Its source has the same body,
     so the result is compared by fact ID and trust, not by body: a body
     match would let the source stand in for the derived fact. It carries
     no scenario marker; the report keys TRUST-01 to the full scenario.
@@ -427,11 +419,9 @@ async def test_trust_03_facts_above_read_clearance_are_not_returned(
 
 
 class _Recorded:
-    """The served Attic's search results, fetches and their answers,
-    recorded by wrapping the two adapter classes' ``search`` and ``fetch``,
-    and PostgreSQL's ``search_after``, for the test, so that whichever the
-    backend composes is observed; each search's result gains ``added``, at
-    the candidate boundary, before retrieval sees it."""
+    """Record the served Attic's search results and fetched payloads.
+    Include any extra candidates at the search boundary before retrieval
+    sees the results."""
 
     def __init__(
         self, monkeypatch: pytest.MonkeyPatch, added: tuple[UUID, ...] = ()
@@ -439,36 +429,19 @@ class _Recorded:
         self.searched: list[UUID] = []
         self.fetched: list[UUID] = []
         self.answers: list[object] = []
-        for adapter in (SqliteAttic, PostgresAttic):
-            self._wrap(monkeypatch, adapter, added)
+        fetch = PostgresAttic.fetch
+        search_after = PostgresAttic.search_after
 
-    def _wrap(
-        self, monkeypatch: pytest.MonkeyPatch, adapter: Any, added: tuple[UUID, ...]
-    ) -> None:
-        search, fetch = adapter.search, adapter.fetch
-
-        def searched(attic: Any, query: str, limit: int) -> tuple[UUID, ...]:
-            found = tuple(search(attic, query, limit)) + added
-            self.searched.extend(found)
-            return found
-
-        def fetched(attic: Any, evidence_id: UUID) -> Any:
+        def fetched(attic: PostgresAttic, evidence_id: UUID) -> object:
             self.fetched.append(evidence_id)
             answer = fetch(attic, evidence_id)
             self.answers.append(answer)
             return answer
 
-        monkeypatch.setattr(adapter, "search", searched)
-        monkeypatch.setattr(adapter, "fetch", fetched)
-        if adapter is not PostgresAttic:
-            return
-        search_after = adapter.search_after
-
         def paged(
-            attic: Any, query: str, limit: int, after: int, through: int
+            attic: PostgresAttic, query: str, limit: int, after: int, through: int
         ) -> tuple[tuple[int, UUID], ...]:
-            # PostgreSQL's retrieval pages (PR 5.4b): ``added`` joins the
-            # first page only, at that page's last position, so that the
+            # Extra candidates join the first page at its last position so the
             # next page starts where it would have.
             page = tuple(search_after(attic, query, limit, after, through))
             last = page[-1][0] if page else after
@@ -476,7 +449,8 @@ class _Recorded:
             self.searched.extend(identity for _, identity in found)
             return found
 
-        monkeypatch.setattr(adapter, "search_after", paged)
+        monkeypatch.setattr(PostgresAttic, "fetch", fetched)
+        monkeypatch.setattr(PostgresAttic, "search_after", paged)
 
 
 async def _deliver_and_index(instance: Instance) -> None:
