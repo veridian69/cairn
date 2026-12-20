@@ -11,7 +11,7 @@ the only Pydantic models outside ``cairn.runtime.config``.
 The wire-validation rule identities are the closed vocabulary the adapter
 may name in an ``invalid_request`` ``detail``. They are bare snake_case,
 versioned by ``/v1`` itself rather than independently — unlike the secret
-policy's ``cairn.secret/v1/...`` names, whose namespace exists because
+policy's ``cairn.secret/v2/...`` names, whose namespace exists because
 I-31 versions that policy apart from the API (Operator, 7 August 2026).
 """
 
@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from cairn.authority.gate import INVALID_REQUEST_MESSAGE
 from cairn.catalogue.audit import ChainKind
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import FailureCode, RetryClass, StableFailure
 
 # The closed wire-validation rule vocabulary. ``WIRE_RULES`` pins the full

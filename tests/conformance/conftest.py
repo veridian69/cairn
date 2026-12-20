@@ -25,9 +25,9 @@ hook records each scenario's outcome under the transport it ran on, and
 ``pytest_sessionfinish`` writes ``build/conformance/report-<transport>.json``
 — build, contract and corpus hashes, transport, per-scenario outcome,
 instance identity and evidence pointer, and the inapplicable IDs with
-P-31's reasons — for each transport whose 54 applicable scenarios all
-ran. A partial selection emits nothing: a report that silently omitted
-scenarios would claim a coverage it does not have.
+P-31's reasons — for each transport whose 54 applicable PostgreSQL
+scenarios all ran. A partial selection emits nothing, nor does a run
+where PostgreSQL was unavailable and its cases skipped.
 
 Nothing here may ever mark a scenario skipped: P-31 admits passed,
 failed, or inapplicable-with-reason only.
@@ -36,11 +36,10 @@ failed, or inapplicable-with-reason only.
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import threading
 from collections.abc import AsyncGenerator, Generator, Iterable
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -56,27 +55,18 @@ from support import catalogue_rows, catalogue_scan
 from support.catalogue_fixture import Catalogue
 from support.pg_inventory import REPORT_ENV
 from support.served import Served, composed, configured, driving, nothing_opened_under
-from support.store import catalogue_store
 from transport import TRANSPORTS, OperationOutcome, TransportClient, build_client
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, canonical_timestamp
-from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions
-from cairn.evidence.adapter import AtticAdapter, FetchedPayload, PayloadAbsent
-from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
+from cairn.evidence.adapter import FetchedPayload, PayloadAbsent
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.projection.adapter import IndexAdapter
 from cairn.projection.delivery import deliver_projection_outbox
-from cairn.runtime.config import (
-    AtticConfig,
-    CairnConfig,
-    GraphitiConfig,
-    HttpConfig,
-    PathConfig,
-)
+from cairn.runtime.config import CairnConfig
 from cairn.transports.mcp.manifest import packaged_manifest_bytes
 from cairn.transports.rest.v1.openapi import packaged_contract_bytes
 from cairn.transports.v1.wire import CONTRACT_IDENTITY
@@ -183,32 +173,13 @@ class Instance:
         attic: bool = False,
         index: IndexAdapter | None = None,
     ) -> None:
-        data = tmp_path / "data"
-        credentials = tmp_path / "credentials"
-        data.mkdir(exist_ok=True)
-        credentials.mkdir(exist_ok=True)
         self.clock = Clock()
         self.catalogue = catalogue
         self.instance_id = instance_uuid(scenario_id)
-        self.name = catalogue.create_at(data, self.instance_id, NOW)
+        self.name = catalogue.create_at(tmp_path / "data", self.instance_id, NOW)
         self.handle: Served | None = None
         self.attic = attic
-        if catalogue.backend == "postgres":
-            # The Attic is a table of the database (``PostgresAttic``). The
-            # index is the injected double; ``graphiti.enabled`` with a
-            # ``store:`` block is refused, and governs nothing once an
-            # adapter is injected.
-            self.config = self.config_for(self.name)
-        else:
-            self.config = CairnConfig(
-                schema_version="cairn.config/v1",
-                instance_id=self.instance_id,
-                mode="test",
-                http=HttpConfig(host="127.0.0.1", port=8000),
-                paths=PathConfig(data=data, credentials=credentials),
-                attic=AtticConfig(enabled=attic),
-                graphiti=GraphitiConfig(enabled=index is not None),
-            )
+        self.config = self.config_for(self.name)
         # The P-38 seam: positive scenarios take the deterministic
         # in-memory adapter, INDEX-01-04 take the hostile one, and a
         # scenario with no retrieval takes none at all.
@@ -359,8 +330,8 @@ class Instance:
             )
 
     def application(self) -> FastAPI:
-        """One application for this instance. On PostgreSQL it is composed
-        from the ``store:`` block and owns the database itself; ``serve``
+        """One application for this instance. It is composed from the
+        ``store:`` block and owns the database itself; ``serve``
         hands the catalogue over before its lifespan."""
         from cairn.runtime.composition import build_application
 
@@ -381,14 +352,11 @@ class Instance:
         at a known point, and waiting on a timer would make every
         retrieval scenario a race. The loop has its own lifecycle tests.
 
-        On PostgreSQL the drain goes through the served application's own
-        handle, so under the server's lease and through its fence: a store
-        of the fixture's would ask for a second lease while the server
-        holds the one there is. It has a writer gate of its own, as on
-        SQLite; the gate row serialises it against the server's writes and
-        the deliverer's process-wide lock against the server's own loop.
-        It runs on a worker thread, whole, so that the event loop is never
-        blocked behind either."""
+        The drain uses the served application's handle under the server's
+        lease and fence. The database gate serialises the drain against
+        the server's writes, and the deliverer's process-wide lock
+        serialises it against the server's loop. It runs on a worker
+        thread so the event loop is never blocked behind either."""
         assert self.index is not None
         index = self.index
         transactions = self._drain_transactions()
@@ -406,36 +374,24 @@ class Instance:
             await anyio.to_thread.run_sync(drain)
 
     def _drain_transactions(self) -> CatalogueTransactions:
-        """The coordinator a manual drain or Attic read runs on: the served
-        handle on PostgreSQL, so under the server's lease and fence; the
-        fixture's store on SQLite."""
-        store: CatalogueStore
-        if self.catalogue.backend == "postgres":
-            assert self.handle is not None, "a manual drain is for a served instance"
-            store = self.handle
-        else:
-            store = catalogue_store(self.data_path)
+        """Use the served handle to run under the server's lease and fence."""
+        assert self.handle is not None, "a manual drain is for a served instance"
         return CatalogueTransactions(
-            store,
+            self.handle,
             writer_gate=threading.Lock(),
             clock=self.clock,
             uuid_factory=lambda: self._next_uuid(),
         )
 
-    def _backend_attic(self, transactions: CatalogueTransactions) -> AtticAdapter:
-        if self.catalogue.backend == "postgres":
-            return PostgresAttic(transactions)
-        return SqliteAttic(self.data_path)
-
     async def drain_evidence(self) -> None:
-        """Deliver the evidence outbox to the backend's Attic, to
+        """Deliver the evidence outbox to the Attic, to
         completion, at a known point: ``drain_projection``'s reasons and
         precedent. Each pass must deliver something until none remains,
         within a bound on the passes; the delivery's process-wide gate
         serialises it against the server's own loop."""
         assert self.attic, "drain_evidence is for an instance with the Attic"
         transactions = self._drain_transactions()
-        attic = self._backend_attic(transactions)
+        attic = PostgresAttic(transactions)
 
         def drain() -> None:
             for _ in range(20):
@@ -452,13 +408,11 @@ class Instance:
 
     async def drain_search(self) -> None:
         """Make the delivered payloads searchable at a known point
-        (``drain_projection``'s reasons). On PostgreSQL a fresh
+        (``drain_projection``'s reasons). A fresh
         ``PostgresAttic``'s repair passes, until a pass reports nothing
         due, within 20 passes; a pass can report nothing due after a short
         page whose rows failed, so a scenario still observes its search
-        results. On SQLite nothing: FTS5 indexes at store."""
-        if self.catalogue.backend != "postgres":
-            return
+        results."""
         attic = PostgresAttic(self._drain_transactions())
 
         def drain() -> None:
@@ -471,32 +425,21 @@ class Instance:
             await anyio.to_thread.run_sync(drain)
 
     def replace_attic_payload(self, evidence_id: str, payload: bytes) -> None:
-        """Replaces the bytes the backend's Attic holds for ``evidence_id``
+        """Replaces the bytes the Attic holds for ``evidence_id``
         and their row digest, so that the Attic's own check passes and only
-        the record's digest refuses them: on PostgreSQL in the catalogue's
-        data mode, which holds the table's triggers off; on SQLite in the
-        Attic's own file, which the catalogue's tamper does not open."""
+        the record's digest refuses them. The fixture's data mode holds
+        the table's triggers off while the row is changed."""
         digest = hashlib.sha256(payload).digest()
         sql = "UPDATE attic_payloads SET payload = ?, digest = ? WHERE evidence_id = ?"
-        if self.catalogue.backend == "postgres":
-            with self.catalogue.tamper(self.name, "data") as tampered:
-                tampered.execute(sql, (payload, digest, evidence_id))
-            return
-        with (
-            closing(sqlite3.connect(self.data_path / ATTIC_FILENAME)) as attic,
-            attic,
-        ):
-            attic.execute(
-                sql.replace("attic_payloads", "payloads"),
-                (payload, digest, evidence_id),
-            )
+        with self.catalogue.tamper(self.name, "data") as tampered:
+            tampered.execute(sql, (payload, digest, evidence_id))
 
     async def attic_payload(self, evidence_id: str) -> bytes | None:
-        """The bytes the backend's Attic holds for ``evidence_id``, fetched
+        """The bytes the Attic holds for ``evidence_id``, fetched
         through a fresh adapter as ``drain_evidence`` builds one, or None if
         it holds none. Anything but a payload or an absence fails."""
         transactions = self._drain_transactions()
-        attic = self._backend_attic(transactions)
+        attic = PostgresAttic(transactions)
 
         def fetch() -> bytes | None:
             found = attic.fetch(UUID(evidence_id))
@@ -510,21 +453,9 @@ class Instance:
 
     # --- Catalogue inspection ------------------------------------------
 
-    def catalogue_bytes(self) -> bytes:
-        """The SQLite catalogue file's bytes, for a scenario that has only
-        a SQLite case."""
-        return (self.data_path / CATALOGUE_FILENAME).read_bytes()
-
     def assert_absent(self, *needles: bytes) -> None:
-        """No needle is in any value of any column of any table of the
-        catalogue's committed rows, on either backend, nor, on SQLite, in
-        the bytes of the catalogue's files (``support.catalogue_scan``,
-        whose limits are stated there: committed rows only)."""
+        """Check every value of every committed row, including the Attic."""
         assert catalogue_scan.scan(self.data_path).find(*needles) == []
-        if self.catalogue.backend == "sqlite":
-            stored = catalogue_scan.sqlite_file_bytes(self.data_path)
-            for needle in needles:
-                assert needle not in stored
 
     def events(self, chain_kind: str) -> list[dict[str, object]]:
         documents: list[dict[str, object]] = []
@@ -547,17 +478,7 @@ class Instance:
         return int(found)
 
     def attic_rows(self) -> int:
-        """How many payloads the backend's Attic holds: rows of
-        ``attic_payloads`` on PostgreSQL; on SQLite, rows of the Attic
-        file's ``payloads`` table, none if there is no file."""
-        if self.catalogue.backend == "postgres":
-            return self.count("attic_payloads")
-        attic_path = self.data_path / ATTIC_FILENAME
-        if not attic_path.exists():
-            return 0
-        with closing(sqlite3.connect(attic_path)) as connection:
-            ((found,),) = connection.execute("SELECT COUNT(*) FROM payloads")
-        return int(found)
+        return self.count("attic_payloads")
 
 
 class Running:
@@ -588,19 +509,14 @@ async def serve(instance: Instance, transport: str) -> AsyncGenerator[Running]:
     which take no lease. The hand-over waits on the database and so runs on
     a worker thread. The body runs under ``driving(handle)``, entered after
     the lifespan has started, so that the store blocks the scenario's
-    operations enter are told from the delivery worker's. On PostgreSQL the
-    server runs with nothing opened under the data path
+    operations enter are distinguished from the delivery worker's. The
+    server opens nothing under the data path
     (``served.nothing_opened_under``)."""
     application = instance.application()
     hand_over = partial(instance.catalogue.hand_over, instance.name)
     await anyio.to_thread.run_sync(hand_over)
-    guarded = (
-        nothing_opened_under(instance.data_path)
-        if instance.catalogue.backend == "postgres"
-        else nullcontext()
-    )
     try:
-        with guarded:
+        with nothing_opened_under(instance.data_path):
             async with LifespanManager(application):
                 with driving(instance.handle):
                     async with AsyncClient(
@@ -661,6 +577,29 @@ def ingest_body(
 # transport, and one report per transport states what that transport
 # established.
 _outcomes: dict[tuple[str, str], dict[str, str]] = {}
+
+UNAVAILABLE = "unavailable"
+# Strongest first: a failure outranks an unavailable server, which outranks
+# a pass, whatever order the outcomes arrive in.
+_PRECEDENCE = ("failed", UNAVAILABLE, "passed")
+
+
+def record_outcome(key: tuple[str, str], outcome: str, evidence: str) -> None:
+    """The one place an outcome enters ``_outcomes``, whether it was
+    observed here or handed over by an xdist worker.
+
+    Precedence is failed, then unavailable, then passed, independent of
+    arrival order: an unavailable outcome must never be turned into a pass
+    by a later one, nor a failure into anything. The evidence is always
+    that of the outcome kept; among equal outcomes the first seen stays.
+    An outcome outside the three is refused before anything is recorded,
+    first for its key or not: a worker's malformed handover must not be
+    counted, and the summary counts every row that is not failed as passed.
+    """
+    assert outcome in _PRECEDENCE, f"not a conformance outcome: {outcome!r}"
+    held = _outcomes.get(key)
+    if held is None or _PRECEDENCE.index(outcome) < _PRECEDENCE.index(held["outcome"]):
+        _outcomes[key] = {"outcome": outcome, "evidence": evidence}
 
 
 def _git_commit() -> str:
@@ -759,12 +698,17 @@ def pytest_runtest_makereport(
     if marker is None:
         return report
     scenario_id = str(marker.args[0])
-    if backend_of(item) != "sqlite":
-        # The report is SQLite's (Operator, 29 November 2026): its corpus is the
-        # 54 applicable scenarios, and until slice 5 those that need the
-        # Attic have no PostgreSQL case, so a PostgreSQL report could not
-        # be complete. A PostgreSQL case records nothing here; its failure
-        # still fails the run.
+    assert "catalogue" in getattr(item, "fixturenames", ()), item.nodeid
+    if report.skipped and report.when == "setup" and _postgres_unavailable(report):
+        # No server was available, so the scenario was neither established
+        # nor refuted. Recording it as failed would make an ordinary run
+        # without Docker claim 54 failures; recording it as passed would
+        # claim coverage it lacks. It is recorded as unavailable, which
+        # withholds the report (see ``pytest_sessionfinish``). Under
+        # ``CAIRN_REQUIRE_POSTGRES=1`` the fixture fails instead of
+        # skipping, so a gate run cannot reach this branch. Any other skip
+        # stays a failure, below.
+        record_outcome((transport_of(item), scenario_id), UNAVAILABLE, report.nodeid)
         return report
     if report.failed or report.skipped or hasattr(report, "wasxfail"):
         outcome = "failed"
@@ -772,11 +716,23 @@ def pytest_runtest_makereport(
         outcome = "passed"
     else:
         return report
-    key = (transport_of(item), scenario_id)
-    if _outcomes.get(key, {}).get("outcome") == "failed":
-        outcome = "failed"
-    _outcomes[key] = {"outcome": outcome, "evidence": report.nodeid}
+    record_outcome((transport_of(item), scenario_id), outcome, report.nodeid)
     return report
+
+
+# The prefix ``Unavailable.text()`` gives every reason ``refuse`` skips
+# with (tests/support/postgres.py); matching it keeps any other skip a
+# failure.
+_UNAVAILABLE_PREFIX = "PostgreSQL for tests unavailable:"
+
+
+def _postgres_unavailable(report: pytest.TestReport) -> bool:
+    """Whether a skipped report is the PostgreSQL fixtures declining to
+    run for want of a server, rather than a scenario skipping itself."""
+    longrepr = report.longrepr
+    if not isinstance(longrepr, tuple) or len(longrepr) != 3:
+        return False
+    return str(longrepr[2]).removeprefix("Skipped: ").startswith(_UNAVAILABLE_PREFIX)
 
 
 def transport_of(item: pytest.Item) -> str:
@@ -790,19 +746,8 @@ def transport_of(item: pytest.Item) -> str:
     callspec = getattr(item, "callspec", None)
     assert callspec is not None, item.nodeid
     transport = callspec.params.get("transport")
-    assert isinstance(transport, str), item.nodeid
+    assert isinstance(transport, str) and transport in TRANSPORTS, item.nodeid
     return transport
-
-
-def backend_of(item: pytest.Item) -> str:
-    """The backend a scenario ran on, from the catalogue fixture's
-    parameterisation. Asserted, as the transport is: a scenario that asks
-    for no catalogue ran on no declared backend."""
-    callspec = getattr(item, "callspec", None)
-    assert callspec is not None, item.nodeid
-    backend = callspec.params.get("store_backend")
-    assert backend in ("sqlite", "postgres"), item.nodeid
-    return str(backend)
 
 
 def pytest_testnodedown(node: object, error: object) -> None:
@@ -812,8 +757,8 @@ def pytest_testnodedown(node: object, error: object) -> None:
     no single process sees a complete corpus and the emitter below would
     write nothing — and then prune the reports a previous run left,
     silently. Workers therefore ship their ``_outcomes`` through
-    ``workeroutput`` and the controller merges them here, preserving the
-    failed-is-sticky rule, before its own ``pytest_sessionfinish`` emits.
+    ``workeroutput`` and the controller merges them here through
+    ``record_outcome``, before its own ``pytest_sessionfinish`` emits.
     Serial runs never call this hook and are unchanged.
     """
     workeroutput = getattr(node, "workeroutput", None)
@@ -822,10 +767,7 @@ def pytest_testnodedown(node: object, error: object) -> None:
     for transport, scenario_id, outcome, evidence in workeroutput.get(
         "conformance_outcomes", []
     ):
-        key = (transport, scenario_id)
-        if _outcomes.get(key, {}).get("outcome") == "failed":
-            outcome = "failed"
-        _outcomes[key] = {"outcome": outcome, "evidence": evidence}
+        record_outcome((transport, scenario_id), outcome, evidence)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -856,6 +798,13 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             scenario_id for recorded, scenario_id in _outcomes if recorded == transport
         }
         if ran != set(APPLICABLE):
+            continue
+        if any(
+            _outcomes[(transport, scenario_id)]["outcome"] == UNAVAILABLE
+            for scenario_id in APPLICABLE
+        ):
+            # A run without PostgreSQL did not cover the scenarios: no
+            # report, and the stale one below goes, as for a partial run.
             continue
         outcomes = {
             scenario_id: _outcomes[(transport, scenario_id)]
@@ -893,8 +842,13 @@ def scenario(scenario_id: str) -> pytest.MarkDecorator:
 
 
 def positives() -> Iterable[dict[str, str]]:
-    """The corpus positives, for the leak-negative sweep."""
+    """The corpus positives, for the leak-negative sweep: each with its
+    whole content and its ``material``, the secret itself."""
     document = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
     for entry in document["entries"]:
         if entry["verdict"] == "positive":
-            yield {"rule": str(entry["rule"]), "content": str(entry["content"])}
+            yield {
+                "rule": str(entry["rule"]),
+                "content": str(entry["content"]),
+                "material": str(entry["material"]),
+            }

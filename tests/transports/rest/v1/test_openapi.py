@@ -44,7 +44,7 @@ from cairn.catalogue.audit import (
 )
 from cairn.catalogue.transactions import FailureCode, RetryClass
 from cairn.runtime.composition import build_application
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig, StoreConfig
 from cairn.runtime.logging import Operation, configure_logging
 from cairn.transports.rest.v1.errors import STATUS_BY_FAILURE_CODE
 from cairn.transports.rest.v1.openapi import (
@@ -131,12 +131,23 @@ def make_config(data_path: Path) -> CairnConfig:
     credentials = data_path / "credentials"
     data.mkdir(exist_ok=True)
     credentials.mkdir(exist_ok=True)
+    password_file = credentials / "pg-password"
+    password_file.touch(mode=0o600)
+    password_file.write_text("test-only\n", encoding="utf-8")
     return CairnConfig(
         schema_version="cairn.config/v1",
         instance_id=INSTANCE_ID,
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=StoreConfig(
+            host="127.0.0.1",
+            port=5432,
+            database="cairn",
+            user="cairn_app",
+            password_file=password_file,
+            sslmode="disable",
+        ),
     )
 
 

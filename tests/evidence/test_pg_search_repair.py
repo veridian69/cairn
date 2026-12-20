@@ -52,10 +52,7 @@ from cairn.runtime import delivery as runtime_delivery
 from cairn.runtime.delivery import _drain_once, run_delivery_loop
 from cairn.runtime.logging import SafeLogger
 
-pytestmark = [
-    pytest.mark.postgres,
-    pytest.mark.parametrize("store_backend", ["postgres"]),
-]
+pytestmark = pytest.mark.postgres
 
 P, C, N = (SEARCH_CANDIDATES[name] for name in "PCN")
 R1A = (

@@ -1,21 +1,19 @@
-"""Secret screening: the ``cairn.secret/v1`` policy and its rules."""
+"""Secret screening: the ``cairn.secret/v2`` policy and its four rules."""
 
 from cairn.screening.policy import (
-    ALL_RULES,
     POLICY_VERSION,
+    RULES,
     SecretFinding,
     SecretScreen,
     audit_reason_code,
     first_finding,
-    normalise_for_screening,
 )
 
 __all__ = [
-    "ALL_RULES",
     "POLICY_VERSION",
+    "RULES",
     "SecretFinding",
     "SecretScreen",
     "audit_reason_code",
     "first_finding",
-    "normalise_for_screening",
 ]

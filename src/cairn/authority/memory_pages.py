@@ -1,6 +1,6 @@
 """Ordered, continuable memory recall over the existing memory authority.
 
-Selection reuses recall's candidate gathering and its ``fused/v1`` ranking
+Selection reuses recall's candidate gathering and its fused ranking
 (cairn.authority.recall_pipeline) without folding: the relevance order is the
 fused order, and the chronological orders sort the same eligible set. Pages
 admit a monotone whole-record prefix (never skip-to-fit), then bounded
@@ -60,7 +60,7 @@ from cairn.authority.retrieval import (
 )
 from cairn.authority.source_time import project_sources
 from cairn.catalogue.audit import ActionKind, Outcome, Scope, TrustClass
-from cairn.catalogue.sqlite import CatalogueStorageError
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import (
     FailureCode,
@@ -185,26 +185,25 @@ class CairnMemoryPages:
             fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
         )
         prepared = None
-        if memory._store.dialect == "postgres":
-            # The next eligible fact can end the page at its record limit.
-            # Only the preceding facts need attribution for byte admission.
-            try:
-                window = list(islice(candidates, limit + 1))
-                prepared = memory._prepare_provenance(
-                    fetch, (fact for _, fact in window[:limit]), scope, ceiling, now
-                )
-            except (ValueError, CatalogueStorageError, StoreError) as error:
-                if isinstance(error, StoreError) and error.args != (
-                    "store_value_unreadable",
-                ):
-                    raise
-                # Restart lazily in this snapshot. The byte cut may come
-                # before the unreadable chunk or assertion.
-                candidates = _page_candidates(
-                    fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
-                )
-            else:
-                candidates = iter(window)
+        # The next eligible fact can end the page at its record limit.
+        # Only the preceding facts need attribution for byte admission.
+        try:
+            window = list(islice(candidates, limit + 1))
+            prepared = memory._prepare_provenance(
+                fetch, (fact for _, fact in window[:limit]), scope, ceiling, now
+            )
+        except (ValueError, CatalogueStorageError, StoreError) as error:
+            if isinstance(error, StoreError) and error.args != (
+                "store_value_unreadable",
+            ):
+                raise
+            # Restart lazily in this snapshot. The byte cut may come
+            # before the unreadable chunk or assertion.
+            candidates = _page_candidates(
+                fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
+            )
+        else:
+            candidates = iter(window)
         superseded: dict[UUID, tuple[UUID, ...]] = {}
         predecessor_batch_end = start
         for position, fact in candidates:
@@ -380,6 +379,7 @@ class CairnMemoryPages:
                     # A page has no omitted counters to name a folded fact,
                     # and a listing must show every eligible fact: no folding.
                     fold=False,
+                    connection=connection,
                 )
                 # The relevance key is recall's fused order: the eligible set
                 # is the fused hits, each with its displayed score.

@@ -18,16 +18,20 @@ class FakeBackend:
 
 
 def _context(tmp_path: Path) -> Context:
-    return open_context(
+    ctx = open_context(
         tmp_path / "state",
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
     )
+    # The store stage runs before bootstrap.
+    ctx.state["steps"]["store"] = "complete"
+    return ctx
 
 
 def _lifecycle(ctx: Context, calls: list[str]) -> Callable[..., str]:

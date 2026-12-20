@@ -2,7 +2,6 @@
 listed package is run, anything else is refused, not interpreted. And its
 proof that a declared PostgreSQL-only statement ran (``missing_pairs``)."""
 
-import json
 import subprocess
 from pathlib import Path
 
@@ -121,51 +120,3 @@ def test_a_full_run_refuses_a_stale_declaration(
     _stubbed_run(monkeypatch)
     with pytest.raises(pg_statements.ListedSiteRefused, match="no such module"):
         pg_inventory.main(list(pg_inventory.PACKAGES))
-
-
-def test_a_site_listed_as_sqlites_alone_may_not_run_on_postgres_nor_leave() -> None:
-    listed = sorted(pg_inventory.SQLITE_ONLY_SITES)
-    registered = set(listed)
-    assert pg_inventory.sqlite_only_problems(set(), registered) == []
-    assert pg_inventory.sqlite_only_problems({listed[0]}, registered) == [
-        f"{listed[0]}: ran on PostgreSQL"
-    ]
-    assert pg_inventory.sqlite_only_problems(set(), registered - {listed[1]}) == [
-        f"{listed[1]}: not in the registry"
-    ]
-
-
-def test_the_sqlite_sites_are_reported_apart_from_pending_postgres_work(
-    tmp_path: Path,
-) -> None:
-    """An empty run: every registered site is unrun, and the listed ones
-    are in their own section, not among the sites a slice still owes."""
-    body = pg_inventory.inventory(tmp_path)
-    pending, alone = body.split("## Producer sites SQLite's alone", 1)
-    pending = pending.split("## Producer sites not run on PostgreSQL", 1)[1]
-    for site, why in pg_inventory.SQLITE_ONLY_SITES.items():
-        assert f"`{site}`" not in pending
-        assert f"`{site}` | {why} |" in alone
-    # Their shapes, which no other site issues, move with them.
-    entries = json.loads(pg_statements.REGISTRY_PATH.read_text("utf-8"))["statements"]
-    only = [
-        pg_inventory.shape_id(e["text"])
-        for e in entries
-        if set(e["sites"]) <= set(pg_inventory.SQLITE_ONLY_SITES)
-    ]
-    not_run = body.split("## Shapes not run on PostgreSQL", 1)[1].split("## ", 1)[0]
-    # Delivery's three, the verifier's SQLite outbox scan (slice 5),
-    # retrieve's I-83 check (slice 6) and rebuild's projecting pass: its two
-    # reads of the facts and the discharge its two sites share (slice 6).
-    assert len(only) == 8
-    for shape in only:
-        assert f"`{shape}`" not in not_run and f"`{shape}`" in alone
-    # Each is in the packaged registry, as the full run requires.
-    registered = {
-        site
-        for entry in json.loads(pg_statements.REGISTRY_PATH.read_text("utf-8"))[
-            "statements"
-        ]
-        for site in entry["sites"]
-    }
-    assert set(pg_inventory.SQLITE_ONLY_SITES) <= registered

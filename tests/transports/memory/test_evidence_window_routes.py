@@ -1,7 +1,6 @@
 """evidence-window over REST and MCP: windows, wire refusals and page failures."""
 
 import json
-import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -9,12 +8,6 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 from memory_support import SCOPE, Api, Instance, serve
-from support.store import catalogue_store
-
-from cairn.catalogue.sqlite import read_connection
-from cairn.catalogue.transactions import CatalogueTransactions
-from cairn.evidence.attic import SqliteAttic
-from cairn.evidence.delivery import deliver_evidence_outbox
 
 UNKNOWN = "11111111-1111-4111-8111-111111111111"
 
@@ -26,20 +19,11 @@ def anyio_backend() -> str:
 
 def _deliver(instance: Instance) -> None:
     """Stand in for the Attic delivery loop, deterministically."""
-    deliver_evidence_outbox(
-        CatalogueTransactions(
-            catalogue_store(instance.data_path),
-            writer_gate=threading.Lock(),
-            clock=instance.clock,
-            uuid_factory=uuid4,
-        ),
-        SqliteAttic(instance.data_path),
-        clock=instance.clock,
-    )
+    instance.deliver_evidence()
 
 
 def _audit_rows(instance: Instance) -> list[tuple[str, str, str, dict[str, Any]]]:
-    with read_connection(instance.data_path) as connection:
+    with instance.write() as connection:
         rows = connection.execute(
             "SELECT action_code, outcome, reason_code, canonical_event FROM audit_events"
         ).fetchall()

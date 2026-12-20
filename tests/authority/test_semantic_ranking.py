@@ -12,13 +12,12 @@ import importlib.util
 import inspect
 import itertools
 import json
-import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -46,7 +45,7 @@ from cairn.authority.memory_types import (
 from cairn.authority.recall_snapshots import SnapshotStore
 from cairn.catalogue import postgres_store
 from cairn.catalogue.audit import Classification, Scope, TrustClass
-from cairn.catalogue.sqlite import canonical_timestamp, read_connection
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import Rejected
 from cairn.projection.partition import canonical_partition, canonical_segments_json
 from cairn.projection.semantic_evidence import SemanticEvidenceSource
@@ -155,46 +154,6 @@ def test_shared_binding_rejects_invalid_input_without_echo(
     with pytest.raises(api.SemanticEvidenceError) as error:
         getattr(api, helper)(value)
     assert str(error.value) == "semantic_evidence_invalid"
-
-
-@pytest.mark.parametrize(
-    "lexical,grade,member,want",
-    [
-        (0, 0.8, True, 800_000),
-        (0, None, True, 500_000),
-        (2, 0.7, True, 2_700_000),
-        (0, None, False, 0),
-    ],
-    ids=["graded", "ungraded-member", "lexical-plus-grade", "neither"],
-)
-def test_units_preserves_lexical_and_distinct_semantic_evidence(
-    lexical: int, grade: float | None, member: bool, want: int
-) -> None:
-    ranking = required_module("cairn.authority.semantic_ranking")
-    actual = ranking.units(lexical=lexical, grade=grade, member=member)
-    assert type(actual) is int and actual == want
-
-
-@pytest.mark.parametrize(
-    "grade",
-    [True, False, 0, 1, "0.8", float("nan"), float("inf"), float("-inf"), -0.01, 1.01],
-    ids=[
-        "true",
-        "false",
-        "int-zero",
-        "int-one",
-        "string",
-        "nan",
-        "infinity",
-        "negative-infinity",
-        "below-range",
-        "above-range",
-    ],
-)
-def test_units_rejects_malformed_grade_instead_of_clamping(grade: Any) -> None:
-    ranking = required_module("cairn.authority.semantic_ranking")
-    with pytest.raises((TypeError, ValueError)):
-        ranking.units(lexical=0, grade=grade, member=True)
 
 
 def binding(representation: str, body: str) -> str:
@@ -589,6 +548,161 @@ def test_shape_and_resource_validation_precedes_catalogue_binding(case: str) -> 
         ranking.validate(corrupt(document, case), QUERY, PARTITIONS)
 
 
+def _with_pooled(api: ModuleType, **change: object) -> tuple[Any, Any]:
+    """A PostgreSQL recall envelope whose first candidate carries a pooled
+    grade, with ``change`` applied to that grade."""
+    document = packet(api, UUID(int=1, version=4), UUID(int=2, version=4))
+    first = document.candidate_ids[0]
+    grade = api.FactGrade(first, PARTITION, "0" * 64, 0.7)
+    document = replace(
+        document,
+        search_policy=api.PG_RECALL_SEARCH_POLICY,
+        pooled=(replace(grade, **change),),
+    )
+    return document, grade
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"fact_id": UUID(int=99, version=4)},
+        {"fact_id": "not-a-uuid"},
+        {"partition_key": "elsewhere"},
+        {"fingerprint": "A" * 64},
+        {"score": 1.1},
+        {"score": float("nan")},
+        {"score": 1},
+    ],
+    ids=["not-a-member", "id", "partition", "fingerprint", "over", "nan", "int"],
+)
+def test_pooled_grades_are_validated_like_clause_grades(
+    change: dict[str, object],
+) -> None:
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    good, _ = _with_pooled(api)
+    assert ranking.validate(good, QUERY, PARTITIONS, postgres_recall=True) is good
+    bad, _ = _with_pooled(api, **change)
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(bad, QUERY, PARTITIONS, postgres_recall=True)
+
+
+def test_pooled_grades_are_refused_twice_or_outside_postgres_recall() -> None:
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    document, grade = _with_pooled(api)
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(
+            replace(document, pooled=(grade, grade)),
+            QUERY,
+            PARTITIONS,
+            postgres_recall=True,
+        )
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(
+            replace(document, pooled=list(document.pooled)),
+            QUERY,
+            PARTITIONS,
+            postgres_recall=True,
+        )
+    local = replace(document, search_policy=api.SEARCH_POLICY)
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(local, QUERY, PARTITIONS)
+
+
+def test_a_blank_query_carries_no_pooled_grade() -> None:
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    blank = api.SemanticEvidence(
+        api.query_sha256(" "),
+        api.local_representation_sha256(),
+        api.PG_RECALL_SEARCH_POLICY,
+        (),
+        (),
+    )
+    assert ranking.validate(blank, " ", PARTITIONS, postgres_recall=True) is blank
+    bad = api.FactGrade(UUID(int=1, version=4), PARTITION, "0" * 64, float("nan"))
+    for pooled in ((bad,), ("not a grade",)):
+        with pytest.raises(api.SemanticEvidenceError):
+            ranking.validate(
+                replace(blank, pooled=pooled), " ", PARTITIONS, postgres_recall=True
+            )
+
+
+def test_pooled_grades_are_bounded_per_partition() -> None:
+    """256 per partition, as the producer binds them: 257 in one partition
+    and none in the other is refused although the aggregate bound (512 for
+    two partitions) would admit it."""
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    document = packet(api, UUID(int=1, version=4), UUID(int=2, version=4))
+
+    def with_pooled(counts: dict[str, int]) -> Any:
+        grades: list[Any] = []
+        for key_, count in counts.items():
+            base = 1000 * (1 + PARTITIONS.index(key_))
+            grades.extend(
+                api.FactGrade(UUID(int=base + n, version=4), key_, "0" * 64, 0.5)
+                for n in range(count)
+            )
+        ids = tuple(g.fact_id for g in grades)
+        return replace(
+            document,
+            search_policy=api.PG_RECALL_SEARCH_POLICY,
+            candidate_ids=document.candidate_ids + ids,
+            pooled=tuple(grades),
+        )
+
+    limit = api.GRADE_LIMIT
+    for counts in ({PARTITION: limit}, {PARTITION: limit, PARTITIONS[0]: limit}):
+        ok = with_pooled(counts)
+        assert ranking.validate(ok, QUERY, PARTITIONS, postgres_recall=True) is ok
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(
+            with_pooled({PARTITION: limit + 1}), QUERY, PARTITIONS, postgres_recall=True
+        )
+
+
+def test_reconcile_pooled_binds_admitted_pooled_grades_like_clause_grades() -> None:
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    good, stale, hidden = (UUID(int=n, version=4) for n in (1, 2, 3))
+    representation = api.local_representation_sha256()
+
+    def admitted_fact(identity: UUID, body: str) -> Any:
+        # reconcile_pooled reads only these three fields.
+        return SimpleNamespace(fact_id=identity, scope=support._SCOPE, body=body)
+
+    admitted = {
+        good: admitted_fact(good, OLD_BODY),
+        stale: admitted_fact(stale, NEW_BODY),
+    }
+    document = api.SemanticEvidence(
+        api.query_sha256(QUERY),
+        representation,
+        api.PG_RECALL_SEARCH_POLICY,
+        (good, stale, hidden),
+        (),
+        (
+            api.FactGrade(good, PARTITION, binding(representation, OLD_BODY), 0.7),
+            api.FactGrade(stale, PARTITION, binding(representation, "old"), 0.9),
+            # Not admitted: no binding check, no grade, no discard.
+            api.FactGrade(hidden, "elsewhere", "0" * 64, 0.99),
+        ),
+    )
+    discard: set[UUID] = set()
+    assert ranking.reconcile_pooled(document, admitted, discard) == {good: 0.7}
+    assert discard == {stale}
+    moved = replace(
+        document,
+        pooled=(
+            api.FactGrade(good, PARTITIONS[0], document.pooled[0].fingerprint, 0.7),
+        ),
+    )
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.reconcile_pooled(moved, admitted, set())
+
+
 @pytest.mark.parametrize("version", [2, 3, 4], ids=["v2", "v3", "v4"])
 def test_shared_v5_refuses_old_source_policy(version: int) -> None:
     api = required_module("cairn.projection.semantic_evidence")
@@ -735,7 +849,7 @@ def test_failed_enabled_source_discards_all_advice_and_never_calls_legacy(
     )
     assert isinstance(result, RecallResult) and isinstance(baseline, RecallResult)
     assert source.calls == 1 and legacy.attempts == 0
-    if failure == "eligible-body" and catalogue.backend == "postgres":
+    if failure == "eligible-body":
         # PostgreSQL drops the one stale grade and keeps the answer graded
         # (slice 6, design note 2b, decision 6): the per-grade test is
         # test_one_stale_grade_beside_a_good_one_by_backend.
@@ -764,14 +878,7 @@ def test_one_stale_grade_beside_a_good_one_by_backend(
     entry: str,
     relevant_only: bool,
 ) -> None:
-    """PostgreSQL slice 6, design note 2b, decision 6: the old fact's grade
-    carries a fingerprint that does not match its body, beside the recent
-    fact's good one. On PostgreSQL that grade and the old fact's semantic
-    membership go and the rest stands: the recent fact keeps its grade, the
-    old one scores its word overlap alone (none: no body shares a word with
-    the query), so it is not relevant, and the answer is not degraded. On
-    SQLite the whole answer is discarded, as before: the legacy answer,
-    marked degraded. Recall and the first page share the path."""
+    """A stale fingerprint drops just that grade while valid grades survive."""
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
     document = packet(api, old, recent)
@@ -805,54 +912,22 @@ def test_one_stale_grade_beside_a_good_one_by_backend(
         hit.memory if isinstance(hit, PagedMemoryFact) else hit for hit in result.hits
     ]
     scored = [(fact.fact.fact_id, fact.relevance_score) for fact in facts]
-    if catalogue.backend == "postgres":
-        assert not result.semantic_degraded
-        assert result.policy == _fused(
-            recall_pipeline.BODY_WORDS,
-            recall_pipeline.BODY_VECTORS,
-            relevant_only=relevant_only,
-        )
-        assert "semantic-unavailable" not in result.policy
-        assert scored == (
-            # Vector rank 1 of two active lists (body words holds nobody):
-            # 10^6 * 61/2 * 1/61 = 500,000 units.
-            [(recent, 0.5)]
-            if relevant_only
-            else [
-                (recent, 0.5),
-                (old, 0.0),
-            ]
-        )
-        return
-    # The lexical baseline: the same entry with no semantic source. Whole
-    # hits are compared, scores included, so the right order with the
-    # wrong scores fails; and the budget fields.
-    lexical = _memory(tmp_path, now=NOW)
-    baseline: RecallResult | RecallPageResult | Rejected | PageRejected
-    if entry == "recall":
-        baseline = lexical.recall(
-            support._agent_actor(),
-            Recall(support._SCOPE, QUERY, relevant_only=relevant_only),
-            correlation_id=support._CORRELATION_ID,
-        )
-    else:
-        baseline = CairnMemoryPages(lexical, SnapshotStore()).recall_page(
-            support._agent_actor(),
-            RecallPage(support._SCOPE, QUERY, relevant_only=relevant_only),
-            correlation_id=support._CORRELATION_ID,
-        )
-    assert isinstance(baseline, type(result))
-    assert result.hits == baseline.hits
-    assert (result.budget_consumed, result.budget_exhausted) == (
-        baseline.budget_consumed,
-        baseline.budget_exhausted,
+    assert not result.semantic_degraded
+    assert result.policy == _fused(
+        recall_pipeline.BODY_WORDS,
+        recall_pipeline.BODY_VECTORS,
+        relevant_only=relevant_only,
     )
-    assert result.semantic_degraded and not baseline.semantic_degraded
-    assert result.policy == baseline.policy + "; semantic-unavailable"
-    # Lexical-age ranking with no semantic member: the newer fact first,
-    # and with relevant_only nothing, since no body shares a query word.
-    assert [identity for identity, _ in scored] == (
-        [] if relevant_only else [recent, old]
+    assert "semantic-unavailable" not in result.policy
+    assert scored == (
+        # Vector rank 1 of two active lists (body words holds nobody):
+        # 10^6 * 61/2 * 1/61 = 500,000 units.
+        [(recent, 0.5)]
+        if relevant_only
+        else [
+            (recent, 0.5),
+            (old, 0.0),
+        ]
     )
 
 
@@ -1122,7 +1197,7 @@ def revoke_reader_racing(catalogue: Catalogue, path: Path) -> int:
     of the catalogue's own store (``catalogue.extend([_REALM_GRANTS],
     _SITE)`` before the first store is built). Gives what it cost in
     admissions of the fixture's stores: one on PostgreSQL, where every
-    admission is counted, none on SQLite."""
+    admission is counted."""
     before = catalogue.admissions
     with catalogue_store(path).write() as connection:
         grants = connection.execute(_REALM_GRANTS, (support._REALM,)).fetchall()
@@ -1178,7 +1253,7 @@ def test_grant_revocation_during_search_refuses_at_the_disclosure_read(
             and refused.failure.code.value == "authorisation_denied"
         )
     assert source.calls == 1
-    assert fires == [1 if catalogue.backend == "postgres" else 0]
+    assert fires == [(1)]
 
 
 _SNAPSHOT_MODES = (
@@ -1252,12 +1327,7 @@ def _recall_in_mode(
 def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
     catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """On both backends every read transaction of the recall has ended, at
-    the store, before the read audit, whatever the outcome; on PostgreSQL
-    each read sent its explicit BEGIN. SQLite's own BEGIN and connection
-    closure are the test below's; a PostgreSQL store's pooled connections
-    are returned, not closed."""
-    postgres = catalogue.backend == "postgres"
+    """Every store read ends before audit and sends exactly one BEGIN."""
     reads: list[int] = []
     open_reads = [0]
     sent = catalogue_scan.Sent()
@@ -1281,7 +1351,7 @@ def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
             return block()
 
         monkeypatch.setattr(store, "read", counted)
-        recorder = catalogue_scan.recording(tmp_path) if postgres else nullcontext(sent)
+        recorder = catalogue_scan.recording(tmp_path)
         with recorder as recorded:
             sent.statements = recorded.statements
             yield lambda: open_reads[0]
@@ -1289,50 +1359,12 @@ def test_enabled_read_snapshot_closes_on_success_fallback_refusal_and_exception(
     audited = _recall_in_mode(tmp_path, monkeypatch, mode, watched)
     assert reads and open_reads == [0]
     assert audited == ([] if mode in _UNAUDITED else [0])
-    if postgres:
-        begun = [
-            text
-            for text, _ in sent.statements
-            if text.startswith(postgres_store._BEGIN_READ)
-        ]
-        assert len(begun) == len(reads)
-
-
-@pytest.mark.sqlite_only
-@pytest.mark.parametrize("mode", _SNAPSHOT_MODES)
-def test_enabled_read_snapshot_closes_its_sqlite_connection_before_audit(
-    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    import cairn.catalogue.sqlite_store as sqlite_store
-
-    opened: list[sqlite3.Connection] = []
-    statements: list[str] = []
-
-    @contextmanager
-    def tracked(path: Path) -> Iterator[sqlite3.Connection]:
-        with read_connection(path) as connection:
-            opened.append(connection)
-            connection.set_trace_callback(statements.append)
-            yield connection
-
-    def closed() -> object:
-        with pytest.raises(sqlite3.ProgrammingError):
-            opened[0].execute("SELECT 1")
-        return True
-
-    @contextmanager
-    def watched() -> Iterator[Callable[[], object]]:
-        # The store opens the read connection and issues the BEGIN itself.
-        monkeypatch.setattr(sqlite_store, "read_connection", tracked)
-        yield closed
-
-    audited = _recall_in_mode(tmp_path, monkeypatch, mode, watched)
-    assert audited == ([] if mode in _UNAUDITED else [True])
-    assert opened
-    assert statements[0] == "BEGIN"
-    for connection in opened:
-        with pytest.raises(sqlite3.ProgrammingError):
-            connection.execute("SELECT 1")
+    begun = [
+        text
+        for text, _ in sent.statements
+        if text.startswith(postgres_store._BEGIN_READ)
+    ]
+    assert len(begun) == len(reads)
 
 
 def test_overbound_excluded_advice_degrades_independently_of_catalogue_state(

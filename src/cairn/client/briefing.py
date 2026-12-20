@@ -8,7 +8,7 @@ from typing import Literal, cast
 from uuid import RFC_4122, UUID
 
 from cairn.authority.retrieval import MAX_BUDGET_BYTES
-from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.timestamps import parse_timestamp
 from cairn.client.errors import FailureMetadata, MemoryOperationFailure
 from cairn.client.memory import MemoryClient
 from cairn.client.types import FrozenJSONObject, RecalledMemory, _validate_timestamp

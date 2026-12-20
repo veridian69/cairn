@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import re
-import secrets
 import shutil
 import socket
 import stat
@@ -21,10 +20,48 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import garden
-from .core import Context, InstallError, _fsync_directory, read_owned, secure_directory
-from .docker_assets import FALKORDB_IMAGE, render_compose, render_config
+from .bootstrap import document
+from .core import (
+    Context,
+    InstallError,
+    _fsync_directory,
+    atomic_write,
+    installation_realm,
+    read_owned,
+    recorded_store,
+    refuse_graphiti_configuration,
+    secure_directory,
+)
+from .docker_assets import render_compose, render_config, render_pg_hba
 from .garden import garden_fingerprint, source_version
 
+# Every file `cairn store secrets` keeps in the secrets directory: the four
+# role passwords, then the private CA and the server's TLS pair.
+_STORE_SECRET_NAMES = (
+    "postgres",
+    "cairn_owner",
+    "cairn_app",
+    "cairn_backup",
+    "ca.key",
+    "ca.crt",
+    "server.key",
+    "server.crt",
+)
+# Where the one-off provisioning containers see the secrets directory. The
+# rendered config names this directory for the CA certificate, so
+# `store migrate` verifies the server with the same file Cairn later uses.
+_STORE_MOUNT = "/var/run/secrets/cairn-store"
+_STORE_DATABASE = "cairn"
+# Where `cairn restore` sees the bundle, a directory that exists only in its
+# container, and the installer-owned directory it stages the archive in: the
+# one-off's own /tmp is a 16 MiB tmpfs.
+_RESTORE_BUNDLE = "/backup/bundle"
+# The one archive a bundle holds; the manifest check admits no other name.
+_ARCHIVE = "catalogue.pgdump"
+_RESTORE_STAGING = "/var/tmp/cairn-restore"
+_POSTGRES_IMAGE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}\Z")
+# Docker bind paths cannot hold these; pg_secrets refuses the same set.
+_UNSAFE_MOUNT_PATH = re.compile(r'[,"=\x00-\x1f\x7f]')
 _INSTANCE_LABEL = "io.cairn.install.instance"
 _RUN_LABEL = "io.cairn.install.run"
 _PREFLIGHT_LABEL = "io.cairn.install.preflight"
@@ -168,6 +205,69 @@ if path.exists():
 """
 
 
+# How a stopped `cairn restore` is reported, by the recovery its refusal
+# names. None of these advises blitz: restore's hint is shown, not trusted;
+# resume checks the database offline before it does anything else.
+_RESTORE_ERRORS = {
+    "fix_and_retry": (
+        "restore_refused",
+        "cairn restore refused the bundle before loading it ({code}); the new "
+        "database is untouched. Fix the cause and resume.",
+    ),
+    "restore_target_dirty": (
+        "restore_target_dirty",
+        "cairn restore stopped after loading the bundle ({code}). Resume: the "
+        "installer checks the database offline first.",
+    ),
+    "owner_check_required": (
+        "restore_owner_check_required",
+        "cairn restore could not settle its outcome ({code}). Resume: the "
+        "installer checks the database offline first.",
+    ),
+    None: (
+        "restore_outcome_unknown",
+        "cairn restore gave no readable outcome ({code}); Docker or the "
+        "container may have failed before it answered. Resume: the installer "
+        "checks the database offline first.",
+    ),
+}
+_CLOSED_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _closed_refusal(stderr: str) -> dict[str, str]:
+    """The closed fields of the last refusal line a shipped command wrote."""
+    for line in reversed(stderr.splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("status") == "error":
+            return {
+                key: value[key]
+                for key in ("code", "recovery", "detail")
+                if isinstance(value.get(key), str)
+                and _CLOSED_CODE.fullmatch(value[key])
+            }
+    return {}
+
+
+def _restore_stopped(stderr: str) -> InstallError:
+    refusal = _closed_refusal(stderr)
+    code = refusal.get("code")
+    if code == "digest_mismatch":
+        return InstallError(
+            "The bundle's archive does not match its confirmed manifest "
+            "(digest_mismatch); the new database is untouched. Put the confirmed "
+            "bundle back and resume.",
+            "bundle_changed",
+        )
+    recovery = refusal.get("recovery") if code else None
+    error_code, message = _RESTORE_ERRORS.get(
+        recovery, _RESTORE_ERRORS["owner_check_required"]
+    )
+    return InstallError(message.format(code=code or "none"), error_code)
+
+
 def _clean_git_revision(source: Path) -> str | None:
     """Return HEAD only when source is exactly a clean Git worktree root."""
 
@@ -269,11 +369,10 @@ class Backend:
     def close(self) -> None:
         """Persistent containers remain available after the installer exits."""
 
-    def wait_foreground(self) -> None:
-        raise InstallError("Foreground mode requires a disposable installation")
-
     def __init__(self, ctx: Context) -> None:
         self.ctx = ctx
+        # Refuses any store but PostgreSQL before anything is touched.
+        _ = self.store
         self.project = f"cairn-install-{ctx.name}"
         fingerprint = str(ctx.state.get("source_fingerprint", "source"))
         suffix = re.sub(r"[^a-z0-9_.-]", "-", fingerprint.lower())[:24]
@@ -327,12 +426,37 @@ class Backend:
                 raise InstallError("Source checkout has no Garden garden/Dockerfile")
 
     @property
+    def store(self) -> str:
+        """The recorded catalogue store, which is always PostgreSQL here.
+
+        open_context and workflow.backend refuse a SQLite record, including
+        one from before --store, so anything else here is a defect.
+        """
+        store = recorded_store(self.ctx.state)
+        if store != "postgres":
+            raise InstallError("Recorded catalogue store is not PostgreSQL")
+        return store
+
+    @property
+    def store_secrets_path(self) -> Path:
+        return self.ctx.root / "postgres" / "secrets"
+
+    @property
+    def restore_staging_path(self) -> Path:
+        return self.ctx.root / "postgres" / "restore-staging"
+
+    @property
+    def pg_hba_path(self) -> Path:
+        return self.ctx.root / "postgres" / "pg_hba.conf"
+
+    @property
     def _all_compose(self) -> list[str]:
-        return (
-            [*self._compose, "--profile", "garden"]
-            if self.garden_enabled
-            else self._compose
-        )
+        # The exited secret publisher belongs to the project; stop and down
+        # must see its profile to cover it.
+        command = [*self._compose, "--profile", "store-init"]
+        if self.garden_enabled:
+            command += ["--profile", "garden"]
+        return command
 
     @property
     def runtime_python(self) -> str:
@@ -409,11 +533,87 @@ class Backend:
             raise InstallError("Docker daemon must be Linux x86_64")
         if not (self.ctx.source / "Dockerfile").is_file():
             raise InstallError("Source checkout has no Dockerfile")
-        self._check_local_falkordb()
+        self._preflight_store()
         if not self._project_container_ids():
             _check_loopback_port(self.ctx.port)
             if "garden" in self.ctx.state:
                 self._check_garden_listener()
+
+    def _preflight_store(self) -> None:
+        """What a PostgreSQL store needs before anything is prepared."""
+        # The PostgreSQL entrypoint runs as root in the container and must read
+        # the operator-owned 0600 TLS key and superuser password, and the
+        # provisioning containers run as this uid so the shipped commands see
+        # their files as their own. Rootless Docker maps container root to the
+        # daemon user and this uid to a subordinate one; user-namespace
+        # remapping maps both to subordinate ids. Either breaks one of the two.
+        raw = self._command(
+            ["docker", "info", "--format", "{{json .SecurityOptions}}"]
+        ).strip()
+        try:
+            options = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise InstallError("Could not read Docker security options") from error
+        if not isinstance(options, list) or not all(
+            isinstance(option, str) for option in options
+        ):
+            raise InstallError("Could not read Docker security options")
+        if any(
+            part in {"name=rootless", "name=userns"}
+            for option in options
+            for part in option.split(",")
+        ):
+            raise InstallError(
+                "The PostgreSQL store needs rootful Docker without user-namespace "
+                "remapping; this daemon is rootless or remaps user namespaces. "
+                "PostgreSQL is the only store: install on a rootful Docker "
+                "daemon without user-namespace remapping",
+                "unsupported_docker",
+            )
+        secrets = self.store_secrets_path
+        if _UNSAFE_MOUNT_PATH.search(str(self.ctx.root)):
+            raise InstallError(
+                "The installation path holds a character Docker bind mounts "
+                f"cannot carry; choose another --state-root: {self.ctx.root}"
+            )
+        # The shipped command can only check paths visible in its container.
+        resolved = self.ctx.root.resolve()
+        for candidate in (resolved, *resolved.parents):
+            if os.path.lexists(candidate / ".git"):
+                raise InstallError(
+                    "PostgreSQL secrets must not live inside a Git work tree; "
+                    f"choose a --state-root outside {candidate}: {secrets}"
+                )
+        image = self._postgres_image_pin()
+        recorded = self._docker.get("postgres_image")
+        if recorded is not None and recorded != image:
+            raise InstallError(
+                "Recorded PostgreSQL image differs from deploy/images.lock; "
+                "use the original source checkout"
+            )
+        if recorded is None:
+            self._docker["postgres_image"] = image
+            self.ctx.save()
+
+    def _postgres_image_pin(self) -> str:
+        path = self.ctx.source / "deploy" / "images.lock"
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise InstallError(f"Image pins must be a regular file: {path}")
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise InstallError(f"Cannot read image pins: {path}") from error
+        values = [
+            line.partition("=")[2].strip()
+            for line in text.splitlines()
+            if line.partition("=")[0].strip() == "POSTGRES_IMAGE"
+        ]
+        if len(values) != 1 or not _POSTGRES_IMAGE.fullmatch(values[0]):
+            raise InstallError(
+                "deploy/images.lock must pin exactly one POSTGRES_IMAGE by digest"
+            )
+        return values[0]
 
     def _check_garden_listener(self) -> None:
         options = self.ctx.state["garden"]["options"]
@@ -423,92 +623,16 @@ class Backend:
             address=options.get("listen_address"),
         )
 
-    def _falkordb_image(self) -> str:
-        runtime = self.ctx.state.get("falkordb_runtime")
-        if runtime is None:
-            recorded = self._docker.get("semantic", {}).get("falkordb_image")
-            if isinstance(recorded, str) and re.fullmatch(
-                r"[^@\s]+@sha256:[0-9a-f]{64}", recorded
-            ):
-                return recorded
-            return FALKORDB_IMAGE
-        image = runtime.get("image") if isinstance(runtime, dict) else None
-        if not isinstance(image, str) or not re.fullmatch(
-            r"cairn\.local/falkordb-runtime@sha256:[0-9a-f]{64}", image
-        ):
-            raise InstallError("Invalid local FalkorDB runtime image")
-        recorded = self._docker.get("semantic", {}).get("falkordb_image", image)
-        if recorded != image:
-            raise InstallError("Recorded FalkorDB runtime image changed")
-        return image
-
-    def _check_local_falkordb(self) -> None:
-        if not self.ctx.semantic or "falkordb_runtime" not in self.ctx.state:
-            return
-        image = self._falkordb_image()
-        try:
-            items = json.loads(self._command(["docker", "image", "inspect", image]))
-            valid = (
-                isinstance(items, list)
-                and len(items) == 1
-                and isinstance(items[0], dict)
-                and image in (items[0].get("RepoDigests") or [])
-                and items[0].get("Os") == "linux"
-                and items[0].get("Architecture") == "amd64"
-            )
-        except (InstallError, ValueError, TypeError):
-            valid = False
-        if not valid:
-            raise InstallError(
-                "Exact local FalkorDB runtime is unavailable; build or load the "
-                "retained runtime into Docker's containerd image store"
-            )
-
     def prepare(self) -> None:
+        refuse_graphiti_configuration(self.config_path)
         self._check_garden_options()
-        self._check_local_falkordb()
-        password_file = self.credentials_path / "falkordb-password.source"
-        if self.ctx.semantic:
-            password_present = password_file.exists() or password_file.is_symlink()
-            password_recorded = str(password_file.absolute()) in self.ctx.state.get(
-                "owned_files", {}
-            ) or str(password_file.absolute()) in self.ctx.state.get("file_intents", {})
-            if password_recorded and not password_present:
-                raise InstallError(
-                    f"Previously recorded FalkorDB credential is missing: {password_file}"
-                )
         self.ctx.save()
         self.validate_ownership()
         self._prepare_directories()
-        provider: Path | None = None
-        if self.ctx.semantic:
-            provider = Path(str(self.ctx.state.get("provider_key_file", "")))
-            if not provider.is_absolute():
-                raise InstallError("Semantic mode needs a protected provider key file")
-            if str(provider.absolute()) not in self.ctx.state.get("owned_files", {}):
-                raise InstallError(f"Refusing unowned provider credential: {provider}")
-            self.ctx.check_file(provider)
-            self.ctx.read_secret(provider)
-            if password_file.exists() or password_file.is_symlink():
-                if not password_recorded:
-                    raise InstallError(
-                        f"Refusing unowned FalkorDB credential: {password_file}"
-                    )
-                self.ctx.check_file(password_file)
-                password = self.ctx.read_secret(password_file)
-            else:
-                password = secrets.token_hex(32)
-                self.ctx.write_file(password_file, password + "\n", secret=True)
-            self.ctx.add_secret(password)
-            self._docker["semantic"] = {
-                "falkordb_image": self._falkordb_image(),
-                "provider_key_file": str(provider),
-                "falkordb_password_file": str(password_file),
-            }
-            self.ctx.save()
+        self._prepare_store_directory()
         self.ctx.write_file(
             self.config_path,
-            render_config(self.ctx.instance_id, semantic=self.ctx.semantic),
+            render_config(self.ctx.instance_id),
             mode=0o644,
         )
         self.ctx.write_file(self.env_path, "\n", mode=0o600)
@@ -520,6 +644,10 @@ class Backend:
         self._build_image()
         if self.garden_enabled:
             self._build_image(garden=True)
+        # Compose create binds these files, so they exist before it runs.
+        self._store_secrets()
+        # Read by the server's postgres user through a read-only bind.
+        self.ctx.write_file(self.pg_hba_path, render_pg_hba(), mode=0o644)
         self._command([*self._compose, "config", "--quiet"])
         self._bridge_preflight()
         self._docker["project_intent"] = "create_without_starting"
@@ -534,29 +662,24 @@ class Backend:
         self, *, garden_enabled: bool, garden_image: str | None = None
     ) -> str:
         """Render the Compose file; garden_enabled is explicit so detach can ignore state."""
-        password_file = self.credentials_path / "falkordb-password.source"
-        provider: Path | None = None
-        password_file_for_compose: Path | None = None
-        if self.ctx.semantic:
-            provider = Path(str(self.ctx.state.get("provider_key_file", "")))
-            password_file_for_compose = password_file
         options = self.ctx.state.get("garden", {}).get("options", {})
+        postgres_image = self._docker.get("postgres_image")
+        if not isinstance(postgres_image, str) or not _POSTGRES_IMAGE.fullmatch(
+            postgres_image
+        ):
+            raise InstallError("Recorded PostgreSQL image is missing or invalid")
         return render_compose(
             image=self.image,
             port=self.ctx.port,
             root=self.ctx.root,
             instance_id=self.ctx.instance_id,
             run_id=self.ctx.run_id,
-            semantic=self.ctx.semantic,
-            provider_key_file=provider,
-            falkordb_password_file=password_file_for_compose,
-            falkordb_image=self._falkordb_image(),
-            falkordb_local="falkordb_runtime" in self.ctx.state,
             garden_image=(garden_image or self.garden_image)
             if garden_enabled
             else None,
             garden_port=int(options.get("port", 8443)),
             garden_listen=garden.listen_address(options),
+            postgres_image=postgres_image,
         )
 
     def _prepare_directories(self) -> None:
@@ -586,6 +709,414 @@ class Backend:
             "status": "owned",
         }
         self.ctx.save()
+
+    def _prepare_store_directory(self) -> None:
+        """The private directory `cairn store secrets` fills and checks."""
+        secrets = self.store_secrets_path
+        self._docker["store_secrets_directory"] = {
+            "path": str(secrets),
+            "intent": "create",
+        }
+        self.ctx.save()
+        # Creates each missing level 0700 and refuses symlinks, then requires
+        # the leaf to be ours at exactly 0700, as pg_secrets.check_directory does.
+        secure_directory(secrets, private=True)
+        self._docker["store_secrets_directory"] = {
+            "path": str(secrets),
+            "status": "owned",
+        }
+        self.ctx.save()
+
+    def _store_record(self) -> dict[str, Any]:
+        record = self._docker.setdefault("store", {})
+        if not isinstance(record, dict):
+            raise InstallError("Recorded PostgreSQL provisioning is malformed")
+        return record
+
+    def _store_secrets(self) -> None:
+        """Generate the store's passwords and TLS bundle exactly once.
+
+        `cairn store secrets` creates only what is missing and validates what
+        exists, so a rerun after an interruption finishes the set. Once the set
+        is recorded complete, a missing file is refused rather than replaced:
+        a new password would no longer match the provisioned roles.
+        """
+        record = self._store_record()
+        secrets = self.store_secrets_path
+        if record.get("secrets") == "complete":
+            missing = [
+                name for name in _STORE_SECRET_NAMES if not _path_exists(secrets / name)
+            ]
+            if missing:
+                raise InstallError(
+                    "Generated PostgreSQL secrets are missing; refusing to "
+                    f"generate replacements: {', '.join(missing)} in {secrets}"
+                )
+        else:
+            record["secrets"] = "generating"
+            self.ctx.save()
+        output = self._store_command(
+            ["store", "secrets", "--dir", _STORE_MOUNT],
+            network="none",
+            writable=True,
+        )
+        self._store_result(output, "secrets")
+        record["secrets"] = "complete"
+        self.ctx.save()
+
+    def _store_command(
+        self,
+        arguments: list[str],
+        *,
+        network: str,
+        writable: bool,
+        config: bool = False,
+        names: tuple[str, ...] = ("ca.crt", "cairn_owner"),
+        extra: Sequence[str] = (),
+        timeout: float = 300,
+    ) -> str:
+        """Run one shipped `cairn store` command in a one-off container.
+
+        It runs as this uid:gid, so the secrets directory and its 0600 files
+        are the effective user's own, as the shipped checks require. Values
+        travel only as files in that directory, never as arguments or
+        environment, and the output is kept out of the log.
+        """
+        secrets = self.store_secrets_path
+        if writable:
+            mounts = ["--mount", f"type=bind,source={secrets},target={_STORE_MOUNT}"]
+        else:
+            # Migration needs the CA certificate and the owner's password and
+            # nothing else: no private key and no other role's password.
+            mounts = [
+                argument
+                for name in names
+                for argument in (
+                    "--mount",
+                    f"type=bind,source={secrets / name},"
+                    f"target={_STORE_MOUNT}/{name},readonly",
+                )
+            ]
+        if config:
+            mounts += [
+                "--mount",
+                f"type=bind,source={self.config_path},target={_CONFIG_PATH},readonly",
+            ]
+        mounts += extra
+        labels = [
+            argument
+            for key, value in self._owner_labels.items()
+            for argument in ("--label", f"{key}={value}")
+        ]
+        return self.ctx.command(
+            [
+                "docker",
+                "run",
+                "--rm",
+                # An init as PID 1 passes on the signal the installer sends
+                # when it is stopped, so the container does not outlive it and
+                # hold the project network against rollback or blitz.
+                "--init",
+                "--network",
+                network,
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,nodev,size=16m",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+                *labels,
+                *mounts,
+                self.image,
+                *arguments,
+            ],
+            cwd=self.ctx.directory,
+            env={},
+            timeout=timeout,
+            private=True,
+        )
+
+    @staticmethod
+    def _store_result(output: str, operation: str) -> str:
+        """The closed result of a store command; outcome for bootstrap and migrate."""
+        try:
+            value = json.loads(output)
+        except ValueError as error:
+            raise InstallError(
+                f"store {operation} returned invalid JSON; inspect the retained log"
+            ) from error
+        if (
+            not isinstance(value, dict)
+            or value.get("status") != "ok"
+            or value.get("operation") != operation
+        ):
+            raise InstallError(f"store {operation} did not report status ok")
+        outcome = value.get("outcome", "")
+        if operation != "secrets" and outcome not in {"created", "current"}:
+            raise InstallError(f"store {operation} reported an unknown outcome")
+        return str(outcome)
+
+    def provision_store(self) -> None:
+        """Start PostgreSQL, provision the database and catalogue, publish Cairn's secrets.
+
+        Each step is recorded before it runs and after it succeeds. The
+        shipped bootstrap publishes its database marker before it creates the
+        database and the migration is idempotent, so a step recorded as
+        running is simply run again; a step recorded complete is not. A
+        restored installation runs `cairn restore` where `store migrate` runs.
+        """
+        self.validate_ownership()
+        record = self._store_record()
+        if record.get("secrets") != "complete":
+            raise InstallError("PostgreSQL secrets were not prepared; resume")
+        self._docker["store_intent"] = "start_postgres"
+        self.ctx.save()
+        self._command(
+            [
+                *self._compose,
+                "up",
+                "--detach",
+                "--no-deps",
+                "--no-build",
+                "--wait",
+                "postgres",
+            ],
+            timeout=300,
+        )
+        self.validate_ownership()
+        if not self._docker["containers"].get("postgres"):
+            raise InstallError("The owned PostgreSQL container is missing")
+        network = self._docker["network"].get("name")
+        if network != f"{self.project}_default":
+            raise InstallError("The owned Compose network is missing")
+        steps: list[tuple[str, list[str], bool, bool]] = [
+            (
+                "bootstrap",
+                [
+                    "store",
+                    "bootstrap",
+                    "--dir",
+                    _STORE_MOUNT,
+                    "--host",
+                    "postgres",
+                    "--port",
+                    "5432",
+                    "--database",
+                    _STORE_DATABASE,
+                    "--instance-id",
+                    self.ctx.instance_id,
+                ],
+                True,
+                False,
+            ),
+        ]
+        restoring = "restored_from" in self.ctx.state
+        if not restoring:
+            steps.append(
+                (
+                    "migrate",
+                    [
+                        "store",
+                        "migrate",
+                        "--config",
+                        _CONFIG_PATH,
+                        "--owner-password-file",
+                        f"{_STORE_MOUNT}/cairn_owner",
+                    ],
+                    False,
+                    True,
+                )
+            )
+        for name, arguments, writable, config in steps:
+            if record.get(name) == "complete":
+                continue
+            record[name] = "running"
+            self.ctx.save()
+            outcome = self._store_result(
+                self._store_command(
+                    arguments, network=network, writable=writable, config=config
+                ),
+                name,
+            )
+            record[name] = "complete"
+            record[f"{name}_outcome"] = outcome
+            self.ctx.save()
+        if restoring:
+            self._restore(network)
+        # Idempotent: an equal file is kept and a different one refused.
+        record["publish"] = "running"
+        self.ctx.save()
+        self._command(
+            [
+                *self._compose,
+                "--profile",
+                "store-init",
+                "up",
+                "--no-deps",
+                "--no-build",
+                "--abort-on-container-exit",
+                "--exit-code-from",
+                "store-secret-init",
+                "store-secret-init",
+            ],
+            timeout=120,
+        )
+        self.validate_ownership()
+        record["publish"] = "complete"
+        self._docker["store_state"] = "provisioned"
+        self.ctx.save()
+
+    def _restore(self, network: str) -> None:
+        """Load the confirmed bundle into the new, empty database.
+
+        Any earlier attempt is first checked offline, so restore never runs
+        into a loaded database and an activated catalogue is kept even if its
+        bundle has gone since. Restore's own refusal is reported, but only
+        that offline check decides what happens next.
+        """
+        record = self._store_record()
+        restored = self.ctx.state["restored_from"]
+        if record.get("restore") == "complete":
+            return
+        if "restore" in record and self._restore_probe(network):
+            record["restore"] = "complete"
+            restored["restore_run_id"] = None
+            self.ctx.save()
+            return
+        manifest = self._confirmed_manifest()
+        secure_directory(self.restore_staging_path, private=True)
+        record["restore"] = "running"
+        self.ctx.save()
+        try:
+            output = self._store_command(
+                [
+                    "restore",
+                    "--config",
+                    _CONFIG_PATH,
+                    "--bundle",
+                    _RESTORE_BUNDLE,
+                    "--owner-password-file",
+                    f"{_STORE_MOUNT}/cairn_owner",
+                    "--attest-trusted-source",
+                ],
+                network=network,
+                writable=False,
+                config=True,
+                # Restore also checks its result as the application role.
+                names=("ca.crt", "cairn_owner", "cairn_app"),
+                # Two files, not the bundle directory: a file bind pins what it
+                # binds, so replacing either file on the host afterwards
+                # changes nothing restore reads. Restore loads the archive
+                # only if its digest matches the confirmed manifest.
+                extra=[
+                    "--mount",
+                    f"type=bind,source={manifest},"
+                    f"target={_RESTORE_BUNDLE}/manifest.json,readonly",
+                    "--mount",
+                    f"type=bind,source={restored['bundle']}/{_ARCHIVE},"
+                    f"target={_RESTORE_BUNDLE}/{_ARCHIVE},readonly",
+                    "--mount",
+                    f"type=bind,source={self.restore_staging_path},"
+                    f"target={_RESTORE_STAGING}",
+                    "--env",
+                    f"TMPDIR={_RESTORE_STAGING}",
+                ],
+                timeout=3600,
+            )
+        except InstallError as error:
+            if error.code == "interrupted":
+                raise
+            raise _restore_stopped(error.stderr) from None
+        value = document(output, "restore", self.ctx.instance_id)
+        if not isinstance(value.get("run_id"), str):
+            raise InstallError("restore reported no run ID; resume")
+        record["restore"] = "complete"
+        restored["restore_run_id"] = value["run_id"]
+        self.ctx.save()
+
+    def _confirmed_manifest(self) -> Path:
+        """A private copy of the bundle's manifest, if it is the one confirmed.
+
+        Restore stages the archive and loads it only if its digest matches
+        this manifest, so the archive loaded is the one confirmed too.
+        """
+        restored = self.ctx.state["restored_from"]
+        path = Path(restored["bundle"]) / "manifest.json"
+        raw = read_owned(path) if path.is_file() else b""
+        if hashlib.sha256(raw).hexdigest() != restored["manifest_sha256"]:
+            raise InstallError(
+                f"The bundle is missing or changed since it was confirmed: {path} "
+                "no longer has the recorded digest. Put the confirmed bundle back "
+                "and resume.",
+                "bundle_changed",
+            )
+        copy = self.ctx.root / "postgres" / "restore-manifest.json"
+        self.ctx.note(
+            f"# Copy the confirmed manifest (sha256 {restored['manifest_sha256']}) "
+            f"to {copy}; contents omitted.",
+            detail=True,
+        )
+        atomic_write(copy, raw)
+        return copy
+
+    def _restore_probe(self, network: str) -> bool:
+        """Whether an earlier attempt activated this catalogue.
+
+        True if it verifies, False if the database holds no catalogue.
+        Anything else stops here and changes nothing recorded, so resume asks
+        again.
+        """
+        try:
+            output = self._store_command(
+                ["verify", "--config", _CONFIG_PATH],
+                network=network,
+                writable=False,
+                config=True,
+                names=("ca.crt", "cairn_app"),
+            )
+            document(output, "verify", self.ctx.instance_id)
+            return True
+        except InstallError as error:
+            if error.code == "interrupted":
+                raise
+            refusal = _closed_refusal(error.stderr)
+        # Verify reports the store's start-up refusal as its detail.
+        detail = refusal.get("detail", "")
+        if refusal.get("code") != "catalogue_unavailable":
+            detail = ""
+        if detail == "catalogue_not_migrated":
+            return False
+        guide = "docs/operations/guided-installation.md"
+        if detail == "store_not_activated":
+            from .restore import installer_command
+
+            blitz = installer_command("blitz", self.ctx.name, self.ctx.directory.parent)
+            restore_flags = "--restore-from"
+            if "realm" in self.ctx.state["restored_from"]:
+                restore_flags += (
+                    f" and --restore-realm {installation_realm(self.ctx.state)}"
+                )
+            raise InstallError(
+                "The new database of instance "
+                f"{self.ctx.instance_id} holds a loaded but unactivated restore, "
+                "which cannot be used or resumed. Cairn has never served it. Run "
+                f"{blitz} and install again with {restore_flags} only once a copy of "
+                "the bundle outside every installer state root is shown complete "
+                "(its manifest has the recorded digest and its archive the "
+                "manifest's sha256 and length) and no restore session is still "
+                f'running, as "Before you blitz a restore" in {guide} describes.',
+                "restore_target_dirty",
+            )
+        answer = f"{refusal.get('code', 'no readable answer')} {detail}".strip()
+        raise InstallError(
+            f"Could not tell what an earlier restore left (verify: {answer}); "
+            "nothing was changed. Resume to check again. If this persists, run "
+            f'"The owner checks for a guided installation" in {guide}.',
+            "restore_outcome_unknown",
+        )
 
     def _build_image(
         self,
@@ -660,13 +1191,32 @@ class Backend:
         return dict(receipts[key])
 
     def lifecycle_argv(self, operation: str) -> list[str]:
-        if operation not in {"check-config", "migrate", "verify", "bootstrap"}:
+        if operation not in {
+            "check-config",
+            "migrate",
+            "verify",
+            "bootstrap",
+            "recover",
+        }:
             raise InstallError(f"Unsupported Docker lifecycle operation: {operation}")
+        if operation == "migrate":
+            # The runtime refuses it; provision_store migrates instead.
+            raise InstallError("A PostgreSQL catalogue is migrated by store migrate")
+        compose = self._compose
+        if operation in {"bootstrap", "recover"}:
+            # These one-offs print the administrator token to attached stdout.
+            # Keep that stream for the private capture and disable daemon logging.
+            override = self.ctx.root / "compose.mint.yaml"
+            self.ctx.write_file(
+                override, "services:\n  cairn:\n    logging:\n      driver: none\n"
+            )
+            compose.extend(["-f", str(override)])
         return [
-            *self._compose,
+            *compose,
             "run",
             "--rm",
-            "--no-deps",
+            # The catalogue is a dependency: Compose starts the postgres
+            # service and waits until it is healthy.
             "cairn",
             operation,
             "--config",
@@ -679,9 +1229,7 @@ class Backend:
                 "Owned Garden image is missing; restore it before upgrading"
             )
         self._reconcile_interrupted_removals()
-        if self.ctx.semantic:
-            self._falkordb_image()
-        paths = [self.config_path, self.env_path, self.compose_path]
+        paths = [self.config_path, self.env_path, self.compose_path, self.pg_hba_path]
         if self._garden_layout_active:
             paths.extend(
                 self.ctx.root / "garden" / name
@@ -712,18 +1260,6 @@ class Backend:
                 or str(path.absolute()) in self.ctx.state.get("owned_files", {})
             ):
                 self.ctx.check_file(path)
-        if self.ctx.semantic:
-            semantic = self._docker.get("semantic", {})
-            for value in (
-                semantic.get("provider_key_file"),
-                semantic.get("falkordb_password_file"),
-            ):
-                if value:
-                    path = Path(str(value))
-                    if str(path.absolute()) in self.ctx.state.get("owned_files", {}):
-                        self.ctx.check_file(path)
-                    else:
-                        self.ctx.read_secret(path)
 
         containers: dict[str, str] = {}
         for container_id in self._project_container_ids():
@@ -883,9 +1419,7 @@ class Backend:
 
     @property
     def _volume_names(self) -> tuple[str, ...]:
-        names: tuple[str, ...] = ("cairn-data",)
-        if self.ctx.semantic:
-            names += ("cairn-credentials", "falkordb-config", "falkordb-data")
+        names: tuple[str, ...] = ("cairn-data", "pgdata", "store-secrets")
         if self._garden_layout_active:
             names += ("garden-data", "garden-tls")
         return names
@@ -1233,7 +1767,8 @@ class Backend:
 
     def garden_copy(self, dest: Path) -> None:
         if not _path_exists(dest):
-            # As the engine does natively: only this backend can measure the volume.
+            # Only this backend can measure the volume, so it checks capacity
+            # before writing the cold copy.
             measured = self.ctx.command(
                 [*self._garden_one_shot(), "-c", _GARDEN_SIZE_CODE, "data"],
                 cwd=self.ctx.directory,
@@ -1803,8 +2338,7 @@ class Backend:
 
     def _garden_files(self) -> list[Path]:
         """Every owned file under garden/ and credentials/garden/: host.json, TLS
-        copies, the pre-add Compose copy, profile bundles and credential captures,
-        as native detach does."""
+        copies, the pre-add Compose copy, profile bundles and credential captures."""
         garden_root = self.ctx.root / "garden"
         # Credential captures must go too: a later garden-add would otherwise
         # resume the revoked capture instead of issuing a new credential.

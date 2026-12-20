@@ -1,4 +1,4 @@
-"""Proposal authority, real SQLite persistence and normal promotion fencing."""
+"""Proposal authority, real PostgreSQL persistence and normal promotion fencing."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import importlib
 import importlib.util
 import json
-import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +26,6 @@ from cairn.authority.credentials import GrantOperation
 from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue.audit import Classification
-from cairn.catalogue.sqlite import _open_write_connection
 from cairn.catalogue.transactions import (
     Committed,
     FailureCode,
@@ -141,7 +139,7 @@ def test_i27_direct_key_refusal_is_safe_and_audited(
     tables = [
         name
         for name in catalogue_rows.tables(tmp_path)
-        if not name.startswith("audit_") and name != "sqlite_sequence"
+        if not name.startswith("audit_")
     ]
     before = {name: h._rows(tmp_path, f'SELECT * FROM "{name}"') for name in tables}
     audit_count = len(h._audit_rows(tmp_path))
@@ -448,7 +446,11 @@ def test_proposal_target_may_be_the_source_scope_itself(
 
 @pytest.mark.parametrize(
     "reason",
-    ["", "é" * 2049, "-----BEGIN RSA PRIVATE KEY-----"],
+    [
+        "",
+        "é" * 2049,
+        "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
+    ],
     ids=["empty", "bytes", "secret"],
 )
 @pytest.mark.parametrize("method", ["propose", "reject"])
@@ -548,23 +550,6 @@ def test_acceptance_boundaries_and_changed_command_replay(
     assert h._rows(tmp_path, "SELECT count(*) FROM facts") == [(2,)]
 
 
-@pytest.mark.sqlite_only
-def test_proposal_records_are_append_only(catalogue: Catalogue, tmp_path: Path) -> None:
-    seed(tmp_path)
-    p, s = proposal(), service(tmp_path)
-    assert isinstance(invoke(s, "propose", p), Committed)
-    assert isinstance(
-        invoke(s, "reject", api().RejectProposal(p.scope, p.proposal_id, "No")),
-        Committed,
-    )
-    for table in ("memory_proposals", "memory_proposal_decisions"):
-        with _open_write_connection(tmp_path, create=False) as connection:
-            with pytest.raises(sqlite3.IntegrityError):
-                connection.execute(f"DELETE FROM {table}")
-            with pytest.raises(sqlite3.IntegrityError):
-                connection.execute(f"UPDATE {table} SET proposal_id = proposal_id")
-
-
 def test_hidden_evidence_and_unknown_evidence_have_identical_denials_and_audit(
     catalogue: Catalogue,
     tmp_path: Path,
@@ -627,47 +612,35 @@ def test_failed_decision_insert_rolls_back_normal_publication(
 ) -> None:
     """The decision insert fails inside the promotion's callback: its
     savepoint and the whole publication roll back, and the refusal is a
-    committed denial, ``Rejected(IDEMPOTENCY_CONFLICT)``. On SQLite the
-    insert is refused by a trigger, written through the fixture's schema
-    tamper, and the product sees ``SqliteConstraintViolation``; on
-    PostgreSQL a trigger would change the definition digest, so the fault
-    is injected at the store's send (``failing_at``, decision 6): the
+    committed denial, ``Rejected(IDEMPOTENCY_CONFLICT)``. The test injects
+    the fault at the send seam using ``failing_at``: the
     registered insert with ``target_classification`` invalid, refused by
-    its CHECK, and the product sees ``StoreConstraintViolation``. Both take
+    its CHECK, and the product sees ``StoreConstraintViolation``. This takes
     the same branch; the trace of the store's sends is PostgreSQL's."""
     seed(tmp_path)
     p, s = proposal(), service(tmp_path)
     assert isinstance(invoke(s, "propose", p), Committed)
-    if catalogue.backend == "sqlite":
-        with h._tampered(catalogue, tmp_path, "schema") as connection:
-            connection.execute(
-                "CREATE TRIGGER test_refuse_decision BEFORE INSERT ON "
-                "memory_proposal_decisions "
-                "BEGIN SELECT RAISE(ABORT, 'synthetic_failure'); END"
-            )
+    with failing_at(
+        tmp_path,
+        _DECISION,
+        9,
+        b"invalid",
+        "ck_memory_proposal_decisions_target_classification",
+    ) as fault:
         result = invoke(s, "accept", accept(p))
-    else:
-        with failing_at(
-            tmp_path,
-            _DECISION,
-            9,
-            b"invalid",
-            "ck_memory_proposal_decisions_target_classification",
-        ) as fault:
-            result = invoke(s, "accept", accept(p))
-        before = [(text.split(" (")[0], status) for text, status in fault.before()]
-        assert ("INSERT INTO facts", ("COMMAND_OK",)) in before
-        assert ("INSERT INTO projection_outbox", ("COMMAND_OK",)) in before
-        after = [text for text, _ in fault.after()]
-        assert after[0] == "ROLLBACK TO SAVEPOINT cairn_attempt"
-        rollback = after.index("ROLLBACK")
-        assert "COMMIT" not in after[:rollback]
-        # The idempotency record follows the callback: it was never sent.
-        assert not [
-            text
-            for text, _ in fault.trace
-            if text.startswith("INSERT INTO idempotency_records")
-        ]
+    before = [(text.split(" (")[0], status) for text, status in fault.before()]
+    assert ("INSERT INTO facts", ("COMMAND_OK",)) in before
+    assert ("INSERT INTO projection_outbox", ("COMMAND_OK",)) in before
+    after = [text for text, _ in fault.after()]
+    assert after[0] == "ROLLBACK TO SAVEPOINT cairn_attempt"
+    rollback = after.index("ROLLBACK")
+    assert "COMMIT" not in after[:rollback]
+    # The idempotency record follows the callback: it was never sent.
+    assert not [
+        text
+        for text, _ in fault.trace
+        if text.startswith("INSERT INTO idempotency_records")
+    ]
     assert isinstance(result, Rejected)
     assert result.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
     # The denial the refusal returns was committed, as its receipt says.
@@ -681,7 +654,7 @@ def test_failed_decision_insert_rolls_back_normal_publication(
 
 
 @pytest.mark.parametrize("identity", ["bad", None])
-def test_malformed_proposal_identity_is_audited_before_sqlite(
+def test_malformed_proposal_identity_is_audited_before_storage(
     catalogue: Catalogue, tmp_path: Path, identity: Any
 ) -> None:
     seed(tmp_path)
@@ -997,7 +970,7 @@ def test_stored_decode_families_have_one_opaque_list_refusal(
                 {"trust": "unknown"},
                 defeated=("ck_facts_trust",),
             )
-    elif catalogue.backend == "postgres":
+    else:
         table, key_column, change, defeated = _DECODE_DAMAGE[corruption]
         h._rewritten(
             catalogue,
@@ -1008,8 +981,6 @@ def test_stored_decode_families_have_one_opaque_list_refusal(
             change,
             defeated=defeated,
         )
-    else:
-        _sqlite_decode_damage(tmp_path, corruption)
     before = len(h._audit_rows(tmp_path))
     result = invoke(s, "list", api().ListProposals(p.scope))
     assert isinstance(result, Rejected)
@@ -1040,7 +1011,7 @@ _DECODE_WRITES: dict[str, tuple[str, tuple[object, ...]]] = {
         ("x" * 36,),
     ),
 }
-# On PostgreSQL, the corruptions an unnamed CHECK refuses on SQLite:
+# Corruptions that require bypassing named CHECKs:
 # (table, key column, change, the constraints that refuse it), each row
 # keyed by the proposal. decision_enum's state is refused by two, the
 # state's own and the state's form.
@@ -1061,29 +1032,6 @@ _DECODE_DAMAGE: dict[str, tuple[str, str, dict[str, object], tuple[str, ...]]] =
         ),
     ),
 }
-
-
-def _sqlite_decode_damage(path: Path, corruption: str) -> None:
-    """The two SQLite corruptions an unnamed CHECK refuses, which no tamper
-    mode can name (``test_mutations._sqlite_unchecked_write``, which proves
-    the CHECK refuses before it bypasses it): target_json by
-    memory_proposals.target_segments' column CHECK (json_valid), and
-    decision_enum by memory_proposal_decisions.state's column CHECK and the
-    table's state-form CHECK. Each passes its own table's no-update trigger
-    alone, with the foreign keys on: neither value breaks one."""
-    if corruption == "target_json":
-        h._sqlite_unchecked_write(
-            path,
-            "memory_proposals",
-            "UPDATE memory_proposals SET target_segments=?",
-            ("[broken",),
-        )
-    else:
-        h._sqlite_unchecked_write(
-            path,
-            "memory_proposal_decisions",
-            "UPDATE memory_proposal_decisions SET state='unknown'",
-        )
 
 
 @pytest.mark.parametrize(

@@ -38,7 +38,6 @@ from cairn.catalogue.sql_scan import (
 from cairn.catalogue.store import StoreError, Utf8Text
 
 ParameterType = Literal["text", "bytea", "bigint", "double precision"]
-Dialect = Literal["sqlite", "postgres"]
 
 FORMAT: Final = 1
 RESOURCE: Final = "statements.json"
@@ -49,7 +48,7 @@ TYPE_OIDS: Final[Mapping[ParameterType, int]] = {
     "bigint": 20,
     "double precision": 701,
 }
-# SQLite's own limit on the values of one statement.
+# Bound the sizes of shape expansions and the positional type vector.
 MAX_VALUES: Final = 32766
 _BIGINT_MIN: Final = -(2**63)
 _BIGINT_MAX: Final = 2**63 - 1
@@ -102,7 +101,6 @@ class Parameter:
 @dataclass(frozen=True, slots=True)
 class RegisteredStatement:
     shape: Shape
-    sqlite_shape: Shape | None
     verb: str
     parameters: tuple[Parameter, ...]
     sites: tuple[str, ...]
@@ -124,7 +122,7 @@ class RegisteredStatement:
 class Bound:
     """What a store sends: the driver text, the types by position and the
     values, each row checked. ``rows`` has one row for ``execute``.
-    ``text`` is the registered shape of the registry's dialect rendered at
+    ``text`` is the registered PostgreSQL shape rendered at
     the call's list lengths, never the caller's own text, which ``Bound``
     does not hold: two caller texts of one shape send the same text."""
 
@@ -166,44 +164,31 @@ def check_value(value: object, expected: ParameterType) -> None:
 
 
 class StatementRegistry:
-    """The registered shapes of one dialect's texts, looked up by shape."""
+    """The registered PostgreSQL texts, looked up by shape."""
 
-    __slots__ = ("_by_shape", "_cache", "_dialect", "_statements")
+    __slots__ = ("_by_shape", "_cache", "_statements")
     _by_shape: dict[Shape, RegisteredStatement]
     _cache: dict[str, tuple[RegisteredStatement, tuple[int, ...]] | None]
-    _dialect: Dialect
     _statements: tuple[RegisteredStatement, ...]
 
     def __init__(self, *_: object) -> None:
         raise TypeError("a registry is built by StatementRegistry.from_document")
 
     @classmethod
-    def from_document(
-        cls, document: Mapping[str, Any], *, dialect: Dialect = "postgres"
-    ) -> StatementRegistry:
+    def from_document(cls, document: Mapping[str, Any]) -> StatementRegistry:
         """The registry a generated document describes. Under ``src/``
         only ``packaged_registry`` calls this (a static test holds it)."""
         statements = tuple(_statement(entry) for entry in _entries(document))
         by_shape: dict[Shape, RegisteredStatement] = {}
         for statement in statements:
-            key = (
-                statement.sqlite_shape or statement.shape
-                if dialect == "sqlite"
-                else statement.shape
-            )
-            if key in by_shape:
+            if statement.shape in by_shape:
                 raise StatementRefused("statement_registry_invalid")
-            by_shape[key] = statement
+            by_shape[statement.shape] = statement
         registry = object.__new__(cls)
         registry._statements = statements
         registry._by_shape = by_shape
         registry._cache = {}
-        registry._dialect = dialect
         return registry
-
-    @property
-    def dialect(self) -> Dialect:
-        return self._dialect
 
     @property
     def statements(self) -> tuple[RegisteredStatement, ...]:
@@ -257,13 +242,11 @@ class StatementRegistry:
             for value, expected in zip(values, types, strict=True):
                 check_value(value, expected)
             checked.append(values)
-        shape = (
-            statement.sqlite_shape or statement.shape
-            if self._dialect == "sqlite"
-            else statement.shape
-        )
         return Bound(
-            statement, to_pyformat(shape.render(lengths)), types, tuple(checked)
+            statement,
+            to_pyformat(statement.shape.render(lengths)),
+            types,
+            tuple(checked),
         )
 
 
@@ -322,8 +305,6 @@ def _statement(entry: Mapping[str, Any]) -> RegisteredStatement:
     if not isinstance(entry, Mapping):
         raise StatementRefused("statement_registry_invalid")
     shape = _shape(entry.get("text"))
-    sqlite_raw = entry.get("sqlite_text")
-    sqlite_shape = None if sqlite_raw is None else _shape(sqlite_raw)
     parameters = entry.get("parameters")
     verb = entry.get("verb")
     sites = entry.get("sites", [])
@@ -336,12 +317,10 @@ def _statement(entry: Mapping[str, Any]) -> RegisteredStatement:
     ):
         raise StatementRefused("statement_registry_invalid")
     parsed = tuple(_parameter(p) for p in parameters)
-    for candidate in (shape, sqlite_shape):
-        if candidate is not None and not _aligned(candidate, parsed):
-            raise StatementRefused("statement_registry_invalid")
+    if not _aligned(shape, parsed):
+        raise StatementRefused("statement_registry_invalid")
     return RegisteredStatement(
         shape=shape,
-        sqlite_shape=sqlite_shape,
         verb=verb,
         parameters=parsed,
         sites=tuple(sites),
@@ -357,6 +336,6 @@ def load_document() -> dict[str, Any]:
 
 
 @cache
-def packaged_registry(dialect: Dialect = "postgres") -> StatementRegistry:
-    """The registry shipped with Cairn, loaded once per dialect."""
-    return StatementRegistry.from_document(load_document(), dialect=dialect)
+def packaged_registry() -> StatementRegistry:
+    """The PostgreSQL registry shipped with Cairn."""
+    return StatementRegistry.from_document(load_document())

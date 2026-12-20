@@ -4,9 +4,9 @@ Every corpus positive is driven through every screened field of every
 `/v1` operation — the custody fields I-74 names per command and the
 boundary addressing fields P-27 walks — on the run's transport, against
 one dedicated instance with the Attic enabled. Afterwards the sweep
-asserts absence of every positive's content from a full dump of both
-SQLite files (catalogue including the outbox tables, and the Attic),
-from the captured safe logs, and from the rendered metrics.
+checks that no positive's content appears in committed catalogue rows
+(including the outbox tables and the Attic), captured safe logs or
+rendered metrics.
 
 No corpus content may appear in a test name, a parametrisation ID or an
 assertion message: the sweep therefore runs as one test that accumulates
@@ -14,14 +14,8 @@ leak descriptions naming only the rule identity and the sink, and every
 request must be refused — a corpus positive that commits anywhere is
 itself a failure.
 
-One slot carries a ruled carve-out. I-97 screens the decoded evidence
-payload with the pattern rules only, so a positive that trips nothing but
-the statistical rules would now commit through the `evidence_payload`
-slot — the priced residual, pinned as admitted behaviour by
-`test_screen_matrix.py` rather than swept here. Those positives skip that
-one slot and every other slot still refuses them; a positive any pattern
-rule catches is still driven through the payload slot and must still be
-refused there.
+Every slot, the decoded evidence payload included, is judged by the same
+same rules (I-107), so every positive is driven through every slot.
 """
 
 from pathlib import Path
@@ -39,10 +33,6 @@ from support import catalogue_scan
 from support.catalogue_fixture import Catalogue
 from transport import Body, OperationOutcome, TransportClient
 
-from cairn.screening import SecretScreen
-from cairn.screening.policy import STATISTICAL_RULES
-
-ATTIC_FILENAME = "attic.sqlite3"
 UNKNOWN_UUID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
 Slot = tuple[str, str]
@@ -289,16 +279,6 @@ async def call(
     raise AssertionError(operation)
 
 
-def _pattern_refused(content: str) -> bool:
-    """Whether the payload slot still refuses this positive under I-97: at
-    least one non-statistical rule fires on it. Derived from the rule
-    partition over a fully screened field, not from the payload path's own
-    behaviour — using the exemption to predict the exemption would prove
-    nothing."""
-    findings = SecretScreen().screen("facts[0].body", content)
-    return any(finding.rule not in STATISTICAL_RULES for finding in findings)
-
-
 def _tokens(content: str) -> list[str]:
     """The searchable fragments of a positive: whitespace-delimited runs
     of at least 16 characters — ``test_policy.py``'s convention — falling
@@ -353,31 +333,17 @@ async def _sweep(
         seeded_ids = seeded.result["fact_ids"]
         assert isinstance(seeded_ids, list)
         live_fact_id = str(seeded_ids[0])
-        payload_slot_skips = 0
         swept = 0
         for entry in entries:
             for slot in SLOTS:
-                if slot == ("ingest", "evidence_payload"):
-                    if not payload:
-                        continue
-                    if not _pattern_refused(entry["content"]):
-                        # I-97: a statistical-only positive now commits
-                        # through this one slot; its admission is pinned in
-                        # ``test_screen_matrix.py``, not swept here.
-                        payload_slot_skips += 1
-                        continue
+                if slot == ("ingest", "evidence_payload") and not payload:
+                    continue
                 operation, body = build_request(slot, entry["content"], live_fact_id)
                 outcome = await call(client, operation, body, token)
                 swept += 1
                 if outcome.succeeded:
                     committed.append((entry["rule"], f"{slot[0]}:{slot[1]}"))
-        if payload:
-            assert payload_slot_skips, "the I-97 carve-out must actually be exercised"
-            assert payload_slot_skips < len(entries), (
-                "some positive must still reach the payload slot"
-            )
-        else:
-            assert swept == len(entries) * (len(SLOTS) - 1)
+        assert swept == len(entries) * (len(SLOTS) if payload else len(SLOTS) - 1)
         metrics_response = await running.http.get("/metrics")
 
     assert not committed, f"corpus positives were accepted at {sorted(set(committed))}"
@@ -386,15 +352,7 @@ async def _sweep(
     assert instance.count("facts") == 1
     assert instance.count("fact_invalidations") == 0
 
-    # The catalogue: every value of every committed row on either backend
-    # and, where the catalogue is a SQLite file, its bytes as well. The
-    # Attic's file, where there is one.
     stored = catalogue_scan.scan(instance.data_path)
-    sqlite = instance.catalogue.backend == "sqlite"
-    catalogue_blob = instance.catalogue_bytes() if sqlite else b""
-    attic_path = instance.data_path / ATTIC_FILENAME
-    attic_blob = attic_path.read_bytes() if attic_path.exists() else b""
-    assert payload or not attic_path.exists()
     outbox_rows = instance.count("evidence_outbox")
     projection_rows = instance.count("projection_outbox")
     captured = capsys.readouterr()
@@ -402,18 +360,14 @@ async def _sweep(
 
     leaks: list[tuple[str, str]] = []
     for entry in entries:
-        searched = _tokens(entry["content"])
-        assert searched, f"nothing searchable for {entry['rule']}"
+        # The secret itself as well as the content's long runs: a sink that
+        # kept only the secret, reformatted or cut from its context, leaks.
+        assert entry["material"], f"no material for {entry['rule']}"
+        searched = [entry["material"], *_tokens(entry["content"])]
         for token_text in searched:
             token_bytes = token_text.encode("utf-8")
             if stored.find(token_bytes):
                 leaks.append((entry["rule"], "catalogue-rows"))
-            for sink, blob in (
-                ("catalogue", catalogue_blob),
-                ("attic", attic_blob),
-            ):
-                if token_bytes in blob:
-                    leaks.append((entry["rule"], sink))
             for sink, text in (
                 ("stdout-log", captured.out),
                 ("stderr-log", captured.err),
@@ -435,9 +389,7 @@ async def test_every_corpus_positive_leaves_no_trace_anywhere(
     capsys: pytest.CaptureFixture[str],
     catalogue: Catalogue,
 ) -> None:
-    """Every slot, the exact evidence payload included, with the Attic on:
-    SQLite's file, or on PostgreSQL its table, which the logical scan reads
-    with the rest of the catalogue. Either holds no payload."""
+    """Every slot, including exact evidence, with the Attic enabled."""
     instance = Instance(tmp_path, "LEAK-SWEEP", catalogue=catalogue, attic=True)
     await _sweep(instance, transport, capsys, payload=True)
     assert instance.attic_rows() == 0
@@ -451,7 +403,7 @@ async def test_every_corpus_positive_leaves_no_trace_without_the_attic(
     catalogue: Catalogue,
 ) -> None:
     """The same sweep over every slot the screen reads on an instance with
-    no Attic, on both backends: the catalogue's rows, the logs and the
+    no Attic: the catalogue's rows, the logs and the
     metrics hold no swept content."""
     instance = Instance(tmp_path, "LEAK-SWEEP-ROWS", catalogue=catalogue)
     await _sweep(instance, transport, capsys, payload=False)

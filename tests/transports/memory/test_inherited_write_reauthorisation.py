@@ -8,11 +8,7 @@ from uuid import uuid4
 import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions
 
 
@@ -22,7 +18,7 @@ def anyio_backend() -> str:
 
 
 def inventory(instance: Instance) -> tuple[int, ...]:
-    with read_connection(instance.data_path) as con:
+    with instance.write() as con:
         return tuple(
             con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in ("facts", "fact_invalidations", "idempotency_records")
@@ -76,7 +72,7 @@ async def test_memory_inherited_write_checks_grant_after_outer_gate(
             if loss == "expiry":
                 instance.clock.now = start.replace(year=2041)
             else:
-                with _open_write_connection(instance.data_path, create=False) as con:
+                with instance.write() as con:
                     grant = con.execute(
                         "SELECT grant_id FROM grants WHERE principal_id = ?",
                         (str(principal),),
@@ -90,7 +86,6 @@ async def test_memory_inherited_write_checks_grant_after_outer_gate(
                             "synthetic_race",
                         ),
                     )
-                    con.commit()
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(
@@ -100,12 +95,14 @@ async def test_memory_inherited_write_checks_grant_after_outer_gate(
         assert raced
         assert result.get("failure", {}).get("code") == "authorisation_denied", result
         assert inventory(instance) == before
-        with read_connection(instance.data_path) as con:
-            event = json.loads(
-                con.execute(
-                    "SELECT canonical_event FROM audit_events ORDER BY rowid DESC LIMIT 1"
-                ).fetchone()[0]
-            )
+        # The last event written: by the writing transaction (requests here
+        # are served one at a time, so transaction ids follow commit order),
+        # then by the row's place in the append-only table.
+        ((last,),) = instance.rows(
+            "SELECT canonical_event FROM audit_events "
+            "ORDER BY xmin::text::bigint DESC, ctid DESC LIMIT 1"
+        )
+        event = json.loads(last)
         assert event["outcome"] == "deny"
         assert event["correlation_id"] == result["failure"]["correlation_id"]
 

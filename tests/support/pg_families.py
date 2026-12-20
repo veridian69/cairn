@@ -6,7 +6,7 @@ The capture registers only the shapes the suite happens to issue. For the
 sites that build their SQL from a fixed set of table names or from optional
 clauses, that is not enough: a member no test reaches would be refused on
 PostgreSQL. So each family is enumerated here from the code itself, and the
-tool's ``generate`` registers every member, at its producer site, beside
+tool's ``generate-pg`` registers every member, at its producer site, beside
 the captured shapes.
 
 How each family is enumerated: the fixed set is taken from the code, by
@@ -30,7 +30,6 @@ import ast
 import sys
 import typing
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,7 +41,6 @@ import cairn.authority.proposals as proposals
 import cairn.authority.retrieval as retrieval
 import cairn.authority.sessions as sessions
 import cairn.authority.source_time as source_time
-import cairn.catalogue.extraction_cache as extraction_cache
 import cairn.catalogue.proposal_verification as proposal_verification
 import cairn.catalogue.session_verification as session_verification
 from cairn.authority.memory_types import MemoryFact
@@ -61,11 +59,11 @@ from support.pg_statements import (
     _own_nodes,
     _parameter_names,
     carries_site_sql,
+    default_classifier,
     function_sites,
     site_at,
     site_name,
 )
-from support.sql_shapes import default_classifier
 
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
 IDENTITY = UUID("11111111-1111-4111-8111-111111111111")
@@ -188,31 +186,6 @@ def _loop_members(module: Any, start: str, qualname: str | None = None) -> list[
 # --- The families ----------------------------------------------------------------
 
 
-def _extraction_cache() -> list[Member]:
-    """``ExtractionCacheStore._read``: the table is one of the cache tables
-    (``_CACHE_KIND_BY_TABLE``), with an ``ORDER BY`` suffix for the
-    extraction table and a ``fact_id`` filter when the caller passes one.
-    The public readers are called with and without a fact."""
-    recorder = _Recorder()
-
-    class Store:
-        @contextmanager
-        def read(self) -> Iterator[_Recorder]:
-            yield recorder
-
-    cache = extraction_cache.ExtractionCacheStore.__new__(
-        extraction_cache.ExtractionCacheStore
-    )
-    cache._store = Store()  # type: ignore[assignment]
-    cache._logger = None
-    cache.get("key")
-    cache.get("key", "fact")
-    cache.get_embedding("key")
-    tables = {text.split()[3] for text, _ in recorder.members}
-    assert tables == set(extraction_cache._CACHE_KIND_BY_TABLE)
-    return recorder.members
-
-
 def _proposal_rows() -> list[Member]:
     """``proposal_verification._rows``: every call's table and columns."""
     recorder = _Recorder()
@@ -312,7 +285,6 @@ def _retrieve_ancestry() -> list[Member]:
 
 # Each family's enumerator and the number of shapes it yields.
 FAMILIES: dict[str, tuple[Callable[[], list[Member]], int]] = {
-    "extraction_cache.ExtractionCacheStore._read": (_extraction_cache, 3),
     "proposal_verification._rows": (_proposal_rows, 5),
     "proposal_verification._History._recorded": (_proposal_outboxes, 2),
     "session_verification._rows": (_session_rows, 10),
@@ -341,11 +313,7 @@ _SLOTS = (
     "normalise folds into one shape"
 )
 _CONSTANT = "interpolates only a module constant: one text"
-_DIALECT = (
-    "interpolates only the connection's octets or octet_length, one text per "
-    "dialect; the PostgreSQL text is the entry's text and the SQLite text "
-    "its sqlite_text"
-)
+_OCTETS = "interpolates a PostgreSQL octet expression with a fixed column"
 _LITERAL_CLAUSES = (
     "interpolates only ? lists and clauses the function builds from literals "
     "unconditionally: one shape"
@@ -360,6 +328,8 @@ EXEMPT: dict[str, str] = {
     "src/cairn/authority/memory.py::CairnMemory._links#1": _LITERAL_CLAUSES,
     "src/cairn/authority/memory.py::CairnMemory._links#2": _LITERAL_CLAUSES,
     "src/cairn/authority/memory.py::CairnMemory._candidates#1": _SLOTS,
+    "src/cairn/authority/memory.py::_search_keys#1": _SLOTS,
+    "src/cairn/authority/memory.py::_search_keys#2": _SLOTS,
     "src/cairn/authority/memory.py::_superseded#1": _SLOTS,
     "src/cairn/authority/mutations.py::_load_sources#1": _SLOTS,
     "src/cairn/authority/mutations.py::_revalidate_promotion#1": _SLOTS,
@@ -371,15 +341,20 @@ EXEMPT: dict[str, str] = {
     "src/cairn/authority/proposals.py::_load#1": _CONSTANT,
     "src/cairn/authority/proposals.py::_load_decision#1": _CONSTANT,
     "src/cairn/authority/proposals.py::CairnProposals.list.<locals>.work#1": _SLOTS,
-    "src/cairn/authority/retrieval.py::_index_pending#1": _SLOTS,
     "src/cairn/authority/retrieval.py::_assertion_fact_ids#1": _SLOTS,
     "src/cairn/authority/retrieval.py::_load_candidates#1": _SLOTS,
     "src/cairn/authority/retrieval.py::_load_candidates#2": _SLOTS,
-    "src/cairn/catalogue/proposal_verification.py::_History._acceptance#1": _DIALECT,
-    "src/cairn/catalogue/verification.py::_verify_assertions#1": _DIALECT,
-    "src/cairn/catalogue/verification.py::_verify_evidence_records#1": _DIALECT,
-    "src/cairn/catalogue/verification.py::_verify_facts#1": _DIALECT,
-    "src/cairn/catalogue/verification.py::_verify_invalidations#1": _DIALECT,
+    site_name(
+        "src/cairn/catalogue/proposal_verification.py", "_History._acceptance", 1
+    ): _OCTETS,
+    site_name("src/cairn/catalogue/verification.py", "_verify_assertions", 1): _OCTETS,
+    site_name(
+        "src/cairn/catalogue/verification.py", "_verify_evidence_records", 1
+    ): _OCTETS,
+    site_name("src/cairn/catalogue/verification.py", "_verify_facts", 1): _OCTETS,
+    site_name(
+        "src/cairn/catalogue/verification.py", "_verify_invalidations", 1
+    ): _OCTETS,
     "src/cairn/projection/repair.py::rows_remain.<locals>.work#1": _SLOTS,
 }
 
@@ -394,39 +369,15 @@ EXEMPT: dict[str, str] = {
 NOT_SQL: dict[str, tuple[str, str]] = {
     "src/cairn/authority/evidence_read.py::_fetch_checked#1": (
         "attic.fetch",
-        "attic.fetch: an Attic's read: a file, or PostgresAttic's own sites",
-    ),
-    "src/cairn/authority/sessions.py::CairnSessions._mutate.<locals>.mutation#2": (
-        "self._write",
-        "CairnSessions._write: a method whose own seam calls are sites",
+        "attic.fetch: the Attic's read through its own statement sites",
     ),
     "src/cairn/client/cli.py::run#1": (
         "execute",
         "cli.execute: the client's command line",
     ),
-    "src/cairn/client/conversation.py::ConversationAdapter._call_untracked#1": (
-        "self._write",
-        "ConversationAdapter._write: writes a result to the host",
-    ),
-    "src/cairn/client/turn_receipts.py::ReceiptJournal.begin#1": (
-        "_write",
-        "turn_receipts._write: writes a receipt file",
-    ),
-    "src/cairn/client/turn_receipts.py::ReceiptJournal.create#1": (
-        "_write",
-        "turn_receipts._write: writes a receipt file",
-    ),
-    "src/cairn/client/turn_receipts.py::ReceiptJournal.finish#1": (
-        "_write",
-        "turn_receipts._write: writes a receipt file",
-    ),
-    "src/cairn/client/turn_receipts.py::ReceiptJournal.open#2": (
-        "_write",
-        "turn_receipts._write: writes a receipt file",
-    ),
     "src/cairn/evidence/reconciliation.py::reconcile_evidence#2": (
         "attic.fetch",
-        "attic.fetch: an Attic's read: a file, or PostgresAttic's own sites",
+        "attic.fetch: the Attic's read through its own statement sites",
     ),
 }
 

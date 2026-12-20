@@ -15,7 +15,7 @@ from memory_support import REALM, REPO, SCOPE, Api, Instance, serve
 
 from cairn.authority import memory, memory_pages
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.memory import MemoryClient
 from cairn.transports.mcp.mount import MOUNT_PATH
 
@@ -23,6 +23,15 @@ from cairn.transports.mcp.mount import MOUNT_PATH
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+def _events_of(instance: Instance, correlation_id: str) -> list[dict[str, Any]]:
+    """Every audit event of the request ``correlation_id``."""
+    events = [
+        json.loads(raw)
+        for (raw,) in instance.rows("SELECT canonical_event FROM audit_events")
+    ]
+    return [event for event in events if event.get("correlation_id") == correlation_id]
 
 
 def _facts(body: str, **extra: Any) -> dict[str, Any]:
@@ -152,7 +161,7 @@ async def test_changed_body_cannot_probe_a_superseding_key_after_retrieve_revoca
     instance = Instance(tmp_path)
     principal, token = instance.add_actor(operations=["ingest"])
     retrieve = str(uuid4())
-    with _open_write_connection(instance.data_path, create=False) as con:
+    with instance.write() as con:
         con.execute(
             "INSERT INTO grants SELECT ?, principal_id, realm_id, scope_segments, "
             """'["retrieve"]', read_clearance, write_classifications, """
@@ -160,7 +169,6 @@ async def test_changed_body_cannot_probe_a_superseding_key_after_retrieve_revoca
             "WHERE principal_id = ?",
             (retrieve, str(principal)),
         )
-        con.commit()
     key = str(uuid4())
     async with serve(instance) as http:
         api = Api(http, token, transport)
@@ -173,7 +181,7 @@ async def test_changed_body_cannot_probe_a_superseding_key_after_retrieve_revoca
             assert saved["outcome"] == "committed"
             conflict = await api.call("remember", changed, key=key)
             assert conflict["failure"]["code"] == "idempotency_conflict"
-        with _open_write_connection(instance.data_path, create=False) as con:
+        with instance.write() as con:
             con.execute(
                 "INSERT INTO grant_revocations VALUES (?, ?, ?, ?)",
                 (
@@ -183,17 +191,10 @@ async def test_changed_body_cannot_probe_a_superseding_key_after_retrieve_revoca
                     "superseded",
                 ),
             )
-            con.commit()
         denied = await api.call("remember", changed, key=key)
         assert denied["failure"]["code"] == "authorisation_denied"
         assert (await api.remember("Ingest is still live."))["outcome"] == "committed"
-    with _open_write_connection(instance.data_path, create=False) as con:
-        ((raw,),) = con.execute(
-            "SELECT canonical_event FROM audit_events "
-            "WHERE json_extract(canonical_event, '$.correlation_id') = ?",
-            (denied["failure"]["correlation_id"],),
-        ).fetchall()
-    event = json.loads(raw)
+    (event,) = _events_of(instance, denied["failure"]["correlation_id"])
     assert (event["chain_kind"], event["action_code"], event["reason_code"]) == (
         "instance",
         "invalidate",
@@ -281,8 +282,18 @@ async def test_upgraded_client_reads_ordinary_correct_data_at_each_rollout_stage
         writer = Api(http, token, write_transport)
         plain = await writer.remember("Quartz build uses port 8124.")
         assert plain["outcome"] == "committed"
-        assert set(plain["result"]) == {"assertion_id", "fact_ids", "evidence_id"}
+        # On PostgreSQL a new remember carries its advice (the contract's
+        # ``advice``): the fact was saved without questions.
+        assert set(plain["result"]) == {
+            "assertion_id",
+            "fact_ids",
+            "evidence_id",
+            "advice",
+        }
         (old,) = plain["result"]["fact_ids"]
+        assert plain["result"]["advice"] == [
+            {"fact_id": old, "codes": ["descriptors_absent"]}
+        ]
         (replacement,) = (await writer.remember(query))["result"]["fact_ids"]
         corrected = await writer.call(
             "correct",
@@ -477,17 +488,12 @@ def _assert_refusal(
 ) -> None:
     failure = response["failure"]
     assert failure["code"] == "invalid_request"
-    with _open_write_connection(instance.data_path, create=False) as connection:
-        (row,) = connection.execute(
-            "SELECT canonical_event FROM audit_events"
-            " WHERE json_extract(canonical_event, '$.correlation_id') = ?",
-            (failure["correlation_id"],),
-        ).fetchall()
+    (event,) = _events_of(instance, failure["correlation_id"])
+    with instance.write() as connection:
         assert connection.execute("SELECT count(*) FROM facts").fetchone() == (0,)
         assert connection.execute(
             "SELECT count(*) FROM fact_invalidations"
         ).fetchone() == (0,)
-    event = json.loads(row[0])
     assert event["outcome"] == "deny"
     assert event["chain_kind"] == "instance"
     assert event["action_code"] == "invalidate"

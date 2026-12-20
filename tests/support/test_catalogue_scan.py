@@ -1,9 +1,7 @@
-"""``support.catalogue_scan``, proven on both backends before the leak proofs
-rely on it (plan slice 4, PR C, "What the logical scan proves")."""
+"""Checks of PostgreSQL logical scanning, send recording and fault interception."""
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -12,17 +10,15 @@ from uuid import UUID
 
 import pytest
 
-from cairn.catalogue import postgres_store, sqlite_store
+from cairn.catalogue import postgres_store
 from cairn.catalogue.pg_statements import packaged_registry
 from cairn.catalogue.sql_scan import to_numbered
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.catalogue.store import StoreConstraintViolation, StoreError
 from support import catalogue_rows, catalogue_scan, pg_custody, tamper
 from support.catalogue_fixture import Catalogue
 from support.catalogue_scan import (
     FaultError,
     ScanError,
-    backend_of,
     disconnecting_at,
     discover,
     failing_at,
@@ -30,7 +26,6 @@ from support.catalogue_scan import (
     recording,
     replacing_at,
     scan,
-    sqlite_file_bytes,
 )
 from support.store import catalogue_store
 
@@ -70,31 +65,7 @@ def _plant(path: Path, label: str, verifier: bytes) -> None:
 def _independent_columns(
     catalogue: Catalogue, path: Path
 ) -> dict[tuple[str, str], tuple[str, ...]]:
-    """Every table and its columns, found without the scan's own filter:
-    on SQLite every table of the schema, SQLite's own told apart here in
-    Python by its rule, and each table's ``PRAGMA table_xinfo``; on
-    PostgreSQL the information schema, as the application role sees it."""
-    if catalogue.backend == "sqlite":
-        raw = sqlite3.connect(path / CATALOGUE_FILENAME)
-        try:
-            names = [
-                name
-                for (name,) in raw.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                )
-                if not name.lower().startswith("sqlite_")
-            ]
-            return {
-                ("main", name): tuple(
-                    row[1]
-                    for row in raw.execute(
-                        "PRAGMA table_xinfo(" + catalogue_scan._quoted(name) + ")"
-                    )
-                )
-                for name in names
-            }
-        finally:
-            raw.close()
+    """The application role's information schema, independent of the scan."""
     # The relation kinds the scan covers: base tables (plain and
     # partitioned) from the information schema, and materialised views,
     # which it does not list, from pg_matviews; never an ordinary view.
@@ -148,8 +119,7 @@ def test_discovery_is_the_databases_own_and_covers_every_table(
 
 
 def _drift(catalogue: Catalogue, *statements: str) -> None:
-    """The definition changed, as its owner may change it: on PostgreSQL
-    DDL as ``cairn_owner``; on SQLite on the file."""
+    """Change the catalogue definition as its owner."""
     with catalogue.tamper("scanned", "schema") as connection:
         for statement in statements:
             connection.execute(statement)
@@ -165,46 +135,29 @@ def _readable(catalogue: Catalogue, table: str) -> str:
 def test_a_generated_column_is_read(catalogue: Catalogue) -> None:
     path = _created(catalogue)
     _plant(path, CANARY, bytes(32))
-    if catalogue.backend == "sqlite":
-        _drift(
-            catalogue,
-            "ALTER TABLE principals ADD COLUMN shout TEXT "
-            "GENERATED ALWAYS AS (upper(label)) VIRTUAL",
-        )
-    else:
-        _drift(
-            catalogue,
-            "ALTER TABLE cairn.principals ADD COLUMN shout text "
-            "GENERATED ALWAYS AS (upper(label)) STORED",
-        )
-    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    _drift(
+        catalogue,
+        "ALTER TABLE cairn.principals ADD COLUMN shout text "
+        "GENERATED ALWAYS AS (upper(label)) STORED",
+    )
+    schema = "cairn"
     assert "shout" in discover(path)[schema, "principals"]
     # Only the generated column holds the canary's upper case.
     assert scan(path).find(CANARY.upper()) == [f"{schema}.principals.shout: text"]
 
 
-def test_a_table_whose_name_begins_like_sqlites_own_is_read(
+def test_a_table_in_the_index_schema_is_read(
     catalogue: Catalogue,
 ) -> None:
-    """``sqliteproof`` is no name SQLite reserves, though ``LIKE
-    'sqlite_%'`` matches it. On PostgreSQL the table is made in
-    ``cairn_index``, so that a real row there is found by the scan."""
+    """The scan discovers tables in the index schema and reads their rows."""
     path = _created(catalogue)
-    if catalogue.backend == "sqlite":
-        where = "main.sqliteproof"
-        _drift(
-            catalogue,
-            "CREATE TABLE sqliteproof (v TEXT)",
-            f"INSERT INTO sqliteproof (v) VALUES ('{CANARY}')",
-        )
-    else:
-        where = "cairn_index.sqliteproof"
-        _drift(
-            catalogue,
-            "CREATE TABLE cairn_index.sqliteproof (v text)",
-            _readable(catalogue, "cairn_index.sqliteproof"),
-            f"INSERT INTO cairn_index.sqliteproof (v) VALUES ('{CANARY}')",
-        )
+    where = "cairn_index.scan_probe"
+    _drift(
+        catalogue,
+        "CREATE TABLE cairn_index.scan_probe (v text)",
+        _readable(catalogue, "cairn_index.scan_probe"),
+        f"INSERT INTO cairn_index.scan_probe (v) VALUES ('{CANARY}')",
+    )
     assert scan(path).find(CANARY) == [f"{where}.v: text"]
 
 
@@ -212,12 +165,6 @@ def test_a_table_with_no_column_is_discovered_and_refused(
     catalogue: Catalogue,
 ) -> None:
     path = _created(catalogue)
-    if catalogue.backend == "sqlite":
-        # SQLite cannot hold the drift: a table has at least one column.
-        with pytest.raises(sqlite3.OperationalError):
-            _drift(catalogue, "CREATE TABLE hollow ()")
-        assert ("main", "hollow") not in discover(path)
-        return
     _drift(
         catalogue,
         "CREATE TABLE cairn.hollow ()",
@@ -231,8 +178,6 @@ def test_a_table_with_no_column_is_discovered_and_refused(
 def test_an_array_of_a_type_the_scan_does_not_know_fails_it(
     catalogue: Catalogue,
 ) -> None:
-    if catalogue.backend == "sqlite":
-        pytest.skip("SQLite has no array type and no UUID type to hold one")
     path = _created(catalogue)
     _drift(
         catalogue,
@@ -262,19 +207,16 @@ def test_a_needle_that_is_not_utf8_is_found_inside_a_character(
             (CREDENTIAL, TS, PRINCIPAL, tamper.utf8(_ACCENTED)),
         )
     found = scan(path)
-    if catalogue.backend == "sqlite":
-        assert found.find(_SPLIT) == ["main.fact_invalidations.reason: text"]
-    else:
-        assert found.find(_SPLIT) == [
-            "cairn.fact_invalidations.reason: bytes",
-            "cairn.fact_invalidations.reason: decoded text",
-        ]
-        (stored,) = (
-            value
-            for where, column, value in found.values
-            if (where, column) == ("cairn.fact_invalidations", "reason")
-        )
-        assert stored == _ACCENTED.encode()
+    assert found.find(_SPLIT) == [
+        "cairn.fact_invalidations.reason: bytes",
+        "cairn.fact_invalidations.reason: decoded text",
+    ]
+    (stored,) = (
+        value
+        for where, column, value in found.values
+        if (where, column) == ("cairn.fact_invalidations", "reason")
+    )
+    assert stored == _ACCENTED.encode()
 
 
 def test_a_view_is_neither_scanned_nor_a_discovery_error(
@@ -284,55 +226,30 @@ def test_a_view_is_neither_scanned_nor_a_discovery_error(
     On PostgreSQL a materialised view, which holds rows, is scanned."""
     path = _created(catalogue)
     _plant(path, CANARY, bytes(32))
-    if catalogue.backend == "sqlite":
-        _drift(
-            catalogue,
-            "CREATE VIEW drifted_view AS SELECT upper(label) AS shout FROM principals",
-        )
-        views, held = [("main", "drifted_view")], []
-    else:
-        _drift(
-            catalogue,
-            "CREATE VIEW cairn.drifted_view AS "
-            "SELECT upper(label) AS shout FROM cairn.principals",
-            _readable(catalogue, "cairn.drifted_view"),
-            "CREATE MATERIALIZED VIEW cairn.drifted_copy AS "
-            "SELECT upper(label) AS copied FROM cairn.principals",
-            _readable(catalogue, "cairn.drifted_copy"),
-        )
-        views, held = [("cairn", "drifted_view")], ["cairn.drifted_copy.copied: text"]
+    _drift(
+        catalogue,
+        "CREATE VIEW cairn.drifted_view AS "
+        "SELECT upper(label) AS shout FROM cairn.principals",
+        _readable(catalogue, "cairn.drifted_view"),
+        "CREATE MATERIALIZED VIEW cairn.drifted_copy AS "
+        "SELECT upper(label) AS copied FROM cairn.principals",
+        _readable(catalogue, "cairn.drifted_copy"),
+    )
+    views, held = [("cairn", "drifted_view")], ["cairn.drifted_copy.copied: text"]
     tables = discover(path)
     assert tables == _independent_columns(catalogue, path)
     assert not set(views) & tables.keys()
     assert scan(path).find(CANARY.upper()) == held
 
 
-def _stray_or_missing(catalogue: Catalogue, tmp_path: Path) -> tuple[Path, str]:
-    """On PostgreSQL a registered path with a stray SQLite catalogue file in
-    it; on SQLite, where a path cannot be registered, one that holds no
-    catalogue at all."""
-    if catalogue.backend == "sqlite":
-        return tmp_path / "nowhere", "holds no catalogue"
-    path = _created(catalogue)
-    (path / CATALOGUE_FILENAME).write_bytes(b"")
-    return path, "ambiguous"
-
-
-def test_an_ambiguous_or_missing_backend_is_refused_everywhere(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    path, why = _stray_or_missing(catalogue, tmp_path)
-    for attempt in (
-        lambda: backend_of(path),
-        lambda: discover(path),
-        lambda: scan(path),
-        lambda: sqlite_file_bytes(path),
-    ):
-        with pytest.raises(ScanError, match=why):
-            attempt()
-    with pytest.raises(ScanError, match=why):
-        with recording(path):
-            pass
+def test_an_unregistered_path_is_refused_everywhere(tmp_path: Path) -> None:
+    path = tmp_path / "unregistered"
+    path.mkdir()
+    for attempt in (discover, scan):
+        with pytest.raises(ScanError, match="no registered catalogue"):
+            attempt(path)
+    with pytest.raises(ScanError, match="no registered catalogue"), recording(path):
+        pass
 
 
 def test_a_recorder_that_heard_nothing_while_the_store_ran_fails(
@@ -344,24 +261,11 @@ def test_a_recorder_that_heard_nothing_while_the_store_ran_fails(
     path = _created(catalogue)
     catalogue.extend([READ], SITE)
     store = catalogue_store(path)
-    originals = [
-        (postgres_store, "_send", postgres_store._send),
-        (sqlite_store._Connection, "execute", sqlite_store._Connection.execute),
-        (
-            sqlite_store._WriteConnection,
-            "executemany",
-            sqlite_store._WriteConnection.executemany,
-        ),
-    ] + [
-        # The names the SQLite store opens its connections by, in its module.
-        (sqlite_store, opener, getattr(sqlite_store, opener))
-        for opener in ("read_connection", "_open_write_connection")
-    ]
+    original = postgres_store._send
     with pytest.raises(ScanError, match="recorded nothing"):
         with recording(path) as sent:
             with pytest.MonkeyPatch.context() as silence:
-                for owner, name, original in originals:
-                    silence.setattr(owner, name, original)
+                silence.setattr(postgres_store, "_send", original)
                 with store.read() as connection:
                     connection.execute(READ, (CANARY,)).fetchall()
     assert sent.statements == []
@@ -370,8 +274,7 @@ def test_a_recorder_that_heard_nothing_while_the_store_ran_fails(
     with pytest.raises(ScanError, match="recorded nothing"):
         with recording(path) as sent:
             with pytest.MonkeyPatch.context() as silence:
-                for owner, name, original in originals:
-                    silence.setattr(owner, name, original)
+                silence.setattr(postgres_store, "_send", original)
                 with store.read() as connection:
                     connection.execute(READ, (CANARY,)).fetchall()
             raise LookupError("what the body's test expected")
@@ -381,8 +284,7 @@ def test_a_recorder_that_heard_nothing_while_the_store_ran_fails(
         with pytest.raises(leaving):
             with recording(path) as sent:
                 with pytest.MonkeyPatch.context() as silence:
-                    for owner, name, original in originals:
-                        silence.setattr(owner, name, original)
+                    silence.setattr(postgres_store, "_send", original)
                     with store.read() as connection:
                         connection.execute(READ, (CANARY,)).fetchall()
                 raise leaving()
@@ -395,7 +297,7 @@ def test_a_planted_canary_is_found_in_text_and_in_raw_bytes(
     path = _created(catalogue)
     assert scan(path).find(CANARY) == []
     _plant(path, CANARY, b"\x01" + CANARY.encode() + b"\xff" * 16)
-    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    schema = "cairn"
     assert sorted(scan(path).find(CANARY)) == [
         f"{schema}.credentials.verifier: bytes",
         f"{schema}.principals.label: text",
@@ -480,7 +382,7 @@ def test_an_empty_discovery_fails_the_scan(catalogue: Catalogue) -> None:
 
 def test_an_unreadable_table_fails_the_scan(catalogue: Catalogue) -> None:
     path = _created(catalogue)
-    schema = "main" if catalogue.backend == "sqlite" else "cairn"
+    schema = "cairn"
     with pytest.raises(ScanError, match="could not be read"):
         scan(path, columns={(schema, "no_such_table"): ("x",)})
 
@@ -525,31 +427,6 @@ def test_an_empty_recording_fails(catalogue: Catalogue) -> None:
         pass
     with pytest.raises(ScanError, match="nothing was recorded"):
         sent.find(CANARY)
-
-
-def test_the_file_bytes_are_sqlites_alone(catalogue: Catalogue) -> None:
-    path = _created(catalogue)
-    _plant(path, CANARY, bytes(32))
-    if catalogue.backend == "sqlite":
-        assert CANARY.encode() in sqlite_file_bytes(path)
-    else:
-        with pytest.raises(ScanError, match="no SQLite catalogue file"):
-            sqlite_file_bytes(path)
-
-
-def test_the_sidecars_are_every_file_named_after_the_catalogue(
-    catalogue: Catalogue,
-) -> None:
-    """An empty copy counts as much as a journal does: the name decides."""
-    path = _created(catalogue)
-    if catalogue.backend == "postgres":
-        with pytest.raises(ScanError, match="no SQLite catalogue file"):
-            catalogue_scan.sqlite_sidecars(path)
-        return
-    assert catalogue_scan.sqlite_sidecars(path) == []
-    (path / (CATALOGUE_FILENAME + ".bak")).write_bytes(b"")
-    (path / "unrelated").write_bytes(b"")
-    assert catalogue_scan.sqlite_sidecars(path) == [CATALOGUE_FILENAME + ".bak"]
 
 
 # --- failing_at --------------------------------------------------------------------
@@ -635,16 +512,7 @@ def test_the_injection_refuses_a_value_that_is_not_texts_wire_form(
             pass
 
 
-@pytest.mark.parametrize("store_backend", ["sqlite"])
-def test_the_injection_is_refused_on_sqlite(catalogue: Catalogue) -> None:
-    path = _created(catalogue)
-    with pytest.raises(TypeError, match="PostgreSQL's"):
-        with failing_at(path, INSERT_PRINCIPAL, 2, b"invalid", KIND):
-            pass
-
-
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_injected_send_is_refused_by_the_named_check(catalogue: Catalogue) -> None:
     """The statement goes out as registered, in the store's own
     transaction, with one bound value replaced; the server's result is
@@ -668,7 +536,6 @@ def test_the_injected_send_is_refused_by_the_named_check(catalogue: Catalogue) -
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_block_that_ends_without_the_injection_firing_fails(
     catalogue: Catalogue,
 ) -> None:
@@ -686,7 +553,6 @@ def test_a_block_that_ends_without_the_injection_firing_fails(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_second_matching_send_is_not_altered(catalogue: Catalogue) -> None:
     """The first send is refused; the second goes out as the store bound
     it and lands; the block then fails, since exactly one send must
@@ -702,7 +568,6 @@ def test_a_second_matching_send_is_not_altered(catalogue: Catalogue) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_block_that_raises_fails_whatever_it_raised(catalogue: Catalogue) -> None:
     """``pytest.raises`` around the block would judge the fault inside it."""
     path = _created(catalogue)
@@ -713,7 +578,6 @@ def test_a_block_that_raises_fails_whatever_it_raised(catalogue: Catalogue) -> N
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_refusal_by_another_constraint_is_no_evidence(
     catalogue: Catalogue,
 ) -> None:
@@ -760,7 +624,6 @@ def _insert_credential(path: Path) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_injected_send_is_refused_by_the_named_foreign_key(
     catalogue: Catalogue,
 ) -> None:
@@ -779,7 +642,6 @@ def test_the_injected_send_is_refused_by_the_named_foreign_key(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_foreign_key_refusal_judged_as_a_check_fails_the_block(
     catalogue: Catalogue,
 ) -> None:
@@ -817,13 +679,12 @@ def test_an_aliased_or_listed_statement_is_no_target() -> None:
     numbered = to_numbered(RETRY)[0]
     with pytest.raises(LookupError, match="exactly this text"):
         catalogue_scan._registered(numbered)
-    listed = next(s for s in packaged_registry("postgres").statements if s.shape.lists)
+    listed = next(s for s in packaged_registry().statements if s.shape.lists)
     with pytest.raises(LookupError, match="IN list"):
         catalogue_scan._registered("".join(listed.shape.segments))
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_replacement_proves_only_a_changed_value_matching_no_row(
     catalogue: Catalogue,
 ) -> None:
@@ -854,7 +715,6 @@ def test_a_replacement_proves_only_a_changed_value_matching_no_row(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_disconnect_is_proved_at_its_send(catalogue: Catalogue) -> None:
     world = pg_custody.world_for(catalogue)
     work_id = world.enqueue(1, pg_custody.PAYLOAD)
@@ -872,14 +732,3 @@ def test_a_disconnect_is_proved_at_its_send(catalogue: Catalogue) -> None:
     assert (sent, what) == ("sent", "lost") and int(str(pid)) > 0
     # The termination took effect where it was aimed: the entry is unchanged.
     assert world.entries()[0][2] == 0
-
-
-@pytest.mark.parametrize("store_backend", ["sqlite"])
-def test_the_interceptions_are_refused_on_sqlite(catalogue: Catalogue) -> None:
-    path = _created(catalogue)
-    with pytest.raises(TypeError, match="PostgreSQL's"):
-        with disconnecting_at(path, RETRY):
-            pass
-    with pytest.raises(TypeError, match="PostgreSQL's"):
-        with replacing_at(path, RETRY, 4, OTHER):
-            pass

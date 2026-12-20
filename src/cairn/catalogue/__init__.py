@@ -1,12 +1,9 @@
 """Authoritative catalogue capability."""
 
-from cairn.catalogue.migration import (
-    Advanced,
+from cairn.catalogue.migration_common import (
     Created,
     Current,
     MigrationError,
-    MigrationResult,
-    migrate_catalogue,
 )
 from cairn.catalogue.verification import (
     VerificationError,
@@ -15,13 +12,10 @@ from cairn.catalogue.verification import (
 )
 
 __all__ = [
-    "Advanced",
     "Created",
     "Current",
     "MigrationError",
-    "MigrationResult",
     "VerificationError",
     "VerificationReport",
-    "migrate_catalogue",
     "verify_catalogue",
 ]

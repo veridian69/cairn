@@ -159,7 +159,7 @@ knowledge or strengthen trust. The Python client wraps them as
 the budget and goes on. `recall-page` instead stops before the first whole
 record that would exceed the remaining budget (a monotone prefix) and leaves it
 for the next page; if that record would be the page's first, it refuses with
-`page_budget_too_small`. Its `relevance` order is the `fused/v1` order without
+`page_budget_too_small`. Its `relevance` order is the fused order without
 folding or predecessors; `newest` and `oldest` sort the same eligible set by
 time. Paging covers at most the first 4,096 eligible facts (see
 `selection_complete`), and every page re-checks grants, clearance, validity

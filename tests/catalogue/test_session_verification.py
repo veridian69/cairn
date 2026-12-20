@@ -2,15 +2,10 @@
 
 import hashlib
 import json
-import sqlite3
-import subprocess
-import sys
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
@@ -18,7 +13,6 @@ import pytest
 import test_verification as f
 from support import tamper
 from support.catalogue_fixture import Catalogue
-from support.store import catalogue_store
 
 from cairn.authority import session_types as api
 from cairn.authority.custody import FactDraft, SourceType
@@ -37,7 +31,6 @@ from cairn.catalogue.session_verification import (
     SessionVerificationError,
     verify_sessions,
 )
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
@@ -45,9 +38,7 @@ from cairn.catalogue.transactions import (
     MutationReceipt,
     Rejected,
 )
-from cairn.catalogue.verification import VerificationError, verify_catalogue
-from cairn.operations.backup import create_backup
-from cairn.operations.restore import restore_bundle
+from cairn.catalogue.verification import VerificationError
 from cairn.screening import SecretScreen
 
 # The tests' own statements, which a PostgreSQL store accepts through the
@@ -125,21 +116,6 @@ def _seed(
         ),
     )
     return service, sid, tid
-
-
-@contextmanager
-def _edit(path: Path) -> Iterator[sqlite3.Connection]:
-    # Deliberately bypass immutability, then restore the exact schema so the
-    # semantic verifier, rather than the trigger inventory, must catch damage.
-    with closing(sqlite3.connect(path / CATALOGUE_FILENAME)) as c, c:
-        triggers = c.execute(
-            "SELECT name, sql FROM sqlite_schema WHERE type='trigger'"
-        ).fetchall()
-        for name, _ in triggers:
-            c.execute(f'DROP TRIGGER "{name}"')
-        yield c
-        for _, sql in triggers:
-            c.execute(sql)
 
 
 # An edit of a ``data`` block: a statement with its parameters, or a
@@ -319,11 +295,9 @@ def test_rejects_rehashed_terminal_snapshot(
 @pytest.mark.parametrize(
     "phase", ["prepared", "claim", "custody", "committed", "skipped"]
 )
-@pytest.mark.sqlite_only
-def test_recoverable_phases_backup_restore_real_catalogues(
-    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+def test_recoverable_phases_verify_and_recover(
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    source = catalogue.path("c")
     service, sid, tid = _seed(catalogue, empty=phase == "skipped")
     if phase in ("committed", "skipped"):
         _call(service, "commit", api.CommitTurn(SCOPE, sid, tid))
@@ -339,18 +313,13 @@ def test_recoverable_phases_backup_restore_real_catalogues(
             patch.setattr(service._authority, "ingest", crash)
             with pytest.raises(RuntimeError, match="simulated process loss"):
                 _call(service, "commit", api.CommitTurn(SCOPE, sid, tid))
-    before = verify_catalogue(f._config(source))
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restored"
-    target.mkdir()
-    restored = restore_bundle(f._config(target), bundle.bundle_path)
-    assert restored.report == before
+    catalogue.verify("c", f.INSTANCE_ID)
     if phase in ("prepared", "claim", "custody"):
         result = _call(
-            _service(catalogue_store(target)), "commit", api.CommitTurn(SCOPE, sid, tid)
+            _service(catalogue.store("c")), "commit", api.CommitTurn(SCOPE, sid, tid)
         )
         assert result.value.state == "committed"
-    assert verify_catalogue(f._config(target)).fact_count == (
+    assert catalogue.verify("c", f.INSTANCE_ID).fact_count == (
         0 if phase == "skipped" else 2
     )
 
@@ -411,7 +380,7 @@ def test_session_operation_replays_remain_valid(catalogue: Catalogue) -> None:
     catalogue.verify("c", f.INSTANCE_ID)
 
 
-def test_actual_0010_terminal_without_any_claim_history_is_valid(
+def test_historical_terminal_without_any_claim_history_is_valid(
     catalogue: Catalogue,
 ) -> None:
     service, sid, tid = _seed(catalogue)
@@ -419,10 +388,8 @@ def test_actual_0010_terminal_without_any_claim_history_is_valid(
         ACTOR, api.ReadSession(SCOPE, sid, tid), correlation_id=uuid4()
     )
     assert isinstance(snapshot, api.SessionSnapshot)
-    # Build the 0010 terminal using actual normal ingest and an actual audited
-    # transaction. No claim event/row is ever produced in this history.
-    from uuid import uuid5
-
+    # Build a pre-claim terminal using normal ingest and an audited
+    # transaction. No claim event or row is produced in this history.
     stable = uuid5(UUID("4e14ee38-0e14-5069-8d36-502c18b1c324"), f"{sid}:{tid}")
     custody = service._authority.ingest(
         ACTOR,
@@ -546,33 +513,12 @@ def test_deleted_claim_and_idempotency_cannot_masquerade_as_legacy(
         catalogue.verify("c", f.INSTANCE_ID)
 
 
-@pytest.mark.sqlite_only
 def test_verifier_runs_without_loading_producer_or_transport(
     catalogue: Catalogue,
 ) -> None:
     service, sid, tid = _seed(catalogue)
     _call(service, "commit", api.CommitTurn(SCOPE, sid, tid))
-    script = """
-import sys, importlib.abc
-class Boundary(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if fullname.startswith(("cairn.authority", "cairn.client", "cairn.services", "cairn.http", "cairn.runtime.composition")) or "session_codec" in fullname:
-            raise RuntimeError("producer dependency: " + fullname)
-sys.meta_path.insert(0, Boundary())
-from pathlib import Path
-from uuid import UUID
-from cairn.catalogue.verification import verify_catalogue
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-p = Path(sys.argv[1])
-assert verify_catalogue(CairnConfig(schema_version="cairn.config/v1", instance_id=UUID("11111111-1111-4111-8111-111111111111"), mode="test", http=HttpConfig(host="127.0.0.1", port=8000), paths=PathConfig(data=p, credentials=p / "credentials"))).fact_count == 2
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(catalogue.path("c"))],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
+    f.verify_in_fresh_process(catalogue, fact_count=2)
 
 
 @pytest.mark.parametrize(
@@ -823,22 +769,6 @@ def test_audit_action_and_scope_roles_match_the_actual_operation(
             verify_sessions(c, f.INSTANCE_ID, events)
 
 
-@pytest.mark.sqlite_only
-def test_restore_rejects_semantic_damage_even_with_valid_bundle_hashes(
-    catalogue: Catalogue,
-    tmp_path: Path,
-) -> None:
-    source = catalogue.path("c")
-    _seed(catalogue)
-    with _edit(source) as c:
-        c.execute("UPDATE memory_sessions SET classification='public'")
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restore"
-    target.mkdir()
-    with pytest.raises(VerificationError, match="session_integrity_invalid"):
-        restore_bundle(f._config(target), bundle.bundle_path)
-
-
 @pytest.mark.parametrize(
     "sql",
     [
@@ -886,46 +816,28 @@ def _custody_gap(
         "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
     ],
 )
-@pytest.mark.parametrize("restore", [False, True])
-@pytest.mark.sqlite_only
 def test_audited_custody_gap_cannot_lose_its_ingest_record(
     catalogue: Catalogue,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     damage: str,
-    restore: bool,
 ) -> None:
-    source = catalogue.path("c")
     sid, tid = _custody_gap(catalogue, monkeypatch)
-    assert verify_catalogue(f._config(source)).fact_count == 2
-    with _edit(source) as c:
+    assert catalogue.verify("c", f.INSTANCE_ID).fact_count == 2
+    with catalogue.tamper("c", "data") as c:
         c.execute(damage)
-    target = source
     with pytest.raises(VerificationError, match="session_integrity_invalid"):
-        if restore:
-            bundle = create_backup(
-                f._config(source), tmp_path / "backups", clock=lambda: f.NOW
-            )
-            target = tmp_path / "restored"
-            target.mkdir()
-            restore_bundle(f._config(target), bundle.bundle_path)
-        else:
-            verify_catalogue(f._config(source))
-        # This is the consumer's verify/restore-before-recovery boundary.
-        # Before the fix both checks returned success and this made 2 more facts.
-        _call(
-            _service(catalogue_store(target)), "commit", api.CommitTurn(SCOPE, sid, tid)
-        )
-    with closing(sqlite3.connect(target / CATALOGUE_FILENAME)) as c, c:
+        # Recovery verifies first. If verification accepts the damaged
+        # history, the recovery call would create two more facts.
+        catalogue.verify("c", f.INSTANCE_ID)
+        _call(_service(catalogue.store("c")), "commit", api.CommitTurn(SCOPE, sid, tid))
+    with catalogue.tamper("c") as c:
         assert c.execute("SELECT count(*) FROM facts").fetchone() == (2,)
 
 
 @pytest.mark.parametrize("empty", [False, True])
-@pytest.mark.sqlite_only
 def test_existing_different_ingest_key_is_a_valid_runtime_conflict(
-    catalogue: Catalogue, tmp_path: Path, empty: bool
+    catalogue: Catalogue, empty: bool
 ) -> None:
-    source = catalogue.path("c")
     service, sid, tid = _seed(catalogue, empty=empty)
     stable = uuid5(UUID("4e14ee38-0e14-5069-8d36-502c18b1c324"), f"{sid}:{tid}")
     existing = service._authority.ingest(
@@ -953,19 +865,15 @@ def test_existing_different_ingest_key_is_a_valid_runtime_conflict(
             isinstance(result, Rejected)
             and result.failure.code.value == "idempotency_conflict"
         )
-    assert verify_catalogue(f._config(source)).fact_count == 1
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restored"
-    target.mkdir()
-    assert restore_bundle(f._config(target), bundle.bundle_path).report.fact_count == 1
-    recovered = _service(catalogue_store(target)).commit(
+    assert catalogue.verify("c", f.INSTANCE_ID).fact_count == 1
+    recovered = _service(catalogue.store("c")).commit(
         ACTOR,
         api.CommitTurn(SCOPE, sid, tid),
         idempotency_key=uuid4(),
         correlation_id=uuid4(),
     )
     assert isinstance(recovered, Rejected)
-    assert verify_catalogue(f._config(target)).fact_count == 1
+    assert catalogue.verify("c", f.INSTANCE_ID).fact_count == 1
 
 
 def test_matching_ingest_before_preparation_can_be_replayed(
@@ -1012,23 +920,15 @@ def test_matching_ingest_before_preparation_can_be_replayed(
         "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
     ],
 )
-@pytest.mark.sqlite_only
 def test_duplicate_custody_after_bypassed_verification_stays_invalid(
-    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, damage: str
 ) -> None:
-    source = catalogue.path("c")
     sid, tid = _custody_gap(catalogue, monkeypatch)
-    with _edit(source) as c:
+    with catalogue.tamper("c", "data") as c:
         c.execute(damage)
-    # Deliberately bypass verification to reproduce the reviewer's second
-    # stage. This task changes the offline gate, not authority corruption guards.
+    # Bypass the verification gate to check that a later verifier can
+    # still detect the damage after recovery wrote duplicate custody.
     _call(_service(catalogue.store("c")), "commit", api.CommitTurn(SCOPE, sid, tid))
-    with closing(sqlite3.connect(source / CATALOGUE_FILENAME)) as c, c:
+    with catalogue.tamper("c") as c:
         assert c.execute("SELECT count(*) FROM facts").fetchone() == (4,)
-    with pytest.raises(VerificationError, match="session_integrity_invalid"):
-        verify_catalogue(f._config(source))
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restored"
-    target.mkdir()
-    with pytest.raises(VerificationError, match="session_integrity_invalid"):
-        restore_bundle(f._config(target), bundle.bundle_path)
+    _refused(catalogue)

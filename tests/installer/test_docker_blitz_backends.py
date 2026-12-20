@@ -27,6 +27,7 @@ class DockerContext:
         self.state: dict[str, Any] = {
             "name": "alpha",
             "mode": "docker",
+            "store": "postgres",
             "semantic": False,
             "instance_id": OWNER["io.cairn.install.instance"],
             "run_id": OWNER["io.cairn.install.run"],

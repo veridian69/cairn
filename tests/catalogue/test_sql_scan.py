@@ -172,8 +172,8 @@ def test_no_text_equals_a_marker() -> None:
 
 
 def test_a_line_comment_ends_at_a_carriage_return() -> None:
-    # The server ends a -- comment at CR as at LF (scan.l non_newline);
-    # SQLite only at LF, so a lone CR is refused and only CRLF is read.
+    # The server ends a line comment at CR as at LF. The scanner requires
+    # LF or CRLF outside a literal.
     with pytest.raises(SqlScanError):
         placeholder_count("SELECT 1 AS a -- c\r, ? AS b")
     assert placeholder_count("SELECT 1 AS a -- c?\r\n, ? AS b") == 1
@@ -323,7 +323,7 @@ def test_the_scanners_placeholders_literals_and_comments_agree_with_the_server(
     ],
 )
 def test_a_bare_carriage_return_outside_a_literal_is_refused(sql: str) -> None:
-    """PostgreSQL ends a line comment at a lone CR and SQLite does not."""
+    """The scanner refuses a lone CR outside a literal."""
     with pytest.raises(SqlScanError, match="carriage return"):
         normalise(sql)
 

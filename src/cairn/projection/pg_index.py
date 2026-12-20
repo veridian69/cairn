@@ -62,15 +62,14 @@ import struct
 import threading
 import time
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from typing import Any, Literal, Protocol, cast, get_args
 from uuid import UUID
 
 from cairn.catalogue.descriptors import parse_stored
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import (
     StoreCommitUnknown,
     StoreConnection,
@@ -78,6 +77,7 @@ from cairn.catalogue.store import (
     StoreError,
     StoreFenced,
 )
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
@@ -541,6 +541,21 @@ def _eligible(
     for hits in found.values():
         hits.sort(key=lambda hit: (-hit[0], hit[1]))
     return found
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def _ranking_order(
+    hit: tuple[float, str, str], recorded: Mapping[UUID, datetime]
+) -> tuple[int, int, int]:
+    """A pooled hit's place in recall ranking's order: the grade quantised to
+    millionths as ``recall_pipeline`` quantises it, then newest, then id."""
+    score, fact_id, _ = hit
+    identity = UUID(fact_id)
+    age = (recorded[identity] - _EPOCH) // _MICROSECOND
+    return (-math.floor(score * 1_000_000 + 0.5), -age, identity.int)
 
 
 class _Guarded:
@@ -1741,27 +1756,47 @@ class PostgresIndex:
         raise SemanticEvidenceError()
 
     def admitted_evidence(
-        self, scored: object, admitted: frozenset[UUID]
+        self,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None = None,
     ) -> SemanticEvidence:
         """Step three: one envelope per requested partition, with its
         ``eligible_count`` and best 256 chunk grades, both over the facts in
         ``admitted`` alone, so that a fact the caller may not read takes no
         place. Bound pooled hits, also of admitted facts only,
-        come first in candidate order. Anything but a frozenset of UUIDs
-        fails closed."""
+        come first in candidate order, and their pooled grades are carried
+        as ``pooled``. Anything but a frozenset of UUIDs
+        fails closed.
+
+        Pooled hits are bound per partition in ranking's own order: grade
+        quantised to millionths, then newest by ``recorded`` (each admitted
+        fact's recorded time), then identity, so that the cut at
+        ``GRADE_LIMIT`` keeps what ranking would keep. Without ``recorded``
+        (tools) recency is not known and the cut falls to identity."""
         try:
-            return self._admitted_evidence(scored, admitted)
+            return self._admitted_evidence(scored, admitted, recorded)
         except Exception:
             pass
         raise SemanticEvidenceError()
 
     def _admitted_evidence(
-        self, scored: object, admitted: frozenset[UUID]
+        self,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None,
     ) -> SemanticEvidence:
         if (
             type(scored) is not _Scored
             or type(admitted) is not frozenset
             or any(type(identity) is not UUID for identity in admitted)
+        ):
+            raise PostgresIndexError("invalid_partitions")
+        if recorded is not None and any(
+            type(recorded.get(identity)) is not datetime
+            or recorded[identity].tzinfo is None
+            or recorded[identity].utcoffset() is None
+            for identity in admitted
         ):
             raise PostgresIndexError("invalid_partitions")
         prepared = scored.prepared
@@ -1785,9 +1820,12 @@ class PostgresIndex:
             )
             envelopes.append(PartitionGrades(key, True, len(eligible[key]), grades))
         candidates: dict[UUID, None] = {}
+        pooled_grades: list[FactGrade] = []
         for key in partition_keys:
             bound = 0
-            for _, fact_id, fingerprint in pooled[key]:
+            if recorded is not None:
+                pooled[key].sort(key=lambda hit: _ranking_order(hit, recorded))
+            for score, fact_id, fingerprint in pooled[key]:
                 try:
                     expected = body_fingerprint(bodies[fact_id], recipe)
                 except SemanticEvidenceError:
@@ -1795,6 +1833,7 @@ class PostgresIndex:
                 if fingerprint != expected:
                     continue
                 candidates.setdefault(UUID(fact_id))
+                pooled_grades.append(FactGrade(UUID(fact_id), key, fingerprint, score))
                 bound += 1
                 if bound == GRADE_LIMIT:
                     break
@@ -1807,6 +1846,7 @@ class PostgresIndex:
             PG_RECALL_SEARCH_POLICY,
             tuple(candidates),
             tuple(envelopes),
+            tuple(pooled_grades),
         )
 
     def _graded(
@@ -1988,8 +2028,7 @@ def _utf8_length(text: str) -> int | None:
 
 
 class DeterministicEmbedderRefused(Exception):
-    """Asked for under ``mode: production``: a start failure, as
-    ``MemoryIndexRefused`` is."""
+    """Asked for under ``mode: production``: a start failure."""
 
 
 @dataclass(frozen=True, slots=True)

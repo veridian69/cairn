@@ -16,7 +16,7 @@ with no field given is not a descriptor.
 
 import hashlib
 import json
-import unicodedata
+import re
 from typing import cast
 
 MAX_SUBJECT_BYTES = 160
@@ -29,6 +29,10 @@ MIN_DESCRIPTOR_BYTES = 2
 MAX_DESCRIPTOR_BYTES = 2048
 DESCRIPTORS_ABSENT = "descriptors_absent"
 FIELDS = frozenset({"subject", "questions", "identifiers"})
+# Unicode category Cc, exactly: C0 controls, DEL and C1 controls. One
+# search instead of a category lookup per character; a test compares it
+# with ``unicodedata.category(char) == "Cc"`` over every code point.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 
 
 def _utf8_length(text: object) -> int | None:
@@ -104,7 +108,7 @@ def shape_failure(subject: object, questions: object, identifiers: object) -> bo
         if (
             length is None
             or not 1 <= length <= MAX_IDENTIFIER_BYTES
-            or any(unicodedata.category(char) == "Cc" for char in str(identifier))
+            or _CONTROL.search(str(identifier)) is not None
         ):
             return True
     size = len(canonical_bytes(document(subject, asked, named)))
@@ -144,3 +148,32 @@ def parse_stored(
         tuple(cast("list[str]", questions or [])),
         tuple(cast("list[str]", identifiers or [])),
     )
+
+
+# Derived descriptors (recall v3, stage 5): written by the offline pass
+# ``cairn derive-descriptors`` under a named recipe, each row with one audit
+# event that binds it. The recipes a row may name; a later recipe is added
+# here and to the pass's registry together.
+DERIVED_RECIPES = frozenset({"descriptors/v1"})
+DERIVE_ACTION = "derive-descriptors"
+DERIVE_REASON = "descriptor_derived"
+DERIVED_DIGEST_VERSION = "cairn.derived-descriptor/v1"
+
+
+def derived_binding(
+    fact_id: str, recipe: str, principal_id: str, descriptor: bytes
+) -> bytes:
+    """The ``command_digest`` of a derivation's audit event: SHA-256 over
+    the canonical JSON of the fact, the recipe, the principal and the
+    descriptor bytes' SHA-256. The writer records it; the verifier
+    recomputes it from the row."""
+    document = {
+        "version": DERIVED_DIGEST_VERSION,
+        "fact_id": fact_id,
+        "recipe": recipe,
+        "principal_id": principal_id,
+        "descriptor_sha256": digest(descriptor),
+    }
+    return hashlib.sha256(
+        json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).digest()

@@ -3,9 +3,8 @@
 The privilege manifest's ``cairn_app`` table entries are this module's
 output (plan slice 3, Task B3). It regenerates, at the checkout's head, what
 the seam inventory's section 3 lists: every SQL string expression in
-``src/cairn``, read from the syntax tree, outside the modules that import
-``sqlite3`` and outside the engine adapters, which hold each engine's own
-SQL and do not run as ``cairn_app``. For each Cairn table it records the
+``src/cairn``, read from the syntax tree, outside the PostgreSQL adapters.
+The adapters contain the engine's own SQL. For each Cairn table it records the
 verbs the statements use and, for UPDATE, the columns they set, including
 those of ``ON CONFLICT ... DO UPDATE SET``; and the tables each statement
 reads.
@@ -33,18 +32,10 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "cairn"
 SCHEMA = "cairn"
 
-# The engine adapters: SQLite's own modules, and PostgreSQL's, which run as
-# cairn_owner (the runner, the digest and the privilege manifest), the
-# PostgreSQL store, whose own statements are not registered shapes, and the
-# backup, which runs as cairn_backup, the restore's target checks and the
-# move's load, which runs as cairn_owner. Modules that import sqlite3 are
-# left out as well, by the import itself.
+# Adapter SQL is outside the application registry: owner-side schema work,
+# store and lease control, backup and restore probes.
 ADAPTER_MODULES = frozenset(
     {
-        "catalogue/migration.py",
-        "catalogue/sqlite.py",
-        "catalogue/sqlite_store.py",
-        "catalogue/sqlite_verifier.py",
         "catalogue/pg_definition.py",
         "catalogue/pg_lease.py",
         "catalogue/pg_migration.py",
@@ -55,8 +46,6 @@ ADAPTER_MODULES = frozenset(
         "catalogue/pg_startup.py",
         "catalogue/postgres_store.py",
         "catalogue/postgres_verifier.py",
-        "operations/move.py",
-        "operations/move_load.py",
         "operations/pg_backup.py",
         "operations/pg_restore.py",
     }
@@ -75,16 +64,6 @@ DYNAMIC_TABLES: dict[tuple[str, str], tuple[str, ...]] = {
         "authority/sessions.py",
         "SELECT 1 FROM {table} WHERE session_id = ? AND turn_id = ?",
     ): ("memory_session_preparations", "memory_session_abandonments"),
-    # _read, called with each cache table; only the extraction cache is
-    # read with a fact_id.
-    (
-        "catalogue/extraction_cache.py",
-        "SELECT payload FROM {table} WHERE cache_key = ?{order}",
-    ): ("projection_extraction_cache", "projection_embedding_cache"),
-    (
-        "catalogue/extraction_cache.py",
-        "SELECT payload FROM {table} WHERE cache_key = ? AND fact_id = ?",
-    ): ("projection_extraction_cache",),
     # _rows, called with these five tables.
     ("catalogue/proposal_verification.py", "SELECT {columns} FROM {table}"): (
         "idempotency_records",
@@ -171,20 +150,6 @@ class TableUse:
     sites: set[str] = field(default_factory=set)
 
 
-def _imports_sqlite(tree: ast.Module) -> bool:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and any(
-            alias.name.split(".")[0] == "sqlite3" for alias in node.names
-        ):
-            return True
-        if (
-            isinstance(node, ast.ImportFrom)
-            and (node.module or "").split(".")[0] == "sqlite3"
-        ):
-            return True
-    return False
-
-
 def _render(node: ast.expr) -> str | None:
     """A string expression's text, each interpolation as ``{source}``;
     None for anything that is not built from string literals."""
@@ -232,8 +197,6 @@ def modules() -> Iterator[tuple[str, ast.Module]]:
         if relative in ADAPTER_MODULES:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        if _imports_sqlite(tree):
-            continue
         yield relative, tree
 
 

@@ -322,10 +322,10 @@ class RememberResult(IngestResult):
         exclude_if=lambda value: value is None,
         json_schema_extra=_array_only,
         description=(
-            "On a PostgreSQL store, every newly committed remember: each new "
+            "For every newly committed remember: each new "
             "fact_id saved without questions, with the closed code "
             "descriptors_absent; [] when every new fact has questions. "
-            "Absent on SQLite and in a replay of a result stored before the "
+            "Absent in a replay of a result stored before the "
             "field: a replay returns the result as stored."
         ),
     )

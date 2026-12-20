@@ -2,15 +2,10 @@
 
 import hashlib
 import json
-import sqlite3
-import subprocess
-import sys
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -18,7 +13,6 @@ import pytest
 import test_verification as f
 from support import tamper
 from support.catalogue_fixture import Catalogue
-from support.store import catalogue_store
 
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
@@ -46,12 +40,10 @@ from cairn.catalogue.proposal_verification import (
     ProposalVerificationError,
     verify_proposals,
 )
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, canonical_timestamp
 from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, Committed, Replayed
-from cairn.catalogue.verification import VerificationError, verify_catalogue
-from cairn.operations.backup import create_backup
-from cairn.operations.restore import restore_bundle
+from cairn.catalogue.verification import VerificationError
 from cairn.screening import SecretScreen
 
 # The tests' own statements, which a PostgreSQL store accepts through the
@@ -157,26 +149,6 @@ def _seed(
         _call(service, "reject", rejection, key=key)
         _call(service, "reject", rejection, key=key)
     return p, command, key
-
-
-@contextmanager
-def _edit(path: Path) -> Iterator[sqlite3.Connection]:
-    # Retain CHECKs and FKs, restoring exact trigger bytes before verification.
-    with closing(sqlite3.connect(path / CATALOGUE_FILENAME)) as c, c:
-        c.execute("PRAGMA foreign_keys=ON")
-        c.execute("PRAGMA defer_foreign_keys=ON")
-        triggers = c.execute(
-            "SELECT name, sql FROM sqlite_schema WHERE type='trigger'"
-        ).fetchall()
-        for name, _ in triggers:
-            c.execute(f'DROP TRIGGER "{name}"')
-        yield c
-        for _, sql in triggers:
-            c.execute(sql)
-        assert c.execute("PRAGMA foreign_keys").fetchone() == (1,)
-        assert c.execute("PRAGMA ignore_check_constraints").fetchone() == (0,)
-        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert c.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 @pytest.mark.parametrize("state", ["pending", "rejected", "accepted"])
@@ -502,86 +474,21 @@ def test_multiple_proposals_legacy_promotion_and_historical_grants(
 
 
 @pytest.mark.parametrize("state", ["pending", "rejected", "accepted"])
-@pytest.mark.sqlite_only
-def test_backup_restore_and_recovery_at_most_once(
-    catalogue: Catalogue, tmp_path: Path, state: str
+def test_canonical_proposal_corruption_fails_offline_verification(
+    catalogue: Catalogue, state: str
 ) -> None:
-    source = catalogue.path("c")
-    p, command, key = _seed(catalogue, state)
-    before = verify_catalogue(f._config(source))
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restored"
-    target.mkdir()
-    assert restore_bundle(f._config(target), bundle.bundle_path).report == before
-    _, service = _services(catalogue_store(target))
-    if state != "rejected":
-        first = _call(service, "accept", command, key=key)
-        again = _call(service, "accept", command, key=key)
-        assert isinstance(again, Replayed)
-        assert (
-            again.value == first.value
-            and again.mutation_receipt == first.mutation_receipt
-        )
-    with closing(sqlite3.connect(target / CATALOGUE_FILENAME)) as c, c:
-        assert c.execute(
-            "SELECT count(*) FROM facts WHERE derived_from=?", (str(p.source_fact_id),)
-        ).fetchone() == (0 if state == "rejected" else 1,)
-    verify_catalogue(f._config(target))
-
-
-@pytest.mark.parametrize("state", ["pending", "rejected", "accepted"])
-@pytest.mark.sqlite_only
-def test_corrupt_backup_fails_offline_verification_and_restore(
-    catalogue: Catalogue, tmp_path: Path, state: str
-) -> None:
-    source = catalogue.path("c")
     _seed(catalogue, state)
-    with _edit(source) as c:
+    with catalogue.tamper("c", "data") as c:
         c.execute("UPDATE memory_proposals SET reason='Corrupt but canonical'")
     with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
-        verify_catalogue(f._config(source))
-    # Backup currently preserves bytes, including corruption. It has no semantic
-    # admission hook. Restore must refuse even a correctly hashed such bundle.
-    bundle = create_backup(f._config(source), tmp_path / "backups", clock=lambda: f.NOW)
-    target = tmp_path / "restored"
-    target.mkdir()
-    with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
-        restore_bundle(f._config(target), bundle.bundle_path)
-    # Restore leaves refused bytes available for diagnosis; they are not admitted.
-    with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
-        verify_catalogue(f._config(target))
+        catalogue.verify("c", f.INSTANCE_ID)
 
 
-@pytest.mark.sqlite_only
 def test_fresh_process_verifies_without_authority_transport_or_client(
     catalogue: Catalogue,
 ) -> None:
     _seed(catalogue, "accepted")
-    code = """
-import importlib.abc, sqlite3, sys
-from uuid import UUID
-class Block(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('cairn.authority', 'cairn.transports', 'cairn.client', 'httpx', 'fastapi')):
-            raise AssertionError('forbidden dependency: ' + fullname)
-sys.meta_path.insert(0, Block())
-from cairn.catalogue.verification import _verify_connection
-with sqlite3.connect(sys.argv[1]) as c:
-    assert _verify_connection(c, UUID(sys.argv[2])).fact_count == 2
-"""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            code,
-            str(catalogue.path("c") / CATALOGUE_FILENAME),
-            str(f.INSTANCE_ID),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    f.verify_in_fresh_process(catalogue, fact_count=2)
 
 
 def _insert_scope(

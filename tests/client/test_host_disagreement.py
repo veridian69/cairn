@@ -139,8 +139,8 @@ def test_wheel_sdk_suggestion_confirmation_refusal_and_lost_response_replay(
         (stage / "cli-config/profile.json").write_text(json.dumps(config))
         credential = stage / "cli-config/credential"
         credential.write_text(token)
-        initial = inventory(instance)
         with server(instance, listener):
+            initial = inventory(instance)
             suggested = exercise(
                 [
                     {
@@ -190,6 +190,11 @@ def test_wheel_sdk_suggestion_confirmation_refusal_and_lost_response_replay(
         assert committed["facts"] == initial["facts"]
         assert committed["fact_invalidations"] == initial["fact_invalidations"]
         with server(instance, listener):
+            before_replay = inventory(instance)
+            assert before_replay == {
+                **committed,
+                "instance_gate": before_replay["instance_gate"],
+            }
             replay, history = exercise(
                 [request("disagree", body), request("history", {"fact_id": left})]
             )
@@ -199,7 +204,7 @@ def test_wheel_sdk_suggestion_confirmation_refusal_and_lost_response_replay(
             assert evidence["relationship_id"] == receipt["result"]["relationship_id"]
             assert evidence["reason"] == body["reason"]
             assert evidence["principal_id"] == str(principal)
-            assert inventory(instance) == committed
+            assert inventory(instance) == before_replay
     print(
         json.dumps(
             {

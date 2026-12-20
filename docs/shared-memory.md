@@ -75,8 +75,10 @@ lowers a memory's rank only on a tie, which goes to the newer memory, so a
 strong cue can resurface an old memory; repeated retrieval does not make it
 more authoritative.
 
-`recall`, `recall-page` and `suggest` rank with the `fused/v1` policy:
-reciprocal rank fusion of up to three lists over the facts the caller may
+`recall`, `recall-page` and `suggest` rank with the `fused/v2` policy when
+PostgreSQL's staged semantic source answered, a convex fusion of normalised
+scores with body vectors scored by pooled whole-body grade, and otherwise
+with `fused/v1`, reciprocal rank fusion; either fuses up to three lists over the facts the caller may
 read, namely identifiers shared with the query, body words, and body vectors
 when an optional semantic index answers. Ties go to the newer fact, then the
 fact identifier. The
@@ -188,6 +190,8 @@ disclosing anything. The conversation adapter exposes it as `source_window`.
   records or establish who said what.
 
 ## Reproduce the synthetic conversation
+
+These commands require local Docker and the pinned PostgreSQL image in `deploy/images.lock`.
 
 ```sh
 uv sync --locked

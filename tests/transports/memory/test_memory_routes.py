@@ -6,6 +6,8 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from memory_support import SCOPE, Api, Instance, serve
+from support.memory_catalogue import composed_at
+from support.served import driving
 
 from cairn.projection.memory import MemoryIndex
 from cairn.runtime.composition import build_application
@@ -27,10 +29,10 @@ async def test_attributed_remember_recall_and_history(
         api = Api(http, token, transport)
         key = str(uuid4())
         remembered = await api.remember(
-            "SQLite remains the catalogue authority.", key=key
+            "The catalogue is the source of record.", key=key
         )
         assert remembered["outcome"] == "committed", remembered
-        assert (await api.remember("SQLite remains the catalogue authority.", key=key))[
+        assert (await api.remember("The catalogue is the source of record.", key=key))[
             "outcome"
         ] == "replayed"
         recall = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
@@ -38,19 +40,17 @@ async def test_attributed_remember_recall_and_history(
         assert hit["source_principal_id"] == str(author)
         assert hit["source_type"] == "agent-claim"
         assert hit["trust"] == "candidate"
-        assert hit["body"] == "SQLite remains the catalogue authority."
+        assert hit["body"] == "The catalogue is the source of record."
         history = await api.call("history", {"scope": SCOPE, "fact_id": hit["fact_id"]})
         assert history["facts"][0]["fact_id"] == hit["fact_id"]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("transport", ["rest", "mcp"])
-async def test_a_recall_on_sqlite_reports_no_query_embedding_wait(
+async def test_a_recall_with_a_synchronous_index_reports_no_query_embedding_wait(
     tmp_path: Path, transport: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Slice 7, S5 restated: the field times PostgreSQL's query-vector
-    ``Event.wait()`` alone, so a SQLite recall that searches an enabled
-    index never reaches it and has no wait field."""
+    """A synchronous index searches without waiting for a query embedding."""
 
     class Searched(MemoryIndex):
         def search(
@@ -62,8 +62,11 @@ async def test_a_recall_on_sqlite_reports_no_query_embedding_wait(
     searches: list[str] = []
     instance = Instance(tmp_path)
     _, token = instance.add_actor()
-    application = build_application(
-        instance.config, clock=instance.clock, index_adapter=Searched()
+    application, handle = composed_at(
+        instance.data_path,
+        lambda: build_application(
+            instance.config, clock=instance.clock, index_adapter=Searched()
+        ),
     )
     async with (
         LifespanManager(application),
@@ -71,9 +74,10 @@ async def test_a_recall_on_sqlite_reports_no_query_embedding_wait(
             transport=ASGITransport(app=application), base_url="http://127.0.0.1"
         ) as http,
     ):
-        api = Api(http, token, transport)
-        await api.remember("SQLite remains the catalogue authority.")
-        recalled = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
+        with driving(handle):
+            api = Api(http, token, transport)
+            await api.remember("The catalogue is the source of record.")
+            recalled = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
     assert len(recalled["hits"]) == 1, recalled
     assert searches == ["catalogue"]
     err = capsys.readouterr().err.splitlines()
@@ -93,7 +97,7 @@ async def test_recall_without_relevant_only_returns_only_matching_memories(
     _, token = instance.add_actor()
     async with serve(instance) as http:
         api = Api(http, token, transport)
-        match = await api.remember("SQLite remains the catalogue authority.")
+        match = await api.remember("The catalogue is the source of record.")
         other = await api.remember("The maintenance rota hangs in the cupboard.")
         assert match["outcome"] == other["outcome"] == "committed"
         default = await api.call("recall", {"scope": SCOPE, "query": "catalogue"})
@@ -183,12 +187,12 @@ async def test_secrets_and_authority_fields_are_refused(
             refused = await api.remember("A candidate.", **{field: "validated"})
             assert refused["failure"]["code"] == "invalid_request"
         for body in [
-            {"scope": SCOPE, "query": "AKIAIOSFODNN7EXAMPLE"},
+            {"scope": SCOPE, "query": "AKIATTD4UVLFC705B0VV"},
             {
                 "scope": {
                     "realm": "acme",
                     "segments": [
-                        {"kind": "repository", "identifier": "AKIAIOSFODNN7EXAMPLE"}
+                        {"kind": "repository", "identifier": "AKIATTD4UVLFC705B0VV"}
                     ],
                 },
                 "query": "safe",
@@ -196,7 +200,7 @@ async def test_secrets_and_authority_fields_are_refused(
         ]:
             refused = await api.call("recall", body)
             assert refused["failure"]["code"] == "secret_rejected", refused
-            assert "AKIAIOSFODNN7EXAMPLE" not in str(refused)
+            assert "AKIATTD4UVLFC705B0VV" not in str(refused)
         refused = await api.call(
             "recall", {"scope": SCOPE, "query": "safe"}, key=str(uuid4())
         )

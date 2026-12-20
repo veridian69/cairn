@@ -32,11 +32,8 @@ from cairn.authority.proposal_types import (
     RejectProposal,
 )
 from cairn.catalogue.audit import AuditValueError, Classification, Scope, TrustClass
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import MutationReceipt
 
 

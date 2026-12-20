@@ -50,9 +50,13 @@ from enum import StrEnum
 from typing import cast
 from uuid import UUID
 
-from cairn.authority.credentials import CLEARANCE_ORDER
-from cairn.authority.grants import is_scope_prefix
-from cairn.catalogue.audit import AuditValueError, Classification, ScopeSegment
+from cairn.catalogue.audit import (
+    CLEARANCE_ORDER,
+    AuditValueError,
+    Classification,
+    ScopeSegment,
+    is_scope_prefix,
+)
 from cairn.catalogue.store import CatalogueStore
 from cairn.evidence.adapter import (
     AtticAdapter,
@@ -138,7 +142,7 @@ def reconcile_evidence(
                 continue
             if not _scope_admits(scope_direction, segments, record_segments):
                 continue
-            # classification is a full IN-list CHECK (migration 0003): every
+            # classification is a full IN-list CHECK: every
             # stored value already is one of the three enum spellings, so
             # this construction cannot raise.
             record_classification = Classification(classification_value)
@@ -218,7 +222,7 @@ def _stored_segments(value: str) -> tuple[ScopeSegment, ...]:
     """The single reader of ``evidence_records.scope_segments`` in this
     module, mirroring ``cairn.authority.mutations._stored_scope``.
 
-    ``ck_evidence_records_scope_segments`` (migration 0003) pins minified-
+    ``ck_evidence_records_scope_segments`` pins minified-
     JSON-array shape only — valid JSON, an array, at most 16 elements — and
     nothing about what each element contains. A row the schema accepts can
     still carry e.g. ``[{"kind": 7, "id": 1}]``, which ``ScopeSegment``

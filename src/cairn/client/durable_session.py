@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import Literal, cast
 from uuid import UUID, uuid4, uuid5
 
-from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.timestamps import parse_timestamp
 from cairn.client.briefing import build_arrival_briefing
 from cairn.client.errors import FailureMetadata, MemoryOperationFailure
 from cairn.client.memory import MemoryClient

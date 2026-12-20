@@ -38,15 +38,19 @@ from cairn.projection.models import TEST_EMBEDDING_SPACE
 from cairn.projection.pg_index import PostgresIndex, build_deterministic_embedding
 
 
-def _fused(*lists: str, relevant_only: bool, degraded: bool = False) -> str:
-    """A fused/v1 policy string, by its active lists: the words list
-    counts content tokens exactly when no vector list is active."""
+def _fused(
+    *lists: str, relevant_only: bool, degraded: bool = False, pooled: bool = False
+) -> str:
+    """A fused policy string, by its active lists: the words list counts
+    content tokens exactly when no vector list is active. ``pooled``: the
+    staged PostgreSQL source supplied pooled grades, so fused/v2."""
     return recall_pipeline.policy(
         lists,
         words_count=recall_pipeline.BODY_VECTORS not in lists,
         lookup_tier=False,
         relevant_only=relevant_only,
         degraded=degraded,
+        convex=pooled,
     )
 
 
@@ -79,7 +83,7 @@ def test_exact_duplicate_is_evidence_not_an_automatic_mutation(
     assert suggestion.kind == "exact_duplicate"
     assert suggestion.match_basis == "exact_body"
     assert [fact.fact.fact_id for fact in suggestion.facts] == [identity]
-    assert result.semantic_degraded is (catalogue.backend == "sqlite")
+    assert result.semantic_degraded is False
     for table, rows in before.items():
         assert _rows(tmp_path, f"SELECT * FROM {table}") == rows
 
@@ -389,20 +393,6 @@ def _attach_semantic_index(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> None:
-    if catalogue.backend == "sqlite":
-        legacy = h._ScriptedIndex(identities[:indexed_count])
-        search = legacy.search
-
-        def legacy_search(
-            query: str, limit: int, partitions: tuple[str, ...]
-        ) -> tuple[UUID, ...]:
-            if query == failing_query:
-                raise EmbeddingError("embedding_unavailable")
-            return search(query, limit, partitions)
-
-        monkeypatch.setattr(legacy, "search", legacy_search)
-        service._index = legacy
-        return
 
     embedding = build_deterministic_embedding("test")
     create_batch = embedding.query.create_batch
@@ -467,17 +457,18 @@ def test_semantic_degradation_matches_recall_and_page(
     assert isinstance(suggested, SuggestionResult)
     assert len(recalled.hits) == len(page.hits) == len(suggested.items) == 2
     assert recalled.semantic_degraded is page.semantic_degraded is fails
-    sqlite = catalogue.backend == "sqlite"
-    assert suggested.semantic_degraded is (fails or (sqlite and indexed_count == 0))
-    # The policy names the lists that were active. Any surviving vector
-    # answer makes the vector list active on either backend; before fusion
-    # SQLite's policy said lexical-age here.
+    assert suggested.semantic_degraded is fails
+    # A surviving vector answer activates the vector list.
     policy = _fused(recall_pipeline.BODY_WORDS, relevant_only=True)
     if indexed_count and not fails:
+        # PostgreSQL's staged source supplies pooled grades: fused/v2.
         policy = _fused(
-            recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS, relevant_only=True
+            recall_pipeline.BODY_WORDS,
+            recall_pipeline.BODY_VECTORS,
+            relevant_only=True,
+            pooled=True,
         )
-    elif not sqlite and indexed_count:
+    elif indexed_count:
         policy = _fused(recall_pipeline.BODY_WORDS, relevant_only=True, degraded=True)
     assert recalled.policy == page.policy == suggested.policy == policy
 

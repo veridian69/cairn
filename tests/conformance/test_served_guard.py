@@ -1,5 +1,5 @@
-"""The harness's own guard, on a real served instance (plan slice 4, PR D,
-Step 6b): which store blocks count as the test's.
+"""The harness's guard on a real served instance: which store blocks
+count as the test's.
 
 A conformance scenario on PostgreSQL runs against a server that owns the
 database, and the catalogue fixture fails a case whose server entered no
@@ -24,7 +24,7 @@ async def test_a_server_started_and_never_called_is_not_driven(
 ) -> None:
     """With an index, the server's delivery worker makes a pass as soon as
     the start has completed, and that pass enters a write block of the
-    server's store. No operation is called. On PostgreSQL the handle has
+    server's store. No operation is called. The handle has
     counted the worker's block and counted nothing for the test: the mark
     ``serve`` sets is entered after the lifespan has started, so the
     worker does not inherit it. The inventory marks this test
@@ -36,13 +36,9 @@ async def test_a_server_started_and_never_called_is_not_driven(
     )
     async with serve(instance, transport):
         handle = instance.handle
-        if handle is not None:
-            with anyio.fail_after(30):
-                while handle.entries == 0:  # noqa: ASYNC110 - a count, not an event
-                    await anyio.sleep(0.01)
-    if catalogue.backend == "postgres":
         assert handle is not None
-        assert handle.entries >= 1
-        assert handle.driven == 0
-    else:
-        assert handle is None
+        with anyio.fail_after(30):
+            while handle.entries == 0:  # noqa: ASYNC110 - a count, not an event
+                await anyio.sleep(0.01)
+    assert handle.entries >= 1
+    assert handle.driven == 0

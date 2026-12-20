@@ -52,7 +52,7 @@ import psycopg
 from psycopg import sql
 
 from cairn.catalogue import pg_migration
-from cairn.catalogue.migration import read_manifest_document
+from cairn.catalogue.migration_common import read_manifest_document
 from cairn.catalogue.pg_definition import SCHEMAS
 from cairn.catalogue.pg_lease import LeaseHolder, require_holder
 from cairn.catalogue.pg_migration import (
@@ -914,6 +914,32 @@ GRANT_OPTION = " WITH GRANT OPTION"
 def _with_options(privileges: Iterable[str]) -> list[str]:
     listed = list(privileges)
     return [*listed, *(p + GRANT_OPTION for p in listed)]
+
+
+def session_may_insert(login: PgLogin, table: str) -> bool:
+    """Whether ``login``'s role may INSERT into ``table`` (schema-qualified),
+    asked on a connection of its own with the path pinned: the probe an
+    offline command makes before it spends anything on a write the role
+    may not make (``cairn derive-descriptors``, whose grant reaches an
+    existing database only through ``cairn store migrate``). A failure to
+    connect or ask is ``privilege_check_failed``."""
+    if not re.fullmatch(r"(?:cairn|cairn_index)\.[a-z_][a-z0-9_]{0,62}", table):
+        raise ValueError("a Cairn table, schema-qualified")
+    with pg_migration.connect(
+        login, PgPrivilegeError, "privilege_check_failed"
+    ) as connection:
+        try:
+            connection.execute("SET search_path = pg_catalog, pg_temp")
+            row = connection.execute(
+                "SELECT pg_catalog.has_table_privilege(current_user, "
+                "%s::pg_catalog.text, 'INSERT')",
+                (table,),
+            ).fetchone()
+        except psycopg.Error as error:
+            raise PgPrivilegeError(
+                "privilege_check_failed", type(error).__name__
+            ) from None
+    return row is not None and row[0] is True
 
 
 def effective_privileges(connection: Connection, role: str) -> frozenset[Privilege]:

@@ -2,8 +2,7 @@
 decision 6; the rule is design note 3, decision 8).
 
 The search text of a payload is ``fold(payload.decode("utf-8",
-errors="replace"))``: SQLite's decode boundary (``attic.py``), then this
-fold, which does exactly four things, in order:
+errors="replace"))``. The fold does four things in order:
 
 1. U+0000 becomes U+0020, because PostgreSQL refuses U+0000 in ``text``;
 2. NFD;

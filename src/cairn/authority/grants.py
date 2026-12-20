@@ -7,6 +7,7 @@ from uuid import UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation, PrincipalKind
 from cairn.catalogue.audit import Classification, ScopeSegment
+from cairn.catalogue.audit import is_scope_prefix as is_scope_prefix
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +44,6 @@ def is_live(grant: GrantRecord, at: datetime) -> bool:
     if grant.expires_at is not None and at >= grant.expires_at:
         return False
     return True
-
-
-def is_scope_prefix(
-    prefix: tuple[ScopeSegment, ...], candidate: tuple[ScopeSegment, ...]
-) -> bool:
-    if len(prefix) > len(candidate):
-        return False
-    return candidate[: len(prefix)] == prefix
 
 
 def find_authorising_grant(

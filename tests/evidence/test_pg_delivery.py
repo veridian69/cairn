@@ -52,26 +52,23 @@ from support.pg_custody import (
 from support.pg_relay import MODES, Mode, Relay
 
 from cairn.catalogue.postgres_store import PostgresStore
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import (
     StoreContention,
     StoreError,
     StoreFenced,
     StoreWriteConnection,
 )
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.evidence.adapter import PayloadCorrupt, PayloadStored
-from cairn.evidence.attic import AtticStorageError
+from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.delivery import DeliveryReport, deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.runtime.delivery import _drain_once
 from cairn.runtime.logging import LogEvent
 
-pytestmark = [
-    pytest.mark.postgres,
-    pytest.mark.parametrize("store_backend", ["postgres"]),
-]
+pytestmark = pytest.mark.postgres
 
 SECOND = UUID("44444444-4444-4444-8444-444444444444")
 THIRD = UUID("45555555-5555-4555-8555-555555555555")
@@ -1182,6 +1179,26 @@ def test_an_interruption_survives_a_failing_rollback(
     assert world.entries() == [_entry(work_id)]
 
 
+def test_an_interruption_after_the_payload_write_rolls_back_and_retries(
+    world: World,
+) -> None:
+    work_id = _enqueue(world, 1, PAYLOAD)
+
+    def interrupt(tx: CompoundTransaction, _: int) -> None:
+        assert world.attic.store_in(tx, EXACT, PAYLOAD, digest(PAYLOAD)) == (
+            PayloadStored()
+        )
+        raise _Interrupt()
+
+    with pytest.raises(_Interrupt):
+        _deliver(world.transactions, Double(world.attic, before=interrupt))
+    assert world.entries() == [_entry(work_id)]
+    assert world.payloads() == []
+
+    assert _next_pass(world) == ([], DeliveryReport(1, 0, 0))
+    assert world.payloads() == [(str(EXACT), PAYLOAD, digest(PAYLOAD))]
+
+
 @pytest.mark.parametrize("boundary", ["row", "recorder"])
 def test_recorded_fencing_survives_a_failing_rollback(
     world: World, boundary: str
@@ -1271,18 +1288,6 @@ def test_an_equal_copy_of_another_identity_proves_nothing(world: World) -> None:
     assert world.payloads() == [(str(SECOND), PAYLOAD, digest(PAYLOAD))]
 
 
-# --- The SQLite path is never sent (security review's Nit) ---------------------
-
-LEGACY = {
-    "src/cairn/evidence/delivery.py::" + site
-    for site in (
-        "_fetch_batch#1",
-        "_confirm_delivered.<locals>.work#1",
-        "_confirm_failure.<locals>.work#1",
-    )
-}
-
-
 def _wire_texts(sites: set[str]) -> set[str]:
     """The numbered texts the store sends for the registry's statements at
     ``sites``, read from the packaged registry, not restated."""
@@ -1296,7 +1301,7 @@ def _wire_texts(sites: set[str]) -> set[str]:
     }
 
 
-def test_delivery_on_postgres_sends_none_of_the_sqlite_paths(
+def test_delivery_sends_its_registered_fenced_paths(
     catalogue: Catalogue, tmp_path: Any
 ) -> None:
     """Every product path of the PostgreSQL delivery: an early record
@@ -1321,9 +1326,6 @@ def test_delivery_on_postgres_sends_none_of_the_sqlite_paths(
         )
         assert _deliver(world.transactions, world.attic) == DeliveryReport(1, 0, 0)
     texts = {text for text, _ in sent.statements}
-    legacy = _wire_texts(LEGACY)
-    assert len(legacy) == 3
-    assert not texts & legacy
     # The early record shares its wire text with the retry recorder, so its
     # own producer site must have run too, below.
     early = "src/cairn/evidence/delivery.py::_deliver_row.<locals>.work#3"
@@ -1335,7 +1337,6 @@ def test_delivery_on_postgres_sends_none_of_the_sqlite_paths(
         for record in read_statement_log(catalogue.statement_log)
     }
     assert _DELIVERY_SITES | {early} <= ran
-    assert not ran & LEGACY
 
 
 # --- The loop's pacing across both queues (decision 14; round 1, finding 5) ----

@@ -18,7 +18,7 @@ from cairn.authority.evidence_window import MAX_START_BYTE
 from cairn.authority.memory_types import MAX_HIT_BYTES, MIN_HIT_BYTES, RECALL_INTENTS
 from cairn.authority.retrieval import MAX_BUDGET_BYTES, MAX_QUERY_BYTES
 from cairn.catalogue.audit import Classification, Scope
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.diagnostics import (
     _document,
     check_expectations,

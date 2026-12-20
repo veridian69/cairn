@@ -15,23 +15,21 @@
 #
 #     docker compose --env-file ../images.lock --env-file .env ...
 #
-# Every command in README.md carries both, in that order, and `.env`
-# deliberately sets no image variable.
+# Every command carries both, in that order, and `.env` deliberately sets
+# no image variable.
 #
-# **Retrieval is included by choice** (I-91), the same as the Kustomize
-# component: this file has no index and no proxy variable in it at all.
-# `compose.graphiti.yaml` adds FalkorDB, and an instance without it opens
-# no index connection and needs no adapter credentials.
+# This file has no index and no proxy variable in it at all, and the
+# example configuration needs no adapter credentials.
 
 services:
   cairn:
     image: ${CAIRN_IMAGE:?read it from deploy/images.lock with --env-file}
     # The image's ENTRYPOINT is `cairn` and its CMD is
     # `serve --config /etc/cairn/config.yaml`, so neither is restated
-    # here. `docker compose run --rm --no-deps cairn migrate --config
+    # here. `docker compose run --rm --no-deps cairn verify --config
     # /etc/cairn/config.yaml` reaches the other subcommands through the
-    # same entrypoint — which is why first boot and upgrade need no
-    # second service definition.
+    # same entrypoint — which is why administration needs no second
+    # service definition.
     #
     # I-12's loopback rule, made structural: the published address is not
     # a parameter. Publishing beyond this host is a TLS-terminating
@@ -51,9 +49,9 @@ services:
     security_opt:
       # The Compose spelling of allowPrivilegeEscalation: false.
       - no-new-privileges:true
-    # readOnlyRootFilesystem leaves nowhere to write and SQLite wants a
-    # temporary directory. Bounded, for the base's reason: a runaway
-    # cannot then consume the host's memory.
+    # The root filesystem is read-only. This bounded tmpfs gives Cairn a
+    # writable /tmp for its cache and scratch files, including those used
+    # by PostgreSQL backup and restore commands.
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m
     volumes:
@@ -81,19 +79,14 @@ services:
       - type: volume
         source: cairn-data
         target: /var/lib/cairn
-    # The image ships no curl and does not grow one for a health probe:
-    # this is the standard library that is already in it. A non-200
-    # answer raises and exits non-zero, which is the whole of what a
-    # health check has to decide.
+    # Python's standard library checks /health/ready, which checks that
+    # Cairn can reach PostgreSQL. A request failure, including HTTP 503,
+    # makes the probe exit non-zero.
     #
-    # The timings mirror the base's probes — the startup case is slow
-    # (catalogue verification on a large instance) and the steady-state
-    # one is not — with one difference worth stating plainly: Docker
-    # acts on `exited`, never on `unhealthy`. `restart` below covers a
-    # process that dies; nothing here restarts a container that is up and
-    # failing its check, and Kubernetes' liveness probe has no Compose
-    # equivalent. The check's job here is the `depends_on` condition and
-    # the operator's `docker compose ps`.
+    # The start period allows time for catalogue verification. Compose
+    # uses the health status for startup dependencies and displays it in
+    # `docker compose ps`. The restart policy below acts on process exit.
+    # An unhealthy container can keep running.
     healthcheck:
       test:
         - CMD

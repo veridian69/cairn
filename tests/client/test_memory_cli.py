@@ -13,8 +13,6 @@ import pytest
 from test_arrival_briefing import memory_support as memory_support
 from test_durable_session import ForgeTerminal
 
-from cairn.catalogue.sqlite import read_connection
-
 
 def cli() -> Any:
     assert importlib.util.find_spec("cairn.client.cli") is not None, "daily CLI missing"
@@ -339,15 +337,16 @@ async def invoke(
 
 
 def inventory(instance: Any) -> dict[str, list[tuple[Any, ...]]]:
-    with read_connection(instance.data_path) as con:
-        names = [
-            row[0]
-            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        ]
+    names = instance.tables()
+    with instance.write() as con:
+        # Sorted: PostgreSQL returns a table's rows in no stated order.
         return {
-            name: [tuple(row) for row in con.execute(f'SELECT * FROM "{name}"')]
+            name: sorted(
+                (tuple(row) for row in con.execute(f'SELECT * FROM "{name}"')),
+                key=repr,
+            )
             for name in names
-            if not name.startswith("audit_") and name != "sqlite_sequence"
+            if not name.startswith("audit_")
         }
 
 
@@ -787,7 +786,7 @@ async def test_lost_acknowledgement_retains_stage_and_exact_recovery(
             transport.keys["/memory/v2/turn-begin"][0]
             != transport.keys["/memory/v2/turn-prepare"][0]
         )
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
 
 

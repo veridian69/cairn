@@ -5,9 +5,9 @@ with a scripted index adapter: the adapter is told exactly which candidate
 identities to return, so every test states which facts the index *claims*
 and asserts what the catalogue actually discloses — the I-79 filters, the
 I-82 ordering and budget (including their hypothesis property proofs), the
-I-83 ``index_pending`` gate and the P-47 ``stale_index`` signal. The
+scope and timing of pending projection work and the ``stale_index`` signal. The
 mutation helpers clear the projection outbox afterwards, standing in for a
-drained deliverer, so their facts read as indexed; the I-83 tests pass
+drained deliverer, so their facts read as indexed; the pending-work tests pass
 ``deliver=False`` to leave genuine lag behind. The hostile-adapter matrix
 through the composed REST application is conformance's (P-46), not this
 file's.
@@ -89,7 +89,7 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import AtticStorageError, SqliteAttic
+from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics
@@ -109,9 +109,8 @@ from cairn.projection.pg_index import (
     PostgresIndex,
     PostgresIndexError,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import SafeLogger, configure_logging
-from cairn.screening import ALL_RULES, POLICY_VERSION, SecretScreen, audit_reason_code
+from cairn.screening import POLICY_VERSION, RULES, SecretScreen, audit_reason_code
 from cairn.transports.v1.wire import failure_envelope
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -148,7 +147,9 @@ _DATA_OPERATIONS = frozenset(
     }
 )
 
-_PEM_QUERY = "-----BEGIN RSA PRIVATE KEY-----"
+_PEM_QUERY = (
+    "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+)
 
 # An identity the catalogue has never seen, for lagging-candidate cases.
 _UNKNOWN_FACT_ID = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
@@ -224,16 +225,6 @@ class _ScriptedAttic:
         if self.search_raises:
             raise AtticStorageError("attic_search_failed")
         return self.results
-
-
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=_INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
 
 
 def _uuid_seq(start: int) -> Callable[[], UUID]:
@@ -803,7 +794,7 @@ def test_a_secret_bearing_query_is_rejected_before_the_index_is_consulted(
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
     assert outcome.failure.detail is not None
     assert outcome.failure.detail.policy == POLICY_VERSION
-    assert outcome.failure.detail.rule in ALL_RULES
+    assert outcome.failure.detail.rule in RULES
     assert outcome.failure.detail.field_path == "query"
     assert index.calls == []
     assert _audit_rows(tmp_path) == [
@@ -955,9 +946,8 @@ def test_a_candidate_whose_stored_row_the_value_layer_refuses_is_discarded(
     catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    """Migration 0003 pins ``scope_segments`` to minified JSON arrays but
-    cannot express that each element is well-formed, so ``[{"id":1,"kind":7}]``
-    is a row SQLite accepts and the value layer refuses. Such a candidate
+    """The database checks the JSON array but admits malformed segment values
+    such as ``[{"id":1,"kind":7}]``, which the value layer refuses. Such a candidate
     cannot be reconciled and is discarded without a public failure; offline
     verification (I-48), not retrieval, owns corruption reporting."""
     _seed_catalogue(tmp_path)
@@ -1380,41 +1370,26 @@ def test_a_successful_retrieve_appends_the_allow_event_and_nothing_else(
     assert rows == idempotency_rows_before
 
 
-# === index_pending (I-83) ====================================================
+# === Pending projection work ====================================================
 
 
-def _assert_pending_by_backend(
-    catalogue: Catalogue,
+def _assert_pending_does_not_block(
     data_path: Path,
     outcome: RetrievalResult | Rejected,
     index: _ScriptedIndex,
 ) -> None:
-    """I-83 by backend (PostgreSQL slice 6, ruling 4; note 3a, decision 5).
-    On SQLite with Graphiti, relevant pending work is ``index_pending`` in
-    the after-delay class and the lagging index is never asked. On
-    PostgreSQL it only means "not yet indexed": the index is asked once and
-    the request is allowed."""
+    """Pending work still allows a retrieval and an index search."""
     retrieves = [row for row in _audit_rows(data_path) if row[2] == "retrieve"]
-    if catalogue.backend == "postgres":
-        assert isinstance(outcome, RetrievalResult)
-        assert len(index.calls) == 1
-        assert retrieves == [
-            ("realm", "data", "retrieve", "allow", "retrieval_completed")
-        ]
-        return
-    assert isinstance(outcome, Rejected)
-    assert outcome.failure.code is FailureCode.INDEX_PENDING
-    assert outcome.failure.retry is RetryClass.AFTER_DELAY
-    assert index.calls == []
-    assert retrieves == [("realm", "data", "retrieve", "deny", "index_pending")]
+    assert isinstance(outcome, RetrievalResult)
+    assert len(index.calls) == 1
+    assert retrieves == [("realm", "data", "retrieve", "allow", "retrieval_completed")]
 
 
 def test_undelivered_relevant_projection_work(
     catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    """On SQLite, an after-delay failure: the index is known to be behind
-    and a retry after the deliverer catches up will genuinely help."""
+    """Catalogue words find a fact whose projection has not yet been delivered."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("not yet projected",), deliver=False)
@@ -1422,7 +1397,7 @@ def test_undelivered_relevant_projection_work(
 
     outcome = _retrieve(tmp_path, _command(query="projected"), index=index)
 
-    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    _assert_pending_does_not_block(tmp_path, outcome, index)
     if isinstance(outcome, RetrievalResult):
         assert [hit.fact_id for hit in outcome.hits] == [fact_id]
 
@@ -1450,9 +1425,7 @@ def test_pending_ancestor_scope_work_and_a_descendant_request(
     catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    """A realm-root fact is a candidate for every request in the realm
-    (SCOPE-01), so undelivered root work means every descendant's recall
-    has a known gap: on SQLite, ``index_pending``."""
+    """Pending projection at the realm root still permits descendant retrieval."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path, segments=())
     _ingest_facts(
@@ -1462,7 +1435,7 @@ def test_pending_ancestor_scope_work_and_a_descendant_request(
 
     outcome = _retrieve(tmp_path, _command(), index=index)
 
-    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    _assert_pending_does_not_block(tmp_path, outcome, index)
     if isinstance(outcome, RetrievalResult):
         assert outcome.hits == ()
 
@@ -1490,10 +1463,7 @@ def test_pending_work_created_after_as_of_does_not_block(
 
 
 def test_an_undelivered_invalidation(catalogue: Catalogue, tmp_path: Path) -> None:
-    """Both projection kinds matter: an undelivered invalidation means the
-    index still serves belief the catalogue has ended, so on SQLite it is
-    ``index_pending`` too. On PostgreSQL the catalogue's own filters hide
-    the ended fact the index still names."""
+    """The catalogue hides the withdrawn fact the index still names."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     (fact_id,) = _ingest_facts(tmp_path, bodies=("soon retracted",))
@@ -1507,7 +1477,7 @@ def test_an_undelivered_invalidation(catalogue: Catalogue, tmp_path: Path) -> No
         now=_NOW + timedelta(minutes=10),
     )
 
-    _assert_pending_by_backend(catalogue, tmp_path, outcome, index)
+    _assert_pending_does_not_block(tmp_path, outcome, index)
     if isinstance(outcome, RetrievalResult):
         assert outcome.hits == ()
 
@@ -2176,7 +2146,7 @@ def _tracked_retrieve(
         ("grant", "retrieve_grant_not_held"),
         ("value", "invalid_budget"),
         ("screen", None),
-        ("pending", "index_pending"),
+        ("pending", "retrieval_completed"),
     ],
 )
 def test_a_retrieve_holds_one_store_scope_at_a_time(
@@ -2196,17 +2166,14 @@ def test_a_retrieve_holds_one_store_scope_at_a_time(
     instance identity in a read of its own. An Attic that pages (PR 5.4b)
     has its bound read, then is searched and reconciled in reads of their
     own per page: here, with pages of seven, a full page of seven unknown
-    identities, then the claim's own short page. The pending fixture is
-    refused in admission on SQLite and allowed on PostgreSQL, where I-83
-    is not checked (note 3a, decision 5)."""
+    identities, then the claim's own short page. Pending projection
+    does not prevent admission."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     _seed_outsider(tmp_path)
     fact_ids, evidence_id = _ingest_with_evidence(tmp_path, bodies=("a claim",))
     if case == "pending":
         _ingest_facts(tmp_path, bodies=("not yet projected",), deliver=False)
-        if catalogue.backend == "postgres":
-            reason = "retrieval_completed"
     malformed = Scope(_REALM, (_JOB,))
     object.__setattr__(malformed, "segments", (_JOB,) * 17)
     command = {
@@ -2243,9 +2210,7 @@ def test_a_retrieve_holds_one_store_scope_at_a_time(
     )
 
     paged = case == "paged"
-    allowed = case in ("allow", "paged") or (
-        case == "pending" and catalogue.backend == "postgres"
-    )
+    allowed = case in ("allow", "paged", "pending")
     assert isinstance(outcome, RetrievalResult if allowed else Rejected)
     if allowed:
         assert [hit.fact_id for hit in cast(RetrievalResult, outcome).hits] == list(
@@ -2364,13 +2329,6 @@ def test_the_assertion_mapping_is_chunked_and_crosses_a_chunk_boundary(
 
 # === The cap after eligibility (PR 5.4b) ======================================
 #
-# A difference from SQLite, by Operator's decision: PostgreSQL's Attic pages past
-# the matches reconciliation rejects, so that the cap applies after
-# eligibility and a match the caller may not see cannot displace one it may
-# see. SQLite's Attic is searched once with the cap, before eligibility, so
-# there it can, a known limit; these tests pin that it still does. The page is made
-# two matches, so that a few payloads cross real page boundaries.
-
 _TEST_PAGE = 2
 
 
@@ -2407,26 +2365,6 @@ class _CountedPostgresAttic(PostgresAttic):
         return super().fetch(evidence_id)
 
 
-class _CountedSqliteAttic(SqliteAttic):
-    """SQLite's real Attic, recording each search and each identity
-    fetched."""
-
-    def __init__(self, data_path: Path) -> None:
-        super().__init__(data_path)
-        self.searches: list[tuple[str, int]] = []
-        self.fetched: list[UUID] = []
-
-    def search(self, query: str, limit: int) -> tuple[UUID, ...]:
-        self.searches.append((query, limit))
-        return super().search(query, limit)
-
-    def fetch(
-        self, evidence_id: UUID
-    ) -> FetchedPayload | PayloadAbsent | PayloadCorrupt:
-        self.fetched.append(evidence_id)
-        return super().fetch(evidence_id)
-
-
 def _attic_transactions(store: CatalogueStore) -> CatalogueTransactions:
     return CatalogueTransactions(
         store,
@@ -2443,9 +2381,7 @@ def _attic_world(
     *,
     hidden: int,
     visible: tuple[str, ...] = ("y",),
-) -> tuple[
-    _CountedPostgresAttic | _CountedSqliteAttic, tuple[UUID, ...], tuple[UUID, ...]
-]:
+) -> tuple[_CountedPostgresAttic, tuple[UUID, ...], tuple[UUID, ...]]:
     """A caller cleared for internal; ``hidden`` restricted assertions,
     stored first so that their payloads have the lower ids; then an
     internal assertion of each one-byte fact in ``visible``. Every payload
@@ -2470,16 +2406,11 @@ def _attic_world(
         _ingest_with_evidence(path, bodies=(body,))[1] for body in visible
     )
     transactions = _attic_transactions(catalogue_store(path))
-    attic: _CountedPostgresAttic | _CountedSqliteAttic
-    if catalogue.backend == "postgres":
-        attic = _CountedPostgresAttic(transactions)
-    else:
-        attic = _CountedSqliteAttic(path)
+    attic = _CountedPostgresAttic(transactions)
     assert (
         deliver_evidence_outbox(transactions, attic, clock=lambda: _NOW).remaining == 0
     )
-    if isinstance(attic, PostgresAttic):
-        assert any(attic.repair_search(logger=None)[1] == 0 for _ in range(20))
+    assert any(attic.repair_search(logger=None)[1] == 0 for _ in range(20))
     return attic, hidden_evidence, visible_evidence
 
 
@@ -2550,8 +2481,7 @@ def test_an_unseen_earlier_attic_match_does_not_displace_a_visible_hit(
     order, the same budget fields and the same fact identities in the allow
     event; the bound is read once, each page is of the fixed size, starts
     after the last payload of the one before and stops at the bound, and
-    no restricted payload is fetched. On SQLite the visible fact is still
-    lost, a known limit."""
+    no restricted payload is fetched."""
     monkeypatch.setattr(retrieval, "_ATTIC_PAGE", _TEST_PAGE)
     alone_attic, _, _ = _attic_world(
         catalogue, tmp_path / "alone", monkeypatch, hidden=0
@@ -2591,8 +2521,7 @@ def test_an_attic_search_whose_every_match_is_unseen_ends_with_no_hit(
     at a page that is not full (one match after five); the store reads are
     the admission and the final read D, the bound's, and one search and
     one reconciliation admission per page, not per match, one at a time.
-    On SQLite one search, and the admission, reconciliation and final
-    reads. Neither fetches a restricted payload."""
+    The scan fetches no restricted payload."""
     monkeypatch.setattr(retrieval, "_ATTIC_PAGE", _TEST_PAGE)
     world, _, _ = _attic_world(
         catalogue, tmp_path, monkeypatch, hidden=hidden, visible=()
@@ -3101,11 +3030,8 @@ def test_word_matches_reach_assembly_in_recording_order(
     )
 
     assert isinstance(outcome, RetrievalResult)
-    if catalogue.backend == "postgres":
-        assert [hit.body for hit in outcome.hits] == ["x"]
-        assert (outcome.budget_consumed, outcome.budget_exhausted) == (1, True)
-    else:
-        assert outcome == RetrievalResult((), 0, False)
+    assert [hit.body for hit in outcome.hits] == ["x"]
+    assert (outcome.budget_consumed, outcome.budget_exhausted) == (1, True)
 
 
 def test_restricted_word_matches_cannot_displace_an_eligible_fact(
@@ -3127,8 +3053,6 @@ def test_restricted_word_matches_cannot_displace_an_eligible_fact(
         return overlap(body, query)
 
     monkeypatch.setattr(lexical, "overlap", record_overlap)
-    if catalogue.backend == "sqlite":
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
 
     outcome = _retrieve(
         tmp_path, _command(query="quartz mica", budget=6), index=_ScriptedIndex()
@@ -3167,12 +3091,9 @@ def test_word_matches_respect_historical_as_of(
 
     assert isinstance(historic, RetrievalResult)
     assert isinstance(current, RetrievalResult)
-    if catalogue.backend == "postgres":
-        assert [hit.fact_id for hit in historic.hits] == [old]
-        assert historic.hits[0].invalidated_at is None
-        assert [hit.fact_id for hit in current.hits] == [new]
-    else:
-        assert historic.hits == current.hits == ()
+    assert [hit.fact_id for hit in historic.hits] == [old]
+    assert historic.hits[0].invalidated_at is None
+    assert [hit.fact_id for hit in current.hits] == [new]
 
 
 @pytest.mark.parametrize("keep_lower_grant", [False, True])
@@ -3200,7 +3121,7 @@ def test_word_matches_use_the_grants_in_disclosure(
     )
 
     if keep_lower_grant:
-        expected = [visible] if catalogue.backend == "postgres" else []
+        expected = [visible]
         assert _allowed_ids(tmp_path, outcome) == expected
         (event,) = _events(tmp_path, _REQUEST_CID)
         assert event.draft.grant_id == _SECOND_GRANT_ID
@@ -3260,13 +3181,8 @@ def test_stalled_query_embedding_leaves_words_and_attic_on_postgres(
         release.set()
         index.close()
 
-    if catalogue.backend == "postgres":
-        assert _allowed_ids(tmp_path, outcome) == sorted([word, mapped], key=str)
-        assert attic.fetches == [evidence_id]
-    else:
-        assert isinstance(outcome, Rejected)
-        assert outcome.failure.code is FailureCode.DEPENDENCY_UNAVAILABLE
-        assert attic.calls == []
+    assert _allowed_ids(tmp_path, outcome) == sorted([word, mapped], key=str)
+    assert attic.fetches == [evidence_id]
 
 
 def test_query_worker_start_refusal_leaves_words_and_attic_on_postgres(
@@ -3278,9 +3194,7 @@ def test_query_worker_start_refusal_leaves_words_and_attic_on_postgres(
     (mapped,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("mica",))
     attic = _ScriptedAttic((evidence_id,))
     store = catalogue_store(tmp_path)
-    if catalogue.backend == "sqlite":
-        # Exercise the PostgreSQL fallback in the Docker-free case too.
-        monkeypatch.setattr(store, "dialect", "postgres")
+
     index = _postgres_index(store, DeterministicEmbedding())
     metrics, stream = Metrics(), StringIO()
     start = threading.Thread.start
@@ -3389,17 +3303,14 @@ def test_only_a_closed_code_is_logged_and_a_healthy_retrieve_logs_nothing(
     _seed_agent(tmp_path)
     (word,) = _ingest_facts(tmp_path, bodies=("quartz",))
     index = _ScriptedIndex() if code is None else _raising(code)
-    if code is not None and catalogue.backend == "sqlite":
-        # Exercise the PostgreSQL fallback in the Docker-free case too.
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+
     metrics, stream = Metrics(), StringIO()
 
     outcome = _authority(
         tmp_path, index=index, metrics=metrics, logger=configure_logging(stream)
     ).retrieve(_agent_actor(), _command(query="quartz"), correlation_id=_REQUEST_CID)
 
-    words = code is not None or catalogue.backend == "postgres"
-    assert _allowed_ids(tmp_path, outcome) == ([word] if words else [])
+    assert _allowed_ids(tmp_path, outcome) == [word]
     expected = [] if code is None else [_degraded("query_embedding_unrecognised")]
     assert _logged(stream) == expected
     assert _degraded_count(len(expected)) in metrics.render()[0]
@@ -3408,9 +3319,7 @@ def test_only_a_closed_code_is_logged_and_a_healthy_retrieve_logs_nothing(
 def test_a_fallback_refused_after_admission_logs_and_counts_nothing(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    """The grant is revoked while the query fails to embed. On
-    PostgreSQL read D refuses; on SQLite the error itself is refused. Either
-    way there is one DENY and no signal."""
+    """Revoking the grant during embedding failure produces one denial and no degradation signal."""
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
     _ingest_facts(tmp_path, bodies=("quartz",))
@@ -3425,11 +3334,7 @@ def test_a_fallback_refused_after_admission_logs_and_counts_nothing(
 
     assert isinstance(outcome, Rejected)
     (event,) = _events(tmp_path, _REQUEST_CID)
-    expected = (
-        (FailureCode.AUTHORISATION_DENIED, "retrieve_grant_not_held")
-        if catalogue.backend == "postgres"
-        else (FailureCode.DEPENDENCY_UNAVAILABLE, "index_unavailable")
-    )
+    expected = (FailureCode.AUTHORISATION_DENIED, "retrieve_grant_not_held")
     assert event.draft.outcome is Outcome.DENY
     assert (outcome.failure.code, event.draft.reason_code) == expected
     assert stream.getvalue() == ""
@@ -3458,8 +3363,7 @@ def test_a_failed_log_write_shows_nothing_of_the_embedding_error(
     _seed_catalogue(tmp_path, catalogue=catalogue)
     _seed_agent(tmp_path)
     (word,) = _ingest_facts(tmp_path, bodies=("quartz",))
-    if catalogue.backend == "sqlite":
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+
     metrics, stream = Metrics(), _FailsOnce()
     authority = _authority(
         tmp_path,
@@ -3495,9 +3399,7 @@ def test_zero_query_vector_leaves_words_and_attic_on_postgres(
     (mapped,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("mica",))
     attic = _ScriptedAttic((evidence_id,))
     store = catalogue_store(tmp_path)
-    if catalogue.backend == "sqlite":
-        # Exercise the PostgreSQL fallback in the Docker-free case too.
-        monkeypatch.setattr(store, "dialect", "postgres")
+
     texts: list[str] = []
 
     async def zero_vectors(batch: list[str], /) -> list[list[float]]:
@@ -3524,9 +3426,7 @@ def test_index_store_failure_still_denies_retrieve_once(
 ) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
-    if catalogue.backend == "sqlite":
-        # SQLite denies on any index error; exercise the PostgreSQL rule here too.
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+
     _, evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
     attic = _ScriptedAttic((evidence_id,))
 
@@ -3585,11 +3485,7 @@ def test_word_read_failure_denies_once_against_the_disclosure_grant(
         name = catalogue.name_of(tmp_path)
         assert name is not None
         with catalogue.tamper(name, "data") as connection:
-            sql = (
-                "UPDATE facts SET body = ? WHERE fact_id = ?"
-                if catalogue.backend == "postgres"
-                else "UPDATE facts SET body = CAST(? AS TEXT) WHERE fact_id = ?"
-            )
+            sql = "UPDATE facts SET body = ? WHERE fact_id = ?"
             connection.execute(sql, (b"\xff", str(hidden)))
     else:
         ancestry_fact_ids = retrieval._ancestry_fact_ids
@@ -3607,9 +3503,6 @@ def test_word_read_failure_denies_once_against_the_disclosure_grant(
 
         monkeypatch.setattr(retrieval, "_ancestry_fact_ids", faulted_ancestry)
 
-    if catalogue.backend == "sqlite":
-        # Exercise the word path without PostgreSQL, including a real decode failure.
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
     scopes = Scopes()
     index = _HookedIndex((visible,), scopes=scopes)
     index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
@@ -3645,9 +3538,7 @@ def test_unexpected_query_worker_fault_denies_retrieve_once(
     _seed_agent(tmp_path)
     _, evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
     attic = _ScriptedAttic((evidence_id,))
-    if catalogue.backend == "sqlite":
-        # SQLite denies on any index error; exercise the PostgreSQL rule here too.
-        monkeypatch.setattr(catalogue_store(tmp_path), "dialect", "postgres")
+
     index = _postgres_index(catalogue_store(tmp_path), DeterministicEmbedding())
     if fault == "runner_cleanup":
         close_runner = asyncio.Runner.close

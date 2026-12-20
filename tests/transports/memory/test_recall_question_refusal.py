@@ -16,7 +16,6 @@ from memory_support import SCOPE, Api, Instance, serve
 from cairn.authority.memory import CairnMemory
 from cairn.authority.memory_page_types import QUESTION_MESSAGE, QUESTION_REMEDY
 from cairn.authority.memory_pages import CairnMemoryPages
-from cairn.catalogue.sqlite import read_connection
 from cairn.transports.memory import dispatch as dispatch_module
 from cairn.transports.memory import translation
 from cairn.transports.memory.dispatch import MemoryDispatch
@@ -35,10 +34,13 @@ def anyio_backend() -> str:
 
 
 def _audit_rows(instance: Instance) -> list[tuple[str, str, str, str]]:
-    with read_connection(instance.data_path) as connection:
+    with instance.write() as connection:
         rows = connection.execute(
             "SELECT action_code, outcome, reason_code, canonical_event "
-            "FROM audit_events ORDER BY rowid"
+            # In the order written: by the writing transaction (requests here
+            # are served one at a time, so transaction ids follow commit
+            # order), then by the row's place in the append-only table.
+            "FROM audit_events ORDER BY xmin::text::bigint, ctid"
         ).fetchall()
     return [
         (a, o, r, e if isinstance(e, str) else bytes(e).decode("utf-8"))

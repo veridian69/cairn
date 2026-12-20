@@ -7,8 +7,9 @@ through Cairn, records that the project now uses Poetry and corrects the old
 belief. Current recall then returns only Poetry, while history keeps the uv
 claim, the correction and the link between them.
 
-Everything runs on a disposable loopback instance with synthetic data. No
-model provider, semantic backend, host integration or live service is used.
+Everything runs on a disposable loopback instance with synthetic data, its
+catalogue in a disposable PostgreSQL container. No model provider, semantic
+backend, host integration or live service is used.
 Every memory operation is an explicit `cairn-memory` command: `remember`,
 `arrive`, `recall`, `correct` and `history` from the
 [everyday command guide](everyday-memory.md). Nothing here is captured
@@ -25,29 +26,45 @@ Measured on 8 November 2026, Linux x86_64 (WSL2), Python 3.14, uv 0.12.14:
   command execution.
 
 The remaining time in the five-minute budget is for pasting the blocks and
-reading the output; that part was not measured. The outputs below are verbatim
+reading the output; that part was not measured. These figures predate the move
+to PostgreSQL on 18 December 2026: the install now includes the development
+dependencies, and starting the disposable PostgreSQL adds about two seconds. The outputs below are verbatim
 from the measured run. Identifiers and times differ on every run.
 
 ## Prerequisites (not timed)
 
-- Linux on a native Linux filesystem, a checkout of this repository, and the
-  [disposable native prerequisites](install.md#disposable-native-quickstart-prerequisites):
-  Python 3.12 to 3.14 as `python3`, uv 0.12.14, curl and `jq`.
+- Linux on a native Linux filesystem and a checkout of this repository.
+- Python 3.12 to 3.14 as `python3`, [uv](https://docs.astral.sh/uv/) 0.12.14,
+  curl and `jq`.
+- Docker, with the client on `PATH` and the daemon on
+  `/var/run/docker.sock`, and the pinned PostgreSQL image present locally. The
+  walkthrough never pulls it; pull it once yourself:
+
+  ```text
+  docker pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+  ```
+
 - An unused loopback port; the walkthrough uses 8123.
 
-From the repository root, install the locked environment and open a
-throwaway shell. All later blocks run in that shell; leaving it removes the
-instance and its data.
+From the repository root, install the locked environment, development
+dependencies included (the disposable PostgreSQL is started by the test
+support in `tests/support/disposable.py`), and open a throwaway shell. All
+later blocks run in that shell; leaving it removes the instance, its
+PostgreSQL container and its data.
 
 ```sh
-uv sync --locked --no-dev
+uv sync --locked
 bash
 . .venv/bin/activate
 ```
 
 ## 1. Start a disposable instance
 
-This creates a temporary instance on numeric loopback, bootstraps an operator
+This starts a disposable PostgreSQL holding one empty catalogue, which writes
+a ready configuration with a `store:` block for it to
+`$demo/instance/config.yaml`. The helper creates `$demo/instance` itself, 0700,
+and refuses a directory that already exists.
+It then serves a temporary instance on numeric loopback, bootstraps an operator
 credential, and uses it once to create a synthetic agent principal. The agent's
 single grant covers the scope `synthetic/repository:example` with `retrieve`,
 `ingest` and `invalidate`. That last operation is the explicit correction
@@ -59,39 +76,38 @@ umask 077
 port=8123
 demo="$(mktemp -d -t cairn-correction-demo.XXXXXX)"
 server_pid=
+postgres_pid=
 cleanup() {
-  if [ -n "$server_pid" ]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  for pid in "$server_pid" "$postgres_pid"; do
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf -- "$demo"
 }
 trap cleanup EXIT HUP TERM
 uuid() { python -c 'import uuid; print(uuid.uuid4())'; }
-install -d -m 0700 "$demo/data" "$demo/credentials" "$demo/agent" "$demo/out"
-instance_id="$(uuid)"
-cat >"$demo/config.yaml" <<EOF
-schema_version: cairn.config/v1
-instance_id: $instance_id
-mode: test
-http:
-  host: 127.0.0.1
-  port: $port
-paths:
-  data: $demo/data
-  credentials: $demo/credentials
-attic:
-  enabled: false
-graphiti:
-  enabled: false
-EOF
-cairn migrate --config "$demo/config.yaml" >/dev/null
-cairn bootstrap --config "$demo/config.yaml" --realm synthetic \
+install -d -m 0700 "$demo/agent" "$demo/out"
+# Removed with its container when the cleanup stops it.
+python tests/support/disposable.py "$demo/instance" --port "$port" \
+  2>"$demo/postgres.log" &
+postgres_pid=$!
+attempt=0
+until [ -f "$demo/instance/config.yaml" ]; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 600 ] || ! kill -0 "$postgres_pid" 2>/dev/null; then
+    cat "$demo/postgres.log" >&2; exit 1
+  fi
+  sleep 0.1
+done
+instance_id="$(jq -er .instance_id "$demo/instance/config.yaml")"
+cairn bootstrap --config "$demo/instance/config.yaml" --realm synthetic \
   --label synthetic-operator >"$demo/bootstrap.json"
 jq -er 'select(.status == "ok") | .token | strings' \
   "$demo/bootstrap.json" >"$demo/operator.token"
 rm -f -- "$demo/bootstrap.json"
-cairn serve --config "$demo/config.yaml" >"$demo/server.log" 2>&1 &
+cairn serve --config "$demo/instance/config.yaml" >"$demo/server.log" 2>&1 &
 server_pid=$!
 attempt=0
 until curl --disable -sf --noproxy '*' --max-time 2 \
@@ -420,8 +436,9 @@ page verbatim against a fresh instance, then runs the check.
 exit
 ```
 
-Leaving the throwaway shell stops the server and deletes the temporary
-directory, including the catalogue, credentials and saved outputs.
+Leaving the throwaway shell stops the server, removes the disposable
+PostgreSQL container with the catalogue, and deletes the temporary directory,
+including the credentials and saved outputs.
 
 ## What this does and does not show
 

@@ -16,7 +16,8 @@ def instance(root: Path) -> Any:
         "demo",
         create={
             "source": str(root.parent / "source"),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },

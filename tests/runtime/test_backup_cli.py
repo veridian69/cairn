@@ -1,15 +1,4 @@
-"""Slice 8 Task 1: the P-65 backup command and its mutation barrier.
-
-The bundle claims proven here: a backup taken under concurrent mutation
-load is one instant (its catalogue's audit heads equal the manifest's
-declared boundary), the manifest digests verify, the Attic member is
-never behind the catalogue's outbox state, and credentials and derived
-state appear nowhere in the bundle. The barrier claim is proven from
-both sides: a mutation attempted mid-barrier surfaces the typed
-retryable failure through REST as 503 and through MCP as the same
-``dependency_unavailable`` envelope — never an internal error — and
-succeeds on retry; a backup attempted against a held write lock reports
-the same code from the CLI.
+"""The PostgreSQL backup and restore engines, CLI and live round trips.
 
 Module-local fixtures for the reason the transport test modules record:
 ``tests`` has no package markers, so no ``conftest.py`` can be shared.
@@ -21,7 +10,6 @@ import json
 import logging
 import os
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -29,9 +17,9 @@ import time
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from io import FileIO, UnsupportedOperation
 from logging.handlers import BufferingHandler
@@ -47,8 +35,6 @@ import psycopg
 import pytest
 import yaml
 from asgi_lifespan import LifespanManager
-from httpx import ASGITransport, AsyncClient
-from httpx import Response as HTTPXResponse
 from mcp.server.auth.provider import TokenError
 from psycopg.abc import PQGen
 from psycopg.waiting import WAIT_R
@@ -56,14 +42,13 @@ from support.pg_relay import Relay
 from support.pg_tools import postgres_tools, use_container_runner
 from support.postgres import EmptyDatabase, PostgresDatabase, PostgresLogin
 from support.served import lease_free
-from support.store import catalogue_store
 from test_serving import (
+    _BEST,
     _GRADED_POLICY,
     FACT,
     MEMORY_SCOPE,
     _call,
     _client,
-    _fused,
     _indexed,
     _ingest_evidence,
     _read_evidence,
@@ -71,9 +56,13 @@ from test_serving import (
     _until,
 )
 
-import cairn.catalogue.sqlite_store as store_module
-import cairn.operations.backup as backup_module
-from cairn.authority.credentials import mint_token
+from cairn.authority import session_types as session_api
+from cairn.authority.custody import FactDraft, SourceType
+from cairn.authority.gate import Actor
+from cairn.authority.mutations import CairnAuthority, IngestAssertion
+from cairn.authority.proposal_types import AcceptProposal, ProposeMemory, RejectProposal
+from cairn.authority.proposals import CairnProposals
+from cairn.authority.sessions import CairnSessions
 from cairn.bootstrap.procedures import bootstrap_realm
 from cairn.catalogue import (
     pg_lease,
@@ -84,7 +73,7 @@ from cairn.catalogue import (
     postgres_verifier,
     verification,
 )
-from cairn.catalogue.migration import migrate_catalogue
+from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.catalogue.pg_definition import definition_digest
 from cairn.catalogue.pg_lease import READ_GATE, LeaseHolder, PostgresLease
 from cairn.catalogue.pg_migration import (
@@ -98,28 +87,18 @@ from cairn.catalogue.pg_migration import (
 from cairn.catalogue.pg_privileges import ROLE_COLUMNS
 from cairn.catalogue.pg_startup import _DEFAULT_PRIVILEGES, _EXTENSION, _PRESENT
 from cairn.catalogue.postgres_verifier import STORE_MARKER
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    CURRENT_SCHEMA_VERSION,
-    CatalogueStorageError,
-    _open_write_connection,
-    canonical_timestamp,
-    parse_timestamp,
-)
 from cairn.catalogue.store import StoreError
-from cairn.catalogue.transactions import CatalogueTransactions
-from cairn.evidence.attic import ATTIC_FILENAME, SqliteAttic
-from cairn.evidence.delivery import deliver_evidence_outbox
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
+from cairn.catalogue.transactions import CatalogueTransactions, Committed, Replayed
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations import pg_backup, pg_restore, pg_tools
-from cairn.operations.backup import (
+from cairn.operations.backup_common import (
     MANIFEST_FILENAME,
-    BackupError,
-    create_backup,
+    AuditChainHead,
+    BundleMember,
 )
-from cairn.operations.move_inventory import TARGET_TABLES
 from cairn.operations.pg_backup import PgBackupError, PgBackupResult, create_pg_backup
-from cairn.operations.restore import RestoreError, restore_bundle
+from cairn.operations.pg_tables import TARGET_TABLES
 from cairn.projection.embedding import EmbeddingError
 from cairn.projection.pg_index import (
     DeterministicEmbedding,
@@ -138,7 +117,7 @@ from cairn.runtime.config import (
 from cairn.runtime.lease import LeaseError
 from cairn.runtime.logging import quiet_postgres_driver
 from cairn.runtime.ownership import build_login
-from cairn.transports.v1.paths import MCP_MOUNT_PATH
+from cairn.screening import SecretScreen
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 OTHER_INSTANCE_ID = UUID("99999999-9999-4999-8999-999999999999")
@@ -153,43 +132,10 @@ REPO = {"kind": "repository", "identifier": "acme-repo"}
 
 MCP_HEADERS = {"Content-Type": "application/json", "Accept": "application/json"}
 
-PAUSED_BACKUP_PROCESS = """
-import sys
-import time
-from pathlib import Path
-
-import cairn.operations.backup as backup_module
-from cairn.runtime import cli
-
-marker = Path(sys.argv[1])
-release = Path(sys.argv[2])
-real_copy_member = backup_module._copy_member
-
-def paused_copy(source_path, target_path):
-    marker.touch()
-    deadline = time.monotonic() + 15
-    while not release.exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("parent did not release the backup copy")
-        time.sleep(0.01)
-    real_copy_member(source_path, target_path)
-
-backup_module._copy_member = paused_copy
-raise SystemExit(cli.main(sys.argv[3:]))
-"""
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
 
 def make_config(
     tmp_path: Path,
+    store: StoreConfig,
     *,
     attic: bool = True,
     instance_id: UUID = INSTANCE_ID,
@@ -205,144 +151,8 @@ def make_config(
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
         attic=AtticConfig(enabled=attic),
+        store=store,
     )
-
-
-def write_config(path: Path, config: CairnConfig) -> None:
-    path.write_text(
-        "schema_version: cairn.config/v1\n"
-        f"instance_id: {config.instance_id}\n"
-        "mode: test\n"
-        "http:\n"
-        "  host: 127.0.0.1\n"
-        "  port: 8000\n"
-        "paths:\n"
-        f"  data: {config.paths.data}\n"
-        f"  credentials: {config.paths.credentials}\n"
-        "attic:\n"
-        f"  enabled: {'true' if config.attic.enabled else 'false'}\n",
-        encoding="utf-8",
-    )
-
-
-def seed(config: CairnConfig) -> str:
-    """Migrates and seeds the realm, one principal with a credential and
-    one ingest-capable grant — the direct-row recipe of
-    ``tests/transports/rest/v1/test_data_routes.py`` — returning the
-    bearer token."""
-    migrate_catalogue(config, lambda: NOW)
-    minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
-            (REALM, TS),
-        )
-        connection.execute(
-            "INSERT INTO audit_heads "
-            "(chain_kind, chain_identity, last_sequence, last_hash) "
-            "VALUES ('realm', ?, 0, ?)",
-            (REALM, bytes(32)),
-        )
-        connection.execute(
-            "INSERT INTO principals (principal_id, kind, label, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (str(PRINCIPAL_ID), "workload", "w", TS),
-        )
-        connection.execute(
-            "INSERT INTO credentials "
-            "(credential_id, principal_id, verifier, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (str(CREDENTIAL_ID), str(PRINCIPAL_ID), minted.verifier, TS, None),
-        )
-        connection.execute(
-            "INSERT INTO grants (grant_id, principal_id, realm_id, "
-            "scope_segments, operations, read_clearance, "
-            "write_classifications, delegable_operations, issued_by, "
-            "expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
-            (
-                str(GRANT_ID),
-                str(PRINCIPAL_ID),
-                REALM,
-                _canonical([{"id": REPO["identifier"], "kind": REPO["kind"]}]),
-                _canonical(["ingest"]),
-                "restricted",
-                _canonical(["internal", "public", "restricted"]),
-                FUTURE_TS,
-                TS,
-            ),
-        )
-        connection.commit()
-    return minted.text
-
-
-async def rest_ingest(
-    client: AsyncClient,
-    token: str,
-    *,
-    idempotency_key: str,
-    body: str,
-    payload: str | None = None,
-) -> HTTPXResponse:
-    request: dict[str, object] = {
-        "scope": {"realm": REALM, "segments": [REPO]},
-        "classification": "internal",
-        "source_type": "agent-claim",
-        "facts": [{"body": body}],
-        "requested_trust": "candidate",
-    }
-    if payload is not None:
-        request["evidence_payload"] = payload
-    return await client.post(
-        "/v1/ingest",
-        content=json.dumps(request),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotency_key,
-        },
-    )
-
-
-async def mcp_ingest(
-    client: AsyncClient,
-    token: str,
-    *,
-    idempotency_key: str,
-    body: str,
-) -> dict[str, Any]:
-    """One ``tools/call`` ingest frame, returning the ``CallToolResult``."""
-    response = await client.post(
-        MCP_MOUNT_PATH,
-        content=json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "ingest",
-                    "arguments": {
-                        "scope": {"realm": REALM, "segments": [REPO]},
-                        "classification": "internal",
-                        "source_type": "agent-claim",
-                        "requested_trust": "candidate",
-                        "facts": [{"body": body, "valid_from": None, "valid_to": None}],
-                        "observed_at": None,
-                        "metadata": None,
-                        "evidence_payload": None,
-                        "idempotency_key": idempotency_key,
-                    },
-                },
-            }
-        ),
-        headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
-    )
-    assert response.status_code == 200, response.text
-    frame = response.json()
-    assert "error" not in frame, frame
-    result: dict[str, Any] = frame["result"]
-    return result
 
 
 def read_manifest(bundle_path: Path) -> dict[str, Any]:
@@ -360,703 +170,6 @@ def member_digests_verify(bundle_path: Path, manifest: dict[str, Any]) -> bool:
         if hashlib.sha256(raw).hexdigest() != member["sha256"]:
             return False
     return True
-
-
-def wait_for_path(path: Path, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists():
-            return True
-        time.sleep(0.01)
-    return path.exists()
-
-
-def bundle_heads(bundle_path: Path) -> list[dict[str, object]]:
-    with (
-        closing(sqlite3.connect(bundle_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT chain_kind, chain_identity, last_sequence, last_hash "
-            "FROM audit_heads ORDER BY chain_kind, chain_identity"
-        ).fetchall()
-    return [
-        {
-            "chain_kind": kind,
-            "chain_identity": identity,
-            "sequence": sequence,
-            "head_digest": head.hex(),
-        }
-        for kind, identity, sequence, head in rows
-    ]
-
-
-@pytest.mark.anyio
-async def test_backup_under_mutation_load_is_one_declared_instant(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Concurrent ingest load; the bundle's catalogue must carry exactly
-    the audit heads the manifest declares, pass ``integrity_check``, and
-    have every member digest verify."""
-    config = make_config(tmp_path)
-    token = seed(config)
-    application = build_application(config)
-    output = tmp_path / "backups"
-
-    async with LifespanManager(application):
-        async with AsyncClient(
-            transport=ASGITransport(app=application),
-            base_url="http://t",
-            timeout=30.0,
-        ) as client:
-            for ordinal in range(4):
-                warmed = await rest_ingest(
-                    client,
-                    token,
-                    idempotency_key=str(uuid4()),
-                    body=f"warm fact {ordinal}",
-                    payload=json.dumps({"run": ordinal}),
-                )
-                assert warmed.status_code == 200, warmed.text
-
-            copy_entered = threading.Event()
-            release_copy = threading.Event()
-            mutation_begin_attempted = threading.Event()
-            mutation_call = threading.local()
-            statuses: list[int] = []
-            backup_results: list[object] = []
-
-            real_copy_member = backup_module._copy_member
-            real_mutate = CatalogueTransactions.mutate_idempotent
-            real_begin_immediate = store_module._begin_immediate
-
-            def paused_copy(source_path: Path, target_path: Path) -> None:
-                copy_entered.set()
-                assert release_copy.wait(5), "test did not release the backup copy"
-                real_copy_member(source_path, target_path)
-
-            def observed_mutate(
-                transactions: CatalogueTransactions,
-                *args: Any,
-                **kwargs: Any,
-            ) -> Any:
-                mutation_call.active = True
-                try:
-                    return real_mutate(transactions, *args, **kwargs)
-                finally:
-                    mutation_call.active = False
-
-            def observed_begin(connection: sqlite3.Connection) -> None:
-                if getattr(mutation_call, "active", False):
-                    mutation_begin_attempted.set()
-                real_begin_immediate(connection)
-
-            monkeypatch.setattr(backup_module, "_copy_member", paused_copy)
-            monkeypatch.setattr(
-                CatalogueTransactions, "mutate_idempotent", observed_mutate
-            )
-            monkeypatch.setattr(store_module, "_begin_immediate", observed_begin)
-
-            async def mutate_under_barrier() -> None:
-                response = await rest_ingest(
-                    client,
-                    token,
-                    idempotency_key=str(uuid4()),
-                    body=f"load fact {uuid4()}",
-                    payload=json.dumps({"load": True}),
-                )
-                statuses.append(response.status_code)
-
-            async def take_backup() -> None:
-                backup_results.append(
-                    await anyio.to_thread.run_sync(
-                        partial(
-                            create_backup,
-                            config,
-                            output,
-                            clock=lambda: datetime.now(UTC),
-                        )
-                    )
-                )
-
-            async with anyio.create_task_group() as load:
-                load.start_soon(take_backup)
-                assert await anyio.to_thread.run_sync(partial(copy_entered.wait, 5)), (
-                    "backup never entered its first member copy"
-                )
-                for _ in range(4):
-                    load.start_soon(mutate_under_barrier)
-                assert await anyio.to_thread.run_sync(
-                    partial(mutation_begin_attempted.wait, 5)
-                ), "no mutation attempted BEGIN IMMEDIATE under the barrier"
-                release_copy.set()
-
-    assert len(backup_results) == 1
-    result = backup_results[0]
-    assert isinstance(result, backup_module.BackupResult)
-    assert statuses == [200] * 4
-    manifest = read_manifest(result.bundle_path)
-    assert manifest["schema_version"] == "cairn.backup/v1"
-    assert manifest["instance_id"] == str(INSTANCE_ID)
-    assert manifest["catalogue_schema_version"] == CURRENT_SCHEMA_VERSION
-    assert bundle_heads(result.bundle_path) == manifest["audit_boundary"]
-    assert member_digests_verify(result.bundle_path, manifest)
-    assert result.barrier_ms > 0
-    with (
-        closing(sqlite3.connect(result.bundle_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-
-
-@pytest.mark.anyio
-async def test_mutation_mid_barrier_is_typed_retryable_and_succeeds_on_retry(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The declared trade-off, observed from every side at once: while
-    the write lock is held, a REST mutation answers 503
-    ``dependency_unavailable`` with the after-delay retry class — never
-    500 — an MCP mutation answers the same failure envelope, a backup
-    attempt reports the same code from the CLI, and the barred REST
-    request succeeds when retried with its own idempotency key."""
-    config = make_config(tmp_path, attic=False)
-    token = seed(config)
-    config_path = tmp_path / "config.yaml"
-    write_config(config_path, config)
-    application = build_application(config)
-    rest_key = "aaaaaaaa-1111-4111-8111-111111111111"
-
-    barrier = sqlite3.connect(
-        config.paths.data / CATALOGUE_FILENAME,
-        timeout=5.0,
-        isolation_level=None,
-    )
-    async with LifespanManager(application):
-        async with AsyncClient(
-            transport=ASGITransport(app=application),
-            base_url="http://t",
-            timeout=60.0,
-        ) as client:
-            barrier.execute("BEGIN IMMEDIATE")
-            try:
-                barred_rest: list[HTTPXResponse] = []
-                backup_exit: list[int] = []
-                backup_process: list[subprocess.CompletedProcess[str]] = []
-
-                async def barred_rest_probe() -> None:
-                    barred_rest.append(
-                        await rest_ingest(
-                            client,
-                            token,
-                            idempotency_key=rest_key,
-                            body="a fact barred mid-barrier",
-                        )
-                    )
-
-                async def barred_backup_probe() -> None:
-                    backup_exit.append(
-                        await anyio.to_thread.run_sync(
-                            cli.main,
-                            [
-                                "backup",
-                                "--config",
-                                str(config_path),
-                                "--output",
-                                str(tmp_path / "backups"),
-                            ],
-                        )
-                    )
-
-                async def barred_backup_process_probe() -> None:
-                    backup_process.append(
-                        await anyio.to_thread.run_sync(
-                            partial(
-                                subprocess.run,
-                                [
-                                    sys.executable,
-                                    "-m",
-                                    "cairn",
-                                    "backup",
-                                    "--config",
-                                    str(config_path),
-                                    "--output",
-                                    str(tmp_path / "process-backups"),
-                                ],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                                timeout=15,
-                            )
-                        )
-                    )
-
-                # Concurrent on purpose: each contender waits out its own
-                # 5,000 ms busy timeout, so overlapping them keeps the
-                # test near one timeout rather than a sum of them.
-                async with anyio.create_task_group() as probes:
-                    probes.start_soon(barred_rest_probe)
-                    probes.start_soon(barred_backup_probe)
-                    probes.start_soon(barred_backup_process_probe)
-
-                response = barred_rest[0]
-                assert response.status_code == 503, response.text
-                failure = response.json()["failure"]
-                assert failure["code"] == "dependency_unavailable"
-                assert failure["retry"] == "after-delay"
-                assert response.headers["Retry-After"] == "1"
-
-                assert backup_exit == [3]
-                assert len(backup_process) == 1
-                assert backup_process[0].returncode == 3
-                assert json.loads(backup_process[0].stderr) == {
-                    "code": "dependency_unavailable",
-                    "status": "error",
-                }
-                assert backup_process[0].stdout == ""
-                # The live application's safe log shares stderr with the
-                # CLI here, so the error document is a line among log
-                # lines rather than the whole stream.
-                captured = capsys.readouterr()
-                assert {
-                    "code": "dependency_unavailable",
-                    "status": "error",
-                } in [json.loads(line) for line in captured.err.splitlines() if line]
-
-                mcp_result = await mcp_ingest(
-                    client,
-                    token,
-                    idempotency_key="bbbbbbbb-2222-4222-8222-222222222222",
-                    body="a tool call barred mid-barrier",
-                )
-                assert mcp_result["isError"] is True
-                assert "structuredContent" not in mcp_result
-                mcp_failure = json.loads(mcp_result["content"][0]["text"])["failure"]
-                assert mcp_failure["code"] == "dependency_unavailable"
-                assert mcp_failure["retry"] == "after-delay"
-            finally:
-                barrier.execute("ROLLBACK")
-                barrier.close()
-
-            retried = await rest_ingest(
-                client,
-                token,
-                idempotency_key=rest_key,
-                body="a fact barred mid-barrier",
-            )
-            assert retried.status_code == 200, retried.text
-            assert retried.json()["outcome"] == "committed"
-
-
-@pytest.mark.anyio
-async def test_backup_subprocess_barrier_blocks_a_live_mutation(
-    tmp_path: Path,
-) -> None:
-    """The deployed direction: a second-process backup owns the barrier;
-    the live server reports typed contention, then accepts the retry."""
-    config = make_config(tmp_path, attic=False)
-    token = seed(config)
-    config_path = tmp_path / "config.yaml"
-    write_config(config_path, config)
-    application = build_application(config)
-    marker = tmp_path / "backup-holds-barrier"
-    release = tmp_path / "release-backup"
-    rest_key = "cccccccc-3333-4333-8333-333333333333"
-
-    async with LifespanManager(application):
-        async with AsyncClient(
-            transport=ASGITransport(app=application),
-            base_url="http://t",
-            timeout=30.0,
-        ) as client:
-            process = await anyio.to_thread.run_sync(
-                partial(
-                    subprocess.Popen,
-                    [
-                        sys.executable,
-                        "-c",
-                        PAUSED_BACKUP_PROCESS,
-                        str(marker),
-                        str(release),
-                        "backup",
-                        "--config",
-                        str(config_path),
-                        "--output",
-                        str(tmp_path / "process-backups"),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-            )
-            try:
-                assert await anyio.to_thread.run_sync(
-                    partial(wait_for_path, marker, 5)
-                ), "backup subprocess never acquired the mutation barrier"
-                barred = await rest_ingest(
-                    client,
-                    token,
-                    idempotency_key=rest_key,
-                    body="a fact barred by the backup subprocess",
-                )
-                assert barred.status_code == 503, barred.text
-                failure = barred.json()["failure"]
-                assert failure["code"] == "dependency_unavailable"
-                assert failure["retry"] == "after-delay"
-                assert barred.headers["Retry-After"] == "1"
-            finally:
-                release.touch()
-                stdout, stderr = await anyio.to_thread.run_sync(
-                    partial(process.communicate, timeout=15)
-                )
-
-            assert process.returncode == 0
-            assert json.loads(stdout)["operation"] == "backup"
-            assert stderr == ""
-
-            retried = await rest_ingest(
-                client,
-                token,
-                idempotency_key=rest_key,
-                body="a fact barred by the backup subprocess",
-            )
-            assert retried.status_code == 200, retried.text
-            assert retried.json()["outcome"] == "committed"
-
-
-@pytest.mark.anyio
-async def test_bundle_members_are_closed_and_attic_is_never_behind(
-    tmp_path: Path,
-) -> None:
-    """The bundle holds exactly the declared members; every evidence row
-    the catalogue records as delivered (its outbox row gone) has its
-    payload in the Attic member; and no credential material appears in
-    any member."""
-    config = make_config(tmp_path)
-    token = seed(config)
-    output = tmp_path / "backups"
-
-    async def ingest_batch(bodies: list[str]) -> None:
-        application = build_application(config)
-        async with LifespanManager(application):
-            async with AsyncClient(
-                transport=ASGITransport(app=application),
-                base_url="http://t",
-                timeout=30.0,
-            ) as client:
-                for body in bodies:
-                    response = await rest_ingest(
-                        client,
-                        token,
-                        idempotency_key=str(uuid4()),
-                        body=body,
-                        payload=json.dumps({"body": body}),
-                    )
-                    assert response.status_code == 200, response.text
-
-    await ingest_batch(["delivered one", "delivered two"])
-    # Drain as the server's loop would, then ingest more without another
-    # drain: the catalogue now records both delivered and pending outbox
-    # state, which is what the Attic-order claim is about.
-    transactions = CatalogueTransactions(
-        catalogue_store(config.paths.data),
-        writer_gate=threading.Lock(),
-        clock=lambda: datetime.now(UTC),
-        uuid_factory=uuid4,
-    )
-    deliver_evidence_outbox(
-        transactions,
-        SqliteAttic(config.paths.data),
-        clock=lambda: datetime.now(UTC),
-    )
-    await ingest_batch(["pending one", "pending two"])
-
-    result = create_backup(config, output, clock=lambda: datetime.now(UTC))
-
-    listed = sorted(entry.name for entry in result.bundle_path.iterdir())
-    assert listed == [ATTIC_FILENAME, CATALOGUE_FILENAME, MANIFEST_FILENAME]
-
-    with (
-        closing(sqlite3.connect(result.bundle_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        evidence_ids = {
-            row[0]
-            for row in connection.execute(
-                "SELECT evidence_id FROM evidence_records"
-            ).fetchall()
-        }
-        pending_ids = {
-            row[0]
-            for row in connection.execute(
-                "SELECT evidence_id FROM evidence_outbox"
-            ).fetchall()
-        }
-    with (
-        closing(sqlite3.connect(result.bundle_path / ATTIC_FILENAME)) as connection,
-        connection,
-    ):
-        attic_ids = {
-            row[0]
-            for row in connection.execute("SELECT evidence_id FROM payloads").fetchall()
-        }
-    delivered_ids = evidence_ids - pending_ids
-    assert delivered_ids, "the drain delivered nothing; the claim was not exercised"
-    assert pending_ids, "no pending outbox state; the claim was not exercised"
-    assert delivered_ids <= attic_ids
-    assert attic_ids <= evidence_ids
-
-    token_bytes = token.encode()
-    for name in listed:
-        assert token_bytes not in (result.bundle_path / name).read_bytes()
-
-
-def test_backup_refuses_a_foreign_instance(tmp_path: Path) -> None:
-    config = make_config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    foreign = make_config(tmp_path, instance_id=OTHER_INSTANCE_ID)
-
-    with pytest.raises(BackupError) as refusal:
-        create_backup(foreign, tmp_path / "backups", clock=lambda: NOW)
-    assert refusal.value.code == "instance_mismatch"
-
-
-def test_backup_refuses_a_catalogue_with_the_wrong_storage_identity(
-    tmp_path: Path,
-) -> None:
-    config = make_config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        connection.execute("PRAGMA application_id = 0")
-
-    with pytest.raises(CatalogueStorageError) as refusal:
-        create_backup(config, tmp_path / "backups", clock=lambda: NOW)
-    assert refusal.value.code == "catalogue_identity_mismatch"
-
-
-def test_backup_refuses_a_malformed_audit_boundary(tmp_path: Path) -> None:
-    config = make_config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        connection.execute("PRAGMA ignore_check_constraints = ON")
-        connection.execute(
-            "UPDATE audit_heads SET last_hash = ? WHERE chain_kind = 'instance'",
-            (b"not-a-sha-256-digest",),
-        )
-
-    with pytest.raises(BackupError) as refusal:
-        create_backup(config, tmp_path / "backups", clock=lambda: NOW)
-    assert refusal.value.code == "audit_boundary_invalid"
-
-
-def test_backup_refuses_an_existing_bundle_directory(tmp_path: Path) -> None:
-    config = make_config(tmp_path, attic=False)
-    migrate_catalogue(config, lambda: NOW)
-    output = tmp_path / "backups"
-    output.mkdir()
-    (output / f"cairn-backup-{INSTANCE_ID}-20260812T120000Z").mkdir()
-
-    with pytest.raises(BackupError) as refusal:
-        create_backup(config, output, clock=lambda: NOW)
-    assert refusal.value.code == "bundle_exists"
-
-
-def test_backup_refuses_an_unusable_output_path(tmp_path: Path) -> None:
-    config = make_config(tmp_path, attic=False)
-    migrate_catalogue(config, lambda: NOW)
-    output = tmp_path / "not-a-directory"
-    output.write_text("occupied", encoding="utf-8")
-
-    with pytest.raises(BackupError) as refusal:
-        create_backup(config, output, clock=lambda: NOW)
-    assert refusal.value.code == "output_unavailable"
-
-
-def test_backup_maps_bundle_directory_creation_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = make_config(tmp_path, attic=False)
-    migrate_catalogue(config, lambda: NOW)
-    output = tmp_path / "backups"
-    output.mkdir()
-    real_mkdir = Path.mkdir
-
-    def refusing_mkdir(path: Path, *args: Any, **kwargs: Any) -> None:
-        if path.parent == output:
-            raise PermissionError("injected bundle-directory refusal")
-        real_mkdir(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "mkdir", refusing_mkdir)
-    with pytest.raises(BackupError) as refusal:
-        create_backup(config, output, clock=lambda: NOW)
-    assert refusal.value.code == "output_unavailable"
-
-
-def test_member_copy_maps_source_open_failure(tmp_path: Path) -> None:
-    with pytest.raises(BackupError) as refusal:
-        backup_module._copy_member(
-            tmp_path / "absent.sqlite3",
-            tmp_path / "copied.sqlite3",
-        )
-    assert refusal.value.code == "member_copy_failed"
-
-
-def test_member_copy_maps_online_backup_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_connect = sqlite3.connect
-    connect_count = 0
-
-    class FailingSource:
-        def backup(self, target: sqlite3.Connection) -> None:
-            raise sqlite3.OperationalError("injected online-backup failure")
-
-        def close(self) -> None:
-            pass
-
-    def injected_connect(*args: Any, **kwargs: Any) -> Any:
-        nonlocal connect_count
-        connect_count += 1
-        if connect_count == 1:
-            return FailingSource()
-        return real_connect(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", injected_connect)
-    with pytest.raises(BackupError) as refusal:
-        backup_module._copy_member(
-            tmp_path / "source.sqlite3",
-            tmp_path / "copied.sqlite3",
-        )
-    assert refusal.value.code == "member_copy_failed"
-
-
-def test_member_copy_maps_finalisation_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = tmp_path / "source.sqlite3"
-    with closing(sqlite3.connect(source)) as connection, connection:
-        connection.execute("CREATE TABLE member (value INTEGER) STRICT")
-
-    def refusing_chmod(path: Path, mode: int) -> None:
-        raise PermissionError("injected chmod failure")
-
-    monkeypatch.setattr(os, "chmod", refusing_chmod)
-    with pytest.raises(BackupError) as refusal:
-        backup_module._copy_member(source, tmp_path / "copied.sqlite3")
-    assert refusal.value.code == "member_copy_failed"
-
-
-def test_manifest_refuses_a_short_write(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def short_write(fd: int, payload: bytes) -> int:
-        return len(payload) - 1
-
-    monkeypatch.setattr(os, "write", short_write)
-    with pytest.raises(BackupError) as refusal:
-        backup_module._write_manifest(
-            tmp_path,
-            instance_id=INSTANCE_ID,
-            created_at=NOW,
-            boundary=(),
-            members=(),
-        )
-    assert refusal.value.code == "manifest_write_failed"
-
-
-def test_manifest_maps_publication_failure(tmp_path: Path) -> None:
-    (tmp_path / MANIFEST_FILENAME).write_text("occupied", encoding="utf-8")
-
-    with pytest.raises(BackupError) as refusal:
-        backup_module._write_manifest(
-            tmp_path,
-            instance_id=INSTANCE_ID,
-            created_at=NOW,
-            boundary=(),
-            members=(),
-        )
-    assert refusal.value.code == "manifest_write_failed"
-
-
-def test_backup_omits_the_attic_member_when_absent(tmp_path: Path) -> None:
-    """Attic enabled but never written: the file does not exist, and the
-    bundle honestly carries no Attic member rather than refusing."""
-    config = make_config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-
-    result = create_backup(config, tmp_path / "backups", clock=lambda: NOW)
-
-    assert [member.name for member in result.members] == [CATALOGUE_FILENAME]
-    manifest = read_manifest(result.bundle_path)
-    assert [member["name"] for member in manifest["members"]] == [CATALOGUE_FILENAME]
-
-
-def test_backup_cli_reports_the_bundle_it_wrote(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    config = make_config(tmp_path, attic=False)
-    migrate_catalogue(config, lambda: NOW)
-    config_path = tmp_path / "config.yaml"
-    write_config(config_path, config)
-    output = tmp_path / "backups"
-
-    result = cli.main(["backup", "--config", str(config_path), "--output", str(output)])
-
-    captured = capsys.readouterr()
-    assert result == 0
-    payload = json.loads(captured.out)
-    assert payload["status"] == "ok"
-    assert payload["operation"] == "backup"
-    assert payload["instance_id"] == str(INSTANCE_ID)
-    assert payload["barrier_ms"] > 0
-    bundle_path = Path(payload["bundle"])
-    assert bundle_path.parent == output
-    assert [member["name"] for member in payload["members"]] == [CATALOGUE_FILENAME]
-    manifest = read_manifest(bundle_path)
-    assert manifest["members"] == payload["members"]
-    assert member_digests_verify(bundle_path, manifest)
-    assert captured.err == ""
-
-
-def test_backup_cli_reports_a_foreign_instance_refusal(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    config = make_config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    foreign = make_config(tmp_path, instance_id=OTHER_INSTANCE_ID)
-    config_path = tmp_path / "config.yaml"
-    write_config(config_path, foreign)
-
-    result = cli.main(
-        [
-            "backup",
-            "--config",
-            str(config_path),
-            "--output",
-            str(tmp_path / "backups"),
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert result == 4
-    assert json.loads(captured.err) == {
-        "code": "instance_mismatch",
-        "status": "error",
-    }
-    assert captured.out == ""
 
 
 # --- PostgreSQL backup internals (slice 8, PR 8.3) ----------------------------------
@@ -1094,7 +207,7 @@ def _pg_backup_config(
         password_file=app_file,
         sslmode="disable",
     )
-    return make_config(tmp_path).model_copy(update={"store": store}), backup_file
+    return make_config(tmp_path, store), backup_file
 
 
 def _pg_toc() -> bytes:
@@ -1591,9 +704,7 @@ def test_pg_backup_verifies_and_syncs_through_the_writer_descriptor(
                 raise OSError(errno.EIO, "delayed writeback error")
         fsync(fd)
 
-    def stream(
-        login: PgLogin, snapshot: str, archive: BinaryIO
-    ) -> backup_module.BundleMember:
+    def stream(login: PgLogin, snapshot: str, archive: BinaryIO) -> BundleMember:
         assert archives == [archive]
         return dump(login, snapshot, archive)
 
@@ -1995,7 +1106,7 @@ def test_pg_backup_propagates_a_fresh_worker_cancellation_without_caller_context
     _stub_pg_backup(monkeypatch)
     original = CancelledError(_PG_CANARY)
 
-    def cancel(reader: BinaryIO, archive: BinaryIO) -> backup_module.BundleMember:
+    def cancel(reader: BinaryIO, archive: BinaryIO) -> BundleMember:
         chunk = reader.read()
         assert chunk == _PG_ARCHIVE
         raise original
@@ -2143,48 +1254,30 @@ def _engines_called(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(pg_backup, "create_pg_backup", record("create_pg_backup"))
     monkeypatch.setattr(pg_restore, "restore_pg_bundle", record("restore_pg_bundle"))
-    monkeypatch.setattr(cli, "create_backup", record("create_backup"))
-    monkeypatch.setattr(cli, "restore_bundle", record("restore_bundle"))
     monkeypatch.setattr(psycopg, "connect", record("psycopg.connect"))
     return called
 
 
 @pytest.mark.parametrize(
-    ("store", "arguments"),
+    "arguments",
     [
-        # With store: and no password file.
-        (True, ["backup", "--output", "OUT"]),
-        (True, ["restore", "--bundle", "BUNDLE"]),
-        (True, ["restore", "--bundle", "BUNDLE", "--attest-trusted-source"]),
-        # Without store:, any PostgreSQL option.
-        (False, ["backup", "--output", "OUT", "--backup-password-file", "PASSWORD"]),
-        (False, ["restore", "--bundle", "BUNDLE", "--attest-trusted-source"]),
-        (False, ["restore", "--bundle", "BUNDLE", "--owner-password-file", "PASSWORD"]),
-        (
-            False,
-            [
-                "restore",
-                "--bundle",
-                "BUNDLE",
-                "--owner-password-file",
-                "PASSWORD",
-                "--attest-trusted-source",
-            ],
-        ),
+        ["backup", "--output", "OUT"],
+        ["restore", "--bundle", "BUNDLE"],
+        ["restore", "--bundle", "BUNDLE", "--attest-trusted-source"],
     ],
 )
-def test_pg_backup_and_restore_cli_refuse_misplaced_options_before_any_access(
+def test_pg_backup_and_restore_cli_refuse_a_missing_password_file_before_any_access(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    store: bool,
     arguments: list[str],
 ) -> None:
-    """Decision 3 of PR 8.7: with ``store:`` the password file is required;
-    without it each PostgreSQL option is refused. Either refusal is
-    ``invalid_arguments``, exit 2, before an engine runs, a connection is
-    made, the bundle is opened or anything is created under the output."""
-    config = _pg_backup_config(tmp_path)[0] if store else make_config(tmp_path)
+    """Decision 3 of PR 8.7: the role's password file is required. Without
+    it the refusal is ``invalid_arguments``, exit 2, before an engine runs,
+    a connection is made, the bundle is opened or anything is created
+    under the output. (A configuration without ``store:`` is refused at
+    load, ``store_required``, by every command.)"""
+    config = _pg_backup_config(tmp_path)[0]
     monkeypatch.setattr(cli, "load_config", lambda _: config)
     called = _engines_called(monkeypatch)
     output = tmp_path / "backups"
@@ -2221,7 +1314,7 @@ def test_pg_backup_cli_reports_the_published_bundle(
 ) -> None:
     _stub_pg_backup(monkeypatch)
     config, password = _pg_backup_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     output = tmp_path / "backups"
     argv = ["backup", "--output", str(output), "--backup-password-file", str(password)]
     assert cli.main(argv) == 0
@@ -2263,7 +1356,7 @@ def test_pg_backup_cli_reports_a_closed_refusal(
     expected: dict[str, str],
 ) -> None:
     config, password = _pg_backup_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     seen: list[tuple[object, ...]] = []
 
     def refuse(
@@ -2291,7 +1384,7 @@ def test_pg_backup_cli_shows_only_the_version_detail_and_creates_nothing(
 ) -> None:
     _stub_pg_backup(monkeypatch, version=160004)
     config, password = _pg_backup_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     output = tmp_path / "backups"
     argv = ["backup", "--output", str(output), "--backup-password-file", str(password)]
     assert cli.main(argv) == 4
@@ -2333,6 +1426,8 @@ _RESTORE_CLI_TABLE: dict[str, tuple[int, str]] = {
     "catalogue_history_mismatch": (4, "restore_target_dirty"),
     "catalogue_identity_mismatch": (4, "restore_target_dirty"),
     "catalogue_not_migrated": (4, "restore_target_dirty"),
+    "catalogue_schema_ahead": (4, "restore_target_dirty"),
+    "catalogue_schema_behind": (4, "restore_target_dirty"),
     "post_load_failed": (4, "restore_target_dirty"),
     "post_load_outcome_unknown": (3, "restore_target_dirty"),
     "store_default_privileges": (4, "restore_target_dirty"),
@@ -2409,7 +1504,7 @@ def test_pg_restore_cli_reports_the_activated_restore(
     attested: bool,
 ) -> None:
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     run_id = uuid4()
     seen = _stub_restore(monkeypatch, pg_restore.PgRestoreResult(run_id, 2))
     bundle = tmp_path / "bundle"
@@ -2435,7 +1530,7 @@ def test_pg_restore_cli_reports_each_code_with_its_recovery(
     code: str,
 ) -> None:
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     detail = {
         "postgres_version_unsupported": "server_version_num=170012, pg_dump=16, "
         "pg_restore=17",
@@ -2542,7 +1637,7 @@ def test_pg_restore_cli_reads_the_settlement_verdict(
     expected: dict[str, str],
 ) -> None:
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     _stub_restore(monkeypatch, failure)
     assert cli.main(_restore_argv(tmp_path / "bundle", password)) == exit_code
     captured = capsys.readouterr()
@@ -2574,15 +1669,10 @@ def test_pg_restore_cli_refuses_a_bundle_before_any_connection(
         config = config.model_copy(update={"instance_id": OTHER_INSTANCE_ID})
     bundle = tmp_path / "bundle"
     if case == "sqlite_bundle":
-        (tmp_path / "sqlite").mkdir()
-        source = make_config(tmp_path / "sqlite", attic=False)
-        migrate_catalogue(source, lambda: NOW)
-        bundle = create_backup(
-            source, tmp_path / "backups", clock=lambda: NOW
-        ).bundle_path
+        _v1_bundle_fixture(bundle)
     else:
         _restore_bundle_fixture(bundle)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     connected: list[object] = []
     monkeypatch.setattr(psycopg, "connect", lambda **_: connected.append(True))
     monkeypatch.setattr(
@@ -2669,7 +1759,7 @@ def test_pg_cli_reports_an_engine_import_failure(
     failure: type[BaseException],
 ) -> None:
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
 
     class Broken(ModuleType):
         def __getattr__(self, name: str) -> NoReturn:
@@ -2726,7 +1816,7 @@ def test_pg_cli_reports_a_lost_success_line_as_a_success(
     on stderr, exit 3, and for restore the activated target is kept. If
     stderr fails too, the closed line stays with the exit status."""
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     bundle = tmp_path / "bundle"
     run_id = uuid4()
     if command == "backup":
@@ -2749,7 +1839,7 @@ def test_pg_cli_reports_a_lost_success_line_as_a_success(
     status = cli.main(_engine_argv(command, tmp_path, password))
     assert status == 3
     if broken == "both":
-        assert isinstance(status, cli._MoveExit)
+        assert isinstance(status, cli._ReportExit)
         assert status.diagnostic == {"status": "error", **expected}
         return
     err = capsys.readouterr().err
@@ -2784,7 +1874,7 @@ def test_pg_cli_reports_a_ctrl_c_during_the_engine_as_interrupted(
 ) -> None:
     assert threading.current_thread() is threading.main_thread()
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
 
     def engine(*args: object, **kwargs: object) -> NoReturn:
         _send_sigint()
@@ -2854,7 +1944,7 @@ def test_pg_cli_ignores_a_ctrl_c_once_the_engine_has_finished(
     restored afterwards, and SIGTERM's is never touched."""
     assert threading.current_thread() is threading.main_thread()
     config, password = _restore_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: config)
     bundle = tmp_path / "bundle"
     run_id = uuid4()
     if point == "backup_report":
@@ -2893,21 +1983,6 @@ def test_pg_cli_ignores_a_ctrl_c_once_the_engine_has_finished(
             "code": "data_unavailable",
             "recovery": "preserve_target",
         }
-
-
-def test_sqlite_restore_cli_refuses_a_postgres_bundle_without_touching_its_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    config = make_config(tmp_path)
-    monkeypatch.setattr(cli, "load_config", lambda _: config)
-    bundle = tmp_path / "bundle"
-    _restore_bundle_fixture(bundle)
-    assert cli.main(["restore", "--bundle", str(bundle)]) == 4
-    assert _cli_payload(capsys.readouterr(), "err") == {
-        "status": "error",
-        "code": "manifest_invalid",
-    }
-    assert list(config.paths.data.iterdir()) == []
 
 
 @pytest.mark.postgres
@@ -3087,7 +2162,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
 
     read_heads = pg_backup._audit_boundary
 
-    def after_export(control: PgConnection) -> tuple[backup_module.AuditChainHead, ...]:
+    def after_export(control: PgConnection) -> tuple[AuditChainHead, ...]:
         assert control.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
         bootstrap("after-export")
         with psycopg.connect(source.reveal(), autocommit=True) as committed:
@@ -3100,7 +2175,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
 
     def dump_with_writes(
         login: PgLogin, snapshot: str, archive: BinaryIO
-    ) -> backup_module.BundleMember:
+    ) -> BundleMember:
         with ThreadPoolExecutor(max_workers=1) as executor:
             with (
                 psycopg.connect(source.reveal()) as blocker,
@@ -3268,6 +2343,38 @@ def _restore_bundle_fixture(
     (bundle / pg_backup.ARCHIVE_NAME).write_bytes(payload)
     (bundle / MANIFEST_FILENAME).write_text(json.dumps(manifest))
     return manifest
+
+
+def _v1_bundle_fixture(bundle: Path) -> Path:
+    """A ``cairn.backup/v1`` bundle as a Cairn 2.x SQLite instance wrote it:
+    a fixed manifest and catalogue member, built without SQLite, which
+    Cairn v3 can no longer write or read."""
+    payload = b"SQLite format 3\x00" + bytes(84)
+    bundle.mkdir()
+    (bundle / "catalogue.sqlite3").write_bytes(payload)
+    manifest = {
+        "schema_version": "cairn.backup/v1",
+        "instance_id": str(INSTANCE_ID),
+        "created_at": TS,
+        "catalogue_schema_version": 13,
+        "audit_boundary": [
+            {
+                "chain_kind": "realm",
+                "chain_identity": REALM,
+                "sequence": 0,
+                "head_digest": "0" * 64,
+            }
+        ],
+        "members": [
+            {
+                "name": "catalogue.sqlite3",
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        ],
+    }
+    (bundle / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2))
+    return bundle
 
 
 def _restore_config(
@@ -3792,23 +2899,10 @@ def test_pg_restore_bounds_manifest_read_if_the_file_grows(
     assert caught.value.code == "manifest_invalid"
 
 
-def test_sqlite_restore_refuses_v2_without_touching_its_target(tmp_path: Path) -> None:
-    config = make_config(tmp_path)
-    bundle = tmp_path / "bundle"
-    _restore_bundle_fixture(bundle)
-    with pytest.raises(RestoreError) as caught:
-        restore_bundle(config, bundle)
-    assert caught.value.code == "manifest_invalid"
-    assert not list(config.paths.data.iterdir())
-
-
 def test_pg_restore_refuses_v1_without_touching_its_target(
     tmp_path: Path, pg_restore_target: _RestoreTarget
 ) -> None:
-    (tmp_path / "sqlite").mkdir()
-    source = make_config(tmp_path / "sqlite", attic=False)
-    migrate_catalogue(source, lambda: NOW)
-    bundle = create_backup(source, tmp_path / "backups", clock=lambda: NOW).bundle_path
+    bundle = _v1_bundle_fixture(tmp_path / "bundle")
     target, password = _restore_config(tmp_path)
     assert read_manifest(bundle)["schema_version"] == "cairn.backup/v1"
     assert (
@@ -6061,9 +5155,15 @@ def test_pg_restore_finish_live_activates_and_preserves_pending_without_provider
         assert admin.execute(
             "SELECT work_id FROM cairn.projection_outbox"
         ).fetchall() == [(case.pending,)]
+        # The restore loads without ACLs and applies the manifest, so the
+        # application role holds the grant `cairn derive-descriptors` needs.
+        assert admin.execute(
+            "SELECT pg_catalog.has_table_privilege("
+            "'cairn_app', 'cairn.fact_derived_descriptors', 'INSERT')"
+        ).fetchall() == [(True,)]
     server = ownership.open_owner(config)
     try:
-        assert server.acquire().store.dialect == "postgres"
+        assert isinstance(server.acquire().store, postgres_store.PostgresStore)
     finally:
         server.release()
 
@@ -7843,6 +6943,193 @@ def test_pg_backup_and_restore_through_the_command_while_serving(
     assert search["searchable"] + search["unsearchable"] == 2
 
 
+class _Services:
+    """The authority, proposal and session services on an owned store of
+    ``config``, as the server composes them, with an advancing clock."""
+
+    def __init__(
+        self, config: CairnConfig, actor: Actor, clock: Callable[[], datetime]
+    ) -> None:
+        self.owner = ownership.open_owner(config)
+        store = self.owner.acquire().store
+        tx = CatalogueTransactions(
+            store, writer_gate=threading.Lock(), clock=clock, uuid_factory=uuid4
+        )
+        screen = SecretScreen()
+        self.authority = CairnAuthority(store, tx, clock, uuid4, True, screen)
+        self.proposals = CairnProposals(store, tx, clock, screen, self.authority)
+        self.sessions = CairnSessions(store, tx, clock, uuid4, screen, self.authority)
+        self.actor = actor
+
+    def call(self, service: Any, method: str, command: Any, key: UUID) -> Any:
+        return getattr(service, method)(
+            self.actor, command, idempotency_key=key, correlation_id=uuid4()
+        )
+
+
+def _counts(database: PostgresDatabase) -> tuple[int, int]:
+    """Every fact, and the facts derived by an accepted proposal."""
+    return (
+        cast(int, _pg_single(database, "SELECT count(*) FROM cairn.facts")),
+        cast(
+            int,
+            _pg_single(
+                database,
+                "SELECT count(*) FROM cairn.facts WHERE derived_from IS NOT NULL",
+            ),
+        ),
+    )
+
+
+@pytest.mark.postgres
+def test_pg_restore_resumes_pending_work_and_keeps_decisions_at_most_once(
+    cli_restore: _CliRestore, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A PostgreSQL backup holding a pending, an accepted and a rejected
+    proposal and a prepared session turn not yet committed, restored and
+    activated through the command. On the restored store the pending
+    proposal and the turn are resumed once; the accepted and rejected
+    decisions replay their stored receipts; and a retry of each, by its
+    key, changes no fact."""
+    case = cli_restore
+    source_file, target_file = case.configs()
+    booted = bootstrap_realm(
+        case.source_config,
+        realm_id=REALM,
+        label=REALM,
+        clock=lambda: NOW,
+        uuid_factory=uuid4,
+        entropy=os.urandom,
+    )
+    actor = Actor(booted.principal_id, booted.credential_id)
+    ticks = iter(range(1, 1_000_000))
+
+    def clock() -> datetime:
+        return NOW + timedelta(milliseconds=next(ticks))
+
+    job = Scope(REALM, (ScopeSegment("job", "restore"),))
+    realm = Scope(REALM, ())
+    keys = {name: uuid4() for name in ("pending", "accepted", "rejected", "commit")}
+    sid, tid, attempt = uuid4(), uuid4(), uuid4()
+
+    source = _Services(case.source_config, actor, clock)
+    try:
+        ingest = source.call(
+            source.authority,
+            "ingest",
+            IngestAssertion(
+                job,
+                Classification.INTERNAL,
+                SourceType.AGENT_CLAIM,
+                tuple(
+                    FactDraft(f"A finding to promote, {name}", None, None)
+                    for name in ("pending", "accepted", "rejected")
+                ),
+                evidence_payload=b"Restore at-most-once evidence",
+            ),
+            uuid4(),
+        )
+        assert isinstance(ingest, Committed), ingest
+        accepts: dict[str, AcceptProposal] = {}
+        for name, fact_id in zip(
+            ("pending", "accepted", "rejected"), ingest.value.fact_ids, strict=True
+        ):
+            proposal = ProposeMemory(job, uuid4(), fact_id, realm, f"Promote {name}")
+            proposed = source.call(source.proposals, "propose", proposal, uuid4())
+            assert isinstance(proposed, Committed), proposed
+            accepts[name] = AcceptProposal(
+                job,
+                proposal.proposal_id,
+                ingest.value.evidence_id,
+                Classification.INTERNAL,
+            )
+        rejection = RejectProposal(job, accepts["rejected"].proposal_id, "Not enough")
+        decided = {
+            "accepted": source.call(
+                source.proposals, "accept", accepts["accepted"], keys["accepted"]
+            ),
+            "rejected": source.call(
+                source.proposals, "reject", rejection, keys["rejected"]
+            ),
+        }
+        assert all(isinstance(d, Committed) for d in decided.values()), decided
+        for step in (
+            session_api.OpenSession(realm, sid, Classification.INTERNAL),
+            session_api.BeginTurn(realm, sid, tid, attempt),
+            session_api.PrepareTurn(
+                realm,
+                sid,
+                tid,
+                attempt,
+                "A completed response",
+                (
+                    session_api.DurableObservation("First observation"),
+                    session_api.DurableObservation("Second observation"),
+                ),
+            ),
+        ):
+            method = type(step).__name__.removesuffix("Session").removesuffix("Turn")
+            done = source.call(source.sessions, method.lower(), step, uuid4())
+            assert isinstance(done, Committed), done
+    finally:
+        source.owner.release()
+    before = _counts(case.source)
+    assert before == (4, 1)
+
+    assert cli.main(case.backup_argv(source_file)) == 0
+    bundle = json.loads(capsys.readouterr().out)["bundle"]
+    assert cli.main(case.restore_argv(target_file, bundle)) == 0
+    capsys.readouterr()
+    assert _counts(case.target) == before
+
+    target = _Services(case.target_config, actor, clock)
+    try:
+        # The decisions made before the backup replay their stored results.
+        for name, (method, command) in {
+            "accepted": ("accept", accepts["accepted"]),
+            "rejected": ("reject", rejection),
+        }.items():
+            again = target.call(target.proposals, method, command, keys[name])
+            assert isinstance(again, Replayed), (name, again)
+            assert again.value == decided[name].value
+            assert again.mutation_receipt == decided[name].mutation_receipt
+        # The rejected proposal stays rejected, and the accepted one is not
+        # accepted twice, whatever the key.
+        for name in ("rejected", "accepted"):
+            refused = target.call(target.proposals, "accept", accepts[name], uuid4())
+            assert not isinstance(refused, (Committed, Replayed)), (name, refused)
+        assert _counts(case.target) == before
+
+        # The pending proposal and the prepared turn are resumed once.
+        resumed = target.call(
+            target.proposals, "accept", accepts["pending"], keys["pending"]
+        )
+        assert isinstance(resumed, Committed), resumed
+        commit = session_api.CommitTurn(realm, sid, tid)
+        committed = target.call(target.sessions, "commit", commit, keys["commit"])
+        assert isinstance(committed, Committed), committed
+        assert committed.value.state == "committed"
+        after = _counts(case.target)
+        assert after == (before[0] + 3, before[1] + 1)
+
+        # A retry of each, by its key, replays and writes nothing.
+        for service, method, command, key, first in (
+            (target.proposals, "accept", accepts["pending"], keys["pending"], resumed),
+            (target.sessions, "commit", commit, keys["commit"], committed),
+        ):
+            again = target.call(service, method, command, key)
+            assert isinstance(again, Replayed), (method, again)
+            assert again.mutation_receipt == first.mutation_receipt
+        refused = target.call(target.proposals, "accept", accepts["pending"], uuid4())
+        assert not isinstance(refused, (Committed, Replayed)), refused
+        assert _counts(case.target) == after
+    finally:
+        target.owner.release()
+    lease_free(case.target)
+    assert cli.main(["verify", "--config", str(target_file)]) == 0
+    assert json.loads(capsys.readouterr().out)["fact_count"] == after[0]
+
+
 def _pg_single(database: PostgresDatabase, statement: str) -> object:
     with psycopg.connect(database.conninfo().reveal(), autocommit=True) as raw:
         row = raw.execute(statement).fetchone()
@@ -8023,11 +7310,11 @@ def test_pg_restore_through_the_command_spends_only_on_inherited_work(
     colour = "Indexed fact about colour."
     assert graded["semantic_degraded"] is False, graded
     assert graded["policy"] == _GRADED_POLICY, graded
-    # First in the vector list alone: no word overlap contributed. Without
-    # the vector leg there is no hit at all, with the flag still false.
+    # Best in every list that scores. Without the vector leg there is no
+    # hit at all, with the flag still false.
     assert graded["hits"], graded
     assert graded["hits"][0]["body"] == colour, graded
-    assert graded["hits"][0]["relevance_score"] == _fused(1), graded
+    assert graded["hits"][0]["relevance_score"] == _BEST, graded
     assert degraded["semantic_degraded"] is True, degraded
     assert colour in [hit["body"] for hit in degraded["hits"]], degraded
     assert bodies() == sorted([*indexed_bodies, FACT, pending_body])

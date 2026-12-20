@@ -72,35 +72,26 @@ class ProjectionFailed:
 
 @dataclass(frozen=True, slots=True)
 class CoverageAudit:
-    """Startup repair: what one partition's coverage gates see, per episode.
+    """Startup repair: what one partition's audit sees, per indexed fact.
 
-    ``present`` is every episode identity found, valid or not;
-    ``defective`` the subset some gate refuses. ``unidentified`` counts
-    episodes whose identity is not a string, which nothing can repair by
-    fact. Like ``search`` results these are candidates: the repair checks
+    ``present`` is every fact identity found, valid or not; ``defective``
+    the subset the audit refuses. ``unidentified`` counts entries whose
+    identity is not a string, which nothing can repair by fact. Like ``search`` results these are candidates: the repair checks
     every identity against the catalogue before acting on it."""
 
     present: frozenset[str]
     defective: frozenset[str]
     unidentified: int
 
-    def merge(self, other: "CoverageAudit") -> "CoverageAudit":
-        return CoverageAudit(
-            self.present | other.present,
-            self.defective | other.defective,
-            max(self.unidentified, other.unidentified),
-        )
-
 
 class CoverageAuditor(Protocol):
     """Optional fifth capability, outside the closed four-operation
-    protocol: an index that can name the facts its coverage gates refuse.
+    protocol: an index that can name the facts its audit refuses.
     The deliverer's startup repair and ``repair-index`` use it when the
     adapter has it and skip repair when it does not.
 
-    On Graphiti ``set_coverage_verified(False)`` makes semantic search fail
-    closed, as a refused coverage gate does, until a startup audit has shown
-    nothing is owed beyond what outbox rows already declare (I-99).
+    ``set_coverage_verified`` says whether a startup audit has shown nothing
+    is owed beyond what outbox rows already declare (I-99).
     ``PostgresIndex`` accepts it and never reads it: there a fact that is
     owed is missed by meaning and search stays on (slice 6, rulings 2, 3)."""
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from cairn_install import cli, garden, garden_native, workflow
+from cairn_install import cli, garden, workflow
 from cairn_install.core import InstallError, open_context
 
 ERRORS: list[type[BaseException]] = [InstallError, KeyboardInterrupt]
@@ -241,15 +242,8 @@ class Env:
         self.world = World(self.faults)
         world = self.world
 
-        backend: Any
-        if mode == "docker":
-            backend = DockerBackend(world)
-        else:
-            backend = CairnHooks(world)
-            garden_backend = GardenHooks(world)
-            monkeypatch.setattr(
-                garden_native, "GardenBackend", lambda ctx: garden_backend
-            )
+        assert mode == "docker"
+        backend: Any = DockerBackend(world)
 
         def make_backend(ctx: Any, **kwargs: Any) -> Any:
             world.ctx = ctx
@@ -315,6 +309,7 @@ class Env:
             create={
                 "source": str(self.source),
                 "mode": self.mode,
+                "store": "postgres",
                 "port": 19000,
                 "semantic": False,
             },
@@ -333,7 +328,7 @@ def verified_with_garden(env: Env) -> None:
     env.faults.seen.clear()
 
 
-@pytest.mark.parametrize("mode", ["docker", "native"])
+@pytest.mark.parametrize("mode", ["docker"])
 def test_clean_add_runs_the_verified_flow_once_and_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -354,16 +349,13 @@ def test_clean_add_runs_the_verified_flow_once_and_completes(
         assert "verified_recheck" not in ctx.state
         assert result["status"] == "verified"
     assert env.world.snapshots[0]["add"] == {"phase": "recorded"}
-    expected = list(ADD_CALLS)
-    if mode == "native":
-        expected.insert(2, "garden_preflight")
-    assert env.world.calls == expected
+    assert env.world.calls == list(ADD_CALLS)
     assert len(env.world.principals) == 1
     assert env.world.garden_attached and env.world.garden_running
     assert env.world.garden_data
 
 
-@pytest.mark.parametrize("mode", ["docker", "native"])
+@pytest.mark.parametrize("mode", ["docker"])
 @pytest.mark.parametrize("error", ERRORS)
 @pytest.mark.parametrize("point,occurrence", ADD_FAULTS)
 def test_interrupted_add_resumes_with_the_saved_enrolment(
@@ -423,7 +415,7 @@ def test_journal_precedes_every_side_effect_of_the_add(
     assert env.world.snapshots[0]["origin"] == "added"
 
 
-@pytest.mark.parametrize("mode", ["docker", "native"])
+@pytest.mark.parametrize("mode", ["docker"])
 @pytest.mark.parametrize("error", ERRORS)
 @pytest.mark.parametrize("point,occurrence,phase", REMOVE_FAULTS)
 @pytest.mark.parametrize("delete_data", [False, True])
@@ -466,16 +458,24 @@ def test_interrupted_remove_reruns_to_the_requested_data_policy(
     assert env.world.garden_data is (not delete_data)
 
 
-@pytest.mark.parametrize("mode", ["docker", "native"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
 def test_clean_remove_revokes_before_detaching_and_keeps_data_by_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool
 ) -> None:
-    env = Env(tmp_path, monkeypatch, mode)
+    env = Env(tmp_path, monkeypatch, "docker")
     verified_with_garden(env)
     with open_context(env.state_root, "demo") as ctx:
+        options = ctx.state["garden"]["options"]
+        options.update(
+            kubernetes_service_type="LoadBalancer" if explicit else "ClusterIP",
+            allowed_cidrs=["192.0.2.0/24"] if explicit else [],
+        )
+        ctx.save()
         workflow.remove_garden(ctx, delete_data=False)
         assert ctx.state["status"] == "verified"
-        assert ctx.state["garden_history"][0]["remove"]["phase"] == "detached"
+        removed = ctx.state["garden_history"][0]
+        assert removed["remove"]["phase"] == "detached"
+        assert removed["options"] == options
     assert env.world.calls == REMOVE_CALLS
     assert env.world.garden_data is True
 
@@ -646,10 +646,11 @@ def cli_installation(
     root: Path,
     source: Path,
     *,
-    mode: str = "native",
+    mode: str = "docker",
     status: str = "verified",
     garden: dict[str, Any] | None = None,
     port: int = 19000,
+    restored_from: dict[str, Any] | None = None,
 ) -> Path:
     state_root = root / "state"
     with open_context(
@@ -658,6 +659,7 @@ def cli_installation(
         create={
             "source": str(source),
             "mode": mode,
+            "store": "postgres",
             "port": port,
             "semantic": False,
             "source_fingerprint": cli.source_fingerprint(source),
@@ -667,6 +669,8 @@ def cli_installation(
         ctx.state["receipts"]["ingest"] = {"proof": "same"}
         if garden is not None:
             ctx.state["garden"] = garden
+        if restored_from is not None:
+            ctx.state["restored_from"] = restored_from
         ctx.save()
     return state_root
 
@@ -678,7 +682,9 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     config = tmp_path / "garden.json"
     config.write_text("{}\n")
     options = garden_options()
-    monkeypatch.setattr(garden, "load_options", lambda path, mode: dict(options))
+    monkeypatch.setattr(
+        garden, "load_options", lambda path, mode, *, retained=None: dict(options)
+    )
 
     def add_garden(ctx: Any, opts: dict[str, Any]) -> dict[str, str]:
         calls.append(("add", opts))
@@ -739,6 +745,42 @@ def test_add_requires_a_garden_configuration_file(
     assert "--garden-config is required for garden-add" in err
 
 
+def test_add_refuses_a_nonlocal_restore_before_options_confirmation_or_writes(
+    cli_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_root = cli_installation(
+        cli_env.root,
+        cli_env.source,
+        restored_from={"bundle": "/backups/bundle", "realm": "cairn"},
+    )
+    state_path = state_root / "demo" / "state.json"
+    before = state_path.read_bytes()
+    state_inode = state_path.stat().st_ino
+    paths = set(state_root.rglob("*"))
+    monkeypatch.setattr(
+        garden, "load_options", lambda *_: pytest.fail("Garden options were loaded")
+    )
+    monkeypatch.setattr(
+        cli,
+        "_confirm_garden_change",
+        lambda **_: pytest.fail("Garden add reached confirmation"),
+    )
+
+    code, err = run_cli(add_args(cli_env, state_root), cli_env.source, capsys)
+
+    assert code == 2
+    assert (
+        "[invalid_arguments]: Garden add requires an installation recovered in the local realm"
+        in err
+    )
+    assert cli_env.calls == []
+    assert set(state_root.rglob("*")) == paths
+    assert state_path.read_bytes() == before
+    assert state_path.stat().st_ino == state_inode
+
+
 @pytest.mark.parametrize(
     "status,garden,match",
     [
@@ -781,19 +823,19 @@ def test_add_precondition_refusals(
     assert cli_env.calls == []
 
 
-def test_add_refuses_kubernetes_and_disposable_installations(
+def test_add_refuses_installations_of_removed_modes(
     cli_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    kube = cli_installation(cli_env.root / "kube", cli_env.source, mode="kubernetes")
-    code, err = run_cli(add_args(cli_env, kube), cli_env.source, capsys)
-    assert code == 2
-    assert "Kubernetes garden-add arrives in a later release" in err
-    disposable = cli_installation(
-        cli_env.root / "disposable", cli_env.source, mode="disposable"
-    )
-    code, err = run_cli(add_args(cli_env, disposable), cli_env.source, capsys)
-    assert code == 2
-    assert "needs a native or docker installation" in err
+    # Cairn 2.x recorded these installations; this installer cannot make any.
+    for mode in ("kubernetes", "garden-server", "disposable", "native"):
+        removed = cli_installation(cli_env.root / mode, cli_env.source)
+        recorded = removed / "demo" / "state.json"
+        recorded.write_text(
+            json.dumps(json.loads(recorded.read_text()) | {"mode": mode})
+        )
+        code, err = run_cli(add_args(cli_env, removed), cli_env.source, capsys)
+        assert code == 2
+        assert "[mode_removed]" in err
     assert cli_env.calls == []
 
 
@@ -827,12 +869,25 @@ def test_add_refuses_a_different_source_like_resume(
     assert cli_env.calls == []
 
 
-def test_native_add_needs_no_confirmation_and_passes_added_defaults(
-    cli_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "restored_from",
+    [
+        None,
+        {"bundle": "/backups/bundle"},
+        {"bundle": "/backups/bundle", "realm": "local"},
+    ],
+    ids=["fresh", "old-restore-without-realm", "local-restore"],
+)
+def test_add_passes_added_defaults(
+    cli_env: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    restored_from: dict[str, Any] | None,
 ) -> None:
-    state_root = cli_installation(cli_env.root, cli_env.source)
+    state_root = cli_installation(
+        cli_env.root, cli_env.source, restored_from=restored_from
+    )
     code, _ = run_cli(
-        add_args(cli_env, state_root, "--non-interactive"),
+        add_args(cli_env, state_root, "--non-interactive", "--yes"),
         cli_env.source,
         capsys,
     )
@@ -1101,7 +1156,7 @@ def test_resume_with_the_config_file_matches_the_added_defaults(
     assert "Recorded Garden options differ" in err
 
 
-@pytest.mark.parametrize("mode", ["docker", "native"])
+@pytest.mark.parametrize("mode", ["docker"])
 @pytest.mark.parametrize("state", ["added-complete", "added-incomplete", "removed"])
 def test_blitz_deletes_an_installation_with_an_added_garden(
     tmp_path: Path,
@@ -1134,5 +1189,5 @@ def test_blitz_deletes_an_installation_with_an_added_garden(
         assert not ctx.directory.exists()
 
     assert "blitz" in fake.world.calls
-    expects_garden_blitz = mode == "native" and state != "removed"
-    assert ("garden_blitz" in fake.world.calls) is expects_garden_blitz
+    # Docker's own blitz takes Garden down with Cairn.
+    assert "garden_blitz" not in fake.world.calls

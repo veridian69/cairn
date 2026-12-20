@@ -1,11 +1,12 @@
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import pytest  # noqa: E402
 
-from scripts.real_work_demo import run, workspace  # noqa: E402
+from scripts.real_work_demo import run, verify, workspace  # noqa: E402
 
 BUILT: list[Path] = []
 
@@ -52,6 +53,7 @@ def _fixture_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, rev
 
 
+@pytest.mark.postgres
 def test_main_wires_seven_turns_without_providers(tmp_path: Path) -> None:
     import json
 
@@ -66,7 +68,7 @@ def test_main_wires_seven_turns_without_providers(tmp_path: Path) -> None:
         "t5-spike-correction", "t6-verifier-recheck", "t7-spike-cold",
     ]  # fmt: skip
     assert all(t["result"]["exit"] == 0 for t in meta["turns"])
-    assert (out / "snapshot" / "cairn" / "catalogue.sqlite3").exists()
+    assert (out / verify.SNAPSHOT).exists()
     assert (out / "origin.git" / "HEAD").exists()
     cold = json.loads((out / "config" / "t7-spike-cold.mcp.json").read_text())
     assert "garden" not in cold["mcpServers"]
@@ -84,6 +86,7 @@ def test_main_wires_seven_turns_without_providers(tmp_path: Path) -> None:
     assert (out / "transcript.md").read_text().startswith("# Real-work demo transcript")
 
 
+@pytest.mark.postgres
 def test_verification_reruns_from_the_snapshot_alone(tmp_path: Path) -> None:
     import json
 
@@ -104,6 +107,7 @@ def test_verification_reruns_from_the_snapshot_alone(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.postgres
 def test_a_verification_crash_is_recorded_not_raised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -121,7 +125,7 @@ def test_a_verification_crash_is_recorded_not_raised(
                      "--fake-agent", "cat >/dev/null"]) == 1  # fmt: skip
     meta = json.loads((out / "run-metadata.json").read_text())
     assert "ValueError: bad log" in meta["verification_error"]
-    assert (out / "snapshot" / "cairn" / "catalogue.sqlite3").exists()
+    assert (out / verify.SNAPSHOT).exists()
     assert (out / "transcript.md").exists()
 
 
@@ -133,6 +137,102 @@ def test_evidence_payloads_round_trip_through_the_snapshot(tmp_path: Path) -> No
     assert (tmp_path / "snapshot" / "evidence" / "e1").stat().st_mode & 0o777 == 0o600
 
 
+def _failing_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dropping the run's database fails, after it was used."""
+    from contextlib import contextmanager
+
+    from support import disposable
+
+    real = disposable.disposable_instances
+
+    @contextmanager
+    def failing_drop(directory: Path) -> Any:
+        with real(directory) as catalogue:
+            yield catalogue
+        raise OSError("DROP DATABASE failed")
+
+    monkeypatch.setattr(disposable, "disposable_instances", failing_drop)
+
+
+def _then_fail(
+    monkeypatch: pytest.MonkeyPatch, name: str, error: BaseException
+) -> list[str]:
+    """``run.<name>`` does its work, then raises ``error``; the list records
+    that it ran."""
+    real = getattr(run, name)
+    ran: list[str] = []
+
+    def failing(*args: Any) -> None:
+        ran.append(name)
+        real(*args)
+        raise error
+
+    monkeypatch.setattr(run, name, failing)
+    return ran
+
+
+def _main_raises(tmp_path: Path, match: str) -> tuple[BaseException, Path]:
+    import json
+
+    repo, rev = _fixture_repo(tmp_path)
+    out = tmp_path / "out"
+    with pytest.raises(BaseException, match=match) as raised:
+        run.main(["smoke", "--deepdiff", str(repo), "--rev", rev, "--out", str(out),
+                  "--fake-agent", "cat >/dev/null"])  # fmt: skip
+    runtime = Path(json.loads((out / "run-metadata.json").read_text())["runtime"])
+    return raised.value, runtime
+
+
+@pytest.mark.postgres
+def test_the_runtime_is_removed_when_dropping_the_database_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_drop(monkeypatch)
+    _, runtime = _main_raises(tmp_path, "DROP DATABASE failed")
+    assert not runtime.exists(), "the runtime holds credentials and must go"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("step", ["_stop_garden", "_stop_server"])
+def test_a_failed_stop_surfaces_with_the_failed_drop_noted_and_the_runtime_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """Garden's termination, or the server thread's join, fails, and so does
+    the drop after it: the first failure is raised, the drop noted on it,
+    and the runtime is still removed."""
+    _failing_drop(monkeypatch)
+    _then_fail(monkeypatch, step, RuntimeError(f"{step} failed"))
+    raised, runtime = _main_raises(tmp_path, f"{step} failed")
+    assert any("DROP DATABASE failed" in note for note in raised.__notes__)
+    assert not runtime.exists()
+
+
+@pytest.mark.postgres
+def test_the_runtime_removal_is_attempted_when_making_it_writable_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drop fails and so does the permission fix: the drop is raised, the
+    permission failure noted, and the removal was still attempted (here it
+    succeeds, the fix having done its work before it failed)."""
+    import shutil
+
+    _failing_drop(monkeypatch)
+    ran = _then_fail(monkeypatch, "_writable", PermissionError("chmod failed"))
+    removed: list[Path] = []
+    real_rmtree = shutil.rmtree
+
+    def recording(path: Any, *args: Any, **kwargs: Any) -> None:
+        removed.append(Path(path))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", recording)
+    raised, runtime = _main_raises(tmp_path, "DROP DATABASE failed")
+    assert ran == ["_writable"] and removed == [runtime]
+    assert any("chmod failed" in note for note in raised.__notes__)
+    assert not runtime.exists()
+
+
+@pytest.mark.postgres
 def test_tokens_are_not_on_disk_under_out_while_agents_run(tmp_path: Path) -> None:
     import json
 
@@ -146,6 +246,7 @@ def test_tokens_are_not_on_disk_under_out_while_agents_run(tmp_path: Path) -> No
     assert (out / "config" / "tokens.json").exists()
 
 
+@pytest.mark.postgres
 def test_the_venv_is_built_from_a_clone_at_the_pin_not_the_checkout(
     tmp_path: Path,
 ) -> None:
@@ -167,6 +268,38 @@ def test_the_venv_is_built_from_a_clone_at_the_pin_not_the_checkout(
     )
 
 
+def test_making_the_runtime_writable_changes_nothing_through_a_link(
+    tmp_path: Path,
+) -> None:
+    """A link as the runtime is left alone, and a link inside it is neither
+    followed nor changed: only the runtime's own directories become
+    writable."""
+    import stat
+
+    def mode(path: Path) -> int:
+        return stat.S_IMODE(path.stat().st_mode)
+
+    outside, beside = tmp_path / "outside", tmp_path / "beside"
+    for target in (outside, beside):
+        target.mkdir()
+        target.chmod(0o500)
+    runtime = tmp_path / "runtime"
+    venv = runtime / "venv"
+    venv.mkdir(parents=True)
+    (venv / "child").symlink_to(beside, target_is_directory=True)
+    venv.chmod(0o500)
+    (tmp_path / "root-link").symlink_to(outside, target_is_directory=True)
+    try:
+        run._writable(tmp_path / "root-link")
+        assert mode(outside) == 0o500
+        run._writable(runtime)
+        assert mode(venv) == 0o700
+        assert mode(beside) == 0o500 and mode(outside) == 0o500
+    finally:
+        for directory in (outside, beside, venv):
+            directory.chmod(0o700)
+
+
 def test_cold_session_has_its_own_git_identity() -> None:
     emails = {who: ident.split("<")[1] for who, ident in run.GIT_IDENTITY.items()}
     assert len(set(emails.values())) == len(emails)
@@ -186,6 +319,7 @@ def test_refreshed_credentials_are_retained_for_the_scrub(tmp_path: Path) -> Non
     assert kept.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.postgres
 def test_runtime_lives_outside_tmp_where_codex_refuses_its_helpers(
     tmp_path: Path,
 ) -> None:
@@ -202,6 +336,7 @@ def test_runtime_lives_outside_tmp_where_codex_refuses_its_helpers(
     assert not str(runtime).startswith("/tmp/")
 
 
+@pytest.mark.postgres
 def test_the_correction_loop_is_skipped_when_t4_promoted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -232,6 +367,7 @@ def test_the_correction_loop_is_skipped_when_t4_promoted(
     assert "t5-spike-correction (spike, skipped)" in (out / "transcript.md").read_text()
 
 
+@pytest.mark.postgres
 def test_a_sandbox_that_failed_open_stops_the_run_after_that_turn(
     tmp_path: Path,
 ) -> None:

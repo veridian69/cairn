@@ -1,117 +1,54 @@
 # Guided Cairn installation and recovery
 
 `cairn-install` teaches and runs a new Cairn installation from a trusted source
-checkout. It supports disposable native, persistent native, Docker and an
-existing administrator-prepared Kubernetes cluster on Linux x86_64; macOS
-supports foreground and per-user launchd native catalogue/Attic installations.
-Each named installation has durable private state, so an interrupted run can
-reconcile what already happened before it continues.
+checkout. It installs Cairn as a Docker Compose project on Linux x86_64; that
+is its only mode. Each named installation has durable private state, so an
+interrupted run can reconcile what already happened before it continues.
 
-**Garden is not supported on macOS.** Run Garden on Linux.
+**The installer supports Linux only.** macOS is not supported.
 
-On Linux, persistent modes can also manage a shared Garden server. Add
+An installation can also manage a shared Garden server. Add
 `--garden-config /absolute/path/garden.json` when creating the installation;
 the [managed Garden guide](managed-garden.md) covers TLS, participant credentials,
 remote adapters and the same preserving recovery/removal lifecycle.
 
-This installer does not upgrade or adopt an existing installation. Kubernetes
-mode installs one new instance; it never provisions or repairs a cluster, and
-it does not support OpenShift.
+This installer does not upgrade or adopt an existing installation. Its
+`disposable` and `native` modes, and with them its macOS support, were removed
+in v3.0.0; see
+[Disposable and native modes were removed](#disposable-and-native-modes-were-removed).
+Its Kubernetes mode was removed in v3.0.0; see
+[Kubernetes mode was removed](#kubernetes-mode-was-removed). Its
+`garden-server` mode was removed in v3.0.0 too; see
+[Garden server mode was removed](#garden-server-mode-was-removed).
 
 ## Requirements
 
-Run as the ordinary user who will own the installation. On Linux, keep the
-checkout and state on a native Linux filesystem rather than a WSL-mounted path
-such as `/mnt/c`; on macOS, use a trusted local checkout and local state. The
-source launcher needs Python 3.12–3.14. All modes need an unused numeric
-loopback port and access to the locked dependencies.
+Run as the ordinary user who will own the installation, on Linux x86_64. Keep
+the checkout and state on a native Linux filesystem rather than a WSL-mounted
+path such as `/mnt/c`. The source launcher needs Python 3.12–3.14. Every
+installation needs an unused numeric loopback port and access to the locked
+dependencies. On any other operating system every operation except `ls` and
+`status` is refused with `unsupported_platform` before it touches anything,
+and preflight refuses any other architecture.
 
-The tools the installer runs (`uv`, `docker`, `go`, `kubectl`) inherit your
+The tools the installer runs, such as `docker`, inherit your
 proxy and package-index configuration, so a proxied or mirrored host works as
 it does for you; loopback is always exempt from proxies, and the variables
 that would relocate the installer's own runtime (`CAIRN_*`, `COMPOSE_*`,
 `UV_PROJECT`, `UV_PROJECT_ENVIRONMENT`, `UV_PYTHON`, `UV_SYSTEM_PYTHON`,
 `UV_NO_SYNC`) are not passed on.
 
-Native modes require `uv 0.12.14`. Linux persistent native mode also requires a
-working systemd user manager. macOS native mode uses the ordinary user's
-launchd session and supports catalogue memory and Attic only. Native acceptance
-passed on macOS 26 Intel and Apple Silicon; see [macOS native installation](macos-native.md). Docker mode requires Docker Engine 25.0 or newer,
-Compose 2.20.2 or newer and trusted access to the Docker daemon. Semantic
-search needs outbound OpenAI access and an OpenAI API key; Attic needs no
-external key. Native semantic mode also needs Docker: its FalkorDB index runs
-in a dedicated container. The installer checks local prerequisites before
-preparing Cairn and proves provider access during semantic verification.
-For semantic Kubernetes, complete the [early gateway prerequisite check](#check-the-shared-gateway-before-building-images)
-before building or staging any runtime images.
-Before enabling semantic mode, [build the FalkorDB runtime locally](../../deploy/falkordb/README.md).
-Docker/native installs require `--falkordb-runtime /absolute/path/runtime.json`.
-Kubernetes installs require node preparation followed by
-`--kube-falkordb-receipt /absolute/path/kubernetes-receipt.json`.
-
-Linux persistent native mode enables a systemd user service. Running before
-login and after logout also requires user lingering; follow the manual guide's
-[login and reboot behaviour](native-installation.md#login-and-reboot-behaviour).
-The installer does not change that account-wide policy. macOS native mode is
-login-scoped: it starts at user login and stops at logout.
-
-Kubernetes mode requires `uv 0.12.14` for the locked YAML helper runtime, an
-explicit kube context, and a dedicated namespace that an administrator has
-created and labelled `cairn.example.invalid/instance: <installation-name>`.
-See [namespace and render preparation](deployment.md#namespace-and-render-preparation)
-for the exact create, label and verification commands. It also requires Ready
-Linux/amd64 capacity, a CSI StorageClass
-that supports `ReadWriteOncePod` (with `WaitForFirstConsumer` binding whenever
-managed Garden or a FalkorDB node receipt is used, because their volumes must
-bind where the pod is scheduled), an immutable Cairn image digest, and working
-CNI and DNS. It needs namespace-scoped mutation permissions for the documented
-resources and cluster-scoped read access to Namespace, Nodes, StorageClass and
-CSIDriver for preflight. Semantic mode also requires a healthy shared gateway
-for provider egress. The installer verifies these inputs but never creates or
-deletes the namespace, gateway, StorageClass, CNI, CSI, nodes, registry
-credentials or image cache; it never mutates cluster prerequisites. The cluster
-administrator remains responsible for those prerequisites and their lifecycle.
+The installer requires Docker Engine 25.0 or newer, Compose 2.20.2 or newer
+and trusted access to the Docker daemon. The PostgreSQL store, the only one,
+also needs rootful Docker without user-namespace remapping and a state root
+outside any Git work tree. Attic needs no external key. The installer checks local
+prerequisites before preparing Cairn.
 
 For detailed host checks and operational trade-offs, see the
 [installation prerequisites](../install.md#get-missing-prerequisites),
-[manual native procedure](native-installation.md),
-[disposable quickstart](../quickstart.md) and
-[manual Compose procedure](../../deploy/compose/README.md).
-
-## Check the shared gateway before building images
-
-For semantic Kubernetes, have the cluster administrator run these read-only
-checks with an explicit context **before** building FalkorDB, Cairn or Garden,
-staging images, or preparing the installation namespace. This administrator
-check needs `get` on the named Service and `list` on EndpointSlices in
-`cairn-egress`; it is
-not an additional permission required by the instance installer.
-
-```sh
-check_cairn_gateway() {
-    test "$#" -eq 1 || { printf 'Usage: check_cairn_gateway KUBE_CONTEXT\n' >&2; return 2; }
-    kubectl --context "$1" -n cairn-egress get service cairn-egress-gateway -o json |
-        jq -e 'any(.spec.ports[]; .port == 3128 and .protocol == "TCP")' >/dev/null || return 1
-    kubectl --context "$1" -n cairn-egress get endpointslices \
-        -l kubernetes.io/service-name=cairn-egress-gateway -o json |
-        jq -e 'any(.items[]; any(.ports[]?; .port == 3128 and .protocol == "TCP")
-            and any(.endpoints[]?; .conditions.ready != false
-                and (.addresses | length > 0)))' >/dev/null || return 1
-    printf 'Gateway Service and ready backend found; workload connectivity is checked by the installer.\n'
-}
-check_cairn_gateway YOUR_KUBE_CONTEXT
-```
-
-Replace `YOUR_KUBE_CONTEXT` with the administrator-reviewed context. Stop if
-this check fails. An absent Service or ready backend requires completing the
-[shared gateway procedure](kubernetes-gateway.md) before continuing. An RBAC
-refusal means the administrator must perform the check; do not grant the
-instance installer broader access to bypass it.
-
-This confirms the declared Service and ready backend, not DNS resolution or
-provider CONNECT from an instance Pod. The installer's exact-image probe still
-checks those properties inside the cluster during `preflight`, before instance
-preparation. Host DNS cannot substitute for that workload check.
+[quickstart](../quickstart.md) and the
+[reference Compose files](../../deploy/compose/README.md). Cairn v3.0.0
+removed the manual native and Compose procedures, which ran on SQLite.
 
 ## Start the interactive wizard
 
@@ -121,160 +58,170 @@ From the root of the trusted checkout:
 ./cairn-install
 ```
 
-The wizard asks for the mode, a unique lowercase installation name and a port.
-For persistent native and Docker modes it then presents these choices:
-
-```text
-1) Attic only
-2) Attic plus semantic search
-```
-
-Disposable mode is always **Attic only**. The wizard prints the complete
-configuration before it creates or starts installation resources. Read that
-configuration: the mode, name, port, feature choice and source become fixed for
-the named installation.
+The wizard asks for a unique lowercase installation name and a port.
+Every installation is **Attic only**; managed Garden is added with
+`--garden-config`. The wizard prints the complete configuration before it
+creates or starts installation resources. Read that configuration: the name,
+port, store and source become fixed for the named installation.
 
 ## Run without prompts
 
-Automation must use `--non-interactive`, `--mode` and `--name`. It never waits
-for stdin. Port 8000 and **Attic only** are the defaults for optional values.
+Automation must use `--non-interactive` and `--name`. It never waits for
+stdin. Port 8000 is the default when `--port` is omitted. `--mode` is
+optional: `docker` is the only mode and the default, so `--mode docker` is
+accepted and changes nothing.
 
 ```sh
-./cairn-install --non-interactive --mode disposable --name trial
-./cairn-install --non-interactive --mode native --name notes --port 8123
-./cairn-install --non-interactive --mode docker --name notes-docker --port 8124
+./cairn-install --non-interactive --name notes --port 8123
 ```
 
-Add `--keep-running` to a disposable install to keep the verified instance in
-the foreground for your own checks; Ctrl-C stops it, prints the summary, and
-retains its data and credentials as an ordinary disposable run does.
-
-Add `--semantic` for **Attic plus semantic search** in Linux native or Docker mode:
-
-```sh
-falkordb_runtime="$PWD/build/falkordb-local/runtime.json"
-test -s "$falkordb_runtime"
-./cairn-install --non-interactive --mode docker --name recall \
-  --port 8125 --semantic --falkordb-runtime "$falkordb_runtime"
-```
+An installation keeps its catalogue in PostgreSQL, in a container of the
+same Compose project; the installer generates its passwords and TLS bundle
+and provisions the database. That needs rootful Docker without user-namespace
+remapping and a state root outside any Git work tree. PostgreSQL is the only
+store: `--store postgres` is accepted and changes nothing, and `--store
+sqlite` is refused as an invalid argument
+([The SQLite store was removed](#the-sqlite-store-was-removed)). The store is
+recorded when the installation is first recorded, and `status` and
+`ls --verbose` name it. The store is recorded before preflight runs, so if
+preflight refuses the daemon, `blitz` that installation and install again on
+a rootful Docker daemon without user-namespace remapping.
 
 The source launcher uses its own checkout. A packaged `cairn-install` command
 cannot infer the application source, so give it an explicit trusted checkout:
 
 ```sh
-cairn-install --non-interactive --mode native --name notes \
+cairn-install --non-interactive --name notes \
   --source "$HOME/projects/cairn"
 ```
 
 Use `--state-root /absolute/linux/path` only when the default private state root
 is unsuitable. It is primarily useful for isolated tests.
 
-## Install to an existing Kubernetes namespace
+## Disposable and native modes were removed
 
-Kubernetes mode is non-interactive once every immutable input is stated. This
-semantic example uses a registry-published, digest-pinned Cairn image and the
-separate receipt created after [building FalkorDB locally and staging it on the
-eligible nodes](../../deploy/falkordb/README.md#prepare-kubernetes-nodes).
-Create the provider-key file outside installer state with mode `0600`; it
-contains the key on one line. Run from the root of the trusted checkout.
+Cairn v3.0.0 removed the installer's `disposable` and `native` modes, its
+`--keep-running` option and its `stop` stage, and with them all macOS support.
+`--mode disposable` and `--mode native` are refused as invalid arguments.
+The manual native installation and disposable script were removed in
+v3.0.0 too; Cairn v2.0.x keeps them.
 
-```sh
-kube_image='REPLACE_WITH_TRUSTED_CAIRN_IMAGE@sha256:REPLACE_WITH_64_HEX_DIGEST'
-case "$kube_image" in
-  *REPLACE_WITH_*|registry.example/*)
-    printf 'Replace kube_image with the distributor-supplied immutable image before running\n' >&2
-    exit 2
-    ;;
-esac
-kube_digest="${kube_image##*@sha256:}"
-test "${#kube_digest}" -eq 64
-case "$kube_digest" in *[!0123456789abcdefABCDEF]*) exit 2 ;; esac
-test -s "$PWD/build/falkordb-local/kubernetes-receipt.json"
-test -f "$HOME/.local/state/cairn-openai-key"
-./cairn-install --non-interactive --mode kubernetes --name cairn-v05 \
-  --port 8126 \
-  --kube-context reference --kube-namespace cairn-v05 \
-  --kube-storage-class cairn-local \
-  --kube-image "$kube_image" \
-  --kube-falkordb-receipt "$PWD/build/falkordb-local/kubernetes-receipt.json" \
-  --semantic --provider-key-file "$HOME/.local/state/cairn-openai-key"
-```
+An installation recorded in disposable or native mode by Cairn 2.x, on Linux
+or macOS, is still listed by `ls`, and `status` prints its recorded fields.
+This installer refuses every operation that would change it (`install` with
+the same name, `resume`, `rollback`, `blitz` and the Garden operations) with
+`mode_removed`, before it changes any file, service or process.
+If you need its data, follow the
+[v2-to-v3 upgrade preparation](../install.md#sqlite-v1-and-retired-installation-modes)
+and prove the new installation before retiring the original.
+Roll it back or blitz it with the `cairn-install` from Cairn 2.x.
 
-The receipt path is where [preparing the nodes](../../deploy/falkordb/README.md#prepare-kubernetes-nodes)
-writes it; the key file is the one the
-[key-file procedure](#supply-the-openai-key-without-exposing-it) creates.
+## Kubernetes mode was removed
 
-The installer copies the provider key into protected installation state and
-records the external input by path only. The file supplied with
-`--provider-key-file` remains an operator-owned input: the installer does not
-modify or delete it, and `blitz` leaves it untouched. Retain it as a durable
-credential if that is your policy; if you deliberately created a one-time
-staging file, remove it yourself only after confirming the protected copy and
-that no later resume depends on the input path. Never place a provider key in
-flags or rendered YAML; it is also excluded from command logs and the rendered
-manifest.
+Cairn v3.0.0 removed the installer's `kubernetes` mode and its `--kube-*`
+options. The manual Kubernetes deployment path was removed in v3.0.0 too,
+because it ran on SQLite only; see
+[Kubernetes deployment was removed](../install.md#kubernetes-deployment-was-removed).
+Cairn v3.0.0 runs on Docker Compose.
 
-The receipt is mandatory for a new semantic Kubernetes installation. The
-installer retains its contents, checks the recorded node names and UIDs, and
-proves the exact local FalkorDB digest on every recorded node without pulling.
-It does not transfer the image or obtain host access; node staging remains a
-separate cluster-administrator operation.
+New Docker Garden configurations refuse `kubernetes_service_type` and
+`allowed_cidrs`. Docker never enforced these options and `allowed_cidrs`
+applied no restriction. See managed Garden for
+[access restrictions](managed-garden.md#restrict-access-to-garden) and
+[retained Docker records](managed-garden.md#kubernetes).
 
-Cairn uses the normal registry path and the site's existing registry-credential policy.
-FalkorDB uses the separate local runtime receipt described above.
+An installation recorded in Kubernetes mode by Cairn 2.x is still listed by
+`ls`, and `status` prints its recorded fields, including the port-forward
+command it recorded as its endpoint. This installer refuses every operation
+that would change it (`install` with the same name, `resume`, `rollback`,
+`blitz` and the Garden operations) with `mode_removed`, before it changes any
+file, cluster object or container.
+Its catalogue is SQLite. If you need its data, follow the
+[v2-to-v3 upgrade preparation](../install.md#sqlite-v1-and-retired-installation-modes)
+and prove the new installation before retiring the original. Roll it back
+or blitz it with the `cairn-install` from Cairn 2.x.
 
-`--kube-preloaded-image` is an explicit, narrow exception for the recorded
-single-node reference host. Add it only when the same digest is already in that
-node's runtime image cache; the installer then uses `IfNotPresent` and refuses
-any cluster without exactly one schedulable node. It is not a substitute for a
-registry path on a multi-node cluster.
+## Garden server mode was removed
 
-For that single-node exception, stage the locally built Cairn image with the
-same reviewed helper used for the FalkorDB runtime. This is a
-cluster-administrator operation: it requires explicit SSH host mapping and
-non-interactive sudo on the node. It does not create Kubernetes resources or
-give the installer host access. Run it from the trusted checkout. The first
-commands below read the release tag from `deploy/images.lock` and build it;
-do not copy a release number into this procedure. Docker must use its containerd image store,
-so `docker image save` preserves the OCI index; the staging helper verifies that
-property and refuses the archive before it transfers anything to a node.
+Cairn v3.0.0 removed the installer's `garden-server` mode, which installed
+Garden as system services against an existing Cairn server, and its
+`--server-config` option. Managed Garden on a Docker installation, added
+with `--garden-config`, is unchanged; see the
+[managed Garden guide](managed-garden.md).
 
-```sh
-set -eu
-source_image="$(awk -F= '$1 == "CAIRN_IMAGE" {print $2}' deploy/images.lock)"
-test -n "$source_image"
-make image IMAGE="$source_image"
-digest="$(docker image inspect "$source_image" --format '{{.Id}}')"
-case "$digest" in sha256:[0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
-local_tag="cairn.local/cairn-runtime:build-${digest#sha256:}"
-cairn_image="cairn.local/cairn-runtime@$digest"
-mkdir -p build/cairn-image-stage
-docker image tag "$source_image" "$local_tag"
-docker image save --output build/cairn-image-stage/image.tar "$local_tag"
-python3 scripts/kubernetes_image_stage.py \
-  --context reference --archive build/cairn-image-stage/image.tar \
-  --image "$cairn_image" --node reference=reference \
-  --output build/cairn-image-stage/kubernetes-receipt.json
-```
+An installation recorded in `garden-server` mode by Cairn 2.x is still listed
+by `ls` with the features `Garden server`, and `status` prints its recorded
+fields: the Cairn binding, the installed file digests and the backup hook. It
+names the administrator token file but does not read it, and it does not
+inspect the host. This installer refuses every operation that would change
+it (`install` with the same name, `resume`, `rollback`, `blitz` and the Garden
+operations) with `mode_removed`, before it changes any file or runs any
+command. Cairn 2.x never offered `rollback` or `blitz` for this mode: remove
+its Garden with `garden-remove` from the `cairn-install` from Cairn 2.x. That
+revokes participant credentials and grants, stops and disables the Garden
+units and removes unchanged installed files. It keeps `/var/lib/garden`, the
+service account, directories and exported backups, and the record stays,
+with status `rolled_back`.
 
-The receipt records staging evidence but is not passed to `cairn-install` for
-the Cairn image. The resulting image has the form
-`cairn.local/cairn-runtime@sha256:…`. Use
-`--kube-image "$cairn_image" --kube-preloaded-image` in
-the installation command. The installer proves the exact Cairn digest can
-execute with a disposable `IfNotPresent` Pod before it creates the instance.
-It does not use `Node.status.images`, because kubelet may cap or disable that
-inventory. For Garden, follow its separate [local staging and receipt procedure](managed-garden.md#build-and-stage-garden-without-a-registry); the Cairn preloaded flag does not cover it. If the exact
-probe cannot start, restage the Cairn archive and rerun
-`./cairn-install resume --name NAME`; it reuses the recorded installation
-inputs. Retain the archive for a later restage. The manual GitOps procedure
-remains registry-only; it does not cover this guided, single-node exception.
+No `cairn-install` deletes that record, so its name stays taken until you
+remove its directory under the state root by hand. Do that only once the 2.x
+`garden-remove` has finished and `status` shows `rolled_back`: before then
+the directory is the only record of the units, files and accounts, and no
+installer can remove them without it. First remove the sudo policy if you
+installed it. Cairn 2.x wrote `garden-server.sudoers` beside `state.json` for
+you to review and install, `garden-remove` does not take it out, and it is
+root-equivalent: it lets your user install files staged under that directory
+as root, including systemd units. Then copy out anything you still need from
+`instance/garden-upgrades`, which holds the cold copies of Garden's data that
+2.x upgrades took; they are not exported backups and go with the directory.
+
+Until `garden-remove` runs, the installed units and any backup hook keep
+running. The `cairn-install` from Cairn 2.x still runs `garden-upgrade` for
+such a record, and `garden-backup` when the record has a backup hook; prefer
+that to a hand upgrade. A hand upgrade replaces files the record holds
+digests of. Afterwards the 2.x `garden-remove`, `garden-upgrade` and
+`garden-backup` refuse with "Installed file digests changed", and `resume`
+refuses with "Refusing to adopt existing server file" and marks the record
+`failed`. Run `garden-remove` first if you mean to remove it at all. If you
+do upgrade by hand, a hook written by `cairn-install` v0.8.0 or later exits 1
+without stopping Garden while `/etc/garden/upgrade-in-progress` exists, so its
+failure alert fires instead. A hook that started earlier is not stopped by the
+flag, so a hand upgrade keeps this order: create the flag as root; run
+`systemctl is-active garden-backup.service` and continue only when it prints
+`inactive` or `failed` (otherwise wait for the backup to finish); then stop
+Garden. Remove the flag once the upgraded Garden is verified. A hand-built
+hook ignores the flag, so with one, schedule hand upgrades clear of its backup
+timer.
+
+## The SQLite store was removed
+
+Cairn v3.0.0 removed the installer's SQLite store: `--store sqlite` is refused
+as an invalid argument before any state is created, and every new
+installation uses PostgreSQL.
+
+A Docker installation recorded on SQLite by Cairn 2.x, with `--store sqlite`
+or before `--store` existed (its record has no store and is read as SQLite),
+is still listed by `ls`, and `status` prints its recorded fields with the
+store `sqlite` and a `store_removed` note. This installer refuses every
+operation that would change it (`install` with the same name, `resume`,
+`rollback`, `blitz` and the Garden operations) with `store_removed`, before it
+changes any file, container or volume. Operate it with the `cairn-install`
+from Cairn 2.x: its `rollback` keeps the catalogue volume and its `blitz`
+deletes it. Cairn v3.0.0 cannot open that catalogue, so to keep its memories,
+move the catalogue to PostgreSQL with `cairn store-move` on v2.0.x before any
+`blitz`.
+[Upgrade from Cairn v2](../install.md#sqlite-v1-and-retired-installation-modes)
+describes how to continue from the resulting PostgreSQL catalogue.
+Moving the catalogue does not convert the record: it still says
+SQLite, this installer keeps refusing it, and the installation is still
+operated and removed with the Cairn 2.x installer. An installation made by
+this installer is always a new one.
 
 ## Output and diagnostics
 
 The default display is deliberately quiet: it shows the chosen configuration,
-stage progress, failures and a final summary with the endpoint (for
-Kubernetes, a port-forward command), state and credential paths. A successful `blitz` instead prints only the deleted
+stage progress, failures and a final summary with the endpoint, state and
+credential paths. A successful `blitz` instead prints only the deleted
 installation's name and status, because its former paths and endpoint are no
 longer usable. Detailed prerequisite probes, commands and command output still
 go to the owner-only `commands.log`, with credentials redacted.
@@ -292,9 +239,8 @@ displayed directory. The log retains the complete working directory for every
 command; quiet mode does not repeatedly announce omitted diagnostics.
 
 Add `--verbose` to show those detailed diagnostics in the terminal and print
-the full result JSON after install, resume, rollback or blitz. A failed
-semantic Kubernetes probe reports the shared gateway by name and its documented
-installation procedure; probe output is never used to disclose credentials.
+the full result JSON after install, resume, rollback or blitz. Probe output is
+never used to disclose credentials.
 
 ```sh
 ./cairn-install resume --name notes --verbose
@@ -306,40 +252,6 @@ not a standalone JSON document. Colour is limited to headings and outcome
 labels on a terminal.
 Set `NO_COLOR` (even to an empty value), set `TERM=dumb`, or redirect the output
 to receive plain text with no ANSI escape sequences.
-
-## Supply the OpenAI key without exposing it
-
-On the first semantic run, if `--provider-key-file` was not supplied, the
-installer creates this empty owner-only file and stops:
-
-```text
-~/.local/state/cairn-install/NAME/openai-api-key
-```
-
-Open that file in a local editor, put the key on one line, save it and retain
-mode `0600`. Do not paste the key into chat, command arguments or shell history.
-
-```sh
-chmod 600 "$HOME/.local/state/cairn-install/recall/openai-api-key"
-${EDITOR:?Set EDITOR to your local editor} \
-  "$HOME/.local/state/cairn-install/recall/openai-api-key"
-./cairn-install resume --name recall
-```
-
-Alternatively, create a protected file yourself and pass its path on the first
-run:
-
-```sh
-install -m 600 /dev/null "$HOME/.local/state/cairn-openai-key"
-${EDITOR:?Set EDITOR to your local editor} "$HOME/.local/state/cairn-openai-key"
-./cairn-install --mode docker --name recall --semantic \
-  --falkordb-runtime "$PWD/build/falkordb-local/runtime.json" \
-  --provider-key-file "$HOME/.local/state/cairn-openai-key"
-```
-
-The installer safely reads the file, copies it to the named installation's
-protected credentials directory and records only the destination path. Key and
-administrator-token contents are omitted from the display and command log.
 
 ## Installation stages
 
@@ -356,7 +268,7 @@ refused rather than adopted or overwritten.
 ### garden_files — Prepare Garden files and participant credentials
 
 When managed Garden is selected, validates the Garden configuration and writes
-the owner-only TLS, server and participant files needed by the selected mode.
+the owner-only TLS, server and participant files the Garden needs.
 Installations without managed Garden skip this stage.
 
 ### garden_reconfigure — Attach Garden to the running Cairn installation
@@ -368,16 +280,42 @@ unavailable; the installer announces this and asks for confirmation first.
 
 ### prepare — Prepare runtime and configuration
 
-Creates the owned runtime or image, protected configuration and optional
-semantic-search dependency. Docker manifests are materialised in the private
+Builds the owned image and protected configuration. Compose manifests are materialised in the private
 installation directory rather than run from mutable checkout files.
+
+This stage also generates the PostgreSQL passwords and TLS bundle with `cairn store secrets` into the
+owner-only `instance/postgres/secrets` directory and writes the server's
+client authentication file. Secrets are generated once: if a generated file
+later goes missing, the installer stops rather than make a replacement that
+no longer matches the database. The store is fixed when the installation is
+first recorded.
+
+### store — Provision the PostgreSQL store
+
+Runs for every installation: PostgreSQL is the only store.
+Starts the project's PostgreSQL service,
+which is not published on a host port, and waits until it is healthy. It then
+runs `cairn store bootstrap` and `cairn store migrate` in one-off containers
+on the project network, as your own user, and publishes the CA certificate
+and Cairn's own password into the volume only Cairn mounts. Each step is
+recorded before and after it runs, so resume repeats only a step that did not
+finish, and neither command recreates a database it has already provisioned.
+This store needs rootful Docker without user-namespace remapping, and a state
+root outside any Git work tree; preflight refuses anything else before the
+store is prepared.
+
+The store's TLS server certificate is valid for 397 days and its CA for 825.
+The installer does not renew them: once the server certificate expires, Cairn
+can no longer connect to its store. Note the date of installation.
 
 ### bootstrap — Verify catalogue and retain administrator credential
 
-Checks and migrates the catalogue offline, then establishes the stable Cairn
+Checks the catalogue offline (the store stage migrated it), then establishes the stable Cairn
 identity and captures the administrator credential in a protected file. An
 ambiguous post-commit result stops for explicit credential recovery; it does
 not silently bootstrap again or issue a replacement.
+Docker logging is disabled for the credential-minting one-off on first install
+and on restore. Compose still passes its output to the installer's private capture.
 
 If the error is `needs_credential_recovery`, first use `rollback` with the same
 name to stop owned services. Keep the whole private installation directory.
@@ -388,24 +326,29 @@ or a terminal transcript. A complete capture can be reconciled by `resume`;
 an existing realm with no usable capture cannot be safely bootstrapped again.
 
 This exceptional case needs an operator to use Cairn's explicit offline
-`recover` procedure, which creates an audited replacement credential. See the
-[lost-token recovery instructions](deployment.md#first-boot)
-and the [native protected-capture procedure](native-installation.md#bootstrap-exactly-once).
+`recover` procedure, which creates an audited replacement principal and
+credential. Follow the
+[lost-token recovery procedure](../../deploy/compose/README.md#recover-a-lost-administrator-token),
+which runs `scripts/recover-admin-token` with this installation's own Compose
+invocation, gives that invocation for a guided-installer installation and says
+where its bootstrap result keeps the lost credential's identifier.
+That script refuses an installation with a managed Garden: recovering a
+Garden-enabled installation is not yet supported by a scripted procedure.
 The installer does not adopt a manually recovered credential or rewrite its
-ownership record automatically. Preserve the record for diagnosis and use the
-manual operator guide for the recovered instance; do not edit UUIDs or delete
-the catalogue to make a check pass.
+ownership record automatically. Preserve the record for diagnosis and use
+the recovered credential with the [client guide](../clients.md#credentials).
+Keep the recorded instance UUID and catalogue intact.
+For a verified replacement installation, follow [Restore from a backup](#restore-from-a-backup).
 
 ### start — Start Cairn
 
-Starts only the service, process or Compose project whose ownership is recorded
-for this installation name.
+Starts only the Compose project whose ownership is recorded for this
+installation name.
 
 ### verify — Verify identity and exact saved data
 
 Authenticates the recorded Cairn identity and submits one stable synthetic
-Attic write, then checks the exact bytes read back. Semantic mode also proves a
-bounded candidate retrieval. Submission receipts and idempotency keys are
+Attic write, then checks the exact bytes read back. Submission receipts and idempotency keys are
 saved so resume does not ingest a committed check twice.
 
 ### garden_prepare — Prepare Garden runtime and configuration
@@ -416,7 +359,7 @@ pre-existing Garden service.
 
 ### garden_start — Start Garden
 
-Starts the Garden service or process recorded for this installation and keeps
+Starts the Garden container recorded for this installation and keeps
 its endpoint within the configured TLS and ownership boundary.
 
 ### garden_verify — Verify Garden endpoint and participant bindings
@@ -436,17 +379,6 @@ saved data.
 Restarts the owned service and performs read-only checks against the same
 identity and saved receipt. A run is reported as `verified` only after these
 checks actually pass.
-
-After verification, disposable mode stops its detached process. Unlike the
-one-shot [manual disposable procedure](manual-disposable-installation.md), it retains catalogue data,
-credentials, state and evidence in the named private directory for inspection
-and later recovery.
-
-### stop — Stop the disposable Cairn process and retain its data
-
-After a successful disposable run, stops the owned Cairn process while
-retaining its catalogue, credentials, state and evidence for inspection or a
-later resume.
 
 ### rollback — Stop Cairn and preserve its data
 
@@ -475,7 +407,7 @@ against its retained data before the Garden record is archived in
 
 ### garden_stage — Build and check the new Garden release
 
-Used by `garden-upgrade`. Builds the Garden binary or image from `--source`
+Used by `garden-upgrade`. Builds the Garden image from `--source`
 beside the current one and checks that it reports the expected version. The
 running Garden is not touched.
 
@@ -497,106 +429,13 @@ aside, keeping it, and restores the cold copy taken before the upgrade.
 ### garden_snapshot — Stop Garden and take a validated snapshot
 
 Used by `garden-backup`. Stops Garden, takes a snapshot with the installed
-binary and starts Garden again.
+release and starts Garden again.
 
 ### garden_archive — Write and verify the Garden backup archive
 
 Used by `garden-backup`. Writes the snapshot and deployment files to one
 archive with a SHA-256 sidecar and verifies it before removing the staged
 snapshot.
-
-### server_account — Create Garden service account
-
-Used by `--mode garden-server`. Creates the `garden` system account and group
-through the recorded sudo allowlist.
-
-### server_install — Install Garden server files
-
-Used by `--mode garden-server`. Installs the staged binary, configuration,
-TLS material and systemd units through the recorded sudo allowlist.
-
-### server_hook — Install Garden backup hook
-
-Used by `--mode garden-server` when the server configuration names a backup
-hook. Installs `/usr/local/bin/garden-backup` and its systemd drop-in for the named
-unit. Preflight refuses while a manual `/usr/local/sbin/garden-backup` from an earlier
-hand-built setup exists, so retire that script, its unit and its drop-in first.
-
-### garden_enable — Enable Garden services
-
-Used by `--mode garden-server`. Enables the Garden daemon and gateway units so
-they start at boot.
-
-## Install Garden against an existing Cairn server
-
-On Linux, `install --mode garden-server --name X --garden-config G
---server-config S --source /absolute/source` installs Garden system services
-against an existing numeric loopback Cairn URL. Run the installer as an ordinary
-user with non-interactive sudo for its recorded allowlist. This mode refuses
-`--port`, `--semantic`, provider, FalkorDB and Kubernetes flags. The Cairn URL's
-explicit port supplies the recorded port; Garden's scope realm must match the
-server binding.
-
-The strict server JSON contains `cairn` (`url`, `instance_id`, `realm`,
-`admin_token_file`) and `account`; `requires` and `backup_hook` are optional.
-`admin_token_file` must be an absolute path to a file owned by the installer
-user with mode 0400 or 0600. The installer reads it without copying it. It pins
-the authenticated external Cairn contract digests at enrolment, rather than
-requiring that Cairn runs the same release as the Garden source.
-
-The stages run in this order: `preflight`, `garden_files`, `verify`,
-`garden_prepare`, `server_account`, `server_install`, `server_hook`,
-`garden_start`, `garden_verify`, `garden_restart`, `garden_enable`. Files are
-staged under `instance/server-stage` with the source's `install-server` script;
-the binary and notify daemon unit come from that same source. The installer
-refuses existing unrecorded accounts, files, manifests and private directories.
-It writes `garden-server.sudoers` beside `state.json` for operator review;
-it never installs that policy. Granting it is root-equivalent: it enumerates
-and audits the exact commands the installer runs and proves the allowlist
-complete; it is not a containment boundary, because the installer user controls
-staged files installed as root, including systemd units.
-
-`resume --name X` checks the retained configuration and installed digests before
-continuing. `status --name X` reports recorded values only, with
-`digest_check: not_checked`; it does not inspect installed files. A manual
-upgrade that changes a recorded file makes resume refuse. `garden-remove --name X`
-revokes participant credentials and grants, stops and disables Garden, then
-removes only unchanged installed files. It retains `/var/lib/garden` and its
-daemon configuration;
-`--delete-data` is refused. Accounts, directories and exported backups remain.
-
-A server `backup_hook` contains `unit`, `on_failure`, `export_dir`,
-`export_owner` and `label`. The hook orders Garden's backup before the named
-Cairn backup unit. It restores the previous service activity after a snapshot,
-including cancellation recovery, and makes the requires drop-in optional.
-The export directory must be owned by `export_owner` and have mode 0700;
-its parents may also belong to that owner. A symlinked export
-directory or a directory replaced during backup is refused. The hook uses
-`python3 -I` to publish through a checked
-directory descriptor, replacing output symlinks without following them.
-Tar streams directly into a temporary file in the export directory while the
-publisher computes its checksum. It publishes only after tar succeeds and the
-stream has a complete tar end marker; the runtime directory holds only the
-service restart ledger. Once the archive is published the hook removes the
-staged snapshot from `/var/lib/garden/.garden/backups`, as the installer's own
-`garden-backup` does: the archive is the retained copy, and a failed run leaves
-the snapshot in place. Removal waits up to 300 seconds for Garden's runtime
-lease; if snapshot maintenance holds it throughout, the hook exits 75 and the
-journal says the lease stayed busy, apart from a failed removal.
-`garden-backup` uses `sudo -n systemctl start garden-backup.service` and requires
-this hook. `garden-upgrade --name X --source NEW` upgrades an installer-made
-server Garden; this is experimental, tested against fakes only. See the
-[managed Garden guide](managed-garden.md#upgrade-a-garden-server-installation).
-Hand-built installations are not adopted and stay on the hand
-procedure below.
-While `/etc/garden/upgrade-in-progress` exists the hook exits 1 without stopping
-Garden, so its failure alert fires instead. A hook that started earlier is not
-stopped by the flag, so a hand upgrade keeps this order: create the flag as
-root; run `systemctl is-active garden-backup.service` and continue only when it
-prints `inactive` or `failed` (otherwise wait for the backup to finish); then
-stop Garden. Remove the flag once the upgraded Garden is verified. Only hooks
-written by `cairn-install` v0.8.0 or later check the flag: a hand-built hook
-ignores it, so with one, schedule hand upgrades clear of its backup timer.
 
 ## Inspect and resume
 
@@ -607,8 +446,8 @@ List recorded installations:
 ```
 
 The table shows name, mode, recorded status, port and features. Features are
-`Attic only` or `Attic plus semantic search`; managed Garden is appended as
-`; Garden` when the installation owns a Garden configuration. It does not
+`Attic only`; managed Garden is appended as `; Garden` when the installation
+owns a Garden configuration. It does not
 start services or probe live health. An unfinished blitz remains listed even if
 only its recovery journal survives. Unreadable or malformed instance records
 appear as unavailable while other instances remain visible. A missing state
@@ -627,23 +466,27 @@ Inspect the durable record without probing or changing the service:
 ./cairn-install status --name notes
 ```
 
-For Kubernetes mode, `status` prints a temporary, explicit port-forward command
-instead of a permanent endpoint. For the example above it is:
-
-```sh
-kubectl --context reference --namespace cairn-v05 port-forward service/cairn 8126:8000
-```
-
-Run it only for a local check, then stop it when that check ends. The installer
-opens a loopback-only port-forward for its own verification and always closes
-it afterwards.
-
 `status` takes a shared lock on the instance record so it never reads a
 half-written state. While another installer process holds that record, which
-means an install, resume, rollback or blitz still running, or a disposable
-instance kept in the foreground with `--keep-running`, it stops immediately
+means an install, resume, rollback, blitz or Garden operation still running, it stops immediately
 with `another installer is using this instance; wait for it to finish` rather
 than waiting. `ls` reads the records without locking and stays available.
+
+An installation recorded by Cairn 2.x with semantic search (Graphiti and
+FalkorDB) still appears in `ls` and `status` as `Attic plus semantic search`.
+This installer refuses every operation that would change it, with
+`semantic_removed`; roll it back or blitz it with the `cairn-install` from
+Cairn 2.x.
+Any other Docker installation made by Cairn 2.x has a
+configuration with a `graphiti:` block, which Cairn 3 refuses to load. This
+installer refuses to rewrite that configuration, with `graphiti_removed`;
+roll the installation back or blitz it with the `cairn-install` from
+Cairn 2.x.
+An installation recorded in disposable, native, Kubernetes or `garden-server`
+mode is refused the same way, with `mode_removed`; see
+[Disposable and native modes were removed](#disposable-and-native-modes-were-removed),
+[Kubernetes mode was removed](#kubernetes-mode-was-removed) and
+[Garden server mode was removed](#garden-server-mode-was-removed).
 
 Resume after correcting the reported problem:
 
@@ -651,32 +494,24 @@ Resume after correcting the reported problem:
 ./cairn-install resume --name notes
 ```
 
-Context and namespace are immutable on resume, along with the recorded storage
-class, image, preloaded-image policy and any Garden/FalkorDB staging receipts. Kubernetes resume also refuses an API
-server or namespace UID change, and reuses its original resources, PVCs,
-credentials, UUID and verification receipt.
-
 Resume requires the recorded source path and installation-relevant source
 content to remain unchanged. It reuses the same run UUID, Cairn instance UUID,
 credential, options and verification receipts. If the source or fixed options
 differ, restore the recorded checkout instead of starting over under the same
 name.
 
-For a previously verified persistent instance, resume starts the owned service
-(and its retained FalkorDB container in native semantic mode) and repeats
+For a previously verified instance, resume starts the owned Compose project
+and repeats
 authenticated identity and saved-data reads before reporting
-success. It does not submit another verification write. A verified disposable
-instance stays stopped and returns its recorded result.
+success. It does not submit another verification write.
 
-A missing retained semantic-index password is lost state, not permission to
-rotate it: restore the original protected file before resuming. Retained
-bootstrap captures must also agree with the administrator token; contradictory
+Retained bootstrap captures must agree with the administrator token; contradictory
 or missing captures require credential recovery rather than a new bootstrap.
 
 ## Preserving rollback
 
 Rollback stops or disables only resources whose recorded ownership still
-matches. It refuses modified or foreign services, processes and projects.
+matches. It refuses modified or foreign containers and projects.
 
 ```sh
 ./cairn-install rollback --name notes
@@ -684,24 +519,18 @@ matches. It refuses modified or foreign services, processes and projects.
 
 It does not need the original source checkout. It retains catalogue data,
 Attic, bootstrap capture, credentials, identity, configuration, evidence and
-Docker volumes. For persistent native mode it removes only the unchanged owned
-user-service unit; for Docker it stops the owned project without deleting its
+Docker volumes: it stops the owned Compose project without deleting its
 volumes. The command prints the retained paths. A later `resume` restores the
 same instance rather than creating a new UUID or token.
-
-For Kubernetes mode, rollback scales down the proved-owned StatefulSets and
-removes its lifecycle holder. It retains the namespace, resources, PVCs,
-credentials and state; it does not alter cluster prerequisites or the shared
-gateway.
 
 ## Permanently remove a named installation
 
 `blitz` is the destructive counterpart to preserving rollback. It permanently
 removes everything recorded as owned by one named installer instance: its
-service or process, dedicated containers and networks, persistent catalogue and
-Attic data, semantic index volumes, configuration, credentials, verification
+dedicated containers, networks and volumes, persistent catalogue and
+Attic data, configuration, credentials, verification
 evidence, logs and installer state. Resource-ownership checks refuse foreign
-services, processes, containers and volumes, while path checks refuse unsafe
+containers and volumes, while path checks refuse unsafe
 filesystem boundaries. Installer-owned local files are deleted even if their
 contents changed after installation.
 
@@ -727,22 +556,345 @@ information records the deletion phase; correct the reported problem and run
 instance.
 
 Blitz leaves shared inputs and caches alone: the source checkout, installed
-toolchains and pulled images are not owned by one named installation. If
-`--provider-key-file` supplied an external key file, that original file is also
-untouched; only the installer-owned protected copy is deleted.
+toolchains and pulled images are not owned by one named installation.
 
-Semantic Cairn disables Graphiti's optional third-party telemetry before it
-constructs the adapter, regardless of an inherited environment setting. Older
-Graphiti runs may already have left a telemetry identifier under
-`~/.cache/graphiti`; that user-level cache is not owned by an installation and
-`blitz` deliberately does not remove it. An operator who no longer needs that
-legacy artefact may inspect and remove it separately.
-
-Kubernetes blitz first proves every surviving namespaced object by its recorded
-UID and ownership labels, then deletes only those installer-owned namespaced
-resources and PVCs. It tolerates already-absent proved-owned objects on a
-retry. It never deletes the administrator-owned namespace, gateway or any
-cluster prerequisite.
-
-Deletion follows normal filesystem and provider semantics. It makes no claim
+Deletion follows normal filesystem semantics. It makes no claim
 of secure erasure from storage media, snapshots or backups.
+
+## Restore from a backup
+
+A backup bundle of a guided installation, taken as
+[backup and restore](backup-restore.md#in-a-guided-installation) describes,
+restores only as a new installation that takes the bundle's instance ID.
+The installer provisions pgvector 0.8.7 in `public`. The bundle must match
+that version and schema and the catalogue baseline. Guided restore recovers
+catalogue custody and Attic. The installer has no semantic search option.
+For v2.0.x bundles, see the
+[guided upgrade restore](../install.md#restore-into-a-new-guided-installation).
+Read what it brings back before you run it:
+
+- Writes made after the backup are lost.
+- A bundle is not encrypted and holds every credential verifier of the
+  instance: protect it as you protect a credential store.
+- Every credential issued before the backup works again through the API,
+  because the bundle holds its verifier: the original installation's
+  `admin.token`, client tokens, and any revoked after the backup. Revoke
+  those again once the restore is verified. Credentials revoked before the
+  backup stay revoked, and expiry still applies.
+- The original installation of this instance must never serve again, on
+  this host or any other. If two do, both accept every credential issued
+  before the backup, their audit chains fork under one instance ID, and
+  their writes and revocations diverge silently: Cairn cannot detect it.
+  Stopping the original is not enough: a guided installation's `postgres`
+  and `cairn` services use `restart: always`, so a stopped installation
+  starts again whenever its Docker daemon restarts. The installer refuses
+  an instance ID held by an installer record or unfinished blitz under the
+  same state root, or by a container or volume of the same Docker daemon
+  carrying its instance label. It cannot see another state root, a manual
+  Compose deployment, another daemon or another host; the attestation and
+  the confirmation carry that.
+- Garden is not restored, and for the same participants it cannot be
+  added again. A catalogue Garden used holds a principal for each of its
+  participants, labelled `garden-NAME`, and principal labels can never be
+  reused. `garden-add` on the restored installation creates those
+  principals afresh, so for a participant name the old Garden had it is
+  refused: `/v1/create-principal` answers HTTP 400 `invalid_request`, and
+  Cairn's audit records the reason, `label_exists`. With
+  new participant names, `garden-add` starts an empty Garden on an installation
+  recovered in `local`. The installer cannot attach a managed Garden to an
+  installation recovered in another realm. A Garden run manually under its
+  own runbook is unaffected by this installer restriction. No installer
+  command restores a `garden-backup` archive. So restoring an installation
+  that used Garden recovers Cairn's memories, including what its
+  participants wrote, but not a working Garden for the same participants,
+  and not Garden's own messages. The old participants' credentials are
+  restored with the catalogue and authenticate again wherever their tokens
+  survive; revoke them with `/v1/revoke-credential` if you can identify
+  them. Decide this before you delete the original installation.
+- The installer's administrator is new: `cairn recover` adds a principal
+  `restored-admin-SUFFIX`, a suffix of eight hexadecimal digits the
+  installer chooses and records before it mints, so a backup of a
+  restored installation restores again under another label.
+
+Keep beside each bundle a checkout of the Cairn source version that took
+it: a bundle restores only with the same packaged migrations. The bundle's
+files must be owned by the user who installs: the installer reads no file
+another user owns, and the guided backup command leaves them so. Keep the
+bundle outside every installer state root: the installer refuses one
+under its state root or the default one (`bundle_in_state_root`), because
+a blitz there can delete it.
+
+```sh
+./cairn-install install --name notes --restore-from /backups/cairn-backup-INSTANCE-TIME \
+  --attest-trusted-source
+```
+
+The usual install options apply, and `--non-interactive` needs `--yes`
+here too.
+
+Before anything is created, the installer reads the bundle's
+`manifest.json` and selects the recovery realm from its realm audit heads.
+It uses a sole realm automatically. For multiple realms, pass
+`--restore-realm NAME` with a name held in the bundle. If the flag is
+missing for a multi-realm bundle (`restore_realm_required`) or names a
+realm absent from a bundle that has realms (`restore_realm_unknown`),
+the installer stops and lists up to ten realm names and the number of any
+remaining realms. A bundle with zero
+realms stops with `restore_realm_empty` because there is no realm in which
+to recover an administrator.
+
+The installer prints the instance ID and recovery realm and asks for
+confirmation. It records that realm alongside the manifest digest and uses
+the recorded value on resume. It checks the
+instance ID again under an exclusive lock on the state root, so one of two
+concurrent restores of a bundle is refused.
+
+The installation then runs the normal stages in their order: prepare,
+store, bootstrap, start and verify. The store stage runs `cairn restore`
+where `store migrate` would run. Restore sees two read-only files and
+nothing else from the bundle: a private copy of the manifest that was
+confirmed, and the bundle's archive. It loads the archive only if its
+digest matches that manifest, and replacing either file on the host after
+the restore starts changes nothing it reads, so the bundle restored is the
+one confirmed. Restore checks the manifest's audit boundary against the
+loaded catalogue before activation.
+
+The bootstrap stage mints no realm: the bundle brought it. Instead
+`cairn recover` adds the new principal `restored-admin-SUFFIX` in the
+selected realm, and its token
+becomes the installation's `credentials/admin.token`: the installer never
+reads or uses a token from before the backup. As for first bootstrap,
+the installer records the minting before it runs and keeps its output, which
+holds the token, in an owner-only capture under `credentials/`. A run cut
+off before `admin.token` is written resumes from that capture. If no
+complete capture survives, resume mints again only when the offline check
+shows the earlier attempt added no principal, and otherwise stops with
+`needs_credential_recovery`. Every attempt uses the same recorded label. So
+the new administrator exists before Cairn first starts. In the verify stage it grants itself, once, at the realm root, the
+data operations and audit reading first bootstrap gives (`cairn recover`
+grants only grant management), and then the stage writes its one synthetic
+check fact into that realm, as for a new installation.
+
+`status` shows the bundle, its manifest digest, when it was taken, the
+restore's run ID, the recovery realm and the administrator's label under
+`restored_from`. The recovery realm also appears in `ls`. The
+run ID is `null` when an attempt activated the catalogue but was cut off
+before the installer recorded its answer: resume then finds the activated
+catalogue offline and keeps it, without the run ID.
+
+### Replace a damaged installation on the same host
+
+Use the original installation's installer and state root for its lifecycle
+commands. Add `--state-root ROOT` if it used a custom root. During a
+[v2-to-v3 replacement](../install.md#restore-into-a-new-guided-installation),
+use the v2 installer for the source. Use the v3 installer with separate
+state roots for the proof and final replacement. The v3 installer checks for
+legacy semantic search first (`semantic_removed`), then retired modes
+(`mode_removed`) and Docker records marked SQLite (`store_removed`), even
+after a catalogue move.
+
+1. Have a bundle you can restore before you remove anything: take one now
+   if the installation still backs up, or pick the newest you have. Copy
+   it outside the installation's directory, outside every installer state
+   root and outside every Docker volume, since blitz deletes all of those,
+   and check that copy, where it lies, as [Check a bundle](#check-a-bundle)
+   shows. Keep the Cairn source version that took it. Do the same for any
+   Garden archive you need: `garden-backup` writes into the installation's
+   directory unless given `--output`.
+2. Read [what a restore brings back](#restore-from-a-backup), Garden
+   included. Prove the restore on an isolated host or Docker daemon with a
+   separate state root before a v2-to-v3 replacement. Keep the source fenced
+   while the proof serves, and fence the proof before starting the replacement.
+3. Immediately before removal, run
+   `./cairn-install status --name notes --state-root ROOT` with the original
+   installer. Proceed only if the JSON field `state` is
+   `ROOT/notes/state.json` for the intended root and `instance_id` matches
+   the value in the bundle's `manifest.json`.
+4. Run `./cairn-install blitz --name notes --state-root ROOT` with the same
+   installer, name and root. With v3, check that the warning names `'notes'
+   under ROOT (instance ID)`, with the root and ID verified in step 3.
+   Confirm by typing `notes`.
+5. Install with `--restore-from` from the copy you checked, under the same
+   name or another one. Use the installer and state root chosen for the
+   replacement.
+
+### Check a bundle
+
+The manifest's digest must be the one `status` shows under
+`restored_from.manifest_sha256` (or, before an install, the one you
+recorded), and the archive must have the sha256 and length the manifest
+names:
+
+```sh
+BUNDLE=/backups/cairn-backup-INSTANCE-TIME
+sha256sum "$BUNDLE/manifest.json"
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1]))["members"][0]; print(m["sha256"], m["bytes"])' "$BUNDLE/manifest.json"
+sha256sum "$BUNDLE/catalogue.pgdump"; stat -c %s "$BUNDLE/catalogue.pgdump"
+```
+
+This checks the bundle's bytes. Prove restorability with a restore into the
+version you intend to run, which must have compatible packaged migrations.
+
+### When restore stops
+
+Some messages print an installer command to run next, written as
+`cairn-install VERB --name NAME --state-root ROOT`. From a source checkout,
+which is how this guide runs the installer, type it with the launcher's
+path: `./cairn-install VERB --name NAME --state-root ROOT`, in the checkout
+the installation was made from. Keep the `--state-root` the message prints:
+the same name can be recorded under two state roots.
+
+Errors before anything is created, each of which leaves nothing to undo.
+`instance_exists` has one message for each thing that can hold the name
+or the instance ID; none of them is a reason to remove something you have
+not identified:
+
+- `An installation named NAME is already recorded for another instance, or
+  cannot be read`: the name is taken. Choose another `--name` and leave
+  that installation alone.
+- `Instance ID is already installed as NAME`: an installation of the
+  bundle's instance exists under this state root. If it works, you need no
+  restore. If it is damaged, follow
+  [Replace a damaged installation on the same host](#replace-a-damaged-installation-on-the-same-host),
+  which starts with a checked bundle, before any blitz.
+- `An unfinished blitz of NAME under ROOT still holds instance ID`: a blitz
+  of that installation did not finish. Run the command the message prints,
+  which names that state root, as
+  [Permanently remove a named installation](#permanently-remove-a-named-installation)
+  describes, and go on only if the confirmation shows the same state root
+  and instance ID; then restore.
+- `Cannot read the record NAME`: an installer record under this state root
+  cannot be read, so its instance ID is unknown. The `ls --verbose` command
+  the message prints lists it; inspect it before restoring.
+- `No record under this state root holds instance ID, but Docker containers
+  (or volumes) labelled with it exist`: something this state root does not
+  record holds the instance, such as an installation under another
+  `--state-root`, a deployment made by hand or a leftover. The message
+  names the containers or volumes; `docker inspect` shows their labels,
+  including the Compose project. Find out what they are before you remove
+  anything: if they can serve, they may be the original installation.
+- `bundle_in_state_root`: the bundle lies under the state root in use or
+  the default one, where a blitz can delete it. Copy it elsewhere, check
+  the copy and restore from that.
+- `manifest_invalid`: `manifest.json` is not a valid `cairn.backup/v2`
+  manifest; `bundle_unsupported`: it is a SQLite (`cairn.backup/v1`)
+  bundle. Move a SQLite instance to PostgreSQL with `cairn store-move`
+  while on Cairn 2.0.x and back that up.
+- `invalid_arguments`: a missing `--attest-trusted-source` (restore runs the
+  bundle's SQL as the database owner, so restore only this instance's own
+  backup, kept in your custody), or `--garden-config` given too.
+
+Errors later; `resume --name notes` is the next step for each unless it
+says otherwise, and resume first checks the database offline: an activated
+catalogue of this instance is kept, an empty database is restored into, and
+an answer it cannot read changes nothing.
+
+- `bundle_changed`: the bundle's `manifest.json` no longer has the
+  confirmed digest, or the archive does not match it. Put the confirmed
+  bundle back and resume.
+- `restore_refused`: restore refused before loading, or loaded and was
+  rolled back (`load_failed`); the database is untouched. Fix the cause
+  and resume. `bundle_incompatible` is one such refusal: the Cairn source,
+  the PostgreSQL major version or the pgvector version or schema differs
+  from the bundle's. An installation's source cannot change, so blitz it
+  (nothing was loaded) and install again from a checkout of the version
+  that took the bundle.
+- `restore_owner_check_required`, `restore_outcome_unknown`: restore did
+  not report a usable outcome, or resume could not read the database's
+  state. Resume; these are often transient. If `restore_outcome_unknown`
+  persists, run the owner checks below. A load that committed before its
+  grants were applied answers the offline check this way every time.
+- `restore_target_dirty`: the database holds a loaded but unactivated
+  restore. See [Before you blitz a restore](#before-you-blitz-a-restore).
+- `needs_credential_recovery`: no complete `cairn recover` capture
+  survives and the offline check shows that recover added a principal, so
+  `restored-admin` may exist without a saved token. Resume cannot fix it.
+  The restored catalogue is intact. Mint a token by hand as
+  [Recover a lost administrator token](../../deploy/compose/README.md#recover-a-lost-administrator-token)
+  describes for a guided installation. Use the realm shown as
+  `restored_from.realm` in `status` for `--realm` (older records used
+  `local`), and choose a new label. The installer cannot adopt a token
+  minted by hand, so `resume` keeps stopping here.
+
+### The owner checks for a guided installation
+
+These are the read-only checks of
+[backup and restore](backup-restore.md#the-two-read-only-owner-checks),
+run as `cairn_owner` in a one-off PostgreSQL client container on the
+installation's network. Save this as `owner-checks.sql`:
+
+```sql
+SELECT count(*) AS restore_sessions FROM pg_catalog.pg_stat_activity
+WHERE datname = pg_catalog.current_database() AND usename = current_user
+  AND application_name LIKE 'cairn-restore-%' AND pid <> pg_catalog.pg_backend_pid();
+BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;
+SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname IN ('cairn', 'cairn_index') ORDER BY 1;
+SELECT pg_catalog.to_regclass('cairn.store_activation') IS NOT NULL AS loaded \gset
+\if :loaded
+SELECT 'receipts: ' || count(*) FROM cairn.store_activation;
+SELECT run_id, pg_catalog.encode(archive_sha256, 'hex') FROM cairn.store_activation;
+\endif
+COMMIT;
+```
+
+Then run it while the installation's `postgres` container runs. `NAME` is
+the name of the installation you are restoring into, not the original's,
+and `INSTANCE` is that installation's absolute instance directory, under
+`--state-root` instead if you used one. The password stays in a file
+inside the container:
+
+```sh
+NAME=notes
+INSTANCE="$HOME/.local/state/cairn-install/$NAME/instance"
+docker run --rm -i --network "cairn-install-${NAME}_default" --user "$(id -u):$(id -g)" \
+  -v "$INSTANCE/postgres/secrets/cairn_owner:/run/cairn-owner:ro" \
+  -v "$INSTANCE/postgres/secrets/ca.crt:/run/ca.crt:ro" \
+  --entrypoint sh "$(docker inspect --format '{{.Config.Image}}' "cairn-install-${NAME}-postgres-1")" -c \
+  'umask 077; printf "postgres:5432:cairn:cairn_owner:%s\n" "$(cat /run/cairn-owner)" > /tmp/pgpass
+   PGPASSFILE=/tmp/pgpass exec psql --no-psqlrc -X -q -A -t -v ON_ERROR_STOP=1 "host=postgres port=5432 dbname=cairn user=cairn_owner sslmode=verify-full sslrootcert=/run/ca.crt target_session_attrs=primary"' \
+  < owner-checks.sql
+```
+
+Read the output only if the command exited with status 0: otherwise the
+checks did not all run, and what they printed proves nothing. The first
+line is the number of restore sessions still open: if it is above 0, a
+restore is still running; wait and run the checks again. Then:
+
+- No schema listed: nothing is loaded. Resume.
+- `cairn` and `cairn_index` listed, `receipts: 1`: the database is
+  activated. Resume; the offline check keeps it.
+- `cairn` and `cairn_index` listed, `receipts: 0`: loaded but not
+  activated, with or without its grants. See
+  [Before you blitz a restore](#before-you-blitz-a-restore).
+
+### Before you blitz a restore
+
+Blitz a restored installation only to repeat a restore that left a loaded
+but unactivated database, and only when all of these hold. In each
+command, add `--state-root ROOT` if the installation used one; the
+installer's `restore_target_dirty` message prints the blitz command with
+its state root and the instance ID.
+
+1. The installer reported `restore_target_dirty`, or the owner checks
+   above show `cairn` and `cairn_index` with `receipts: 0`.
+2. Cairn never started on this database: `./cairn-install status --name
+   notes` shows no `start` entry under `steps`. The stages before start
+   are prepare, store and bootstrap, and the installer reports
+   `restore_target_dirty` only from the store stage, so this holds for
+   that error; check it anyway.
+3. You hold a copy of the bundle outside the installation's directory,
+   outside every installer state root and outside every Docker volume, and
+   that copy, where it lies, is complete and unchanged
+   ([Check a bundle](#check-a-bundle)).
+4. No restore is still running: the owner checks show 0 restore sessions,
+   and `docker ps --filter label=io.cairn.install.instance=ID --format
+   '{{.Names}} {{.Label "com.docker.compose.service"}}'` lists no container
+   without a service name (a one-off restore).
+
+The database was created empty by this installation and Cairn never
+served it, so everything in it came from the bundle, and a blitz loses
+nothing the bundle does not hold. Then run `./cairn-install blitz --name
+notes`. Check the state root and instance ID in the warning before typing
+`notes` to confirm. Install again with `--restore-from` from the
+copy you checked. If the record shows a recovery realm, pass that name
+with `--restore-realm`.

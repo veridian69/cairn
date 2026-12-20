@@ -1,11 +1,20 @@
 """The PostgreSQL catalogue's migration runner (plan slice 3, Task B2).
 
-The loader reads ``pg/manifest.json`` and the baseline it lists, with the
-checks it shares with SQLite's loader (``migration.py``): duplicate keys,
-strict UTF-8, the packaged resources and SHA-256 over the raw bytes. Its
-splitter knows PostgreSQL's lexical rules for statement boundaries, and
-every statement must match one of the allowlisted forms before any
-statement runs.
+The loader reads ``pg/manifest.json``, the baseline it lists and the
+ordered steps after it. It rejects duplicate keys and invalid UTF-8 and
+checks the SHA-256 of each packaged resource's raw bytes. Each entry pins the
+definition digest after its version. Its splitter knows PostgreSQL's
+lexical rules for statement boundaries, and every statement must match one
+of its kind's allowlisted forms before any statement runs: a step may also
+``DROP TABLE`` one Cairn table, a baseline may not. A step's DROP and
+CREATE TABLE statements must name exactly the tables its manifest entry
+declares, and none of ``PROTECTED_TABLES``; no step statement may index,
+trigger on, insert into or reference a protected table
+(``_step_targets``). After every pending version is recorded the runner
+compares the live definition with the head's pin once more
+(``_check_head``). The grammar lets a step drop a
+table that holds data: the review of the step, not the grammar, decides
+whether that data may go.
 
 What the allowlist does not bound. The grammar bounds the shape of each
 statement: which object it creates, in which schema, with which clauses.
@@ -39,6 +48,19 @@ changes no ACL entry the outside snapshot tracks, may go undetected; a drop
 that removes a tracked entry (a routine with PUBLIC EXECUTE, for example, or
 a table's row type) is detected.
 
+What a step's own code can do. A step may create functions, and indexes,
+triggers, CHECKs and DEFAULTs that call them. The load-time rules refuse a
+step statement that names a protected table, but they read statements, not
+function bodies. An expression or partial index on an existing table runs
+the step's function over every row while the index is built, inside the
+migration, and that function can write any table the owner role may write,
+the history included: the definition digest covers no data, so no check
+here sees it. A trigger, CHECK or DEFAULT on a step's own table can do the
+same later, while serving. This was demonstrated in review (a forged
+history row through an index expression, 17 December 2026) and accepted:
+it is bounded by the review of each step, which must read every function
+body and every expression the step adds, not by this module.
+
 The definition comparison trusts PostgreSQL's deparsers and the type I/O
 routines they invoke, including routines for installed types referenced by
 an unverified definition.
@@ -46,23 +68,31 @@ an unverified definition.
 The runner opens its own connection from a ``PgLogin`` and never accepts
 one from a caller. In one READ COMMITTED transaction it pins the session,
 checks the server, its own identity and the session's settings, takes a
-transaction-scoped advisory lock (waiting at most ``LOCK_TIMEOUT``) and
-reads which Cairn schemas exist from the catalogues alone. On an empty
-database it checks pgvector's place (``EXTENSION_STATE``, refused as
-``extension_invalid``), applies the baseline, its two vector tables with
-that schema on the path and every other statement under ``pg_catalog``
-alone, confirms, checks the definition digest and records the baseline
-in ``cairn.schema_migrations``. On one holding
-both schemas it requires the session's role to own them and every
-relation in them, compares the definition digest with the pin, and only
-then reads the recorded history, so that no drifted policy, rule or
-trigger on a Cairn table runs first. It commits last. It
-reports ``Current`` only for a database that holds both schemas, records
-the packaged history and has the pinned definition. Like SQLite's
-migration it has two parts: ``apply_baseline``, the schema alone, and
-``initialise_instance``, which writes ``catalogue_metadata``, the instance
-audit head and the activation receipt. ``migrate_catalogue`` runs both in
-one transaction.
+transaction-scoped advisory lock (waiting at most ``LOCK_TIMEOUT``), the
+ownership lease (a serving instance is ``catalogue_in_use``) and reads
+which Cairn schemas exist from the catalogues alone. On an empty database
+it checks pgvector's place (``EXTENSION_STATE``, refused as
+``extension_invalid``) and applies the baseline and then every step, each
+with its two vector tables (if it creates them) with that schema on the
+path and every other statement under ``pg_catalog`` alone, each confirmed,
+its definition digest compared with its own pin and its history row
+written. On one holding both schemas it requires the session's role to own
+them and every relation in them, and requires the live definition digest
+to be one of the packaged versions' pins before it reads any Cairn row, so
+that no drifted policy, rule or trigger on a Cairn table runs first; a
+digest that is none of them is ``catalogue_schema_ahead`` when the guarded
+history claims a version past the head (``claimed_version``), else
+``catalogue_definition_mismatch``. It then holds the gate, requires the
+recorded history to be exactly that version's packaged prefix, and applies
+every pending step in the same transaction. It commits last: a refusal or
+an interruption leaves the version it found. It reports ``Current`` for a
+catalogue at the head, ``Migrated`` when it applied steps and ``Created``
+for a fresh build. A fresh build has two parts:
+``apply_baseline``, the schema alone, and ``initialise_instance``, which
+writes ``catalogue_metadata``, the instance audit head and the activation
+receipt. ``migrate_catalogue`` runs both in one transaction. Serving never
+migrates: start-up refuses a catalogue behind the head
+(``pg_startup``).
 """
 
 from __future__ import annotations
@@ -83,9 +113,10 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import tuple_row
 
-from cairn.catalogue.migration import (
+from cairn.catalogue.migration_common import (
     Created,
     Current,
+    Migrated,
     check_migration_digest,
     check_packaged_resources,
     decode_migration_sql,
@@ -94,7 +125,7 @@ from cairn.catalogue.migration import (
     valid_migration_entry,
 )
 from cairn.catalogue.pg_definition import SCHEMAS, definition_digest
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 
 _PACKAGED = Path(__file__).with_name("pg")
 _CATALOGUE_FORMAT = "cairn.catalogue/v1"
@@ -107,11 +138,13 @@ MIGRATION_LOCK = 0x636D6967
 LEASE_KEY = (0x43414952, 1)
 _ROLE_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}\Z")
 _ROLE_KEYS = frozenset({"owner", "app", "backup"})
-# The manifest's sections. The runner reads "baseline" and "roles";
-# "privileges" belongs to pg_privileges, the others to the tests.
+# The manifest's sections. The runner reads "baseline", the optional
+# "steps" and "roles"; "privileges" belongs to pg_privileges, the others to
+# the tests.
 _MANIFEST_KEYS = frozenset(
     {
         "baseline",
+        "steps",
         "roles",
         "definition_digest",
         "triggers",
@@ -125,18 +158,34 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 # Generous: a baseline applies in well under a second. A test seam.
 LOCK_TIMEOUT = "60s"
 _RECREATE = (
-    "the database records a baseline that differs from the packaged one; "
-    "a baseline is amended in place until the release candidate, so "
-    "recreate the database"
+    "the database's recorded schema history is not one this release "
+    "packaged: it was changed outside the migration runner. Restore a "
+    "backup, or recreate the database."
 )
 _RECREATE_DEFINITION = (
-    "the database's Cairn schemas differ from the pinned definition, so they "
-    "were changed after the migration or hold another baseline: recreate "
-    "the database"
+    "the database's Cairn schemas match no schema version of this release: "
+    "they were changed outside the migration runner. Restore a backup, or "
+    "recreate the database."
+)
+_AHEAD = (
+    "this database was migrated by a later Cairn release (schema version "
+    "{claimed}; this release knows up to {head}): run that release. "
+    "Downgrade is not supported; to go back, restore a backup taken before "
+    "the upgrade, with the release that took it."
+)
+BEHIND_REMEDY: Final = (
+    "stop Cairn and take a backup with the release that last served this "
+    "database, before switching to this release; then run `cairn store "
+    "migrate` with this release"
 )
 _OUTCOME_UNKNOWN = (
     "the connection failed during COMMIT, so whether the migration "
-    "committed is unknown; read the database before running again"
+    "committed is unknown; re-running `cairn store migrate` is safe: it "
+    "answers current if the migration committed and applies it again if not"
+)
+_TABLE_LOCKED = (
+    "a session held a lock on a Cairn table (a running backup holds one) "
+    "past the lock timeout: wait for it to finish, then run the migration again"
 )
 _COMMIT_REFUSED = "the server refused the COMMIT, so the migration was rolled back"
 # SQLSTATE classes that, reported for a COMMIT, do not prove it was refused:
@@ -374,9 +423,10 @@ def _before_commit(connection: Connection) -> None:
     """Runs inside the transaction, after everything but the commit."""
 
 
-def _check_grammar(statements: tuple[Statement, ...]) -> None:
-    for statement in statements:
-        check_statement(statement.tokens)
+def _check_grammar(migrations: tuple[PgMigration, ...]) -> None:
+    for migration in migrations:
+        for statement in migration.statements:
+            check_statement(statement.tokens, migration.kind)
 
 
 # --- The manifest ------------------------------------------------------------------
@@ -390,25 +440,62 @@ class Roles:
 
 
 @dataclass(frozen=True, slots=True)
+class StepTables:
+    """What a step's manifest entry says it drops and creates, as
+    schema-qualified table names. Validated for shape only here; a later
+    change (backup and restore across steps) reads it."""
+
+    dropped: tuple[str, ...]
+    created: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PgMigration:
     version: int
     name: str
     resource: str
     sha256: bytes
     statements: tuple[Statement, ...]
+    # "baseline" or "step": which grammar its statements are held to.
+    kind: str = "baseline"
+    # The definition digest once this version has been applied.
+    definition_digest: str = ""
+    # A step's declared tables; None for a baseline entry.
+    tables: StepTables | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PgMigrationSet:
+    """The baseline entries, then the ordered steps after it. ``digests``
+    is the definition digest after each version, index-aligned with
+    ``migrations``; ``definition_digest`` is the head's, the last of them."""
+
     migrations: tuple[PgMigration, ...]
     roles: Roles
     definition_digest: str
+    digests: tuple[str, ...] = ()
+
+    @property
+    def head(self) -> int:
+        return self.migrations[-1].version
+
+
+_BASELINE_KEYS = frozenset(
+    {"version", "name", "resource", "sha256", "definition_digest"}
+)
+_STEP_KEYS = _BASELINE_KEYS | {"tables"}
+_TABLES_KEYS = frozenset({"dropped", "created"})
+_QUALIFIED_TABLE = re.compile(r"(?:cairn|cairn_index)\.[a-z_][a-z0-9_]{0,62}\Z")
 
 
 def load_pg_migration_set(root: Path = _PACKAGED) -> PgMigrationSet:
-    """The manifest's baseline entries and roles, each resource read,
-    digest-checked and split. Every statement is checked against the
-    allowlist by the runner, before it connects."""
+    """The manifest's baseline entries, its optional ordered ``steps`` and
+    its roles, each resource read, digest-checked and split. Versions run
+    contiguously from 1 across the baseline and the steps; each entry pins
+    the definition digest after it, no two alike, and the top-level
+    ``definition_digest`` (the head's) must equal the last entry's. Every
+    statement is checked against its kind's allowlist by the runner, before
+    it connects."""
     document = read_manifest_document(root, PgMigrationError)
     if not isinstance(document, dict):
         raise PgMigrationError("invalid_manifest")
@@ -420,34 +507,177 @@ def load_pg_migration_set(root: Path = _PACKAGED) -> PgMigrationSet:
     if not isinstance(pinned, str) or not _DIGEST.fullmatch(pinned):
         raise PgMigrationError("invalid_manifest")
     entries = manifest["baseline"]
-    if not isinstance(entries, list) or not entries:
+    steps = manifest.get("steps", [])
+    if not isinstance(entries, list) or not entries or not isinstance(steps, list):
         raise PgMigrationError("invalid_manifest")
+    listed = [("baseline", entry) for entry in cast(list[object], entries)] + [
+        ("step", entry) for entry in cast(list[object], steps)
+    ]
     migrations: list[PgMigration] = []
-    for expected_version, raw_entry in enumerate(cast(list[object], entries), start=1):
-        if not isinstance(raw_entry, dict):
-            raise PgMigrationError("invalid_manifest")
-        entry = cast(dict[str, object], raw_entry)
-        if set(entry) != {"version", "name", "resource", "sha256"}:
-            raise PgMigrationError("invalid_manifest")
-        version, name = entry["version"], entry["name"]
-        resource, digest = entry["resource"], entry["sha256"]
-        if (
-            type(version) is not int
-            or not isinstance(name, str)
-            or not isinstance(resource, str)
-            or not isinstance(digest, str)
-            or version != expected_version
-            or not valid_migration_entry(version, name, resource, digest)
-            or any(m.name == name or m.resource == resource for m in migrations)
+    for expected_version, (kind, raw_entry) in enumerate(listed, start=1):
+        migrations.append(_entry(root, kind, raw_entry, expected_version, migrations))
+    digests = tuple(m.definition_digest for m in migrations)
+    # Each version leaves a definition no other version leaves, so that a
+    # live digest names exactly one version; the head is the top-level pin.
+    if len(set(digests)) != len(digests) or digests[-1] != pinned:
+        raise PgMigrationError("invalid_manifest")
+    check_packaged_resources(root, {m.resource for m in migrations}, PgMigrationError)
+    return PgMigrationSet(tuple(migrations), roles, pinned, digests)
+
+
+def _entry(
+    root: Path,
+    kind: str,
+    raw_entry: object,
+    expected_version: int,
+    earlier: list[PgMigration],
+) -> PgMigration:
+    if not isinstance(raw_entry, dict):
+        raise PgMigrationError("invalid_manifest")
+    entry = cast(dict[str, object], raw_entry)
+    if set(entry) != (_BASELINE_KEYS if kind == "baseline" else _STEP_KEYS):
+        raise PgMigrationError("invalid_manifest")
+    version, name = entry["version"], entry["name"]
+    resource, digest = entry["resource"], entry["sha256"]
+    after = entry["definition_digest"]
+    if (
+        type(version) is not int
+        or not isinstance(name, str)
+        or not isinstance(resource, str)
+        or not isinstance(digest, str)
+        or not isinstance(after, str)
+        or not _DIGEST.fullmatch(after)
+        or version != expected_version
+        or not valid_migration_entry(version, name, resource, digest)
+        or any(m.name == name or m.resource == resource for m in earlier)
+    ):
+        raise PgMigrationError("invalid_manifest")
+    tables = None if kind == "baseline" else _step_tables(entry["tables"])
+    sql = read_migration_resource(root, resource, PgMigrationError)
+    sha256 = bytes.fromhex(digest)
+    check_migration_digest(sql, sha256, PgMigrationError)
+    statements = split_statements(decode_migration_sql(sql, PgMigrationError))
+    if tables is not None:
+        _check_step_tables(statements, tables)
+        _check_targets(statements)
+    return PgMigration(version, name, resource, sha256, statements, kind, after, tables)
+
+
+# The tables no step may drop or create, whatever its review says: the
+# runner's history and the rows it writes or locks (gate, metadata, the
+# instance audit head, activation), the marker the verifier and the store
+# read, and the tables the lease and the start-up preflight read before or
+# while a catalogue is judged. A step that replaced one could leave a
+# catalogue no later run can place (its history gone), or one start-up
+# reads differently. A change to one is a new baseline, not a step.
+PROTECTED_TABLES: Final = frozenset(
+    {
+        "cairn.schema_migrations",
+        "cairn.instance_gate",
+        "cairn.store_marker",
+        "cairn.store_activation",
+        "cairn.catalogue_metadata",
+        "cairn.audit_heads",
+    }
+)
+
+
+def _statement_table(t: tuple[Token, ...]) -> tuple[str, str] | None:
+    """``("dropped" | "created", "<schema>.<name>")`` for a statement that
+    drops or creates a Cairn table, by the grammar's own parse (names folded
+    or unquoted as the server reads them); None for any other."""
+    if _word(t, 1, "table") and _cairn_name(t, 2):
+        qualified = f"{_name(t, 2)}.{_name(t, 4)}"
+        if _drop_table(t):
+            return "dropped", qualified
+        if _word(t, 0, "create"):
+            return "created", qualified
+    return None
+
+
+def _check_step_tables(statements: tuple[Statement, ...], tables: StepTables) -> None:
+    """A step's ``DROP TABLE`` statements name exactly its ``dropped``
+    tables and its ``CREATE TABLE`` statements exactly its ``created``
+    ones, and neither names a ``PROTECTED_TABLES`` table; otherwise
+    ``invalid_manifest``, before anything connects. A statement the grammar
+    will refuse (a DROP with CASCADE, say) names no table here."""
+    found: dict[str, list[str]] = {"dropped": [], "created": []}
+    for statement in statements:
+        named = _statement_table(statement.tokens)
+        if named is not None:
+            found[named[0]].append(named[1])
+    if (
+        sorted(found["dropped"]) != sorted(tables.dropped)
+        or sorted(found["created"]) != sorted(tables.created)
+        or PROTECTED_TABLES & {*tables.dropped, *tables.created}
+    ):
+        raise PgMigrationError("invalid_manifest")
+
+
+def _step_targets(t: tuple[Token, ...]) -> set[str]:
+    """Every existing relation a step statement acts on or attaches to, by
+    the grammar's own parse and name folding, as ``<schema>.<name>``: an
+    index's table (``CREATE [UNIQUE] INDEX ... ON``), a trigger's table
+    (``CREATE TRIGGER ... ON``), an insert's table (``INSERT INTO``) and
+    every foreign key's target (``REFERENCES``, in any statement: a key
+    locks the referenced table and adds the engine's own triggers to it).
+    A step's own CREATE TABLE and DROP TABLE are ``_check_step_tables``'s;
+    CREATE SCHEMA and CREATE FUNCTION name no relation."""
+    targets: set[str] = set()
+
+    def qualified(at: int) -> None:
+        if _cairn_name(t, at):
+            targets.add(f"{_name(t, at)}.{_name(t, at + 2)}")
+
+    if _word(t, 0, "create") and (
+        _word(t, 1, "index") or (_word(t, 1, "unique") and _word(t, 2, "index"))
+    ):
+        at = 3 if _word(t, 1, "unique") else 2
+        if _word(t, at + 1, "on"):
+            qualified(at + 2)
+    if _word(t, 0, "create") and _word(t, 1, "trigger"):
+        on = next((p for p in _top_level(t, 3) if _word(t, p, "on")), None)
+        if on is not None:
+            qualified(on + 1)
+    if _word(t, 0, "insert") and _word(t, 1, "into"):
+        qualified(2)
+    for position in range(len(t)):
+        if _word(t, position, "references"):
+            qualified(position + 1)
+    return targets
+
+
+def _check_targets(statements: tuple[Statement, ...]) -> None:
+    """No step statement acts on or attaches to a ``PROTECTED_TABLES``
+    table (``_step_targets``): ``forbidden_migration_sql`` at load, before
+    anything connects. The baseline, which makes these tables, their
+    triggers and their first rows, is not held to this. A test seam."""
+    for statement in statements:
+        if _step_targets(statement.tokens) & PROTECTED_TABLES:
+            raise PgMigrationError("forbidden_migration_sql")
+
+
+def _step_tables(raw: object) -> StepTables:
+    """``{"dropped": [...], "created": [...]}``, each a list of distinct
+    ``cairn.<name>`` or ``cairn_index.<name>``, no name in both."""
+    if not isinstance(raw, dict) or set(raw) != _TABLES_KEYS:
+        raise PgMigrationError("invalid_manifest")
+    lists = cast(dict[str, object], raw)
+    named: dict[str, tuple[str, ...]] = {}
+    for key in sorted(_TABLES_KEYS):
+        value = lists[key]
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) and _QUALIFIED_TABLE.match(item)
+            for item in cast(list[object], value)
         ):
             raise PgMigrationError("invalid_manifest")
-        sql = read_migration_resource(root, resource, PgMigrationError)
-        sha256 = bytes.fromhex(digest)
-        check_migration_digest(sql, sha256, PgMigrationError)
-        statements = split_statements(decode_migration_sql(sql, PgMigrationError))
-        migrations.append(PgMigration(version, name, resource, sha256, statements))
-    check_packaged_resources(root, {m.resource for m in migrations}, PgMigrationError)
-    return PgMigrationSet(tuple(migrations), roles, pinned)
+        names = tuple(cast(list[str], value))
+        if len(set(names)) != len(names):
+            raise PgMigrationError("invalid_manifest")
+        named[key] = names
+    if set(named["dropped"]) & set(named["created"]):
+        raise PgMigrationError("invalid_manifest")
+    return StepTables(dropped=named["dropped"], created=named["created"])
 
 
 def _roles(raw: object) -> Roles:
@@ -763,11 +993,30 @@ FUNCTION_CONFIG = frozenset(
 )
 
 
-def check_statement(tokens: tuple[Token, ...]) -> None:
+_KINDS = frozenset({"baseline", "step"})
+
+
+def check_statement(tokens: tuple[Token, ...], kind: str = "baseline") -> None:
     """Refuses, with ``forbidden_migration_sql``, a statement that matches
-    none of the allowlisted forms."""
+    none of the allowlisted forms of its resource's ``kind``. A baseline
+    has the forms below; a step has those and exactly one more,
+    ``DROP TABLE <cairn|cairn_index>.<name>``: one table, no ``IF EXISTS``,
+    no ``CASCADE`` (nor ``RESTRICT``, the default, written out)."""
+    if kind not in _KINDS:
+        raise ValueError("a migration's kind is baseline or step")
+    if kind == "step" and _drop_table(tokens):
+        return
     if not _allowed(tokens) or not _references_stay_inside(tokens):
         raise PgMigrationError("forbidden_migration_sql")
+
+
+def _drop_table(t: tuple[Token, ...]) -> bool:
+    return (
+        len(t) == 5
+        and _word(t, 0, "drop")
+        and _word(t, 1, "table")
+        and _cairn_name(t, 2)
+    )
 
 
 def _allowed(t: tuple[Token, ...]) -> bool:
@@ -991,10 +1240,12 @@ def migrate_catalogue(
     *,
     root: Path = _PACKAGED,
     initialise_existing: bool = False,
-) -> Created | Current:
-    """On an empty database, the baseline and the instance in one
-    transaction: ``Created``. An existing baseline must already have an
-    instance unless the caller explicitly allows template initialisation."""
+) -> Created | Current | Migrated:
+    """On an empty database, the baseline, every step and the instance in
+    one transaction: ``Created``. On a catalogue at an earlier packaged
+    version, every pending step in one transaction: ``Migrated``; at the
+    head, ``Current``. An existing catalogue must already have an instance
+    unless the caller explicitly allows template initialisation."""
     return _run(
         login,
         root,
@@ -1010,9 +1261,10 @@ def apply_baseline(
     clock: Callable[[], datetime],
     *,
     root: Path = _PACKAGED,
-) -> Created | Current:
-    """The baseline alone, as the test template gets it, so that each clone
-    can be initialised with its own identity and clock."""
+) -> Created | Current | Migrated:
+    """The baseline and every step without the instance, as the test
+    template gets it, so that each clone can be initialised with its own
+    identity and clock."""
     return _run(login, root, clock, None, apply=True)
 
 
@@ -1023,20 +1275,20 @@ def apply_baseline_held(
     *,
     root: Path = _PACKAGED,
 ) -> Created:
-    """The baseline alone, in the caller's owner transaction, on a database
-    that holds neither Cairn schema. The caller sets the lock timeout and
-    holds the ownership lease on a separate connection. The runner proves
-    its exact holder (``pg_lease.require_holder``) in place of the runner's
-    try-lock, which that lease would refuse. A database holding the baseline is
-    ``catalogue_present``: this never answers ``Current``. Nothing is
-    committed here; the caller proves the holder again after its last
-    write and commits, or rolls back on any error."""
+    """The baseline and every step, in the caller's owner transaction, on a
+    database that holds neither Cairn schema. The caller sets the lock
+    timeout and holds the ownership lease on a separate connection. The
+    runner proves its exact holder (``pg_lease.require_holder``) in place of
+    the runner's try-lock, which that lease would refuse. A database holding
+    the baseline is ``catalogue_present``: this never answers ``Current``.
+    Nothing is committed here; the caller proves the holder again after its
+    last write and commits, or rolls back on any error."""
     from cairn.catalogue.pg_lease import require_holder
 
     migration_set = load_pg_migration_set(root)
-    _check_grammar(tuple(s for m in migration_set.migrations for s in m.statements))
+    _check_grammar(migration_set.migrations)
     now = _timestamp(clock())
-    empty = _migrate(
+    previous, _ = _migrate(
         connection,
         migration_set,
         now,
@@ -1045,9 +1297,66 @@ def apply_baseline_held(
         initialise_existing=False,
         lease=lambda held: require_holder(held, holder),
     )
-    if not empty:
+    if previous != 0:
         raise PgMigrationError("catalogue_present")
-    return Created(version=migration_set.migrations[-1].version)
+    return Created(version=migration_set.head)
+
+
+def apply_steps_held(
+    connection: Connection,
+    holder: tuple[int, str, str],
+    from_version: int,
+    clock: Callable[[], datetime],
+    *,
+    root: Path = _PACKAGED,
+) -> Current | Migrated:
+    """The steps after ``from_version``, in the caller's owner transaction,
+    on a catalogue that holds exactly that packaged version: its definition
+    digest that version's pin and its history that version's prefix, or
+    ``catalogue_history_mismatch`` (another packaged version),
+    ``catalogue_definition_mismatch`` or ``catalogue_schema_ahead``. Every
+    pending step is applied and confirmed as ``migrate_catalogue`` applies
+    it, and ``Current`` answers a catalogue already at the head. As
+    ``apply_baseline_held``: the caller sets the lock timeout, holds the
+    lease on a separate connection, proves the holder again after its last
+    write and commits, or rolls back on any error. The connection must be
+    inside the caller's open transaction (``caller_transaction_required``);
+    the work runs in a savepoint of it, so a refusal leaves nothing behind
+    for the caller to commit."""
+    from cairn.catalogue.pg_lease import require_holder
+
+    migration_set = load_pg_migration_set(root)
+    if type(from_version) is not int or not 1 <= from_version <= migration_set.head:
+        raise ValueError("from_version is a packaged schema version")
+    _check_grammar(migration_set.migrations)
+    now = _timestamp(clock())
+    # On an idle connection psycopg's transaction() would be an outer
+    # transaction that commits at its end, before the caller's own proof.
+    if connection.info.transaction_status != psycopg.pq.TransactionStatus.INTRANS:
+        raise PgMigrationError(
+            "caller_transaction_required",
+            "apply_steps_held runs inside the caller's open transaction",
+        )
+    # A savepoint on the caller's open transaction: any refusal rolls back
+    # everything done here, so a caller that catches it and commits keeps
+    # the catalogue exactly as it was, never a half-applied set of steps.
+    with connection.transaction():
+        previous, applied = _migrate(
+            connection,
+            migration_set,
+            now,
+            None,
+            apply=True,
+            initialise_existing=False,
+            lease=lambda held: require_holder(held, holder),
+            expected=from_version,
+        )
+    result = _result(migration_set, previous, applied)
+    if isinstance(result, Created):
+        # _migrate refuses an empty catalogue when a version is expected;
+        # this keeps the refusal typed should that ever change.
+        raise PgMigrationError("catalogue_not_migrated")
+    return result
 
 
 def initialise_instance(
@@ -1058,12 +1367,24 @@ def initialise_instance(
     root: Path = _PACKAGED,
 ) -> Current:
     """Create the instance metadata, audit head and activation receipt on
-    the packaged baseline, when no instance has been recorded yet."""
+    a catalogue at the packaged head, when no instance has been recorded
+    yet. One at an earlier version is ``catalogue_schema_behind``."""
     result = _run(
         login, root, lambda: now, instance_id, apply=False, initialise_existing=True
     )
     assert isinstance(result, Current)
     return result
+
+
+def _result(
+    migration_set: PgMigrationSet, previous: int, applied: tuple[str, ...]
+) -> Created | Current | Migrated:
+    head = migration_set.head
+    if previous == 0:
+        return Created(version=head)
+    if not applied:
+        return Current(version=head)
+    return Migrated(previous_version=previous, version=head, applied=applied)
 
 
 def _run(
@@ -1074,7 +1395,7 @@ def _run(
     *,
     apply: bool,
     initialise_existing: bool = False,
-) -> Created | Current:
+) -> Created | Current | Migrated:
     """Every statement the runner sends, and the commit, inside one closed
     mapping: a refusal is its own code; any other server error before the
     commit is ``migration_failed``, its cause kept, and the transaction is
@@ -1082,7 +1403,7 @@ def _run(
     the server reported (``migration_failed``) and an outcome that cannot
     be known (``migration_outcome_unknown``)."""
     migration_set = load_pg_migration_set(root)
-    _check_grammar(tuple(s for m in migration_set.migrations for s in m.statements))
+    _check_grammar(migration_set.migrations)
     now = _timestamp(clock())
     try:
         with connect(login, PgMigrationError, "migration_connection_failed") as (
@@ -1097,7 +1418,7 @@ def _run(
             committing = False
             try:
                 with connection.transaction():
-                    empty = _migrate(
+                    previous, applied = _migrate(
                         connection,
                         migration_set,
                         now,
@@ -1115,8 +1436,7 @@ def _run(
         raise
     except psycopg.Error as error:
         raise PgMigrationError("migration_failed", type(error).__name__) from error
-    version = migration_set.migrations[-1].version
-    return Created(version=version) if empty else Current(version=version)
+    return _result(migration_set, previous, applied)
 
 
 def _commit_error(connection: Connection, error: psycopg.Error) -> PgMigrationError:
@@ -1151,15 +1471,22 @@ def _migrate(
     apply: bool,
     initialise_existing: bool,
     lease: Callable[[Connection], None] | None = None,
-) -> bool:
-    """The transaction's work, in order; True when it applied the baseline.
-    ``lease`` proves a lease the caller already holds, in place of the
-    runner's own try-lock (``apply_baseline_held``).
-    The definition is compared with the pin before the runner reads or
-    writes any Cairn row: on a catalogue that already holds the baseline, a
-    drifted trigger, rule or policy there must not run first; on a fresh build, the comparison
-    follows the pipeline and the confirmations, and the history and the
-    instance are written after it, so only pinned triggers fire for them."""
+    expected: int | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """The transaction's work, in order: the version the catalogue held (0
+    when it held neither schema) and the names of the steps applied after
+    it. ``lease`` proves a lease the caller already holds, in place of the
+    runner's own try-lock (``apply_baseline_held``, ``apply_steps_held``);
+    ``expected`` is the version the caller says the catalogue holds.
+
+    On a catalogue that exists, the live definition digest must be one of
+    the packaged versions' pins (``_held_version``) before the runner reads
+    or writes any Cairn row, so that a drifted trigger, rule or policy there
+    cannot run first; then the gate, then the recorded history, which must
+    be exactly that version's packaged prefix. Each pending migration, on a
+    fresh build the baseline first, is applied, confirmed and compared with
+    its own pin (``_advance``) before its history row is written, so only
+    pinned triggers fire for it; the instance is written last."""
     _pin_and_check(connection, migration_set.roles)
     if lease is None:
         connection.execute(
@@ -1180,28 +1507,179 @@ def _migrate(
     else:
         lease(connection)
     empty = _discover(connection, migration_set.roles)
-    if empty and not apply:
+    if empty and (not apply or expected is not None):
         raise PgMigrationError("catalogue_not_migrated")
+    version = 0
+    applied: tuple[str, ...] = ()
     if empty:
-        extension = sound_extension(
-            connection.execute(
-                EXTENSION_STATE, {"app": migration_set.roles.app}
-            ).fetchall()
-        )
-        if extension is None:
-            raise PgMigrationError("extension_invalid")
-        _apply(connection, migration_set, extension)
-    _check_definition(connection, migration_set, empty)
-    if empty:
-        _record(connection, migration_set, now)
+        applied = _advance(connection, migration_set, 0, now)
     else:
+        version = _held_version(connection, migration_set)
         _drain_gate(connection)
-        _check_history(connection, migration_set)
+        _check_history(connection, migration_set, version)
+        if expected is not None and version != expected:
+            raise PgMigrationError(
+                "catalogue_history_mismatch",
+                f"the catalogue holds schema version {version}, not {expected}",
+            )
+        if version < migration_set.head:
+            if not apply:
+                raise PgMigrationError("catalogue_schema_behind", BEHIND_REMEDY)
+            applied = _advance(connection, migration_set, version, now)
     if instance_id is not None:
         _initialise(
             connection, str(instance_id), now, seed=empty or initialise_existing
         )
-    return empty
+    if applied:
+        # Each version was compared with its pin before its history row;
+        # a trigger firing at that insert, or at the instance's, runs after.
+        _check_head(connection, migration_set)
+    return version, applied
+
+
+def _check_head(connection: Connection, migration_set: PgMigrationSet) -> None:
+    """Once every pending version is applied and recorded and the instance
+    written, the live definition is still the head's pin; otherwise
+    ``definition_digest_mismatch`` and the transaction (or, under
+    ``apply_steps_held``, its savepoint) rolls back. A test seam."""
+    if definition_digest(connection) != migration_set.definition_digest:
+        raise PgMigrationError(
+            "definition_digest_mismatch", "after the history was recorded"
+        )
+
+
+def _held_version(connection: Connection, migration_set: PgMigrationSet) -> int:
+    """The packaged version whose pinned definition digest the live
+    definition has. Otherwise the catalogue is ahead of this release, when
+    its guarded claim (``claimed_version``) is past the head, and drifted
+    in every other case."""
+    live = definition_digest(connection)
+    if live in migration_set.digests:
+        return migration_set.digests.index(live) + 1
+    claimed = claimed_version(connection, migration_set.roles.owner, migration_set)
+    if claimed is not None and claimed > migration_set.head:
+        raise PgMigrationError(
+            "catalogue_schema_ahead",
+            _AHEAD.format(claimed=claimed, head=migration_set.head),
+        )
+    raise PgMigrationError("catalogue_definition_mismatch", _RECREATE_DEFINITION)
+
+
+def _advance(
+    connection: Connection, migration_set: PgMigrationSet, version: int, now: str
+) -> tuple[str, ...]:
+    """Every migration after ``version``, in order, in the caller's
+    transaction: its statements, the confirmations, its own pinned
+    definition digest (else ``definition_digest_mismatch``, and the whole
+    transaction rolls back) and its history row. The names applied."""
+    extension = sound_extension(
+        connection.execute(EXTENSION_STATE, {"app": migration_set.roles.app}).fetchall()
+    )
+    if extension is None:
+        raise PgMigrationError("extension_invalid")
+    applied: list[str] = []
+    for migration, pinned in zip(
+        migration_set.migrations, migration_set.digests, strict=True
+    ):
+        if migration.version <= version:
+            continue
+        # A fresh build makes every table it waits on, so no other session
+        # can hold one: a lock timeout there stays migration_execution_failed.
+        _apply(
+            connection, migration, migration_set.roles, extension, existing=version > 0
+        )
+        _check_definition(connection, migration, pinned)
+        _record(connection, migration, now)
+        applied.append(migration.name)
+    return tuple(applied)
+
+
+# A guard read from the system catalogues alone, as NOT_OWNED is, before
+# ``claimed_version`` reads cairn.schema_migrations on a catalogue whose
+# definition is not a pinned one. It counts the table's three history
+# columns, so 3 when the table is an ordinary (relkind 'r') heap table
+# owned by the expected owner, with no rewrite rule, neither row-security
+# flag nor any policy, and no inheritance link either way (a partition has
+# one, its parent being partitioned, so ``pg_inherits`` covers
+# ``relispartition``; a partitioned parent is relkind 'p'), each column
+# stored (not generated), present and of the baseline's type: ``version``
+# int8, ``name`` text and ``sql_sha256`` bytea, whose output routines are
+# the server's own. ``heap`` is required as FOREIGN_ACCESS_METHOD requires
+# it, so that no table access method's handler runs for the read; no other
+# table access method exists on the test server, so that predicate is the
+# one held by reading alone.
+CLAIMED_GUARD: Final = """
+SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) c.relowner
+JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam
+JOIN pg_catalog.pg_attribute t ON t.attrelid OPERATOR(pg_catalog.=) c.oid
+WHERE n.nspname OPERATOR(pg_catalog.=) 'cairn'::pg_catalog.name
+AND c.relname OPERATOR(pg_catalog.=) 'schema_migrations'::pg_catalog.name
+AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
+AND NOT c.relrowsecurity
+AND NOT c.relforcerowsecurity
+AND r.rolname::pg_catalog.text OPERATOR(pg_catalog.=) %(owner)s::pg_catalog.text
+AND a.amname OPERATOR(pg_catalog.=) 'heap'::pg_catalog.name
+AND NOT t.attisdropped
+AND t.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog."char"
+AND ((t.attname OPERATOR(pg_catalog.=) 'version'::pg_catalog.name
+      AND t.atttypid OPERATOR(pg_catalog.=)
+          'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid)
+  OR (t.attname OPERATOR(pg_catalog.=) 'name'::pg_catalog.name
+      AND t.atttypid OPERATOR(pg_catalog.=)
+          'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid)
+  OR (t.attname OPERATOR(pg_catalog.=) 'sql_sha256'::pg_catalog.name
+      AND t.atttypid OPERATOR(pg_catalog.=)
+          'pg_catalog.bytea'::pg_catalog.regtype::pg_catalog.oid))
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w
+    WHERE w.ev_class OPERATOR(pg_catalog.=) c.oid)
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy p
+    WHERE p.polrelid OPERATOR(pg_catalog.=) c.oid)
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+    WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid
+    OR i.inhparent OPERATOR(pg_catalog.=) c.oid)
+"""
+CLAIMED_VERSION: Final = (
+    "SELECT pg_catalog.max(m.version) FROM cairn.schema_migrations m"
+)
+# The recorded rows up to this release's head, for the comparison with its
+# packaged ones; nothing past the head is read but the maximum above.
+CLAIMED_PREFIX: Final = (
+    "SELECT m.version, m.name, m.sql_sha256 FROM cairn.schema_migrations m "
+    "WHERE m.version OPERATOR(pg_catalog.<=) %(head)s::pg_catalog.int8 "
+    "ORDER BY m.version"
+)
+
+
+def claimed_version(
+    connection: Connection, owner: str, migration_set: PgMigrationSet
+) -> int | None:
+    """The highest version ``cairn.schema_migrations`` records, when the
+    table is the plain table the baseline makes, owned by ``owner``
+    (``CLAIMED_GUARD``; explicit, as for ``first_not_owned``: the store's
+    preflight runs as another role), and its rows 1 to this release's head
+    are exactly the packaged ones (version, name, sql_sha256). None
+    otherwise, or when the table is empty: the caller treats that as drift.
+    Only a catalogue that grew from this release's history can be ahead of
+    it."""
+    if _one(connection, CLAIMED_GUARD, {"owner": owner})[0] != 3:
+        return None
+    claimed = _one(connection, CLAIMED_VERSION)[0]
+    if claimed is None:
+        return None
+    rows = connection.execute(CLAIMED_PREFIX, {"head": migration_set.head}).fetchall()
+    expected = [(m.version, m.name, m.sha256) for m in migration_set.migrations]
+    recorded = []
+    for version, name, digest in rows:
+        # The guard pins the columns' types, not their nullability: a NULL
+        # here is drift, not a value to convert.
+        if version is None or name is None or digest is None:
+            return None
+        recorded.append((version, name, bytes(digest)))
+    if recorded != expected:
+        return None
+    return int(claimed)
 
 
 # The owner role's attributes, its memberships either way (a superuser as
@@ -1617,15 +2095,20 @@ def _discover(connection: Connection, roles: Roles) -> bool:
     return False
 
 
-def _check_history(connection: Connection, migration_set: PgMigrationSet) -> None:
-    """The recorded history is exactly the packaged baseline's. Read only
-    after the definition matched the pin, so that the history table is the
+def _check_history(
+    connection: Connection, migration_set: PgMigrationSet, version: int
+) -> None:
+    """The recorded history is exactly the packaged prefix up to
+    ``version``, the version whose pin the live definition has. Read only
+    after the definition matched a pin, so that the history table is the
     pinned plain table, owned by the session's role, with no policy, rule
     or trigger to run."""
     rows = connection.execute(
         "SELECT version, name, sql_sha256 FROM cairn.schema_migrations ORDER BY version"
     ).fetchall()
-    expected = [(m.version, m.name, m.sha256) for m in migration_set.migrations]
+    expected = [
+        (m.version, m.name, m.sha256) for m in migration_set.migrations[:version]
+    ]
     if [(row[0], row[1], bytes(row[2])) for row in rows] != expected:
         raise PgMigrationError("catalogue_history_mismatch", _RECREATE)
 
@@ -1642,9 +2125,17 @@ def _vector_table(statement: Statement) -> bool:
 
 
 def _apply(
-    connection: Connection, migration_set: PgMigrationSet, extension: Extension
+    connection: Connection,
+    migration: PgMigration,
+    roles: Roles,
+    extension: Extension,
+    *,
+    existing: bool = False,
 ) -> None:
-    roles = migration_set.roles
+    """One migration's statements, then the pins again and the
+    confirmations. A statement that waited past the lock timeout for a lock
+    on a Cairn table (a ``pg_dump`` holds ACCESS SHARE on each, which a
+    step's DROP TABLE waits for) is ``catalogue_in_use``."""
     before = _outside_state(connection, roles)
     # Only the vector tables' statements see the extension's schema, after
     # pg_catalog, so that their unqualified type resolves there; the path
@@ -1657,44 +2148,44 @@ def _apply(
         # the server refuses for a text holding two commands: a splitter
         # mistake cannot run a statement the allowlist has not seen.
         with connection.pipeline():
-            for migration in migration_set.migrations:
-                for statement in migration.statements:
-                    widened = _vector_table(statement)
-                    if widened:
-                        connection.execute(widen)
-                    connection.execute(statement.text)
-                    if widened:
-                        connection.execute(_PIN_PATH)
+            for statement in migration.statements:
+                widened = _vector_table(statement)
+                if widened:
+                    connection.execute(widen)
+                connection.execute(statement.text)
+                if widened:
+                    connection.execute(_PIN_PATH)
     except psycopg.Error as error:
+        if existing and isinstance(error, psycopg.errors.LockNotAvailable):
+            raise PgMigrationError("catalogue_in_use", _TABLE_LOCKED) from error
         raise PgMigrationError("migration_execution_failed") from error
-    # A function the baseline ran (a trigger on its INSERT) may have
+    # A function the migration ran (a trigger on its INSERT) may have
     # changed a setting for the rest of the transaction.
     connection.execute(_PINS)
     _confirm(connection, before, roles, extension.vector_type)
 
 
-def _record(connection: Connection, migration_set: PgMigrationSet, now: str) -> None:
-    for migration in migration_set.migrations:
-        connection.execute(
-            "INSERT INTO cairn.schema_migrations "
-            "(version, name, sql_sha256, applied_at) VALUES (%s, %s, %s, %s)",
-            (migration.version, migration.name, migration.sha256, now),
-        )
+def _record(connection: Connection, migration: PgMigration, now: str) -> None:
+    connection.execute(
+        "INSERT INTO cairn.schema_migrations "
+        "(version, name, sql_sha256, applied_at) VALUES (%s, %s, %s, %s)",
+        (migration.version, migration.name, migration.sha256, now),
+    )
 
 
 def _check_definition(
-    connection: Connection, migration_set: PgMigrationSet, applied: bool
+    connection: Connection, migration: PgMigration, pinned: str
 ) -> None:
     """The live definition digest, read on the runner's own connection
-    inside its transaction, equals the manifest's pinned one: on a
-    migration, ``definition_digest_mismatch``; on a database that already
-    held the baseline, ``catalogue_definition_mismatch``, and the database
-    must be recreated. A test seam."""
-    if definition_digest(connection) == migration_set.definition_digest:
-        return
-    if applied:
-        raise PgMigrationError("definition_digest_mismatch")
-    raise PgMigrationError("catalogue_definition_mismatch", _RECREATE_DEFINITION)
+    inside its transaction once ``migration`` has been applied, equals the
+    digest the manifest pins for that version; otherwise
+    ``definition_digest_mismatch`` and the transaction rolls back. A test
+    seam."""
+    if definition_digest(connection) != pinned:
+        raise PgMigrationError(
+            "definition_digest_mismatch",
+            f"after version {migration.version} ({migration.name})",
+        )
 
 
 # --- The confirmations ---------------------------------------------------------------

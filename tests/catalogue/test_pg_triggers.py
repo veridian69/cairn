@@ -1,42 +1,28 @@
-"""SQLite schema 13's triggers against their PostgreSQL translation (plan
-slice 3, Task A4).
+"""Check PostgreSQL trigger inventory and behaviour against declared expectations.
 
-Every trigger's table, event, condition and message is read from SQLite's
-final schema at test time (``sqlite_ddl``), never typed here. On
-PostgreSQL each refused operation runs as a plain role created for the
-test, with DML granted and no other privilege, so no refusal rests on a
-privilege; TRUNCATE also runs as the table's owner. A refusal is SQLSTATE
-23Q01 with exactly SQLite's message, and the table reads the same after
-it. The same statements run on SQLite, where the refusal is
-``SQLITE_CONSTRAINT_TRIGGER`` with the same message.
-
-``manifest.json`` is held to ``pg_trigger`` in both directions and to
-SQLite's triggers, and ``utf8_bytes_columns`` to the column types.
+Run DML as a plain role with grants so privileges cannot explain a refusal.
+Also probe TRUNCATE as the owner. A trigger refusal must report SQLSTATE
+23Q01, the right table and message, and leave the rows unchanged.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
-import shutil
-import sqlite3
-import tempfile
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from importlib.resources import files
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import psycopg
 import pytest
 import test_pg_checks as checks
-from support import pg_catalogue, sqlite_ddl
+from support import pg_catalogue
+from support.pg_schema_expectations import COLUMNS, FOREIGN_KEYS
 from support.postgres import PostgresDatabase
-
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, _open_write_connection
 
 SCHEMA = pg_catalogue.SCHEMA
 Row = dict[str, Any]
@@ -45,67 +31,202 @@ ACCEPTED: Outcome = ("accepted",)
 GATE_MESSAGE = "immutable_instance_gate"
 MARKER_MESSAGE = "immutable_store_marker"
 ACTIVATION_MESSAGE = "immutable_store_activation"
-# TRUNCATE refusals for PostgreSQL-only singleton tables seeded by the baseline.
-POSTGRES_ONLY_TRUNCATE = {
-    "instance_gate": GATE_MESSAGE,
-    "store_marker": MARKER_MESSAGE,
-}
-# attic_payloads (slice 5) refuses TRUNCATE too; it holds no row in the
-# worlds here, so its refusals are tested with its payloads, in
-# tests/evidence/test_pg_attic.py.
 ATTIC_MESSAGE = "immutable_attic_payload"
-# Recall v2's descriptor tables refuse UPDATE, DELETE and TRUNCATE; their
-# refusals on a real row are tested in tests/authority/
-# test_remember_descriptors.py.
 DESCRIPTOR_MESSAGE = "immutable_fact_descriptor"
 DERIVED_MESSAGE = "immutable_fact_derived_descriptor"
 OWNERSHIP_MESSAGE = "instance_gate_ownership"
 OWNERSHIP_FUNCTION = "instance_gate_ownership"
-# The last is PostgreSQL's alone: the gate row's one trigger on UPDATE.
-CLASSES = ("immutability", "identity_freeze", "insert_guard", "ownership_guard")
 # pg_trigger.tgtype bits (src/include/catalog/pg_trigger.h).
 _ROW, _BEFORE, _INSERT, _DELETE, _UPDATE, _TRUNCATE = 1, 2, 4, 8, 16, 32
-_FREEZE = re.compile(r"NEW\.(\w+) IS NOT OLD\.\1")
-_CLAIM_MATCH = re.compile(r"c\.(\w+)=NEW\.\1")
-# Guards PostgreSQL fires AFTER INSERT, at the end of the statement, where
-# SQLite's fires BEFORE: a BEFORE guard that passes on a missing row passed
-# one a writable CTE inserted later in the same statement.
-END_OF_STATEMENT = frozenset({"trg_grants_workload_expiry"})
 
 
-def _sqlite() -> sqlite_ddl.Schema:
-    return sqlite_ddl.final_schema()
+@dataclass(frozen=True)
+class Trigger:
+    name: str
+    table: str
+    event: str
+    message: str
+    category: str
+    timing: str = "BEFORE"
+
+    def manifest_entry(self) -> dict[str, str]:
+        return {
+            "name": self.name,
+            "table": self.table,
+            "event": self.event,
+            "message": self.message,
+            "class": self.category,
+            "timing": self.timing,
+        }
 
 
-def _triggers(event: str | None = None) -> list[sqlite_ddl.Trigger]:
-    return [t for t in _sqlite().triggers if event is None or t.event == event]
+# Each immutable row refuses update and delete. The corresponding
+# statement-level trigger refuses truncate with the same message. Audit
+# heads can advance and the gate can publish ownership, so their update
+# rules are stated separately.
+_IMMUTABLE = {
+    "trg_assertions": "immutable_assertion",
+    "trg_audit_events": "immutable_audit_event",
+    "trg_audit_heads": "immutable_audit_head_identity",
+    "trg_catalogue_metadata": "immutable_catalogue_metadata",
+    "trg_credential_revocations": "immutable_credential_revocation",
+    "trg_credentials": "immutable_credential",
+    "trg_evidence_records": "immutable_evidence_record",
+    "trg_fact_invalidations": "immutable_fact_invalidation",
+    "trg_facts": "immutable_fact",
+    "trg_grant_revocations": "immutable_grant_revocation",
+    "trg_grants": "immutable_grant",
+    "trg_idempotency_records": "immutable_idempotency_record",
+    "trg_instance_gate": GATE_MESSAGE,
+    "trg_store_marker": MARKER_MESSAGE,
+    "trg_store_activation": ACTIVATION_MESSAGE,
+    "trg_attic_payloads": ATTIC_MESSAGE,
+    "trg_fact_descriptors": DESCRIPTOR_MESSAGE,
+    "trg_fact_derived_descriptors": DERIVED_MESSAGE,
+    "memory_disagreements": "immutable_memory_relationship",
+    "memory_proposal_decisions": "immutable_proposal_record",
+    "memory_proposals": "immutable_proposal_record",
+    "memory_resolutions": "immutable_memory_relationship",
+    "memory_session_abandonments": "immutable_session_record",
+    "memory_session_acknowledgements": "immutable_session_record",
+    "memory_session_commit_claims": "immutable_session_record",
+    "memory_session_operations": "immutable_session_record",
+    "memory_session_preparations": "immutable_session_record",
+    "memory_session_terminals": "immutable_session_record",
+    "memory_session_turns": "immutable_session_record",
+    "memory_session_visits": "immutable_session_record",
+    "memory_sessions": "immutable_session_record",
+    "trg_principals": "immutable_principal",
+    "trg_realms": "immutable_realm",
+    "trg_schema_migrations": "immutable_schema_migration",
+}
+_FROZEN_COLUMNS = {
+    "evidence_outbox": (
+        "work_id",
+        "kind",
+        "evidence_id",
+        "mutation_id",
+        "payload",
+        "created_at",
+    ),
+    "projection_outbox": (
+        "sequence",
+        "work_id",
+        "kind",
+        "fact_id",
+        "mutation_id",
+        "created_at",
+    ),
+}
+_CLAIM_COLUMNS = {
+    "principal_id",
+    "idempotency_key",
+    "command_digest",
+    "session_id",
+    "turn_id",
+    "preparation_mutation_id",
+    "preparation_digest",
+}
 
 
-def _immutable(event: str) -> list[sqlite_ddl.Trigger]:
-    return [t for t in _triggers(event) if t.when is None]
+def _trigger_expectations() -> list[Trigger]:
+    immutable: list[Trigger] = []
+    for stem, message in _IMMUTABLE.items():
+        table = stem.removeprefix("trg_")
+        events: tuple[str, ...] = ("DELETE", "TRUNCATE")
+        if table not in {"audit_heads", "instance_gate"}:
+            events = ("UPDATE", *events)
+        immutable.extend(
+            Trigger(f"{stem}_no_{event.lower()}", table, event, message, "immutability")
+            for event in events
+        )
+    freezes = [
+        Trigger(
+            f"trg_{table}_identity_frozen",
+            table,
+            "UPDATE",
+            f"{table}_identity_frozen",
+            "identity_freeze",
+        )
+        for table in _FROZEN_COLUMNS
+    ]
+    # The workload guard must see the principal a writable CTE can insert
+    # later in the statement. All session guards run before the row insert.
+    guards = [
+        Trigger(
+            "trg_grants_workload_expiry",
+            "grants",
+            "INSERT",
+            "workload_grant_requires_expiry",
+            "insert_guard",
+            "AFTER",
+        ),
+        Trigger(
+            "memory_session_abandon_started",
+            "memory_session_abandonments",
+            "INSERT",
+            "session_not_started",
+            "insert_guard",
+        ),
+        Trigger(
+            "memory_session_prepare_started",
+            "memory_session_preparations",
+            "INSERT",
+            "session_not_started",
+            "insert_guard",
+        ),
+        Trigger(
+            "memory_session_terminal_claim",
+            "memory_session_terminals",
+            "INSERT",
+            "session_commit_claim_required",
+            "insert_guard",
+        ),
+        Trigger(
+            "memory_session_replace_abandoned",
+            "memory_session_turns",
+            "INSERT",
+            "session_not_abandoned",
+            "insert_guard",
+        ),
+    ]
+    ownership = Trigger(
+        "trg_instance_gate_ownership",
+        "instance_gate",
+        "UPDATE",
+        OWNERSHIP_MESSAGE,
+        "ownership_guard",
+    )
+    return [*immutable, *freezes, *guards, ownership]
 
 
-def _freezes() -> list[sqlite_ddl.Trigger]:
-    return [t for t in _triggers("UPDATE") if t.when is not None]
+TRIGGERS = _trigger_expectations()
 
 
-def _frozen_columns(trigger: sqlite_ddl.Trigger) -> list[str]:
-    """The columns an identity freeze's WHEN names: it must be exactly
-    ``NEW.a IS NOT OLD.a OR …``."""
-    assert trigger.when is not None
-    terms = trigger.when.split(" OR ")
-    found = [_FREEZE.fullmatch(term) for term in terms]
-    assert all(found), f"{trigger.name}: WHEN is not a freeze: {trigger.when}"
-    return [match[1] for match in found if match]
+def _triggers(event: str) -> list[Trigger]:
+    return [trigger for trigger in TRIGGERS if trigger.event == event]
 
 
-def _class(trigger: sqlite_ddl.Trigger) -> str:
-    if trigger.event == "INSERT":
-        return "insert_guard"
-    if trigger.when is not None:
-        _frozen_columns(trigger)
-        return "identity_freeze"
-    return "immutability"
+def _immutable(event: str) -> list[Trigger]:
+    # Singleton gate and marker rows have owner and plain-role tests below.
+    # Activation, Attic and descriptor rows are covered in their own suites.
+    covered_elsewhere = {
+        "instance_gate",
+        "store_marker",
+        "store_activation",
+        "attic_payloads",
+        "fact_descriptors",
+        "fact_derived_descriptors",
+    }
+    return [
+        trigger
+        for trigger in _triggers(event)
+        if trigger.category == "immutability" and trigger.table not in covered_elsewhere
+    ]
+
+
+def _freezes() -> list[Trigger]:
+    return [trigger for trigger in TRIGGERS if trigger.category == "identity_freeze"]
 
 
 def _delete_message() -> dict[str, str]:
@@ -116,57 +237,17 @@ def _manifest() -> dict[str, Any]:
     return pg_catalogue.manifest()
 
 
-def _ids(trigger: sqlite_ddl.Trigger) -> str:
+def _ids(trigger: Trigger) -> str:
     return trigger.name
 
 
-# --- Both backends, one way of asking ---------------------------------------------
+# --- PostgreSQL writes ---------------------------------------------
 
 
 def _table_of(sql: str) -> str:
     match = re.search(r'(?:UPDATE|FROM|INTO|TRUNCATE)\s+(?:"\w+"\.)?"(\w+)"', sql)
     assert match, sql
     return match[1]
-
-
-class SqliteSide:
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        self.connection = connection
-        self.inner = checks.SqliteSide(connection, _sqlite())
-
-    def snapshot(self, table: str) -> list[tuple[Any, ...]]:
-        return sorted(
-            self.connection.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr
-        )
-
-    def run(self, sql: str, params: Sequence[Any]) -> Outcome:
-        try:
-            self.connection.execute(sql, list(params))
-        except sqlite3.IntegrityError as error:
-            if error.sqlite_errorname == "SQLITE_CONSTRAINT_TRIGGER":
-                return ("refused", str(error))
-            if error.sqlite_errorname == "SQLITE_CONSTRAINT_FOREIGNKEY":
-                return ("foreign_key",)
-            return ("other", f"{error.sqlite_errorname}: {error}")
-        return ACCEPTED
-
-    def attempt(
-        self,
-        sql: str,
-        params: Sequence[Any] = (),
-        prepare: Sequence[tuple[str, Row]] = (),
-    ) -> tuple[Outcome, list[tuple[Any, ...]], list[tuple[Any, ...]]]:
-        table = _table_of(sql)
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            for name, row in prepare:
-                held = self.inner.insert(name, row)
-                assert held == checks.ACCEPTED, f"prerequisite {name}: {held}"
-            before = self.snapshot(table)
-            outcome = _committable(self.run(sql, params), self.inner)
-            return outcome, before, self.snapshot(table)
-        finally:
-            self.connection.execute("ROLLBACK")
 
 
 class PostgresSide:
@@ -197,7 +278,7 @@ class PostgresSide:
         try:
             if role != "":
                 self.as_role(role or self.role)
-            self.connection.execute(sql.replace("?", "%s"), list(params))
+            self.connection.execute(sql, list(params))
         except psycopg.errors.ForeignKeyViolation:
             self.connection.execute("ROLLBACK TO SAVEPOINT attempt")
             return ("foreign_key",)
@@ -235,24 +316,12 @@ class PostgresSide:
             self.connection.rollback()
 
 
-def _committable(
-    outcome: Outcome, inner: checks.SqliteSide | checks.PostgresSide
-) -> Outcome:
-    """An accepted statement is accepted only if it could also commit: the
-    deferred keys are checked before the attempt rolls back, as
-    ``test_pg_checks`` does (``PRAGMA foreign_key_check`` on SQLite,
-    ``SET CONSTRAINTS ALL IMMEDIATE`` on PostgreSQL, where an error other
-    than 23503 is raised)."""
+def _committable(outcome: Outcome, inner: checks.PostgresSide) -> Outcome:
+    """Require deferred keys to pass before the attempt rolls back."""
     if outcome != ACCEPTED:
         return outcome
     unresolved = inner.unresolved()
     return ("uncommittable", "; ".join(unresolved)) if unresolved else outcome
-
-
-def _bind(table: str, row: Row) -> tuple[str, list[Any]]:
-    """An INSERT of ``row`` with ``?`` markers, and its values as each
-    backend's side binds them (caller text as bytes on PostgreSQL)."""
-    return checks._insert_sql(table, row, "?"), list(row.values())
 
 
 # --- The rows -----------------------------------------------------------------------
@@ -275,14 +344,10 @@ def _operation(name: str) -> tuple[str, list[tuple[str, Row]]]:
 
 
 def _full() -> list[tuple[str, Row]]:
-    """The world, then every table's control row, then an acknowledgement:
-    a row in every table that has a trigger, valid under SQLite's
-    constraints and guards."""
+    """Seed the world, the control rows and a session acknowledgement."""
     defaults = checks._defaults()
     rows = checks._world() + [
-        (table, defaults[table])
-        for table in checks._topological(_sqlite())
-        if table in defaults
+        (table, defaults[table]) for table in checks._topological() if table in defaults
     ]
     mutation, operation = _operation("session-acknowledge-visit")
     visit = defaults["memory_session_visits"]
@@ -301,20 +366,6 @@ def _full() -> list[tuple[str, Row]]:
 
 
 FULL = _full()
-
-
-@pytest.fixture(scope="session")
-def empty_catalogue(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return sqlite_ddl.build_empty_catalogue(tmp_path_factory.mktemp("empty"))
-
-
-def _sqlite_side(tmp_path: Path, empty: Path, rows: list[tuple[str, Row]]) -> Any:
-    shutil.copyfile(empty, tmp_path / CATALOGUE_FILENAME)
-    stack = ExitStack()
-    connection = stack.enter_context(_open_write_connection(tmp_path, create=False))
-    side = SqliteSide(connection)
-    side.inner.write(rows)
-    return stack, side
 
 
 @pytest.fixture
@@ -360,122 +411,41 @@ def _postgres_side(
     return side
 
 
-@dataclass
-class Sides:
-    sqlite: SqliteSide
-    postgres: PostgresSide
-
-
-def _sides(
-    tmp_path: Path,
-    empty: Path,
-    database: PostgresDatabase,
-    role: str,
-    rows: list[tuple[str, Row]],
-) -> Iterator[Sides]:
-    stack, lite = _sqlite_side(tmp_path, empty, rows)
-    with stack:
-        yield Sides(lite, _postgres_side(stack, database, role, rows))
-
-
 @pytest.fixture
 def full(
-    tmp_path: Path,
-    empty_catalogue: Path,
     postgres_database: PostgresDatabase,
     plain_role: str,
-) -> Iterator[Sides]:
-    """A row in every table, on both backends."""
-    yield from _sides(tmp_path, empty_catalogue, postgres_database, plain_role, FULL)
+) -> Iterator[PostgresSide]:
+    """The world with control rows for the mutation probes."""
+    with ExitStack() as stack:
+        yield _postgres_side(stack, postgres_database, plain_role, FULL)
 
 
 @pytest.fixture
 def world(
-    tmp_path: Path,
-    empty_catalogue: Path,
     postgres_database: PostgresDatabase,
     plain_role: str,
-) -> Iterator[Sides]:
-    """The differential test's world alone, on both backends."""
-    yield from _sides(
-        tmp_path, empty_catalogue, postgres_database, plain_role, checks._world()
-    )
+) -> Iterator[PostgresSide]:
+    """The prerequisites for insert guard cases."""
+    with ExitStack() as stack:
+        yield _postgres_side(stack, postgres_database, plain_role, checks._world())
 
 
-def _both(
-    sides: Sides, sql: str, params: Sequence[Any] = (), prepare: Sequence[Any] = ()
-) -> dict[str, tuple[Outcome, Any, Any]]:
-    pg_params = [
-        value.encode() if isinstance(value, Utf8) else value for value in params
-    ]
-    lite_params = [str(value) if isinstance(value, Utf8) else value for value in params]
-    pg_sql = sql.replace(' "', f' "{SCHEMA}"."', 1) if '"' in sql else sql
-    return {
-        "sqlite": sides.sqlite.attempt(sql, lite_params, prepare),
-        "postgres": sides.postgres.attempt(pg_sql, pg_params, prepare),
-    }
-
-
-class Utf8(str):
-    """Caller text bound to a utf8_bytes column: bytes on PostgreSQL."""
-
-
-def _assert_refused(results: dict[str, tuple[Outcome, Any, Any]], message: str) -> None:
-    for backend, (outcome, before, after) in results.items():
-        assert outcome == ("refused", message), backend
-        assert before, f"{backend}: the table is empty, so nothing was tried"
-        assert after == before, f"{backend}: the refused statement changed the table"
+def _assert_refused(
+    result: tuple[Outcome, list[tuple[Any, ...]], list[tuple[Any, ...]]],
+    message: str,
+) -> None:
+    outcome, before, after = result
+    assert outcome == ("refused", message)
+    assert before, "the table is empty"
+    assert after == before, "the refused statement changed the table"
 
 
 def _insert(table: str, row: Row) -> tuple[str, list[Any]]:
-    return _bind(
-        table,
-        {
-            column: Utf8(value)
-            if isinstance(value, str)
-            and (table, column) in pg_catalogue.UTF8_BYTES_COLUMNS
-            else value
-            for column, value in row.items()
-        },
+    return (
+        checks._insert_sql(table, row, "%s", SCHEMA),
+        checks.PostgresSide.bind(table, row),
     )
-
-
-# --- The SQLite side, read --------------------------------------------------------
-
-
-def test_the_parser_reads_every_trigger_and_its_one_message() -> None:
-    """Held to a second reading of the final ``sql``: one trigger per
-    ``sqlite_schema`` row, and each message the only RAISE literal."""
-    with ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory())
-        path = sqlite_ddl.build_catalogue(Path(directory))
-        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-        stack.callback(connection.close)
-        rows = connection.execute(
-            "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger'"
-        ).fetchall()
-    parsed = {t.name: t for t in _triggers()}
-    assert sorted(parsed) == sorted(row[0] for row in rows)
-    for name, table, sql in rows:
-        (message,) = re.findall(r"RAISE\s*\(\s*ABORT\s*,\s*'([^']*)'\s*\)", sql)
-        assert (parsed[name].table, parsed[name].message) == (table, message)
-        assert parsed[name].timing == "BEFORE"
-
-
-def test_the_counts_are_the_spikes() -> None:
-    """Spike section 1: 62 final triggers, 24 distinct messages, 28 tables
-    refusing DELETE. Of the 66 created, 57 immutability, 4 freezes and 5
-    guards; of the 62 final, 55, 2 and 5."""
-    triggers = _triggers()
-    assert len(triggers) == 62
-    assert len({t.message for t in triggers}) == 24
-    assert len(_delete_message()) == 28
-    assert Counter(map(_class, triggers)) == {
-        "immutability": 55,
-        "identity_freeze": 2,
-        "insert_guard": 5,
-    }
-    assert all(not t.columns for t in triggers), "an UPDATE OF trigger to translate"
 
 
 # --- The manifest -------------------------------------------------------------------
@@ -483,12 +453,22 @@ def test_the_counts_are_the_spikes() -> None:
 
 def _pg_triggers(connection: psycopg.Connection[Any]) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
-    for name, table, kind, raw, attributes, function in connection.execute(
-        "SELECT t.tgname::text, c.relname::text, t.tgtype::int, t.tgargs, "
-        "t.tgattr::int2[], p.proname::text "
+    for (
+        name,
+        schema,
+        table,
+        kind,
+        raw,
+        attributes,
+        function_schema,
+        function,
+    ) in connection.execute(
+        "SELECT t.tgname::text, n.nspname::text, c.relname::text, t.tgtype::int, t.tgargs, "
+        "t.tgattr::int2[], pn.nspname::text, p.proname::text "
         "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
         "JOIN pg_proc p ON p.oid = t.tgfoid "
+        "JOIN pg_namespace pn ON pn.oid = p.pronamespace "
         "WHERE n.nspname IN (%s, %s) AND NOT t.tgisinternal",
         (SCHEMA, pg_catalogue.INDEX_SCHEMA),
     ):
@@ -506,6 +486,7 @@ def _pg_triggers(connection: psycopg.Connection[Any]) -> dict[str, dict[str, Any
         args = bytes(raw).split(b"\x00")[:-1]
         assert len(args) == 1, f"{name}: {args}"
         assert bool(kind & _ROW) == (events[0] != "TRUNCATE"), name
+        assert (schema, function_schema) == (SCHEMA, SCHEMA), name
         assert name not in found
         found[name] = {
             "table": table,
@@ -524,26 +505,21 @@ def pg(postgres_database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]
         yield connection
 
 
-def test_the_manifest_lists_exactly_pg_trigger(pg: psycopg.Connection[Any]) -> None:
+def test_postgres_and_the_manifest_hold_the_expected_triggers(
+    pg: psycopg.Connection[Any],
+) -> None:
+    entries = _manifest()["triggers"]
+    expected = {trigger.name: trigger.manifest_entry() for trigger in TRIGGERS}
+    assert len(expected) == len(TRIGGERS) == len(entries)
+    assert {entry["name"]: entry for entry in entries} == expected
+
+    live = _pg_triggers(pg)
     fields = ("table", "event", "timing", "message")
-    listed = {
-        entry["name"]: tuple(entry[field] for field in fields)
-        for entry in _manifest()["triggers"]
-    }
-    assert len(listed) == len(_manifest()["triggers"])
-    held = {
-        name: tuple(found[field] for field in fields)
-        for name, found in _pg_triggers(pg).items()
-    }
-    assert set(listed) - set(held) == set(), "listed, not in pg_trigger"
-    assert set(held) - set(listed) == set(), "in pg_trigger, not listed"
-    assert listed == held
-    # One trigger per table and event, in the manifest and so in pg_trigger.
-    per_event = Counter((table, event) for table, event, _, _ in held.values())
+    assert {
+        name: tuple(row[field] for field in fields) for name, row in live.items()
+    } == {name: tuple(row[field] for field in fields) for name, row in expected.items()}
+    per_event = Counter((row["table"], row["event"]) for row in live.values())
     assert {key: n for key, n in per_event.items() if n != 1} == {}
-    assert {name for name, entry in held.items() if entry[2] == "AFTER"} == (
-        END_OF_STATEMENT
-    )
 
 
 def test_the_pins_ignore_the_search_keys_internal_triggers(
@@ -576,58 +552,6 @@ def test_the_pins_ignore_the_search_keys_internal_triggers(
     }
 
 
-def test_every_insert_trigger_is_an_insert_guard(pg: psycopg.Connection[Any]) -> None:
-    classes = {e["name"]: e["class"] for e in _manifest()["triggers"]}
-    assert set(classes.values()) <= set(CLASSES)
-    for name, found in _pg_triggers(pg).items():
-        assert (found["event"] == "INSERT") == (classes[name] == "insert_guard"), name
-
-
-def test_the_manifest_holds_sqlites_triggers_and_the_postgres_additions() -> None:
-    listed = {e["name"]: e for e in _manifest()["triggers"]}
-    assert all(
-        e["timing"] == ("AFTER" if e["name"] in END_OF_STATEMENT else "BEFORE")
-        for e in listed.values()
-    )
-    for trigger in _triggers():
-        assert trigger.timing == "BEFORE"
-        assert listed.pop(trigger.name) == {
-            "name": trigger.name,
-            "table": trigger.table,
-            "event": trigger.event,
-            "timing": "AFTER" if trigger.name in END_OF_STATEMENT else "BEFORE",
-            "message": trigger.message,
-            "class": _class(trigger),
-        }
-    # What is left: a TRUNCATE refusal per table refusing DELETE, with its
-    # message, and the PostgreSQL-only tables' rows.
-    truncating = {
-        e["table"]: e["message"] for e in listed.values() if e["event"] == "TRUNCATE"
-    }
-    assert truncating == _delete_message() | POSTGRES_ONLY_TRUNCATE | {
-        "attic_payloads": ATTIC_MESSAGE,
-        "store_activation": ACTIVATION_MESSAGE,
-        "fact_descriptors": DESCRIPTOR_MESSAGE,
-        "fact_derived_descriptors": DERIVED_MESSAGE,
-    }
-    rest = [e for e in listed.values() if e["event"] != "TRUNCATE"]
-    assert [(e["table"], e["event"], e["message"], e["class"]) for e in rest] == [
-        ("instance_gate", "DELETE", GATE_MESSAGE, "immutability"),
-        ("instance_gate", "UPDATE", OWNERSHIP_MESSAGE, "ownership_guard"),
-        ("store_marker", "UPDATE", MARKER_MESSAGE, "immutability"),
-        ("store_marker", "DELETE", MARKER_MESSAGE, "immutability"),
-        ("store_activation", "UPDATE", ACTIVATION_MESSAGE, "immutability"),
-        ("store_activation", "DELETE", ACTIVATION_MESSAGE, "immutability"),
-        ("attic_payloads", "UPDATE", ATTIC_MESSAGE, "immutability"),
-        ("attic_payloads", "DELETE", ATTIC_MESSAGE, "immutability"),
-        ("fact_descriptors", "UPDATE", DESCRIPTOR_MESSAGE, "immutability"),
-        ("fact_descriptors", "DELETE", DESCRIPTOR_MESSAGE, "immutability"),
-        ("fact_derived_descriptors", "UPDATE", DERIVED_MESSAGE, "immutability"),
-        ("fact_derived_descriptors", "DELETE", DERIVED_MESSAGE, "immutability"),
-    ]
-    assert all(e["class"] == "immutability" for e in listed.values() if e not in rest)
-
-
 def test_the_manifest_digest_is_the_baselines() -> None:
     (entry,) = _manifest()["baseline"]
     assert entry["resource"] == pg_catalogue.BASELINE
@@ -635,7 +559,7 @@ def test_the_manifest_digest_is_the_baselines() -> None:
     assert entry["sha256"] == hashlib.sha256(data).hexdigest()
 
 
-def test_utf8_bytes_columns_are_text_in_sqlite_and_bytea_in_postgres(
+def test_the_utf8_bytes_columns_are_declared_and_stored_as_bytea(
     pg: psycopg.Connection[Any],
 ) -> None:
     bytea = {
@@ -646,15 +570,9 @@ def test_utf8_bytes_columns_are_text_in_sqlite_and_bytea_in_postgres(
             (SCHEMA,),
         )
     }
-    text = {
-        (table.name, column.name)
-        for table in _sqlite().tables.values()
-        for column in table.columns
-        if column.declared_type.upper() == "TEXT"
-    }
     listed = [(e["table"], e["column"]) for e in _manifest()["utf8_bytes_columns"]]
     assert len(listed) == len(set(listed))
-    assert set(listed) == bytea & text
+    assert set(listed) <= bytea
     assert pg_catalogue.UTF8_BYTES_COLUMNS == set(listed)
     # And to the columns the design rules, so the two cannot drift together.
     assert set(listed) == {
@@ -694,11 +612,14 @@ def test_the_trigger_functions_are_invoker_with_a_fixed_search_path(
         ), name
     # One function per insert guard and one for the gate's ownership, the
     # generic one for everything else.
-    for name, found in _pg_triggers(pg).items():
-        expected = name if found["event"] == "INSERT" else "refuse"
-        if name == "trg_instance_gate_ownership":
+    live = _pg_triggers(pg)
+    for trigger in TRIGGERS:
+        expected = "refuse"
+        if trigger.category == "insert_guard":
+            expected = trigger.name
+        elif trigger.category == "ownership_guard":
             expected = OWNERSHIP_FUNCTION
-        assert found["function"] == expected, name
+        assert live[trigger.name]["function"] == expected, trigger.name
 
 
 PINNED_SEARCH_PATH = "search_path=pg_catalog, pg_temp"
@@ -777,37 +698,40 @@ def test_json_valid_answers_the_same_in_any_session(
 
 
 @pytest.mark.parametrize("trigger", _immutable("UPDATE"), ids=_ids)
-def test_an_immutable_update_is_refused(
-    trigger: sqlite_ddl.Trigger, full: Sides
-) -> None:
-    """SQLite fires on any UPDATE, so the column set to itself is enough."""
-    column = _sqlite().tables[trigger.table].columns[0].name
-    results = _both(full, f'UPDATE "{trigger.table}" SET "{column}" = "{column}"')
-    _assert_refused(results, trigger.message)
+def test_an_immutable_update_is_refused(trigger: Trigger, full: PostgresSide) -> None:
+    """The trigger refuses even an update that leaves the value unchanged."""
+    column = COLUMNS[trigger.table][0].name
+    result = full.attempt(
+        f'UPDATE "{SCHEMA}"."{trigger.table}" SET "{column}" = "{column}"'
+    )
+    _assert_refused(result, trigger.message)
 
 
 @pytest.mark.parametrize("trigger", _immutable("DELETE"), ids=_ids)
-def test_a_delete_is_refused(trigger: sqlite_ddl.Trigger, full: Sides) -> None:
-    results = _both(full, f'DELETE FROM "{trigger.table}"')
-    _assert_refused(results, trigger.message)
+def test_a_delete_is_refused(trigger: Trigger, full: PostgresSide) -> None:
+    result = full.attempt(f'DELETE FROM "{SCHEMA}"."{trigger.table}"')
+    _assert_refused(result, trigger.message)
 
 
 def _referenced(table: str) -> bool:
-    return any(
-        key.parent == table and key.table != table for key in _sqlite().foreign_keys()
-    )
+    return any(key.parent == table and key.table != table for key in FOREIGN_KEYS)
 
 
-@pytest.mark.parametrize("table", sorted(_delete_message() | POSTGRES_ONLY_TRUNCATE))
+_TRUNCATE_CASES = {
+    trigger.table: trigger.message for trigger in _immutable("TRUNCATE")
+} | {"instance_gate": GATE_MESSAGE, "store_marker": MARKER_MESSAGE}
+
+
+@pytest.mark.parametrize("table", sorted(_TRUNCATE_CASES))
 @pytest.mark.parametrize("as_owner", [False, True], ids=["plain-role", "owner"])
 def test_truncate_is_refused_with_the_delete_message(
-    table: str, as_owner: bool, full: Sides
+    table: str, as_owner: bool, full: PostgresSide
 ) -> None:
     """A table another references is refused at TRUNCATE before its
     trigger fires, with 0A000; with CASCADE its own trigger fires first and
     refuses everything."""
-    message = (_delete_message() | POSTGRES_ONLY_TRUNCATE)[table]
-    side = full.postgres
+    message = _TRUNCATE_CASES[table]
+    side = full
     owner = side.connection.execute(
         "SELECT pg_get_userbyid(relowner)::text FROM pg_class WHERE oid = %s::regclass",
         (f"{SCHEMA}.{table}",),
@@ -828,21 +752,20 @@ def test_truncate_is_refused_with_the_delete_message(
         assert before and after == before
 
 
-@pytest.mark.parametrize(
-    "table", sorted(set(_sqlite().tables) - set(_delete_message()))
-)
-def test_a_table_that_accepts_delete_accepts_truncate(table: str, full: Sides) -> None:
+@pytest.mark.parametrize("table", sorted(set(COLUMNS) - set(_delete_message())))
+def test_a_table_that_accepts_delete_accepts_truncate(
+    table: str, full: PostgresSide
+) -> None:
     assert not _referenced(table)
-    held = _sqlite().tables[table]
     seed: list[tuple[str, Row]] = []
-    if not full.postgres.snapshot(table):
+    if not full.snapshot(table):
         # The cache tables have no CHECK, so the full world leaves them
         # empty: seed one row, so that TRUNCATE has something to remove.
-        assert not held.checks and not held.foreign_keys, table
-        assert all(c.declared_type.upper() == "TEXT" for c in held.columns), table
-        seed = [(table, {c.name: f"seed-{c.name}" for c in held.columns})]
-    full.postgres.connection.rollback()
-    outcome, before, after = full.postgres.attempt(
+        columns = COLUMNS[table]
+        assert all(c.type == "text" for c in columns), table
+        seed = [(table, {c.name: f"seed-{c.name}" for c in columns})]
+    full.connection.rollback()
+    outcome, before, after = full.attempt(
         f'TRUNCATE "{SCHEMA}"."{table}"', prepare=seed
     )
     assert before, f"{table} was empty before TRUNCATE"
@@ -860,14 +783,14 @@ def test_a_table_that_accepts_delete_accepts_truncate(table: str, full: Sides) -
     ],
 )
 def test_truncate_of_several_tables_is_refused_by_the_first_listed(
-    tables: tuple[str, ...], refused_by: str, full: Sides
+    tables: tuple[str, ...], refused_by: str, full: PostgresSide
 ) -> None:
     """BEFORE TRUNCATE triggers fire in the order the tables are listed,
     then the cascaded ones; the first refusal leaves every table as it
     was."""
     message = _delete_message()[refused_by]
     names = ", ".join(f'"{SCHEMA}"."{t}"' for t in tables)
-    side = full.postgres
+    side = full
     counts = {t: len(side.snapshot(t)) for t in tables}
     side.connection.rollback()
     outcome, _, _ = side.attempt(f"TRUNCATE {names} CASCADE")
@@ -893,13 +816,13 @@ def test_a_postgres_only_row_is_refused_and_left_as_it_was(
     message: str,
     row: tuple[Any, ...],
     as_owner: bool,
-    full: Sides,
+    full: PostgresSide,
 ) -> None:
     sql = f'{statement} "{SCHEMA}"."{table}"'
     if statement == "UPDATE":
         sql += " SET marker = marker"
     role = pg_catalogue.OWNER if as_owner else None
-    outcome, before, after = full.postgres.attempt(sql, role=role)
+    outcome, before, after = full.attempt(sql, role=role)
     assert outcome == ("refused", message)
     assert before == after == [row]
 
@@ -918,9 +841,9 @@ _NEXT_RUN = "6a1d2b63-ae4f-4c8b-9d32-1f5a7b8c9d0e"
     ],
 )
 def test_the_gate_row_accepts_a_publication_and_an_unchanged_row(
-    assignment: str, after: tuple[Any, ...], full: Sides
+    assignment: str, after: tuple[Any, ...], full: PostgresSide
 ) -> None:
-    outcome, before, held = full.postgres.attempt(
+    outcome, before, held = full.attempt(
         f'UPDATE "{SCHEMA}"."instance_gate" SET {assignment}'
     )
     assert outcome == ACCEPTED
@@ -946,10 +869,10 @@ def test_the_gate_row_accepts_a_publication_and_an_unchanged_row(
 )
 @pytest.mark.parametrize("as_owner", [False, True])
 def test_the_gate_row_refuses_any_other_change_of_ownership(
-    assignment: str, as_owner: bool, full: Sides
+    assignment: str, as_owner: bool, full: PostgresSide
 ) -> None:
     role = pg_catalogue.OWNER if as_owner else None
-    outcome, before, after = full.postgres.attempt(
+    outcome, before, after = full.attempt(
         f'UPDATE "{SCHEMA}"."instance_gate" SET {assignment}', role=role
     )
     assert outcome == ("refused", OWNERSHIP_MESSAGE)
@@ -982,7 +905,7 @@ def test_the_gate_row_refuses_a_step_back_and_a_repeated_run(
 
 # --- Identity freezes ---------------------------------------------------------------
 
-# A value each free column of a frozen table can take on both backends.
+# A valid changed value for each mutable outbox column.
 _FREE = {
     "attempts": 7,
     "last_attempt_at": "2026-11-26T12:00:09.000000Z",
@@ -990,7 +913,7 @@ _FREE = {
 }
 
 
-def _changed(table: str, column: str, row: Row) -> Any:
+def _changed(column: str, row: Row) -> Any:
     # A column the row leaves to its default is an identity: a number.
     value = row.get(column, 0)
     if isinstance(value, bytes):
@@ -1006,11 +929,11 @@ def _changed(table: str, column: str, row: Row) -> Any:
     return "changed"
 
 
-def _freeze_cases() -> list[tuple[sqlite_ddl.Trigger, str, bool]]:
+def _freeze_cases() -> list[tuple[Trigger, str, bool]]:
     cases = []
     for trigger in _freezes():
-        frozen = _frozen_columns(trigger)
-        for column in _sqlite().tables[trigger.table].columns:
+        frozen = _FROZEN_COLUMNS[trigger.table]
+        for column in COLUMNS[trigger.table]:
             cases.append((trigger, column.name, column.name in frozen))
     return cases
 
@@ -1031,59 +954,55 @@ def _generated_always(connection: psycopg.Connection[Any], table: str) -> set[st
     ids=[f"{t.table}.{c}-{'frozen' if f else 'free'}" for t, c, f in _freeze_cases()],
 )
 def test_an_identity_freeze_refuses_frozen_columns_and_accepts_free_ones(
-    trigger: sqlite_ddl.Trigger, column: str, frozen: bool, full: Sides
+    trigger: Trigger, column: str, frozen: bool, full: PostgresSide
 ) -> None:
     rows = [row for table, row in FULL if table == trigger.table]
     assert rows, f"no {trigger.table} row"
     if frozen:
-        value = _changed(trigger.table, column, rows[0])
+        value = _changed(column, rows[0])
     else:
         assert column in _FREE, f"{trigger.table}.{column}: no free value"
         value = _FREE[column]
-    sql = f'UPDATE "{trigger.table}" SET "{column}" = ?'
-    generated = _generated_always(full.postgres.connection, trigger.table)
+    sql = f'UPDATE "{SCHEMA}"."{trigger.table}" SET "{column}" = %s'
+    generated = _generated_always(full.connection, trigger.table)
     if column in generated:
         # PostgreSQL refuses a value for a GENERATED ALWAYS column at the
         # statement, before any trigger: 428C9, not the freeze. DEFAULT is
         # the only value it takes, and the freeze refuses that.
         assert frozen
-        lite = full.sqlite.attempt(sql, [value])
-        assert lite[0] == ("refused", trigger.message) and lite[1] == lite[2]
-        post = full.postgres.attempt(
-            f'UPDATE "{SCHEMA}"."{trigger.table}" SET "{column}" = %s', [value]
-        )
+        post = full.attempt(sql, [value])
+        assert post[1] and post[1] == post[2]
         assert post[0][0] == "other" and post[0][1].startswith("428C9: "), post[0]
-        default = full.postgres.attempt(
+        default = full.attempt(
             f'UPDATE "{SCHEMA}"."{trigger.table}" SET "{column}" = DEFAULT'
         )
-        _assert_refused({"postgres": default}, trigger.message)
+        _assert_refused(default, trigger.message)
         return
-    results = _both(full, sql, [value])
+    result = full.attempt(sql, [value])
     if frozen:
-        _assert_refused(results, trigger.message)
+        _assert_refused(result, trigger.message)
         return
-    for backend, (outcome, before, after) in results.items():
-        assert outcome == ACCEPTED, (backend, outcome)
-        assert len(after) == len(before)
-        assert after != before, f"{backend}: the free column did not change"
+    outcome, before, after = result
+    assert outcome == ACCEPTED
+    assert len(after) == len(before)
+    assert after != before, "the free column did not change"
 
 
 @pytest.mark.parametrize("trigger", _freezes(), ids=_ids)
 def test_a_freeze_refuses_a_frozen_and_a_free_change_together(
-    trigger: sqlite_ddl.Trigger, full: Sides
+    trigger: Trigger, full: PostgresSide
 ) -> None:
     frozen = next(
         c
-        for c in _frozen_columns(trigger)
-        if c not in _generated_always(full.postgres.connection, trigger.table)
+        for c in _FROZEN_COLUMNS[trigger.table]
+        if c not in _generated_always(full.connection, trigger.table)
     )
     row = next(row for table, row in FULL if table == trigger.table)
-    results = _both(
-        full,
-        f'UPDATE "{trigger.table}" SET "attempts" = ?, "{frozen}" = ?',
-        [_FREE["attempts"], _changed(trigger.table, frozen, row)],
+    result = full.attempt(
+        f'UPDATE "{SCHEMA}"."{trigger.table}" SET "attempts" = %s, "{frozen}" = %s',
+        [_FREE["attempts"], _changed(frozen, row)],
     )
-    _assert_refused(results, trigger.message)
+    _assert_refused(result, trigger.message)
 
 
 # --- Insert guards ------------------------------------------------------------------
@@ -1127,7 +1046,7 @@ OTHER_SESSION = checks._defaults()["memory_sessions"]["session_id"]
 
 
 def _guard_cases() -> dict[str, list[GuardCase]]:
-    """Per insert guard, from the condition in its SQLite DDL: the world
+    """For each insert guard, the test world
     holds TURN prepared, ABANDONED_TURN abandoned, and PREPARE_TURN and
     ABANDON_TURN begun only."""
     d = checks._defaults()
@@ -1358,11 +1277,8 @@ def test_every_insert_guard_has_its_cases() -> None:
         assert {"refused", "accepted"} <= expects, name
     # The claim's cases change each column its condition matches, one each.
     (claim,) = [t for t in guards.values() if t.table == "memory_session_terminals"]
-    assert claim.when is not None
-    matched = _CLAIM_MATCH.findall(claim.when.replace(" ", ""))
-    assert matched and len(matched) == len(set(matched))
     labels = {case.label for case in GUARD_CASES[claim.name]}
-    assert {f"other-{column}" for column in matched} | {"claimed"} == labels
+    assert {f"other-{column}" for column in _CLAIM_COLUMNS} | {"claimed"} == labels
 
 
 @pytest.mark.parametrize(
@@ -1372,30 +1288,28 @@ def test_every_insert_guard_has_its_cases() -> None:
         f"{name}-{case.label}" for name, cases in GUARD_CASES.items() for case in cases
     ],
 )
-def test_an_insert_guard_agrees_on_both_backends(
-    name: str, case: GuardCase, world: Sides
+def test_an_insert_guard_enforces_its_rule(
+    name: str, case: GuardCase, world: PostgresSide
 ) -> None:
     (trigger,) = [t for t in _triggers("INSERT") if t.name == name]
     sql, params = _insert(case.table, case.row)
-    results = _both(world, sql, params, case.prepare)
-    for backend, (outcome, before, after) in results.items():
-        if case.expect == "refused":
-            assert outcome == ("refused", trigger.message), (backend, outcome)
-            assert after == before, backend
-        elif case.expect == "accepted":
-            assert outcome == ACCEPTED, (backend, outcome)
-            assert len(after) == len(before) + 1, backend
-        else:
-            assert outcome == ("foreign_key",), (backend, outcome)
-            assert after == before, backend
+    outcome, before, after = world.attempt(sql, params, case.prepare)
+    if case.expect == "refused":
+        assert outcome == ("refused", trigger.message)
+        assert after == before
+    elif case.expect == "accepted":
+        assert outcome == ACCEPTED
+        assert len(after) == len(before) + 1
+    else:
+        assert outcome == ("foreign_key",)
+        assert after == before
 
 
 # --- Insert guards against a writable CTE -------------------------------------------
 #
 # A data-modifying CTE inserts its row in the same command as the main
-# INSERT, so a BEFORE ROW trigger of either cannot see the other's row. SQLite
-# has no writable CTE; what is held here is that PostgreSQL stores nothing
-# SQLite's guards would refuse row by row.
+# INSERT. A BEFORE ROW trigger can therefore see a different set of rows
+# depending on which part of the statement runs first.
 #
 # PostgreSQL leaves the order of a statement's data-modifying parts
 # unspecified. The two shapes below are probes of the pinned server: when the
@@ -1476,7 +1390,7 @@ def _message(name: str) -> str:
 
 @pytest.mark.parametrize("referenced", [True, False], ids=PROBES)
 def test_a_writable_cte_cannot_store_a_workload_grant_without_expiry(
-    referenced: bool, world: Sides
+    referenced: bool, world: PostgresSide
 ) -> None:
     """The principal arrives in the same statement as its grant. The
     invariant, in any order: the statement is refused and neither row is
@@ -1486,9 +1400,7 @@ def test_a_writable_cte_cannot_store_a_workload_grant_without_expiry(
     grant = d["grants"] | {"principal_id": workload["principal_id"]}
     assert grant["expires_at"] is None
     sql, params = _cte(("principals", workload), ("grants", grant), referenced)
-    outcome, before, after = _cte_attempt(
-        world.postgres, sql, params, ("principals", "grants")
-    )
+    outcome, before, after = _cte_attempt(world, sql, params, ("principals", "grants"))
     assert outcome[0] is not None, outcome
     assert after == before
     # Pinned-server behaviour: the guard's refusal, in both probes.
@@ -1497,7 +1409,7 @@ def test_a_writable_cte_cannot_store_a_workload_grant_without_expiry(
 
 @pytest.mark.parametrize("referenced", [True, False], ids=PROBES)
 def test_a_writable_cte_stores_a_workload_grant_with_expiry(
-    referenced: bool, world: Sides
+    referenced: bool, world: PostgresSide
 ) -> None:
     """The same statement shape with an expiry: both rows stored in any
     order, so the refusal above is the guard's and not the shape's."""
@@ -1508,20 +1420,18 @@ def test_a_writable_cte_stores_a_workload_grant_with_expiry(
         "expires_at": "2026-11-27T12:00:00.000000Z",
     }
     sql, params = _cte(("principals", workload), ("grants", grant), referenced)
-    outcome, before, after = _cte_attempt(
-        world.postgres, sql, params, ("principals", "grants")
-    )
+    outcome, before, after = _cte_attempt(world, sql, params, ("principals", "grants"))
     assert outcome == (None, None, None)
     assert after == {t: n + 1 for t, n in before.items()}
 
 
 def test_a_grant_without_its_principal_is_refused_by_the_key_first(
-    world: Sides,
+    world: PostgresSide,
 ) -> None:
     """The guard fires at the end of the statement, among the AFTER ROW
     INSERT triggers on grants, which PostgreSQL fires in name order: the
     foreign key's check sorts before it, and a missing principal is 23503."""
-    side = world.postgres
+    side = world
     order = [
         (name, internal)
         for name, internal in side.connection.execute(
@@ -1563,22 +1473,13 @@ def _workload_grant_breaking(other: str) -> tuple[Row, list[tuple[str, Row]]]:
     [("check", "23514"), ("primary_key", "23505")],
     ids=["check", "primary-key"],
 )
-def test_a_workload_grant_breaking_the_guard_and_another_rule_is_refused_on_both(
-    other: str, postgres: str, world: Sides
+def test_the_check_and_primary_key_precede_the_workload_guard(
+    other: str, postgres: str, world: PostgresSide
 ) -> None:
-    """An intentional difference in which refusal is reported, not in
-    whether the row is refused. SQLite's guard is BEFORE INSERT and fires
-    before the CHECKs and the primary key; PostgreSQL's fires AFTER INSERT at
-    the end of the statement (END_OF_STATEMENT), after the CHECKs and the
-    primary key have refused the row. Each backend reports its own refusal,
-    and neither stores the row."""
+    """The AFTER INSERT guard runs after the CHECK and primary key."""
     grant, prepare = _workload_grant_breaking(other)
     sql, params = _insert("grants", grant)
-    results = _both(world, sql, params, prepare)
-    outcome, before, after = results["sqlite"]
-    assert outcome == ("refused", _message("trg_grants_workload_expiry")), outcome
-    assert after == before
-    outcome, before, after = results["postgres"]
+    outcome, before, after = world.attempt(sql, params, prepare)
     assert outcome[0] == "other" and outcome[1].startswith(f"{postgres}: "), outcome
     assert after == before
 
@@ -1670,17 +1571,17 @@ def test_a_writable_cte_stores_only_what_the_session_guards_allow(
     second: tuple[str, Row],
     prepare: list[tuple[str, Row]],
     referenced: bool,
-    world: Sides,
+    world: PostgresSide,
 ) -> None:
     """These guards stay BEFORE ROW. A plpgsql query sees the rows its
     statement has inserted so far, so each row's guard sees the rows
-    inserted before it, as SQLite's row-by-row guards would. The
+    inserted before it. The
     abandon/prepare pair guards both rows, so whichever is inserted second
     is refused with the shared message. The other two refuse an absent row,
     so they accept only when the row they require was inserted first."""
     sql, params = _cte(first, second, referenced)
     tables = (first[0], second[0])
-    outcome, before, after = _cte_attempt(world.postgres, sql, params, tables, prepare)
+    outcome, before, after = _cte_attempt(world, sql, params, tables, prepare)
     stored = {t: after[t] - before[t] for t in tables}
     pair = ("memory_session_abandon_started", "memory_session_prepare_started")
     # The invariant, in any order: a refusal is a guard's and stores
@@ -1712,12 +1613,12 @@ def test_a_writable_cte_stores_only_what_the_session_guards_allow(
 # --- Privileges -----------------------------------------------------------------------
 
 
-def test_firing_needs_no_execute_on_the_trigger_function(world: Sides) -> None:
-    """With EXECUTE revoked from PUBLIC on every trigger function, the plain
-    role's refused UPDATE is still refused by its trigger, a legal guarded
-    insert still passes its guard and an illegal one is still refused: PostgreSQL checks EXECUTE when a
-    trigger is created, not when it fires."""
-    side = world.postgres
+def test_firing_needs_no_execute_on_the_trigger_function(world: PostgresSide) -> None:
+    """The plain role's trigger outcomes survive revocation of EXECUTE.
+
+    PostgreSQL checks EXECUTE when the trigger is created.
+    """
+    side = world
     functions = [
         row[0]
         for row in side.connection.execute(
@@ -1744,9 +1645,7 @@ def test_firing_needs_no_execute_on_the_trigger_function(world: Sides) -> None:
     sql, params = _insert(
         "memory_session_terminals", checks._defaults()["memory_session_terminals"]
     )
-    outcome, before, after = side.attempt(
-        sql.replace(' "', f' "{SCHEMA}"."', 1), params
-    )
+    outcome, before, after = side.attempt(sql, params)
     assert outcome == ACCEPTED
     assert len(after) == len(before) + 1
     # And an illegal guarded insert is still refused by its guard.
@@ -1756,17 +1655,17 @@ def test_firing_needs_no_execute_on_the_trigger_function(world: Sides) -> None:
         if case.label == "other-idempotency_key"
     )
     sql, params = _insert(illegal.table, illegal.row)
-    outcome, before, after = side.attempt(
-        sql.replace(' "', f' "{SCHEMA}"."', 1), params, illegal.prepare
-    )
+    outcome, before, after = side.attempt(sql, params, illegal.prepare)
     assert outcome == ("refused", _message("memory_session_terminal_claim"))
     assert after == before
 
 
-def test_an_insert_guard_reads_as_the_role_doing_the_insert(world: Sides) -> None:
+def test_an_insert_guard_reads_as_the_role_doing_the_insert(
+    world: PostgresSide,
+) -> None:
     """SECURITY INVOKER: without SELECT on the claims, the plain role's
     terminal insert fails on the guard's own read, 42501."""
-    side = world.postgres
+    side = world
     side.connection.execute(
         f'REVOKE SELECT ON "{SCHEMA}"."memory_session_commit_claims" FROM "{side.role}"'
     )
@@ -1774,8 +1673,6 @@ def test_an_insert_guard_reads_as_the_role_doing_the_insert(world: Sides) -> Non
     sql, params = _insert(
         "memory_session_terminals", checks._defaults()["memory_session_terminals"]
     )
-    outcome, before, after = side.attempt(
-        sql.replace(' "', f' "{SCHEMA}"."', 1), params
-    )
+    outcome, before, after = side.attempt(sql, params)
     assert outcome[0] == "other" and outcome[1].startswith("42501: "), outcome
     assert after == before

@@ -178,8 +178,8 @@ def test_failure_body_matches_the_middleware_envelope_key_order() -> None:
 
 def test_secret_detail_carries_policy_rule_and_field_path_only() -> None:
     detail = SecretRejectedDetail(
-        policy="cairn.secret/v1",
-        rule="cairn.secret/v1/pem-block",
+        policy="cairn.secret/v2",
+        rule="cairn.secret/v2/private-key",
         field_path="facts[0].body",
     )
     assert list(detail.model_dump(mode="json")) == ["policy", "rule", "field_path"]

@@ -1,5 +1,4 @@
-"""The ``catalogue`` fixture's own tests, on both backends (plan slice 3,
-PR D, Task D2)."""
+"""PostgreSQL catalogue fixture checks."""
 
 from __future__ import annotations
 
@@ -23,8 +22,7 @@ from cairn.catalogue.audit import (
     Scope,
     ScopeSegment,
 )
-from cairn.catalogue.sqlite import canonical_timestamp
-from cairn.catalogue.sqlite_store import SqliteStore
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.catalogue.verification import VerificationError
 from support.catalogue_fixture import (
@@ -38,7 +36,7 @@ from support.catalogue_fixture import (
     select_items,
     statement_log_directory,
 )
-from support.store import catalogue_store
+from support.store import Unregistered, catalogue_store
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
@@ -116,12 +114,11 @@ def _populate(catalogue: Catalogue, name: str) -> None:
 def test_create_store_and_verify(catalogue: Catalogue) -> None:
     catalogue.create("main", INSTANCE_ID, NOW)
     store = catalogue.store("main")
-    assert store.dialect == catalogue.backend
     assert catalogue.store("main") is store
     assert catalogue_store(catalogue.path("main")) is store
     identity = store.describe()
     assert (identity.backend, identity.instance_id) == (
-        catalogue.backend,
+        "postgres",
         str(INSTANCE_ID),
     )
     assert catalogue.verify("main", INSTANCE_ID).event_count == 0
@@ -130,35 +127,32 @@ def test_create_store_and_verify(catalogue: Catalogue) -> None:
 def test_the_path_helper_gets_the_fixtures_store_before_anything_asked_for_it(
     catalogue: Catalogue,
 ) -> None:
-    """A helper that builds its store from the data path, first: it must
-    not be handed a SQLite store for a PostgreSQL catalogue's directory."""
+    """The path resolves before the fixture is asked for its store."""
     catalogue.create("main", INSTANCE_ID, NOW)
     found = catalogue_store(catalogue.path("main"))
-    assert found.dialect == catalogue.backend
     assert found.describe().instance_id == str(INSTANCE_ID)
     assert catalogue.store("main") is found
 
 
-def test_the_path_helper_survives_a_copy_on_both_sides(catalogue: Catalogue) -> None:
+def test_the_path_helper_survives_a_copy(catalogue: Catalogue) -> None:
     """Copying closes the source's store; both paths still give a store of
-    the fixture's backend, the copy's before ``store()`` was called on it."""
+    the fixture, the copy's before ``store()`` was called on it."""
     catalogue.create("main", INSTANCE_ID, NOW)
     _populate(catalogue, "main")
     before = catalogue_store(catalogue.path("main"))
     catalogue.copy("main", "second")
     for name in ("second", "main"):
         found = catalogue_store(catalogue.path(name))
-        assert found.dialect == catalogue.backend
         assert found.describe().instance_id == str(INSTANCE_ID)
         assert catalogue.store(name) is found
-    if catalogue.backend == "postgres":
-        assert catalogue.store("main") is not before
+    assert catalogue.store("main") is not before
     catalogue.release("second")
-    assert type(catalogue_store(catalogue.path("second"))) is SqliteStore
+    # A released path no longer resolves.
+    with pytest.raises(Unregistered):
+        catalogue_store(catalogue.path("second"))
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_verifier_and_the_rebuild_read_under_the_rule(
     catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,7 +199,6 @@ def test_rebuild_scope_index(catalogue: Catalogue) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_rebuild_runs_with_a_write_idle_allowance(
     catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -233,48 +226,13 @@ def test_the_rebuild_runs_with_a_write_idle_allowance(
     ]
 
 
-@pytest.mark.parametrize(
-    "store_backend",
-    [
-        # The id and the mark say postgres, the value is SQLite.
-        pytest.param("sqlite", id="called-postgres", marks=pytest.mark.postgres),
-        pytest.param("postgres", id="called-sqlite"),
-        pytest.param("postgres", id="unmarked"),
-    ],
-)
-def test_a_case_whose_backend_and_mark_disagree_gets_no_catalogue(
-    store_backend: str,
-    request: pytest.FixtureRequest,
-) -> None:
-    """The fixture refuses before it builds anything, a server included.
-    The ids are distinct on purpose: pytest renames duplicates, and a check
-    that read ids would then refuse these for the wrong reason."""
-    del store_backend
-    with pytest.raises(pytest.fail.Exception, match="a catalogue on"):
+def test_an_unmarked_case_gets_no_catalogue(request: pytest.FixtureRequest) -> None:
+    """A dynamic fixture request without the marker fails before a server starts."""
+    with pytest.raises(pytest.fail.Exception, match="requires a postgres-marked case"):
         request.getfixturevalue("catalogue")
 
 
-@pytest.mark.parametrize(
-    "store_backend",
-    [
-        # An id is a label. These say postgres and are SQLite cases, rightly
-        # unmarked: a check that went by the id would refuse them.
-        pytest.param("sqlite", id="postgres"),
-        pytest.param("sqlite", id="sqlite-postgres"),
-    ],
-)
-def test_a_sqlite_case_may_be_called_anything(
-    store_backend: str, catalogue: Catalogue
-) -> None:
-    assert (store_backend, catalogue.backend) == ("sqlite", "sqlite")
-
-
-def test_a_test_without_the_fixture_gets_sqlite(tmp_path: Any) -> None:
-    assert isinstance(catalogue_store(tmp_path), SqliteStore)
-
-
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_postgres_store_is_really_cairn_app(catalogue: Catalogue) -> None:
     catalogue.create("main", INSTANCE_ID, NOW)
     store = catalogue.store("main")
@@ -292,7 +250,6 @@ def test_a_postgres_store_is_really_cairn_app(catalogue: Catalogue) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_wrapper_admits_a_blob_column_by_provenance(catalogue: Catalogue) -> None:
     catalogue.create("main", INSTANCE_ID, NOW)
     store = catalogue.store("main")
@@ -302,9 +259,7 @@ def test_the_wrapper_admits_a_blob_column_by_provenance(catalogue: Catalogue) ->
             "SELECT version, name, sql_sha256 FROM schema_migrations ORDER BY version"
         ).fetchall()
     assert len(rows) == 1 and type(rows[0][2]) is bytes
-    # The 21 BLOB columns of SQLite schema 13, the two of attic_payloads,
-    # store_activation's archive digest and the descriptor column of each of
-    # the two descriptor tables; the seven utf8 ones are not.
+    # The 26 binary columns exclude the seven UTF-8 text columns.
     assert len(catalogue._blobs["main"]) == 26
 
 
@@ -415,7 +370,6 @@ def test_the_select_list_splitter() -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_wrapper_keeps_the_producer_in_the_statement_log(
     catalogue: Catalogue, tmp_path: Any
 ) -> None:
@@ -428,7 +382,7 @@ def test_the_wrapper_keeps_the_producer_in_the_statement_log(
     catalogue.statement_log = log
     catalogue.create("main", INSTANCE_ID, NOW)
     _populate(catalogue, "main")
-    catalogue.store("main").close()  # type: ignore[attr-defined]
+    catalogue.store("main").close()
     lines = [
         json.loads(line)
         for path in log.glob("pg-statements-*.jsonl")
@@ -460,7 +414,6 @@ def test_the_fixture_honours_the_statement_log_variable(
     root = tmp_path / "catalogues"
     root.mkdir()
     built = Catalogue(
-        "postgres",
         root,
         statement_log=directory,
         server=server_for(pytestconfig, "catalogue"),

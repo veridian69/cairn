@@ -1,7 +1,7 @@
 """A PostgreSQL catalogue holding exact evidence, for the Attic's tests
 (slice 5: ``tests/evidence/test_pg_attic.py``, ``test_pg_delivery.py``), the
 leakage probes' readers of the server log and the application's logging,
-and ``Double``, the Attic double delivery's tests share on both backends
+and ``Double``, the Attic double the delivery tests share
 (``test_delivery.py`` too).
 
 Fixture rows are legal writes of ``cairn_app`` (``catalogue.tamper``'s
@@ -61,19 +61,11 @@ UNSET = object()
 
 
 class Double:
-    """A real Attic with a ``before`` hook, an optional answer in place of
-    the real one, and the real write skipped when ``write`` is false. On
-    PostgreSQL the real Attic is ``PostgresAttic`` and delivery calls
-    ``store_in``, whose hook runs inside the row's transaction (``tx``); on
-    SQLite it is ``SqliteAttic`` and delivery calls ``store()``, which runs
-    in no catalogue transaction, so the hook is given ``None``. Keeps, in
-    order, the identity and the bytes of each call and what the real write
-    answered.
+    """A PostgreSQL Attic with a hook before each transactional write.
 
-    A call delivery must not make on the backend fails at the double,
-    before any hook runs or answer is given: ``store()`` of a double of
-    ``PostgresAttic``, ``store_in`` of any other, and ``fetch`` or
-    ``search`` unless the test asked for reads (``reads=True``)."""
+    Records the original identity, bytes and result. A test can replace the
+    result, suppress the actual write, or explicitly allow read methods.
+    """
 
     def __init__(
         self,
@@ -95,11 +87,7 @@ class Double:
         self.results: list[Any] = []
 
     def store(self, evidence_id: UUID, payload: bytes) -> Any:
-        if isinstance(self.real, PostgresAttic):
-            raise AssertionError("delivery on PostgreSQL never calls store()")
-        return self._call(
-            None, evidence_id, payload, lambda: self.real.store(evidence_id, payload)
-        )
+        raise AssertionError("transactional delivery never calls store()")
 
     def fetch(self, evidence_id: UUID) -> Any:
         if not self.reads:

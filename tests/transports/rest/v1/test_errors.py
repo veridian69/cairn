@@ -135,8 +135,8 @@ def test_authentication_failed_carries_the_bearer_challenge() -> None:
 
 def test_a_secret_rejection_renders_the_three_field_detail() -> None:
     detail = FailureDetail(
-        policy="cairn.secret/v1",
-        rule="cairn.secret/v1/pem-block",
+        policy="cairn.secret/v2",
+        rule="cairn.secret/v2/private-key",
         field_path="facts[0].body",
     )
     failure = StableFailure(
@@ -150,8 +150,8 @@ def test_a_secret_rejection_renders_the_three_field_detail() -> None:
     failure_body = body["failure"]
     assert type(failure_body) is dict
     assert failure_body["detail"] == {
-        "policy": "cairn.secret/v1",
-        "rule": "cairn.secret/v1/pem-block",
+        "policy": "cairn.secret/v2",
+        "rule": "cairn.secret/v2/private-key",
         "field_path": "facts[0].body",
     }
 

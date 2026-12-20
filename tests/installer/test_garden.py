@@ -23,16 +23,28 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
+from support.postgres import PostgresDatabase
+from support.served import lease_free, store_block
 
 from cairn.bootstrap.procedures import bootstrap_realm
-from cairn.catalogue.migration import migrate_catalogue
+from cairn.catalogue.pg_migration import initialise_instance
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-from cairn_install import garden
+from cairn_install import cli, garden, garden_backup, workflow
 from cairn_install.core import Context, InstallError, open_context, read_owned
 from cairn_install.verification import request
 
+from .test_cli import source_tree
+from .test_mode_removed import _tree
 from .tls_support import self_signed
+
+RESTRICT_ACCESS = (
+    'See "Restrict access to Garden" in docs/operations/managed-garden.md.'
+)
+RECORDED_CIDRS_WARNING = (
+    "Docker never enforced the recorded Garden allowed_cidrs option. "
+    "No restriction was applied."
+)
 
 
 @pytest.fixture
@@ -233,7 +245,8 @@ def installation(tmp_path: Path, options: dict[str, Any]) -> Iterator[Context]:
         "example",
         create={
             "source": str(Path(__file__).resolve().parents[2]),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -247,14 +260,15 @@ def test_options_validate_and_keep_only_file_references(
     configuration: tuple[Path, dict[str, Any]],
 ) -> None:
     path, raw = configuration
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     assert options["port"] == 8443
     assert options["classification"] == "internal"
     assert options["scope"] == raw["scope"]
     assert "PRIVATE KEY" not in json.dumps(options)
     assert "CERTIFICATE" not in json.dumps(options)
-    with pytest.raises(InstallError, match="requires native, docker or kubernetes"):
-        garden.load_options(path, "disposable")
+    for mode in ("disposable", "native", "kubernetes", "garden-server"):
+        with pytest.raises(InstallError, match="requires docker mode"):
+            garden.load_options(path, mode)
     cases: list[dict[str, Any]] = [
         {"unknown": True},
         {"port": True},
@@ -273,10 +287,10 @@ def test_options_validate_and_keep_only_file_references(
     for change in cases:
         path.write_text(json.dumps(raw | change))
         with pytest.raises(InstallError):
-            garden.load_options(path, "native")
+            garden.load_options(path, "docker")
     path.write_text(json.dumps(raw)[:-1] + ',"port":8443,"port":443}')
     with pytest.raises(InstallError):
-        garden.load_options(path, "native")
+        garden.load_options(path, "docker")
 
 
 @pytest.mark.parametrize(
@@ -298,7 +312,7 @@ def test_public_endpoint_rejects_ambiguous_authority(
     path, raw = configuration
     path.write_text(json.dumps(raw | {"endpoint": endpoint}))
     with pytest.raises(InstallError):
-        garden.load_options(path, "native")
+        garden.load_options(path, "docker")
 
 
 def test_public_endpoint_port_is_independent_of_local_listener(
@@ -306,34 +320,44 @@ def test_public_endpoint_port_is_independent_of_local_listener(
 ) -> None:
     path, raw = configuration
     path.write_text(json.dumps(raw | {"endpoint": "https://garden.example.test/mcp"}))
-    assert garden.load_options(path, "native")["port"] == 8443
+    assert garden.load_options(path, "docker")["port"] == 8443
 
 
-def test_kubernetes_requires_pinned_image_and_explicit_ingress(
+def test_a_garden_image_is_refused_now_kubernetes_mode_is_gone(
     configuration: tuple[Path, dict[str, Any]],
 ) -> None:
     path, raw = configuration
-    with pytest.raises(InstallError):
-        garden.load_options(path, "kubernetes")
     path.write_text(
-        json.dumps(
-            raw
-            | {
-                "image": "registry.example/garden@sha256:" + "f" * 64,
-                "allowed_cidrs": ["192.0.2.0/24"],
+        json.dumps(raw | {"image": "registry.example/garden@sha256:" + "f" * 64})
+    )
+    with pytest.raises(InstallError, match="Kubernetes mode, removed in v3.0.0"):
+        garden.load_options(path, "docker")
+
+
+@pytest.mark.parametrize("mode", ["docker"])
+def test_local_realm_byte_identity(mode: str) -> None:
+    # Moved from the removed garden-server tests: the administration renderer
+    # emits the exact same local JSON whatever else the record holds.
+    ctx: Any = SimpleNamespace(mode=mode, state={"server": {"cairn": {"realm": "x"}}})
+    assert garden.garden_realm(ctx) == "local"
+    expected = '{"kind":"workload","label":"garden-val","realm_id":"local"}'
+    assert (
+        garden._json(
+            {
+                "realm_id": garden.garden_realm(ctx),
+                "kind": "workload",
+                "label": "garden-val",
             }
         )
+        == expected
     )
-    options = garden.load_options(path, "kubernetes")
-    assert options["kubernetes_service_type"] == "ClusterIP"
-    assert options["allowed_cidrs"] == ["192.0.2.0/24"]
 
 
 def test_prepare_is_owned_and_detects_scope_or_tls_change(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     path, _ = configuration
-    with installation(tmp_path, garden.load_options(path, "native")) as ctx:
+    with installation(tmp_path, garden.load_options(path, "docker")) as ctx:
         garden.prepare(ctx)
         garden.prepare(ctx)
         key = ctx.root / "garden" / "tls" / "server.key"
@@ -349,7 +373,7 @@ def test_enrol_is_idempotent_private_and_exactly_scoped(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -414,7 +438,7 @@ def test_resume_does_not_restore_revoked_or_mismatched_authority(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]], problem: str
 ) -> None:
     with (
-        installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx,
+        installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -430,7 +454,7 @@ def test_lost_plaintext_reuses_key_and_requires_explicit_recovery(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     with (
-        installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx,
+        installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -450,7 +474,7 @@ def test_retained_credential_cannot_be_replaced_or_silently_rotated(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     with (
-        installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx,
+        installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -469,7 +493,7 @@ def test_captured_plaintext_survives_interruption_before_token_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with (
-        installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx,
+        installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -492,89 +516,10 @@ def test_captured_plaintext_survives_interruption_before_token_publication(
 def test_prepare_rejects_tls_source_replacement(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
-    options = garden.load_options(configuration[0], "native")
+    options = garden.load_options(configuration[0], "docker")
     Path(options["tls_key_file"]).write_text("replacement")
     with installation(tmp_path, options) as ctx, pytest.raises(InstallError):
         garden.prepare(ctx)
-
-
-def test_native_rollback_resume_preserves_enrolled_host_config_across_state_reload(
-    tmp_path: Path,
-    configuration: tuple[Path, dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from cairn_install.garden_native import GardenBackend
-
-    from .test_garden_native import manager
-
-    manager(monkeypatch, tmp_path)
-    ctx = open_context(
-        tmp_path / "state",
-        "resumed",
-        create={
-            "source": str(Path(__file__).resolve().parents[2]),
-            "mode": "native",
-            "port": 19000,
-            "semantic": False,
-            "garden": {"options": garden.load_options(configuration[0], "native")},
-        },
-    )
-    try:
-        with authority(ctx) as fake:
-            garden.prepare(ctx)
-            garden.enrol(ctx, fake.admin)
-            backend = GardenBackend(ctx)
-            ctx.write_file(backend.binary, "#!/bin/sh\n", mode=0o755)
-
-            # Seed the exact pre-fix serialisation, as retained live installs use it.
-            def legacy_json(
-                context: Context,
-                path: Path,
-                value: dict[str, Any],
-                *,
-                mode: int = 0o600,
-            ) -> None:
-                context.write_file(path, json.dumps(value, indent=2) + "\n", mode=mode)
-
-            with monkeypatch.context() as legacy:
-                legacy.setattr(garden, "write_json_config", legacy_json)
-                legacy.setattr(garden, "_publish_profile_json", legacy_json)
-                backend.garden_prepare()
-                garden.profiles(ctx)
-            backend.garden_start()
-            retained_config = backend.config_path.read_bytes()
-            retained_profiles = {
-                p: p.read_bytes()
-                for p in (ctx.root / "garden/profiles").rglob("*")
-                if p.is_file()
-            }
-            retained_ids = {
-                name: agent["credential_id"]
-                for name, agent in ctx.state["garden"]["agents"].items()
-            }
-            backend.rollback()
-            ctx.state["status"] = "rolled_back"
-            ctx.save()
-            ctx.__exit__(None, None, None)
-            with open_context(tmp_path / "state", "resumed") as resumed:
-                garden.prepare(resumed)
-                garden.enrol(resumed, fake.admin)
-                restarted = GardenBackend(resumed)
-                restarted.garden_prepare()
-                restarted.garden_start()
-                garden.profiles(resumed)
-                assert restarted.config_path.read_bytes() == retained_config
-                assert all(
-                    p.read_bytes() == content
-                    for p, content in retained_profiles.items()
-                )
-                assert {
-                    name: agent["credential_id"]
-                    for name, agent in resumed.state["garden"]["agents"].items()
-                } == retained_ids
-                assert len(fake.results) == 9
-    finally:
-        ctx.__exit__(None, None, None)
 
 
 @pytest.mark.parametrize("memory", ["v1", "v2"])
@@ -634,7 +579,7 @@ def test_docker_host_config_preserves_legacy_bytes_after_state_reload(
 def test_equivalent_json_resume_still_rejects_changed_or_unowned_files(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]], change: str
 ) -> None:
-    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+    with installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx:
         path = ctx.root / "garden/host.json"
         original = {"gateway": {"scope": {"realm": "local", "segments": []}}}
         garden.write_json_config(ctx, path, original)
@@ -660,7 +605,7 @@ def test_v1_endpoint_refusal_names_the_cutover_only_when_alone(
         endpoint = f"http://127.0.0.1:8000/memory/{memory}/diagnose"
         return {"gateway": {"auth": {"endpoint": endpoint, "realm": realm}}}
 
-    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+    with installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx:
         path = ctx.root / "garden/host.json"
         garden.write_json_config(ctx, path, document("v1"))
         before = path.read_bytes()
@@ -681,7 +626,7 @@ def test_diagnose_helper_does_not_send_mutation_header(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     with (
-        installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx,
+        installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx,
         authority(ctx) as fake,
     ):
         token = "synthetic"
@@ -697,25 +642,30 @@ def test_diagnose_helper_does_not_send_mutation_header(
         assert value["permissions"]["retrieve"] is True
 
 
+@pytest.mark.postgres
 def test_enrol_against_real_disposable_cairn_http(
-    tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
+    tmp_path: Path,
+    configuration: tuple[Path, dict[str, Any]],
+    postgres_database: PostgresDatabase,
 ) -> None:
-    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+    with installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx:
         data, credentials = tmp_path / "cairn-data", tmp_path / "cairn-credentials"
         data.mkdir()
-        credentials.mkdir()
         config = CairnConfig(
             schema_version="cairn.config/v1",
             instance_id=UUID(ctx.instance_id),
             mode="test",
             http=HttpConfig(host="127.0.0.1", port=8000),
             paths=PathConfig(data=data, credentials=credentials),
+            store=store_block(postgres_database, credentials),
         )
 
         def clock() -> datetime:
             return datetime.now(UTC)
 
-        migrate_catalogue(config, clock)
+        initialise_instance(
+            postgres_database.owner.login(), config.instance_id, clock()
+        )
         bootstrap = bootstrap_realm(
             config,
             realm_id="local",
@@ -724,6 +674,7 @@ def test_enrol_against_real_disposable_cairn_http(
             uuid_factory=uuid4,
             entropy=secrets.token_bytes,
         )
+        lease_free(postgres_database)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             ctx.state["port"] = listener.getsockname()[1]
@@ -760,7 +711,7 @@ def test_enrol_against_real_disposable_cairn_http(
                     for name, agent in ctx.state["garden"]["agents"].items()
                 }
                 garden.enrol(ctx, bootstrap.token)
-                assert retained == {
+                reenrolled = {
                     name: (
                         agent["principal_id"],
                         agent["credential_id"],
@@ -769,6 +720,8 @@ def test_enrol_against_real_disposable_cairn_http(
                     )
                     for name, agent in ctx.state["garden"]["agents"].items()
                 }
+                if retained != reenrolled:
+                    pytest.fail("Garden re-enrolment changed identities or token bytes")
                 # Revocation is exercised through the same public administration API.
                 agent = ctx.state["garden"]["agents"]["helper"]
                 request(
@@ -807,7 +760,7 @@ def test_tls_verification_pins_hostname_and_each_participant(
         f":{public_port}" if public_port != 443 else ""
     )
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -898,7 +851,7 @@ def test_tls_verification_reports_openssl_reason(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -938,7 +891,7 @@ def test_bundle_readme_leads_with_plugin_and_keeps_legacy_examples(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1116,7 +1069,7 @@ def test_old_bundle_resume_replaces_readme_and_publishes_plugin_home(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1150,7 +1103,7 @@ def test_bundle_replacement_refuses_changed_or_unowned_files(
     configuration: tuple[Path, dict[str, Any]],
     change: str,
 ) -> None:
-    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+    with installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx:
         path = ctx.root / "garden/profiles/val/README.md"
         ctx.write_file(path, "old bundle instructions\n")
         if change == "contents":
@@ -1174,7 +1127,7 @@ def test_bundle_json_resumes_interrupted_replacement(
     configuration: tuple[Path, dict[str, Any]],
     published: bool,
 ) -> None:
-    with installation(tmp_path, garden.load_options(configuration[0], "native")) as ctx:
+    with installation(tmp_path, garden.load_options(configuration[0], "docker")) as ctx:
         path = ctx.root / "garden/profiles/val/garden.json"
         old = '{"defaults": {"codex": "val"}}\n'
         value = {"defaults": {"codex": "val2"}}
@@ -1237,7 +1190,7 @@ def test_generated_home_is_accepted_by_real_garden(
         )
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1315,7 +1268,7 @@ def test_verification_retries_while_garden_authority_is_starting(
     """Garden binds its listener before Cairn and its stream are reachable."""
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1406,7 +1359,7 @@ def test_verification_keeps_binding_mismatch_and_denial_fatal(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1469,7 +1422,7 @@ def test_listen_address_accepts_and_canonicalises_literals(
 ) -> None:
     path, raw = configuration
     path.write_text(json.dumps(raw | {"listen_address": given}))
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     assert options["listen_address"] == expected
     assert garden.listen_address(options) == expected
 
@@ -1496,14 +1449,7 @@ def test_listen_address_rejects_non_literals(
     path, raw = configuration
     path.write_text(json.dumps(raw | {"listen_address": given}))
     with pytest.raises(InstallError, match="listen_address"):
-        garden.load_options(path, "native")
-
-
-def test_listen_formats_ipv4_and_bracketed_ipv6() -> None:
-    assert garden.listen({}, 8443) == "0.0.0.0:8443"
-    assert garden.listen({"listen_address": "127.0.0.1"}, 8443) == "127.0.0.1:8443"
-    assert garden.listen({"listen_address": "::1"}, 8443) == "[::1]:8443"
-    assert garden.listen({"listen_address": "::"}, 9000) == "[::]:9000"
+        garden.load_options(path, "docker")
 
 
 def test_connect_address_follows_a_specific_listen_address() -> None:
@@ -1521,7 +1467,7 @@ def test_verify_dials_the_configured_listen_address(
 ) -> None:
     """Docker publishes Garden only on listen_address; loopback is refused there."""
     path, _ = configuration
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     options["listen_address"] = "192.0.2.10"
     dialled: list[tuple[str, int]] = []
 
@@ -1543,21 +1489,446 @@ def test_verify_dials_the_configured_listen_address(
     assert dialled == [("192.0.2.10", options["port"])]
 
 
-def test_legacy_option_files_store_no_new_keys(
+def test_current_options_default_only_supported_keys(
     configuration: tuple[Path, dict[str, Any]],
 ) -> None:
     path, raw = configuration
-    options = garden.load_options(path, "native")
-    # Keys the installer already defaulted or derived; nothing new may appear.
+    options = garden.load_options(path, "docker")
     assert set(options) == set(raw) | {
         "port",
         "classification",
-        "kubernetes_service_type",
-        "allowed_cidrs",
         "tls_hashes",
     }
     assert "listen_address" not in options
     assert "stream" not in options
+
+
+@pytest.mark.parametrize("operation", ["install", "garden-add"])
+@pytest.mark.parametrize(
+    ("retired", "message"),
+    [
+        ({}, None),
+        (
+            {"kubernetes_service_type": "ClusterIP"},
+            "Garden option kubernetes_service_type was removed with Kubernetes mode "
+            "in v3.0.0. Docker never enforced it.",
+        ),
+        (
+            {"allowed_cidrs": ["192.0.2.0/24"]},
+            "Garden option allowed_cidrs was removed with Kubernetes mode in "
+            f"v3.0.0. Docker never enforced it. No restriction was applied. {RESTRICT_ACCESS}",
+        ),
+    ],
+    ids=["current", "service-type", "cidrs"],
+)
+def test_cli_new_garden_network_options(
+    configuration: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    retired: dict[str, Any],
+    message: str | None,
+) -> None:
+    path, raw = configuration
+    path.write_text(json.dumps(raw | retired))
+    source = source_tree(tmp_path)
+    state_root = tmp_path / "states"
+    state_path = state_root / "demo" / "state.json"
+    args = [
+        operation,
+        "--non-interactive",
+        "--name",
+        "demo",
+        "--garden-config",
+        str(path),
+        "--state-root",
+        str(state_root),
+    ]
+    if operation == "garden-add":
+        args.append("--yes")
+        with open_context(
+            state_root,
+            "demo",
+            create={
+                "mode": "docker",
+                "store": "postgres",
+                "semantic": False,
+                "port": 8000,
+                "source": str(source),
+                "source_fingerprint": cli.source_fingerprint(source),
+            },
+        ) as ctx:
+            ctx.state["status"] = "verified"
+            ctx.save()
+
+    def tree() -> dict[Path, tuple[bytes | None, int]]:
+        return {
+            p: (p.read_bytes() if p.is_file() else None, p.stat().st_ino)
+            for p in state_root.rglob("*")
+        }
+
+    before = tree()
+
+    def install(ctx: Context) -> dict[str, str]:
+        assert message is None, "refused input must not reach the workflow"
+        return {"status": "verified"}
+
+    def add(ctx: Context, options: dict[str, Any]) -> dict[str, str]:
+        assert message is None, "refused input must not reach the workflow"
+        ctx.state["garden"] = {"options": options}
+        ctx.save()
+        return {"status": "verified"}
+
+    monkeypatch.setattr(workflow, "run_install", install)
+    monkeypatch.setattr(workflow, "add_garden", add)
+    monkeypatch.setattr(Context, "command", lambda *a, **kw: pytest.fail("command run"))
+    if message is not None:
+        assert cli.main(args, default_source=source) == 2
+        assert f"[garden_network_option_removed]: {message}" in capsys.readouterr().err
+        assert tree() == before
+        assert state_root.exists() == (operation == "garden-add")
+    else:
+        assert cli.main(args, default_source=source) == 0
+        options = json.loads(state_path.read_bytes())["garden"]["options"]
+        assert {"kubernetes_service_type", "allowed_cidrs"}.isdisjoint(options)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_retained_docker_network_options_on_resume_install_and_status(
+    configuration: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    explicit: bool,
+) -> None:
+    path, raw = configuration
+    retired = {
+        "kubernetes_service_type": "LoadBalancer" if explicit else "ClusterIP",
+        "allowed_cidrs": ["2001:db8::/32"] if explicit else [],
+    }
+    source = source_tree(tmp_path)
+    root = tmp_path / "state"
+    options = garden.load_options(path, "docker") | retired
+    with open_context(
+        root,
+        "demo",
+        create={
+            "mode": "docker",
+            "store": "postgres",
+            "port": 8000,
+            "semantic": False,
+            "source": str(source),
+            "source_fingerprint": cli.source_fingerprint(source),
+            "garden": {"options": options},
+        },
+    ) as ctx:
+        garden.prepare(ctx)
+        ctx.state["status"] = "verified"
+        ctx.save()
+        state = ctx.directory / "state.json"
+        cert = ctx.root / "garden/tls/server.crt"
+    before = state.read_bytes(), cert.read_bytes()
+    calls: list[str] = []
+
+    def verify_binding(ctx: Context) -> dict[str, str]:
+        assert ctx.state["garden"]["options"] == options
+        garden.prepare(ctx)
+        calls.append(ctx.name)
+        return {"status": "verified"}
+
+    monkeypatch.setattr(workflow, "run_install", verify_binding)
+    monkeypatch.setattr(Context, "command", lambda *a, **kw: pytest.fail("command run"))
+    args = ["--non-interactive", "--name", "demo", "--state-root", str(root)]
+    assert cli.main(["resume", *args], default_source=source) == 0
+    for operation in ("resume", "install"):
+        comparison = [operation, *args, "--garden-config", str(path)]
+        for supplied in (retired, {}, {"allowed_cidrs": retired["allowed_cidrs"]}):
+            path.write_text(json.dumps(raw | supplied))
+            assert cli.main(comparison, default_source=source) == 0
+        if explicit:
+            path.write_text(json.dumps(raw | {"allowed_cidrs": ["2001:0DB8::/32"]}))
+            assert cli.main(comparison, default_source=source) == 0
+        for change, message in (
+            ({"allowed_cidrs": ["192.0.2.0/24"]}, "Recorded Garden options differ"),
+            ({"allowed_cidrs": None}, "allowed_cidrs must be a list"),
+            ({"kubernetes_service_type": "invalid"}, "invalid Kubernetes Service type"),
+            (
+                {"endpoint": "https://different.example/mcp"},
+                "Recorded Garden options differ",
+            ),
+        ):
+            path.write_text(json.dumps(raw | retired | change))
+            assert cli.main(comparison, default_source=source) == 2
+            assert message in capsys.readouterr().err
+    assert len(calls) == (9 if explicit else 7)
+    capsys.readouterr()
+    assert cli.main(["status", *args]) == 0
+    output = capsys.readouterr().out
+    payload = json.loads(output[output.index("{\n") :])
+    assert payload["garden_endpoint"] == options["endpoint"]
+    if explicit:
+        assert (
+            payload["garden"]["warning"]
+            == f"{RECORDED_CIDRS_WARNING} {RESTRICT_ACCESS}"
+        )
+    else:
+        assert "warning" not in payload["garden"]
+    assert (state.read_bytes(), cert.read_bytes()) == before
+
+    # The same-name comparison must handle an invalid recorded option shape
+    # as a mismatch as it did before the legacy-key handling.
+    broken = json.loads(before[0])
+    broken["garden"]["options"] = []
+    state.write_text(json.dumps(broken))
+    path.write_text(json.dumps(raw))
+    for operation in ("resume", "install"):
+        assert (
+            cli.main(
+                [operation, *args, "--garden-config", str(path)], default_source=source
+            )
+            == 2
+        )
+        assert "Recorded Garden options differ" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("legacy", "message"),
+    [
+        ({}, "This name has an unfinished blitz; run blitz again first"),
+        ({"semantic": True}, "[semantic_removed]"),
+        ({"mode": "kubernetes"}, "[mode_removed]"),
+        ({"store": "sqlite"}, "[store_removed]"),
+    ],
+    ids=["docker-postgres", "semantic", "kubernetes", "sqlite"],
+)
+def test_install_with_legacy_garden_file_refuses_unfinished_blitz_without_writes(
+    configuration: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    legacy: dict[str, Any],
+    message: str,
+) -> None:
+    path, raw = configuration
+    source = source_tree(tmp_path)
+    root = tmp_path / "state"
+    retired = {
+        "allowed_cidrs": ["192.0.2.0/24"],
+        "kubernetes_service_type": "ClusterIP",
+    }
+    with open_context(
+        root,
+        "demo",
+        create={
+            "mode": "docker",
+            "store": "postgres",
+            "port": 8000,
+            "semantic": False,
+            "source": str(source),
+            "source_fingerprint": cli.source_fingerprint(source),
+            "garden": {"options": garden.load_options(path, "docker") | retired},
+        },
+    ) as ctx:
+        ctx.state.update(legacy)
+        ctx.save()
+        journal = root / ".demo.blitz.json"
+        journal.write_text(
+            json.dumps(
+                ctx.state
+                | {
+                    "status": "blitzing",
+                    "blitz_phase": "resources_removed",
+                }
+            )
+        )
+        journal.chmod(0o600)
+    path.write_text(json.dumps(raw | retired))
+    before = _tree(root)
+    monkeypatch.setattr(
+        workflow, "run_install", lambda ctx: pytest.fail("workflow run")
+    )
+    assert (
+        cli.main(
+            [
+                "install",
+                "--non-interactive",
+                "--name",
+                "demo",
+                "--state-root",
+                str(root),
+                "--garden-config",
+                str(path),
+            ],
+            default_source=source,
+        )
+        == 2
+    )
+    assert message in capsys.readouterr().err
+    assert _tree(root) == before
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [("demo", "No recorded installation"), ("demo/state.json", "Run record missing")],
+    ids=["missing-directory", "missing-state"],
+)
+def test_install_with_retained_options_cannot_recreate_a_missing_record(
+    configuration: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    message: str,
+) -> None:
+    path, raw = configuration
+    source = source_tree(tmp_path)
+    root = tmp_path / "state"
+    options = garden.load_options(path, "docker") | {"allowed_cidrs": []}
+    with open_context(
+        root,
+        "demo",
+        create={
+            "mode": "docker",
+            "store": "postgres",
+            "port": 8000,
+            "semantic": False,
+            "source": str(source),
+            "source_fingerprint": cli.source_fingerprint(source),
+            "garden": {"options": options},
+        },
+    ):
+        pass
+    path.write_text(json.dumps(raw | {"allowed_cidrs": []}))
+
+    def after_options_check(state_root: Path, name: str, **kwargs: Any) -> Context:
+        (state_root / target).rename(tmp_path / "moved")
+        return open_context(state_root, name, **kwargs)
+
+    monkeypatch.setattr(cli, "open_context", after_options_check)
+    result = cli.main(
+        [
+            "install",
+            "--name",
+            "demo",
+            "--non-interactive",
+            "--state-root",
+            str(root),
+            "--garden-config",
+            str(path),
+        ],
+        default_source=source,
+    )
+    assert result == 2
+    assert (message in capsys.readouterr().err, (root / target).exists()) == (
+        True,
+        False,
+    )
+
+
+@pytest.mark.parametrize("cidrs", [[], ["192.0.2.0/24"]], ids=["empty", "non-empty"])
+@pytest.mark.parametrize(
+    ("operation", "retired_file"),
+    [
+        ("resume", False),
+        ("install", True),
+        ("install", False),
+        ("garden-add", False),
+        ("garden-upgrade", False),
+        ("garden-backup", False),
+        ("garden-remove", False),
+    ],
+    ids=[
+        "resume",
+        "install-retired-input",
+        "install-current-input",
+        "garden-add",
+        "garden-upgrade",
+        "garden-backup",
+        "garden-remove",
+    ],
+)
+def test_changing_commands_report_recorded_cidrs_once_on_stderr(
+    configuration: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cidrs: list[str],
+    operation: str,
+    retired_file: bool,
+) -> None:
+    path, raw = configuration
+    source = source_tree(tmp_path)
+    (source / "garden").mkdir()
+    (source / "garden" / "go.mod").write_text("module example.test/garden\n")
+    (source / "pyproject.toml").write_text('[project]\nversion = "3.0.0"\n')
+    root = tmp_path / "state"
+    options = garden.load_options(path, "docker") | {"allowed_cidrs": cidrs}
+    with open_context(
+        root,
+        "demo",
+        create={
+            "mode": "docker",
+            "store": "postgres",
+            "port": 8000,
+            "semantic": False,
+            "source": str(source),
+            "source_fingerprint": cli.source_fingerprint(source),
+            "garden": {"options": options},
+        },
+    ) as ctx:
+        ctx.state["status"] = "verified"
+        ctx.save()
+
+    # Keep CLI dispatch, record checks, and rendering real. Upgrade uses the
+    # existing no-op path for a checkout with the same Garden fingerprint.
+    monkeypatch.setattr(Context, "command", lambda *a, **kw: pytest.fail("command run"))
+    monkeypatch.setattr(workflow, "backend", lambda ctx: pytest.fail("backend opened"))
+    result = {"status": "verified"}
+    monkeypatch.setattr(workflow, "run_install", workflow.status_install)
+    monkeypatch.setattr(workflow, "remove_garden", lambda ctx, **kw: result)
+    monkeypatch.setattr(garden_backup, "_backup", lambda ctx, output: result)
+    args = [
+        operation,
+        "--name",
+        "demo",
+        "--state-root",
+        str(root),
+        "--non-interactive",
+        "--verbose",
+    ]
+    if operation.startswith("garden-"):
+        args.append("--yes")
+    if operation in {"install", "garden-add"}:
+        if retired_file:
+            path.write_text(json.dumps(raw | {"allowed_cidrs": cidrs}))
+        args.extend(["--garden-config", str(path)])
+    if operation == "garden-upgrade":
+        target = shutil.copytree(source, tmp_path / "target")
+        args.extend(["--source", str(target)])
+
+    code = cli.main(args, default_source=source)
+    output = capsys.readouterr()
+    warning = f"warning: {RECORDED_CIDRS_WARNING} {RESTRICT_ACCESS}"
+    assert [
+        line for line in output.err.splitlines() if line.startswith("warning:")
+    ] == ([warning] if cidrs else [])
+    assert warning not in output.out
+    if operation == "garden-add":
+        assert code == 2
+        assert "Garden is already managed by this installation" in output.err
+    else:
+        assert code == 0, output.err
+        payload, _ = json.JSONDecoder().raw_decode(
+            output.out[output.out.index("{\n") :]
+        )
+        if operation in {"garden-upgrade", "install", "resume"}:
+            assert payload["status"] == "verified"
+            assert payload["garden"].get("warning") == (
+                RECORDED_CIDRS_WARNING if cidrs else None
+            )
+        else:
+            assert payload == result
 
 
 @pytest.mark.parametrize(
@@ -1568,7 +1939,7 @@ def test_stream_accepts_go_duration_units_h_m_s(
 ) -> None:
     path, raw = configuration
     path.write_text(json.dumps(raw | {"stream": {"max_age": age, "max_bytes": 0}}))
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     assert options["stream"] == {"max_age": age, "max_bytes": 0}
 
 
@@ -1599,7 +1970,7 @@ def test_stream_rejects_invalid_retention(
     path, raw = configuration
     path.write_text(json.dumps(raw | {"stream": stream}))
     with pytest.raises(InstallError, match="stream"):
-        garden.load_options(path, "native")
+        garden.load_options(path, "docker")
 
 
 def test_retention_prefers_stream_and_falls_back_to_legacy() -> None:
@@ -1650,7 +2021,7 @@ def test_revoke_removes_credentials_then_grants_with_saved_keys(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1686,7 +2057,7 @@ def test_revoke_replay_reuses_lost_key_and_never_resends_receipts(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1722,7 +2093,7 @@ def test_revoke_surfaces_refusal_without_inventing_success(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1746,7 +2117,7 @@ def test_revoke_crash_before_request_reuses_saved_key(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1776,7 +2147,7 @@ def test_revoke_rejects_mismatched_revocation_result(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1801,7 +2172,7 @@ def test_re_add_reuses_dormant_principals_and_issues_new_authority(
     from cairn_install import workflow
 
     path, _ = configuration
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     with (
         installation(tmp_path, options) as ctx,
         authority(ctx) as fake,
@@ -1841,7 +2212,7 @@ def test_re_add_replays_a_principal_whose_response_was_lost(
     from cairn_install import workflow
 
     path, _ = configuration
-    options = garden.load_options(path, "native")
+    options = garden.load_options(path, "docker")
     with (
         installation(tmp_path, options) as ctx,
         authority(ctx) as fake,
@@ -1931,7 +2302,7 @@ def test_revoke_reports_changed_saved_request_neutrally(
 ) -> None:
     path, _ = configuration
     with (
-        installation(tmp_path, garden.load_options(path, "native")) as ctx,
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
         authority(ctx) as fake,
     ):
         garden.prepare(ctx)
@@ -1942,3 +2313,14 @@ def test_revoke_reports_changed_saved_request_neutrally(
         ]["reason_code"] = "other"
         with pytest.raises(InstallError, match="administration request changed"):
             garden.revoke(ctx, fake.admin)
+
+
+@pytest.mark.parametrize(
+    ("cidrs", "warns"),
+    [([], False), (None, False), (["192.0.2.0/24"], True), ("192.0.2.0/24", True)],
+)
+def test_any_recorded_cidrs_value_warns_even_one_that_is_not_a_list(
+    cidrs: object, warns: bool
+) -> None:
+    state = {"mode": "docker", "garden": {"options": {"allowed_cidrs": cidrs}}}
+    assert (garden.recorded_cidrs_warning(state) is not None) is warns

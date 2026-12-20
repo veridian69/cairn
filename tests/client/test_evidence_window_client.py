@@ -2,24 +2,19 @@
 
 import io
 import json
-import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 import pytest
-from support.store import catalogue_store
 from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import NoRead, cli, invoke, profile
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.client import MemoryClient, RecallFailure
 from cairn.client.validation import validate_evidence_window
-from cairn.evidence.attic import SqliteAttic
-from cairn.evidence.delivery import deliver_evidence_outbox
 
 _SCOPE = Scope("acme", (ScopeSegment("repository", "cairn"),))
 _SCOPE_JSON = {
@@ -90,16 +85,7 @@ def _no_match(**changes: Any) -> dict[str, Any]:
 
 def deliver_evidence(instance: Any) -> None:
     """Stand in for the Attic delivery loop, deterministically."""
-    deliver_evidence_outbox(
-        CatalogueTransactions(
-            catalogue_store(instance.data_path),
-            writer_gate=threading.Lock(),
-            clock=instance.clock,
-            uuid_factory=uuid4,
-        ),
-        SqliteAttic(instance.data_path),
-        clock=instance.clock,
-    )
+    instance.deliver_evidence()
 
 
 async def _seed(memory_support: ModuleType, http: httpx.AsyncClient, token: str) -> str:

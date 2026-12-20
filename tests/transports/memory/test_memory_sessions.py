@@ -7,11 +7,7 @@ from uuid import uuid4
 import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.transports.memory.contracts import OPENAPI_NAME, packaged_bytes
 
 
@@ -155,12 +151,11 @@ async def test_current_grant_loss_denies_read_and_mutation_replay(
             )
         )["outcome"] == "committed"
         if loss == "revoked":
-            with _open_write_connection(instance.data_path, create=False) as con:
+            with instance.write() as con:
                 con.execute(
                     "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                     (canonical_timestamp(instance.clock()), str(owner)),
                 )
-                con.commit()
         else:
             instance.clock.now = instance.clock.now.replace(year=2041)
         for name, body, replay_key in [
@@ -242,7 +237,7 @@ async def test_abandonment_fences_late_prepare_and_empty_commit_skips(
         assert terminal["result"]["state"] == "skipped"
         assert terminal["result"]["response"] == ""
         assert terminal["result"]["custody_result"] is None
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 0
 
 
@@ -266,7 +261,7 @@ async def test_session_wire_refusal_is_audited_without_raw_content(
             key=str(uuid4()),
         )
         assert refused["failure"]["code"] == "invalid_request"
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             rows = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE action_code='memory-session-open' AND outcome='deny'"
             ).fetchall()

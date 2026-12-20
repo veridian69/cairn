@@ -19,7 +19,7 @@ import urllib.request
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
 from traceback import walk_tb
@@ -30,21 +30,23 @@ from uuid import UUID
 
 import psycopg
 import pytest
+import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from support.memory_catalogue import hand_over, store_for
 
 from cairn import __version__
 from cairn.catalogue import pg_provisioning, pg_secrets
 from cairn.catalogue.pg_migration import PgLogin, PgMigrationError, Secret
-from cairn.projection.rebuild import RebuildReport
 from cairn.runtime.config import (
+    GRAPHITI_REMOVED_HINT,
+    STORE_REQUIRED_HINT,
     CairnConfig,
-    DeliveryConfig,
-    GraphitiConfig,
     HttpConfig,
     PathConfig,
+    StoreConfig,
 )
 
 CONFIG = """\
@@ -58,6 +60,16 @@ paths:
   data: /tmp/cairn-test/data
   credentials: /tmp/cairn-test/credentials
 """
+# A loopback store, never connected to: what check-config needs to load.
+STORE = """\
+store:
+  host: 127.0.0.1
+  port: 5432
+  database: cairn
+  user: cairn_app
+  password_file: /tmp/cairn-test/store-password
+  sslmode: disable
+"""
 
 
 def make_config(tmp_path: Path) -> CairnConfig:
@@ -69,6 +81,14 @@ def make_config(tmp_path: Path) -> CairnConfig:
         paths=PathConfig(
             data=tmp_path / "data",
             credentials=tmp_path / "credentials",
+        ),
+        store=StoreConfig(
+            host="127.0.0.1",
+            port=5432,
+            database="cairn",
+            user="cairn_app",
+            password_file=tmp_path / "absent-password",
+            sslmode="disable",
         ),
     )
 
@@ -718,6 +738,114 @@ def test_store_provisioning_discards_failure_details_and_frames(
             assert not frame.f_locals
 
 
+@pytest.mark.parametrize(
+    ("result", "printed"),
+    [
+        (
+            "created",
+            {"outcome": "created", "schema_version": 1},
+        ),
+        (
+            "current",
+            {"outcome": "current", "schema_version": 3},
+        ),
+        (
+            "migrated",
+            {
+                "outcome": "migrated",
+                "schema_version": 3,
+                "previous_schema_version": 1,
+                "applied": ["probe_create", "probe_drop"],
+            },
+        ),
+    ],
+)
+def test_store_migrate_prints_the_outcome_and_the_schema_version(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    result: str,
+    printed: dict[str, object],
+) -> None:
+    from cairn.catalogue.migration_common import Created, Current, Migrated
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    answer = {
+        "created": Created(1),
+        "current": Current(3),
+        "migrated": Migrated(1, 3, ("probe_create", "probe_drop")),
+    }[result]
+    monkeypatch.setattr(pg_provisioning, "_check_migration_target", Mock())
+    monkeypatch.setattr(pg_provisioning, "migrate_catalogue", Mock(return_value=answer))
+    monkeypatch.setattr(pg_provisioning, "apply_privileges", Mock())
+    config = _password_file_config(tmp_path)
+    status = cli.main(
+        [
+            "store",
+            "migrate",
+            "--config",
+            str(config),
+            "--owner-password-file",
+            str(tmp_path / "absent-password"),
+        ]
+    )
+    assert status == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "ok",
+        "operation": "migrate",
+        **printed,
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "hint"),
+    [
+        ("catalogue_schema_ahead", "this database was migrated by a later release"),
+        ("catalogue_definition_mismatch", None),
+        ("catalogue_history_mismatch", None),
+    ],
+)
+def test_store_migrate_prints_the_runners_remedy(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    hint: str | None,
+) -> None:
+    from cairn.catalogue.pg_migration import _RECREATE, _RECREATE_DEFINITION
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    monkeypatch.setattr(
+        pg_provisioning,
+        "_check_migration_target",
+        Mock(side_effect=PgMigrationError(code, hint or "private detail")),
+    )
+    config = _password_file_config(tmp_path)
+    status = cli.main(
+        [
+            "store",
+            "migrate",
+            "--config",
+            str(config),
+            "--owner-password-file",
+            str(tmp_path / "absent-password"),
+        ]
+    )
+    expected = (
+        hint
+        or {
+            "catalogue_definition_mismatch": _RECREATE_DEFINITION,
+            "catalogue_history_mismatch": _RECREATE,
+        }[code]
+    )
+    assert status == 4
+    assert json.loads(capsys.readouterr().err) == {
+        "status": "error",
+        "code": code,
+        "hint": expected,
+    }
+
+
 @pytest.mark.parametrize("command", ["bootstrap", "migrate"])
 @pytest.mark.parametrize("overlap", [False, True], ids=["single", "overlapping"])
 def test_store_provisioning_drops_driver_warning_after_rollback_failure(
@@ -893,13 +1021,15 @@ def test_store_migrate_requires_a_postgres_configuration(
                 str(tmp_path / "owner-password"),
             ]
         )
-        == 4
+        == 2
     )
     captured = capsys.readouterr()
     assert not captured.out
     assert json.loads(captured.err) == {
         "status": "error",
-        "code": "postgres_store_required",
+        "code": "store_required",
+        "field": "store",
+        "hint": STORE_REQUIRED_HINT,
     }
 
 
@@ -1111,12 +1241,151 @@ def test_store_secrets_recovers_each_interrupted_publication(
     pg_secrets.validate_tls(directory)
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["check-config"],
+        ["serve"],
+        ["verify"],
+        ["rebuild-index"],
+        ["repair-index"],
+        ["bootstrap", "--realm", "acme", "--label", "operator"],
+        ["recover", "--realm", "acme", "--label", "operator"],
+        ["backup", "--output", "OUT"],
+        ["restore", "--bundle", "BUNDLE"],
+    ],
+)
+def test_a_configuration_without_a_store_is_refused_at_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], arguments: list[str]
+) -> None:
+    """Cairn v3 runs on PostgreSQL only: every command, backup and restore
+    included, refuses a configuration without ``store:``, with its fixed
+    hint, before it opens anything."""
+    cli = importlib.import_module("cairn.runtime.cli")
+    data = tmp_path / "data"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        CONFIG.replace("/tmp/cairn-test/data", str(data)), encoding="utf-8"
+    )
+
+    output, bundle = tmp_path / "output", tmp_path / "bundle"
+    argv = [
+        {"OUT": str(output), "BUNDLE": str(bundle)}.get(argument, argument)
+        for argument in arguments
+    ]
+
+    result = cli.main([argv[0], "--config", str(config_path), *argv[1:]])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert captured.out == ""
+    assert json.loads(captured.err) == {
+        "code": "store_required",
+        "field": "store",
+        "hint": STORE_REQUIRED_HINT,
+        "status": "error",
+    }
+    assert not data.exists()
+    assert not output.exists()
+    assert not bundle.exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["store-move"],
+        ["store", "move"],
+        ["store-move", "--help"],
+        ["store", "move", "--source-dir", "SOURCE", "--receipt", "RECEIPT"],
+    ],
+)
+def test_the_removed_store_move_names_where_the_move_lives(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], arguments: list[str]
+) -> None:
+    """Cairn v3 reads no SQLite, so ``store move`` and ``store-move`` are
+    gone: either spelling, with any arguments, is refused before anything
+    is parsed or read, with a closed code and the fixed hint that points
+    to Cairn v2.0.x."""
+    cli = importlib.import_module("cairn.runtime.cli")
+    source, receipt = tmp_path / "source", tmp_path / "receipt"
+    argv = [
+        {"SOURCE": str(source), "RECEIPT": str(receipt)}.get(argument, argument)
+        for argument in arguments
+    ]
+
+    result = cli.main(argv)
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert captured.out == ""
+    assert json.loads(captured.err) == {
+        "code": "store_move_removed",
+        "hint": cli._STORE_MOVE_REMOVED_HINT,
+        "status": "error",
+    }
+    assert "cairn store-move on Cairn v2.0.x" in cli._STORE_MOVE_REMOVED_HINT
+    assert not source.exists()
+    assert not receipt.exists()
+
+
+_REMOVED_MOVE_PROCESS = """
+import sys
+
+from cairn.runtime import cli
+
+stderr, *args = sys.argv[1:]
+assert (sys.stderr is None) == (stderr == "absent")
+status = cli.main(args)
+assert isinstance(status, cli._ReportExit), status
+assert status.diagnostic == {
+    "status": "error",
+    "code": "store_move_removed",
+    "hint": cli._STORE_MOVE_REMOVED_HINT,
+}, status.diagnostic
+sys.exit(status)
+"""
+
+
+@pytest.mark.parametrize("spelling", [["store-move"], ["store", "move"]])
+@pytest.mark.parametrize("stderr", ["broken_pipe", "absent"])
+def test_the_removed_store_move_keeps_its_status_without_stderr(
+    spelling: list[str], stderr: str
+) -> None:
+    """In a process of its own, with stderr a pipe nobody reads or with
+    descriptor 2 closed, either spelling still exits 2, writes nothing to
+    stdout and keeps its closed line with the exit status."""
+    command = [sys.executable, "-c", _REMOVED_MOVE_PROCESS, stderr, *spelling]
+    if stderr == "absent":
+        result = subprocess.run(
+            ["sh", "-c", 'exec "$@" 2>&-', "sh", *command],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    else:
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=write_fd,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            os.close(write_fd)
+    assert (result.returncode, result.stdout) == (2, "")
+
+
 def test_check_config_returns_zero_and_safe_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(CONFIG, encoding="utf-8")
+    config_path.write_text(CONFIG + STORE, encoding="utf-8")
 
     result = cli.main(["check-config", "--config", str(config_path)])
 
@@ -1136,7 +1405,7 @@ def test_check_config_returns_two_for_invalid_config_without_value_leak(
     sentinel = "configuration-secret-sentinel"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        CONFIG.replace("mode: test", f"mode: {sentinel}"),
+        CONFIG.replace("mode: test", f"mode: {sentinel}") + STORE,
         encoding="utf-8",
     )
 
@@ -1153,6 +1422,29 @@ def test_check_config_returns_two_for_invalid_config_without_value_leak(
     assert sentinel not in captured.err
 
 
+@pytest.mark.parametrize("command", ["check-config", "serve", "rebuild-index"])
+def test_a_graphiti_block_is_refused_with_its_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    """Cairn v3.0.0 removed Graphiti: a configuration that still has the
+    block is refused at load by every command, with the fixed hint."""
+    cli = importlib.import_module("cairn.runtime.cli")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(f"{CONFIG}graphiti:\n  enabled: false\n", encoding="utf-8")
+
+    result = cli.main([command, "--config", str(config_path)])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert json.loads(captured.err) == {
+        "code": "graphiti_removed",
+        "field": "graphiti",
+        "hint": GRAPHITI_REMOVED_HINT,
+        "status": "error",
+    }
+    assert captured.out == ""
+
+
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_check_config_rejects_secret_shaped_key_without_disclosure(
     tmp_path: Path,
@@ -1165,7 +1457,7 @@ def test_check_config_rejects_secret_shaped_key_without_disclosure(
     if duplicate:
         submitted += f"{sentinel}: second\n"
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(f"{CONFIG}{submitted}", encoding="utf-8")
+    config_path.write_text(f"{CONFIG}{STORE}{submitted}", encoding="utf-8")
 
     result = cli.main(["check-config", "--config", str(config_path)])
 
@@ -1206,11 +1498,12 @@ def test_help_lists_only_supported_foundation_commands(
     captured = capsys.readouterr()
     assert raised.value.code == 0
     assert "check-config" in captured.out
-    assert "migrate" in captured.out
+    assert "migrate" not in captured.out
     assert "verify" in captured.out
     assert "serve" in captured.out
     assert "bootstrap" in captured.out
     assert "recover" in captured.out
+    assert "store-move" not in captured.out
     assert captured.err == ""
 
 
@@ -1414,199 +1707,7 @@ def test_serve_exits_as_uvicorn_did_when_the_start_failed(
     assert raised.value.code == 3
 
 
-def test_the_rebuild_command_forwards_the_configured_chunk_size(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """P-82: ``_run_rebuild_index`` reads ``config.delivery.chunk_size``
-    into the ``rebuild_index`` call (src/cairn/runtime/cli.py, near line
-    239) rather than silently defaulting it — with the CLI's own
-    dependency seams mocked, mirroring how
-    ``test_serve_calls_uvicorn_once_with_one_worker_and_no_access_log``
-    isolates ``serve``."""
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=UUID("11111111-1111-4111-8111-111111111111"),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8123),
-        paths=PathConfig(data=data_path, credentials=tmp_path / "credentials"),
-        graphiti=GraphitiConfig(enabled=True),
-        delivery=DeliveryConfig(chunk_size=42),
-    )
-    recorded: dict[str, object] = {}
-
-    def fake_rebuild_index(*args: object, **kwargs: object) -> RebuildReport:
-        recorded.update(kwargs)
-        return RebuildReport(projected=0, failed=0, unreadable=0, superseded_rows=0)
-
-    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
-    monkeypatch.setattr(cli, "_default_index", Mock(return_value=(Mock(), None)))
-    monkeypatch.setattr(cli, "rebuild_index", fake_rebuild_index)
-
-    result = cli.main(["rebuild-index", "--config", str(tmp_path / "config.yaml")])
-
-    assert result == 0
-    assert recorded["chunk_size"] == 42
-
-
-def test_the_rebuild_command_passes_a_logger_for_the_demotion_event(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """P-82 gate-4 ruling (25 August 2026): an operator running
-    ``rebuild-index`` must see ``projection_bulk_demoted`` — a rebuild
-    without a logger would swallow the event this remediation exists to
-    emit. Seams mocked as in the chunk-size test above."""
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=UUID("11111111-1111-4111-8111-111111111111"),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8123),
-        paths=PathConfig(data=data_path, credentials=tmp_path / "credentials"),
-        graphiti=GraphitiConfig(enabled=True),
-    )
-    recorded: dict[str, object] = {}
-
-    def fake_rebuild_index(*args: object, **kwargs: object) -> RebuildReport:
-        recorded.update(kwargs)
-        return RebuildReport(projected=0, failed=0, unreadable=0, superseded_rows=0)
-
-    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
-    monkeypatch.setattr(cli, "_default_index", Mock(return_value=(Mock(), None)))
-    monkeypatch.setattr(cli, "rebuild_index", fake_rebuild_index)
-
-    result = cli.main(["rebuild-index", "--config", str(tmp_path / "config.yaml")])
-
-    assert result == 0
-    assert recorded.get("logger") is not None
-
-
-def test_the_rebuild_command_shares_one_writer_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R5/I-25: one in-process writer gate. ``_run_rebuild_index`` must
-    create a single lock and pass that same object to both
-    ``_default_index`` (for the extraction-cache store) and
-    ``CatalogueTransactions`` — two locks would let cache writes race the
-    rebuild's own catalogue mutations."""
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=UUID("11111111-1111-4111-8111-111111111111"),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8123),
-        paths=PathConfig(data=data_path, credentials=tmp_path / "credentials"),
-        graphiti=GraphitiConfig(enabled=True),
-    )
-    recorded: dict[str, object] = {}
-
-    def fake_default_index(
-        config: CairnConfig,
-        *,
-        store: object = None,
-        writer_gate: object = None,
-        safe_logger: object = None,
-    ) -> tuple[Mock, None]:
-        recorded["index_gate"] = writer_gate
-        recorded["safe_logger"] = safe_logger
-        return Mock(), None
-
-    def fake_transactions(*args: object, **kwargs: object) -> Mock:
-        recorded["transactions_gate"] = kwargs.get("writer_gate")
-        return Mock()
-
-    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
-    monkeypatch.setattr(cli, "_default_index", fake_default_index)
-    monkeypatch.setattr(cli, "CatalogueTransactions", fake_transactions)
-    monkeypatch.setattr(
-        cli,
-        "rebuild_index",
-        Mock(
-            return_value=RebuildReport(
-                projected=0, failed=0, unreadable=0, superseded_rows=0
-            )
-        ),
-    )
-
-    result = cli.main(["rebuild-index", "--config", str(tmp_path / "config.yaml")])
-
-    assert result == 0
-    assert recorded["index_gate"] is not None
-    assert recorded["index_gate"] is recorded["transactions_gate"]
-    # R4: the rebuild threads its one SafeLogger into the index build too.
-    assert recorded["safe_logger"] is not None
-
-
-def test_rebuild_quarantines_falkordb_driver_before_adapter_construction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """I-32: adapter construction may query FalkorDB and its dependency
-    logger includes full query parameters on failure, so quarantine must be
-    installed before ``_default_index`` runs."""
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=UUID("11111111-1111-4111-8111-111111111111"),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8123),
-        paths=PathConfig(data=data_path, credentials=tmp_path / "credentials"),
-        graphiti=GraphitiConfig(enabled=True),
-    )
-    sentinel = "adapter-construction-query-parameter-sentinel"
-    dependencies = [
-        logging.getLogger("graphiti_core"),
-        logging.getLogger("graphiti_core.driver.falkordb_driver"),
-    ]
-    originals = [
-        (logger.handlers[:], logger.level, logger.propagate, logger.disabled)
-        for logger in dependencies
-    ]
-
-    def fake_default_index(
-        config: CairnConfig, *args: object, **kwargs: object
-    ) -> tuple[Mock, None]:
-        dependencies[1].error("unsafe dependency query parameter: %s", sentinel)
-        return Mock(), None
-
-    monkeypatch.setattr(cli, "_default_index", fake_default_index)
-    monkeypatch.setattr(
-        cli,
-        "rebuild_index",
-        Mock(
-            return_value=RebuildReport(
-                projected=0, failed=0, unreadable=0, superseded_rows=0
-            )
-        ),
-    )
-    for dependency in dependencies:
-        dependency.handlers = []
-        dependency.setLevel(logging.ERROR)
-        dependency.propagate = True
-        dependency.disabled = False
-    caplog.set_level(logging.ERROR)
-    try:
-        result = cli._run_rebuild_index(config)
-        assert result == 0
-        assert sentinel not in caplog.text
-    finally:
-        for dependency, original in zip(dependencies, originals, strict=True):
-            handlers, level, propagate, disabled = original
-            dependency.handlers = handlers
-            dependency.setLevel(level)
-            dependency.propagate = propagate
-            dependency.disabled = disabled
-
-
+@pytest.mark.postgres
 def test_real_serve_emits_only_safe_json_without_bind_configuration(
     tmp_path: Path,
 ) -> None:
@@ -1614,6 +1715,11 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
     credentials_path = tmp_path / "credentials"
     data_path.mkdir()
     credentials_path.mkdir()
+    store = store_for(
+        data_path,
+        UUID("11111111-1111-4111-8111-111111111111"),
+        datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC),
+    )
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -1622,25 +1728,11 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
     config_path.write_text(
         CONFIG.replace("port: 8000", f"port: {port}")
         .replace("/tmp/cairn-test/data", str(data_path))
-        .replace("/tmp/cairn-test/credentials", str(credentials_path)),
+        .replace("/tmp/cairn-test/credentials", str(credentials_path))
+        + yaml.safe_dump({"store": store.model_dump(mode="json")}),
         encoding="utf-8",
     )
-    migration = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "cairn",
-            "migrate",
-            "--config",
-            str(config_path),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=8,
-    )
-    assert migration.returncode == 0
-    assert migration.stderr == ""
+    hand_over(data_path)
     process = subprocess.Popen(
         [
             sys.executable,
@@ -1692,18 +1784,6 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
 
 # --- With a PostgreSQL store (plan slice 4, PR D, Steps 1 and 5) --------------------
 
-_SQLITE_OPENED: list[object] = []
-_COUNTING: list[bool] = []
-
-
-def _audit(event: str, arguments: tuple[object, ...]) -> None:
-    if _COUNTING and event == "sqlite3.connect":
-        _SQLITE_OPENED.append(arguments)
-
-
-# An audit hook cannot be removed; this one records only while counting.
-sys.addaudithook(_audit)
-
 
 def _store_config_file(tmp_path: Path) -> tuple[Path, Path]:
     data = tmp_path / "data"
@@ -1727,21 +1807,21 @@ def _store_config_file(tmp_path: Path) -> tuple[Path, Path]:
     [
         ["backup", "--output", "OUT"],
         ["restore", "--bundle", "BUNDLE"],
-        ["migrate"],
         ["rebuild-index"],
         ["repair-index"],
         ["repair-index", "--dry-run"],
     ],
 )
 def test_commands_without_postgres_support_refuse_before_touching_anything(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], arguments: list[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
 ) -> None:
-    """The index commands run on PostgreSQL since slice 6 (PR 6.4b2), but
-    only with ``semantic:``: without it they refuse as Graphiti's do when
-    it is disabled, before any lease is asked for. ``backup`` and
-    ``restore`` run on PostgreSQL since slice 8 (PR 8.7), but only with
-    their role's password file: without it they are ``invalid_arguments``,
-    exit 2, before anything is read or created."""
+    """Index commands require semantic search. Backup and restore require
+    their role's password file. Refuse before contacting the database."""
+    connect = Mock(side_effect=AssertionError("unexpected database connection"))
+    monkeypatch.setattr(psycopg.Connection, "connect", connect)
     cli = importlib.import_module("cairn.runtime.cli")
     config_path, data = _store_config_file(tmp_path)
     bundle = tmp_path / "bundle"
@@ -1751,23 +1831,36 @@ def test_commands_without_postgres_support_refuse_before_touching_anything(
         {"OUT": str(output), "BUNDLE": str(bundle)}.get(argument, argument)
         for argument in arguments
     ]
-    _SQLITE_OPENED.clear()
-    _COUNTING.append(True)
-    try:
-        result = cli.main([*argv, "--config", str(config_path)])
-    finally:
-        _COUNTING.clear()
+    result = cli.main([*argv, "--config", str(config_path)])
     code, exit_code = {
         "backup": ("invalid_arguments", 2),
         "restore": ("invalid_arguments", 2),
-        "migrate": ("not_supported_on_postgres", 4),
     }.get(arguments[0], ("retrieval_index_disabled", 4))
     assert result == exit_code
     assert json.loads(capsys.readouterr().err) == {"status": "error", "code": code}
     assert list(data.iterdir()) == []
     assert not output.exists()
     assert list(bundle.iterdir()) == []
-    assert _SQLITE_OPENED == []
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "store_block", ["", STORE], ids=["without-store", "with-store"]
+)
+def test_top_level_migrate_is_an_invalid_argument(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], store_block: str
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(CONFIG + store_block, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["migrate", "--config", str(config_path)])
+
+    assert raised.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == '{"code": "invalid_arguments", "status": "error"}\n'
 
 
 @pytest.mark.parametrize("password", [None, ""])
@@ -1798,23 +1891,15 @@ def test_staging_refuses_an_unreadable_store_password_with_a_closed_code(
     assert list(data.iterdir()) == []
 
 
-def test_the_audit_count_sees_a_sqlite_open(tmp_path: Path) -> None:
-    """The count above can fail: a SQLite connection is counted."""
-    import sqlite3
-
-    _SQLITE_OPENED.clear()
-    _COUNTING.append(True)
-    try:
-        sqlite3.connect(":memory:").close()
-    finally:
-        _COUNTING.clear()
-    assert len(_SQLITE_OPENED) == 1
-
-
 @pytest.mark.parametrize("command", ["verify", "bootstrap", "recover"])
 def test_an_unreadable_store_password_is_credentials_unavailable(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
+    connect = Mock(side_effect=AssertionError("unexpected database connection"))
+    monkeypatch.setattr(psycopg.Connection, "connect", connect)
     cli = importlib.import_module("cairn.runtime.cli")
     config_path, data = _store_config_file(tmp_path)
     extra = {
@@ -1822,12 +1907,7 @@ def test_an_unreadable_store_password_is_credentials_unavailable(
         "bootstrap": ["--realm", "cairn", "--label", "operator"],
         "recover": ["--realm", "cairn", "--label", "operator"],
     }[command]
-    _SQLITE_OPENED.clear()
-    _COUNTING.append(True)
-    try:
-        result = cli.main([command, *extra, "--config", str(config_path)])
-    finally:
-        _COUNTING.clear()
+    result = cli.main([command, *extra, "--config", str(config_path)])
     assert result == 2
     assert json.loads(capsys.readouterr().err) == {
         "status": "error",
@@ -1835,7 +1915,7 @@ def test_an_unreadable_store_password_is_credentials_unavailable(
         "field": "store.password_file",
     }
     assert list(data.iterdir()) == []
-    assert _SQLITE_OPENED == []
+    connect.assert_not_called()
 
 
 # --- Refusals of the store, as the commands show them (PR D review round 1) -------
@@ -1996,15 +2076,22 @@ class _LifespanServer:
             pass
 
 
-def _sqlite_serving(tmp_path: Path) -> CairnConfig:
+def _serving(tmp_path: Path) -> CairnConfig:
+    """``make_config`` with a ``store:`` block for a PostgreSQL catalogue of
+    the test's (``support.memory_catalogue.store_for``)."""
     from datetime import UTC, datetime
-
-    from cairn.catalogue.migration import migrate_catalogue
 
     config = make_config(tmp_path)
     config.paths.data.mkdir()
-    migrate_catalogue(config, lambda: datetime(2026, 11, 28, tzinfo=UTC))
-    return config
+    return config.model_copy(
+        update={
+            "store": store_for(
+                config.paths.data,
+                config.instance_id,
+                datetime(2026, 11, 28, tzinfo=UTC),
+            )
+        }
+    )
 
 
 def _stub_collector(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -2020,6 +2107,7 @@ def _stub_collector(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
+@pytest.mark.postgres
 def test_serve_freezes_the_collector_once_started_and_before_serving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2028,7 +2116,7 @@ def test_serve_freezes_the_collector_once_started_and_before_serving(
     stand-in serves (its hook runs where uvicorn would accept the first
     request), and nothing undone when it stops."""
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _sqlite_serving(tmp_path)
+    config = _serving(tmp_path)
     calls = _stub_collector(monkeypatch)
     monkeypatch.setattr(
         cli.uvicorn, "Config", lambda app, **options: SimpleNamespace(app=app)
@@ -2097,7 +2185,20 @@ _REFUSAL_ROWS: dict[str, tuple[str, dict[str, str] | None]] = {
 }
 
 
-@pytest.mark.parametrize("row", sorted(_REFUSAL_ROWS))
+# The rows refused before any catalogue exists: they build none, so they
+# carry no ``postgres`` mark (measured: they never reach the test database).
+_BEFORE_A_CATALOGUE = frozenset({"configuration", "environment", "resolution"})
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            row, marks=() if row in _BEFORE_A_CATALOGUE else pytest.mark.postgres
+        )
+        for row in sorted(_REFUSAL_ROWS)
+    ],
+)
 def test_each_refusal_class_of_serve_is_as_the_runbook_tables_it(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -2107,7 +2208,7 @@ def test_each_refusal_class_of_serve_is_as_the_runbook_tables_it(
     cli = importlib.import_module("cairn.runtime.cli")
     from types import SimpleNamespace
 
-    from cairn.catalogue.sqlite import CatalogueStorageError
+    from cairn.catalogue.errors import CatalogueStorageError
     from cairn.catalogue.store import StoreFenced
     from cairn.catalogue.verification import VerificationError
     from cairn.runtime import composition, ownership
@@ -2140,9 +2241,7 @@ def test_each_refusal_class_of_serve_is_as_the_runbook_tables_it(
             monkeypatch.setattr(socket, "getaddrinfo", Mock(return_value=[]))
         config_path.write_text(text, encoding="utf-8")
     else:
-        monkeypatch.setattr(
-            cli, "load_config", Mock(return_value=_sqlite_serving(tmp_path))
-        )
+        monkeypatch.setattr(cli, "load_config", Mock(return_value=_serving(tmp_path)))
         refusal = {
             "connection": LeaseError("data_unavailable"),
             "lease_held": LeaseError("already_locked"),
@@ -2281,7 +2380,7 @@ def _start_failures() -> dict[
     """Each kind of exception that can leave a start step: the exception,
     what serve prints, and the runtime_start_failed fields (all of them:
     failure_code, and dependency and detail where present)."""
-    from cairn.catalogue.sqlite import CatalogueStorageError
+    from cairn.catalogue.errors import CatalogueStorageError
     from cairn.catalogue.store import (
         StoreCommitUnknown,
         StoreContention,
@@ -2323,6 +2422,7 @@ def _start_failures() -> dict[
 
 @pytest.mark.parametrize("kind", sorted(_start_failures()))
 @pytest.mark.parametrize("step", _START_STEPS)
+@pytest.mark.postgres
 def test_every_start_step_and_failure_is_one_log_line_and_one_refusal(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -2338,7 +2438,7 @@ def test_every_start_step_and_failure_is_one_log_line_and_one_refusal(
 
     raised, printed, logged = _start_failures()[kind]
     # Made before any step is replaced: migrating takes ownership too.
-    config = _sqlite_serving(tmp_path)
+    config = _serving(tmp_path)
 
     def fail(*arguments: object, **options: object) -> Any:
         raise raised

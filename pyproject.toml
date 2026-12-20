@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "drystane-cairn"
 # A release has the same identity in source and history-free exports.
-version = "2.0.6"
+version = "3.0.1"
 description = "A scoped, evidence-aware memory authority"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -18,12 +18,7 @@ dependencies = [
   "anyio==4.16.0",
   # The PostgreSQL provisioning command generates its TLS bundle in process.
   "cryptography==50.0.0",
-  "detect-secrets==1.5.0",
   "fastapi==0.165.0",
-  # The P-39 retrieval index: pinned exact, with the FalkorDB driver extra.
-  "graphiti-core[falkordb]==0.31.2",
-  # The Graphiti adapter constructs one shared provider pool explicitly;
-  # direct runtime imports must not rest on graphiti-core's transitive pins.
   "httpx==0.28.1",
   "httpx2==2.16.2",
   # markdown-it-py promoted to direct: the Claude lifecycle Stop hook parses
@@ -31,28 +26,8 @@ dependencies = [
   # rich's transitive pin. Same locked version, not a new dependency.
   "markdown-it-py==4.3.0",
   "openai==3.57.0",
-  # Pin the client whose async pool compatibility is exercised with Redis8.1
-  # by the disposable v0.5 graph acceptance (no paid provider required).
-  "falkordb==1.8.2",
-  # Redis8.1 is supported by the FalkorDB client's filtered sync probe kwargs
-  # (1.7.1 onwards; unchanged in 1.8.2).
-  # Keep the explicit version and hiredis parser for reproducibility.
-  # The hiredis extra (redis declares it as hiredis>=3.2.0) is a performance
-  # pin, not a functional one: falkordb hardcodes protocol=2, so without the
-  # C parser redis-py falls back to the pure-Python _AsyncRESP2Parser, which
-  # a P-88 py-spy profile put at ~32% of the projection loop's CPU on the
-  # graph read path. redis/asyncio/connection.py selects _AsyncHiredisParser
-  # automatically when the module imports, and exempts it from the RESP3->
-  # RESP2 downgrade, so this changes no call semantics and no Cairn code.
-  # Verify parser selection and a real disposable projection drain.
-  "redis[hiredis]==8.1.0",
-  # Like the hiredis extra above, a performance pin on the projection
-  # loop's critical path: the adapter's private event loop (and uvicorn's,
-  # via its ``auto`` loop detection) becomes uvloop's C implementation.
-  # The P-88/P-90 profiles show that loop a single pegged thread; cutting
-  # per-callback overhead is paid directly there. Nothing deterministic
-  # can see it beyond the loop-type unit test — the check is a live
-  # projection drain.
+  # A performance pin: uvicorn's event loop, via its ``auto`` loop
+  # detection, becomes uvloop's C implementation.
   "uvloop==0.23.0",
   # MCP 1.30 retains the accepted 2025-11-25 protocol and low-level API.
   # MCP 2.2 eagerly imports OAuth endpoint modules and fails P-49's runtime
@@ -120,8 +95,6 @@ markers = [
   "anyio: asynchronous test run by AnyIO",
   "scenario(id): §6.6 conformance scenario identity (tests/conformance/)",
   "postgres: needs the test PostgreSQL (tests/support/postgres.py)",
-  "tamper: a both-backend catalogue test that stays on SQLite: it writes what a store connection refuses (slice 3, PR E)",
-  "sqlite_only: a both-backend catalogue test that stays on SQLite: it tests the engine or its files",
 ]
 
 [tool.coverage.run]
@@ -146,3 +119,8 @@ exclude = ["docs/**"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+# Historical evidence scripts under docs/ import cairn modules removed in
+# v3.0.0; they stay first-party so the record's import order still holds.
+known-first-party = ["cairn"]

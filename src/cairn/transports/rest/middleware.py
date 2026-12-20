@@ -428,8 +428,8 @@ class FoundationMiddleware:
         exception_type, stack_location = _safe_exception_details(error)
         # The sum of the elapsed time around PostgreSQL's query-vector
         # ``Event.wait()``: present, 0.0 included, whenever the request
-        # reached that wait; absent otherwise (semantic off, SQLite with or
-        # without Graphiti, refused before the index step or by the index
+        # reached that wait; absent otherwise (semantic off,
+        # refused before the index step or by the index
         # before its wait). The log line only, never the metrics below.
         waits = QUERY_EMBEDDING_WAITS.get()
         self._logger.emit(
@@ -593,7 +593,9 @@ async def _send_internal_failure(
     await response(scope, receive, send_with_correlation)
 
 
-_STORE_IMPLEMENTATION = frozenset({"sqlite_store.py"})
+_STORE_IMPLEMENTATION = frozenset(
+    {"postgres_store.py", "pg_statements.py", "transactions.py"}
+)
 
 
 def _safe_exception_details(
@@ -614,7 +616,13 @@ def _safe_exception_details(
     traceback = None
     walk = error.__traceback__
     while walk is not None:
-        if Path(walk.tb_frame.f_code.co_filename).name not in _STORE_IMPLEMENTATION:
+        frame = walk.tb_frame
+        module = frame.f_globals.get("__name__", "")
+        if (
+            Path(frame.f_code.co_filename).name not in _STORE_IMPLEMENTATION
+            and module != "contextlib"
+            and not module.startswith("psycopg_pool.")
+        ):
             traceback = walk
         walk = walk.tb_next
     if traceback is None:

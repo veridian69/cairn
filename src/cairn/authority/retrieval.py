@@ -22,18 +22,11 @@ fingerprint of the request's filter parameters — never the query text,
 which is screened caller content under I-31 and appears in no stored row,
 log or audit byte.
 
-A projection outbox
-holding undelivered rows relevant to the request — rows whose fact sits on
-the request scope's ancestry chain, queued at or before ``as_of`` — is a
-known-behind index where a retry genuinely helps, so it is a public
-retrieval failure with the after-delay retry class (I-83 ``index_pending``),
-on SQLite with Graphiti only; on PostgreSQL such a row means "not yet
-indexed" and is not checked (I-83 as amended 30 November 2026). On
-PostgreSQL, a query embedding failure leaves the catalogue and Attic
-available; once such a request is answered, a safe log event carrying the
-closed code and an unlabelled counter say so. An index
-failure outside that case answers ``dependency_unavailable`` with the
-after-delay retry class.
+An undelivered projection outbox row means a fact has yet to be indexed.
+A query embedding failure leaves the catalogue and Attic available.
+Answering such a request emits a safe log event with a closed code and
+increments an unlabelled counter. Other index failures answer
+``dependency_unavailable`` with the after-delay retry class.
 A candidate naming an identity the catalogue has never held is evidence
 of index corruption rather than lag, so it increments the ``stale_index``
 metric and emits a safe log event carrying only the candidate UUID and the
@@ -91,8 +84,8 @@ from cairn.catalogue.audit import (
     Scope,
     TrustClass,
 )
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import CatalogueStore, StoreError
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -141,11 +134,6 @@ _CLEARANCE_BY_ORDER = {order: value for value, order in CLEARANCE_ORDER.items()}
 # never share this namespace.
 _FINGERPRINT_DOMAIN = b"cairn.retrieve.request/v1\x00"
 
-# I-83's honest 503 (SQLite with Graphiti): the index is known to be behind
-# and a retry after the deliverer catches up will genuinely help.
-_INDEX_PENDING_MESSAGE = "The retrieval index is not yet consistent with the catalogue."
-# An index that raises (PostgreSQL slice 6, note 3a, decision 4): the other
-# retrieval failure in the after-delay class, with the evidence read's text.
 _DEPENDENCY_UNAVAILABLE_MESSAGE = "Dependency unavailable."
 
 
@@ -261,7 +249,7 @@ def retrieve(
             command.query, command.budget, _ancestry_partitions(scope)
         )
     except Exception as error:
-        if store.dialect == "postgres" and isinstance(error, QueryEmbeddingError):
+        if isinstance(error, QueryEmbeddingError):
             candidates = ()
             degraded = _embedding_code(error)
         else:
@@ -505,25 +493,6 @@ def _admit_retrieve(
                 correlation_id,
             )
 
-        as_of = command.as_of if command.as_of is not None else effective_at
-
-        # I-83: undelivered projection work relevant to this request means
-        # the index is known to be behind and a retry will genuinely help —
-        # checked after the screen (P-42's order) and before the fan-out, so
-        # a lagging index is never even asked. Not on PostgreSQL, where a
-        # pending or failing row only means "not yet indexed" (slice 6,
-        # ruling 4; I-83 as amended 30 November 2026).
-        if store.dialect != "postgres" and _index_pending(fetch, scope, as_of):
-            return _deny(
-                actor,
-                scope,
-                authorising.grant_id,
-                correlation_id,
-                "index_pending",
-                code=FailureCode.INDEX_PENDING,
-                message=_INDEX_PENDING_MESSAGE,
-                retry=RetryClass.AFTER_DELAY,
-            )
         return _Admission(authorising.grant_id, ceiling)
 
 
@@ -555,9 +524,9 @@ def _disclose(
     """Read D (PostgreSQL slice 6, design note 3a, decisions 1 to 3). The
     caller's covering grants are evaluated again at the request time, as A
     evaluated them; with none left the caller is refused exactly as an
-    ungranted caller is refused in A. Values, screen and I-83 are not
-    repeated. Every index candidate is loaded here, and the Attic's
-    reconciled evidence is mapped to its facts here, so a fact committed,
+    ungranted caller is refused in A. Value and screening checks run in A.
+    This read loads index candidates and maps reconciled Attic evidence
+    to facts, so a fact committed,
     invalidated or hidden since A is judged by this snapshot alone.
     PostgreSQL also scans the ancestry chain for eligible word matches.
 
@@ -596,35 +565,34 @@ def _disclose(
             stored = stored + tuple(
                 fact for fact in mapped if fact.fact_id not in from_index
             )
-        if store.dialect == "postgres":
-            seen = {fact.fact_id for fact in stored}
-            try:
-                word_facts, _ = _load_candidates(
-                    fetch,
-                    tuple(
-                        identity
-                        for identity in _ancestry_fact_ids(fetch, scope)
-                        if identity not in seen
-                    ),
-                )
-            except StoreError:
-                # A refusal leaves read D before retrieve writes its audit.
-                return _deny(
-                    actor,
-                    scope,
-                    covering[0].grant_id,
-                    correlation_id,
-                    "catalogue_unavailable",
-                    code=FailureCode.DEPENDENCY_UNAVAILABLE,
-                    message=_DEPENDENCY_UNAVAILABLE_MESSAGE,
-                    retry=RetryClass.AFTER_DELAY,
-                )
-            stored += tuple(
-                fact
-                for fact in word_facts
-                if _admitted(fact, scope, ceiling, trust_filters, as_of)
-                and lexical.overlap(fact.body, command.query) > 0
+        seen = {fact.fact_id for fact in stored}
+        try:
+            word_facts, _ = _load_candidates(
+                fetch,
+                tuple(
+                    identity
+                    for identity in _ancestry_fact_ids(fetch, scope)
+                    if identity not in seen
+                ),
             )
+        except StoreError:
+            # A refusal leaves read D before retrieve writes its audit.
+            return _deny(
+                actor,
+                scope,
+                covering[0].grant_id,
+                correlation_id,
+                "catalogue_unavailable",
+                code=FailureCode.DEPENDENCY_UNAVAILABLE,
+                message=_DEPENDENCY_UNAVAILABLE_MESSAGE,
+                retry=RetryClass.AFTER_DELAY,
+            )
+        stored += tuple(
+            fact
+            for fact in word_facts
+            if _admitted(fact, scope, ceiling, trust_filters, as_of)
+            and lexical.overlap(fact.body, command.query) > 0
+        )
     return _Disclosure(covering[0].grant_id, ceiling, stored, present)
 
 
@@ -679,41 +647,6 @@ def _ancestry_partitions(scope: Scope) -> tuple[str, ...]:
     )
 
 
-def _index_pending(fetch: _Fetch, scope: Scope, as_of: datetime) -> bool:
-    """I-83's trigger: an undelivered projection outbox row whose fact sits
-    on the request scope's ancestry chain, queued at or before ``as_of``.
-
-    A relevant fact's stored ``scope_segments`` can only be one of the
-    ancestry chain's canonical encodings — the same bytes the mutation
-    writer stores and ``canonical_segments_json`` produces — so the match
-    is an exact ``IN`` over at most seventeen values, not a prefix parse.
-    Canonical timestamps order lexicographically, so the ``created_at``
-    comparison is a plain string comparison. All four outbox kinds matter
-    and none is special-cased: an undelivered ``fact-ingested`` or
-    ``fact-promoted`` row is a recall gap, an undelivered
-    ``fact-invalidated`` row means the index still serves belief the
-    catalogue has ended, and a surviving ``fact-rebuild`` row means a
-    rebuild cleared the index and could not put that fact back (I-68 and
-    I-83, both amended 9 August 2026). The last is why this check is the
-    recovery path and not merely a lag warning: such a row is stamped with
-    its fact's ``recorded_at``, so it withholds exactly the requests whose
-    ``as_of`` could have seen the missing fact, historical ones included.
-    """
-    ancestry = tuple(
-        canonical_segments_json(scope.segments[:depth])
-        for depth in range(len(scope.segments) + 1)
-    )
-    placeholders = ",".join("?" * len(ancestry))
-    rows = fetch(
-        "SELECT 1 FROM projection_outbox JOIN facts "
-        "ON facts.fact_id = projection_outbox.fact_id "
-        "WHERE projection_outbox.created_at <= ? AND facts.realm_id = ? "
-        f"AND facts.scope_segments IN ({placeholders}) LIMIT 1",
-        [canonical_timestamp(as_of), scope.realm, *ancestry],
-    )
-    return bool(rows)
-
-
 def _attic_candidates(
     store: CatalogueStore,
     attic: AtticAdapter,
@@ -749,10 +682,9 @@ def _attic_candidates(
     adapter may name any identity it likes — maps to no facts and is simply
     dropped. Its payload never reaches the wire either way.
 
-    An Attic that is ``SearchPaging`` (PostgreSQL's) has the cap applied
-    after eligibility (``_paged_evidence``); any other (SQLite's) is
-    searched once with the cap, before eligibility, as before: a known
-    limit, where a hidden match can still displace a visible one.
+    The serving Attic uses ``SearchPaging`` to apply the cap after
+    eligibility. Injected adapters with only the basic search interface
+    return a bounded batch for reconciliation.
     """
 
     def reconciled(
@@ -912,7 +844,7 @@ def _request_fingerprint(command: Retrieve) -> bytes:
 
 # --- the catalogue read path -------------------------------------------------
 
-# SQLite bounds host parameters per statement; chunking keeps the candidate
+# Chunking bounds the candidate
 # reads far under every deployed limit.
 _SELECT_CHUNK = 400
 
@@ -1016,8 +948,7 @@ def _stored_fact(
         row,
     )
     # Only the scope and the timestamps go through reading guards; the rest
-    # are made total by migration 0003's CHECK constraints, exactly as
-    # promotion's _load_sources establishes. ck_facts_provenance_form pins
+    # use the catalogue values directly. ck_facts_provenance_form pins
     # the two lawful column forms, so the branch below is exhaustive.
     provenance: FactProvenance
     if assertion_id is not None:

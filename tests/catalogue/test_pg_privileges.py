@@ -739,13 +739,7 @@ GUARD_CASES = [
 
 def _app_insert(app: Connection, table: str, row: dict[str, Any]) -> None:
     text, parameters = triggers._insert(table, row)
-    app.execute(
-        text.replace(' "', ' "cairn"."', 1).replace("?", "%s"),
-        [
-            value.encode() if isinstance(value, triggers.Utf8) else value
-            for value in parameters
-        ],
-    )
+    app.execute(text, parameters)
 
 
 @pytest.mark.parametrize(
@@ -853,6 +847,8 @@ def test_the_app_tables_are_the_derivations_output() -> None:
     assert {k: v for k, v in listed.items() if k not in reasoned} == derived
     assert set(listed) - set(derived) == {
         "cairn.instance_gate",
+        "cairn.projection_embedding_cache",
+        "cairn.projection_extraction_cache",
         "cairn.store_activation",
         "cairn.store_marker",
     }
@@ -900,8 +896,7 @@ def test_the_derivation_resolves_every_dynamic_statement() -> None:
 
 
 def test_the_statically_derived_writes_are_these() -> None:
-    """The static derivation, table by table. A capture of the whole SQLite
-    test suite found the same writes when the manifest was written."""
+    """Pin the statement registry's static write inventory by table."""
     derived = pg_app_privileges.derive()
     verbs = {
         verb: {t for t, use in derived.tables.items() if verb in use.verbs}
@@ -921,6 +916,7 @@ def test_the_statically_derived_writes_are_these() -> None:
         "evidence_outbox",
         "evidence_records",
         "fact_chunk",
+        "fact_derived_descriptors",
         "fact_descriptors",
         "fact_invalidations",
         "fact_question",
@@ -943,8 +939,6 @@ def test_the_statically_derived_writes_are_these() -> None:
         "memory_session_visits",
         "memory_sessions",
         "principals",
-        "projection_embedding_cache",
-        "projection_extraction_cache",
         "projection_outbox",
         "realms",
     }
@@ -952,7 +946,6 @@ def test_the_statically_derived_writes_are_these() -> None:
         "audit_heads",
         "evidence_outbox",
         "projection_outbox",
-        "projection_embedding_cache",
     }
     assert verbs["DELETE"] == {
         "audit_scope_index",

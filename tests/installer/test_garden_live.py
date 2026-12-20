@@ -17,9 +17,11 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
+from support.postgres import PostgresDatabase
+from support.served import lease_free, store_block
 
 from cairn.bootstrap.procedures import bootstrap_realm
-from cairn.catalogue.migration import migrate_catalogue
+from cairn.catalogue.pg_migration import initialise_instance
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn_install import garden
@@ -29,12 +31,15 @@ from cairn_install.verification import ready
 from .tls_support import self_signed
 
 
+@pytest.mark.postgres
 @pytest.mark.skipif(
     not os.environ.get("GARDEN_TEST_BINARY"),
     reason="explicit built Garden integration gate",
 )
 def test_managed_enrolment_tls_host_restart_and_retained_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_database: PostgresDatabase,
 ) -> None:
     binary = Path(os.environ["GARDEN_TEST_BINARY"])
     assert binary.is_absolute() and binary.is_file()
@@ -74,10 +79,11 @@ def test_managed_enrolment_tls_host_restart_and_retained_history(
             "acceptance",
             create={
                 "source": str(Path(__file__).resolve().parents[2]),
-                "mode": "native",
+                "mode": "docker",
+                "store": "postgres",
                 "semantic": False,
                 "port": cairn_port,
-                "garden": {"options": garden.load_options(options_file, "native")},
+                "garden": {"options": garden.load_options(options_file, "docker")},
             },
         ) as ctx:
             data, credentials = ctx.root / "data", ctx.root / "credentials"
@@ -89,12 +95,15 @@ def test_managed_enrolment_tls_host_restart_and_retained_history(
                 mode="test",
                 http=HttpConfig(host="127.0.0.1", port=cairn_port),
                 paths=PathConfig(data=data, credentials=credentials),
+                store=store_block(postgres_database, credentials),
             )
 
             def clock() -> datetime:
                 return datetime.now(UTC)
 
-            migrate_catalogue(config, clock)
+            initialise_instance(
+                postgres_database.owner.login(), config.instance_id, clock()
+            )
             admin = bootstrap_realm(
                 config,
                 realm_id="local",
@@ -103,6 +112,7 @@ def test_managed_enrolment_tls_host_restart_and_retained_history(
                 uuid_factory=uuid4,
                 entropy=secrets.token_bytes,
             )
+            lease_free(postgres_database)
             server = uvicorn.Server(
                 uvicorn.Config(
                     build_application(config),

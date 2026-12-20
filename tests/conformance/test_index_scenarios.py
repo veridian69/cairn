@@ -232,15 +232,10 @@ async def test_index_02_trust_filters_hold_without_the_attic(
     transport: str,
     catalogue: Catalogue,
 ) -> None:
-    """INDEX-02's trust filtering against the hostile index, on both
-    backends, with the Attic off.
+    """INDEX-02's trust filtering against the hostile index with the Attic off.
 
-    The full scenario above stayed on SQLite until slice 5 (PR 5.2c),
-    when the Attic came to PostgreSQL, because its validated fact is
-    ingested with an exact evidence payload, which only the Attic accepts.
-    Here the validated fact is derived by promotion with an external
-    evidence URI instead, so the rest of the proof runs on PostgreSQL too:
-    candidate and failed-approach facts are excluded by default and absent
+    Promotion with external evidence produces the validated fact.
+    Candidate and failed-approach facts are excluded by default and absent
     from the response text, and returned only when ``trust_filters`` asks
     for them. Promotion leaves a candidate source with the same body as the
     derived fact, so the hits are compared by fact ID and trust, not by
@@ -402,7 +397,7 @@ async def test_index_04_stale_hits_for_invalidated_or_unknown_identities_discard
 def _timestamp(value: object) -> str:
     from datetime import datetime
 
-    from cairn.catalogue.sqlite import canonical_timestamp
+    from cairn.catalogue.timestamps import canonical_timestamp
 
     assert isinstance(value, datetime)
     return canonical_timestamp(value)
@@ -426,7 +421,7 @@ async def test_an_index_that_raises_is_dependency_unavailable_after_delay(
     transport: str,
     catalogue: Catalogue,
 ) -> None:
-    """Design note 3a, decision 4 (R4), on both transports and backends:
+    """Design note 3a, decision 4 (R4), on both transports:
     REST's 503 and MCP's tool error result carry the same failure, code
     ``dependency_unavailable`` with the wire retry ``after-delay``, and
     among the request's audit events exactly one, a realm-chain DENY

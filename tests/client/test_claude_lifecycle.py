@@ -20,7 +20,6 @@ from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import Boundary, inventory, invoke
 from test_memory_cli_process import server
 
-from cairn.catalogue.sqlite import read_connection
 from cairn.client import claude_lifecycle as lifecycle
 from cairn.client.host_installation import InstallationError
 
@@ -181,7 +180,7 @@ async def test_session_start_untrusted_briefing_then_acknowledgement(
         assert not marker.exists()
         code, status = await invoke(path, "status", {}, http._transport)
         assert code == 0 and status["result"]["acknowledged_watermark"] == 1
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
 
 
@@ -256,7 +255,7 @@ async def test_stop_saves_only_selected_lines_and_duplicates_reconcile(
         assert await deliver(path, "stop", active, http._transport) == first
         state = inventory(instance)
         assert "SECRET-PROSE" not in repr(state) and "Closing prose" not in repr(state)
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             bodies = sorted(r[0] for r in con.execute("SELECT body FROM facts"))
         assert bodies == ["Releases are cut on Fridays.", "The build uses port 8123."]
         code, recalled = await invoke(
@@ -385,7 +384,7 @@ async def test_interrupted_mutation_reconciled_with_original_identities(
         assert UUID_PATTERN.findall(recovered["systemMessage"])[-2:] == identities
         assert retry.keys["/memory/v2/turn-begin"] == lost.keys["/memory/v2/turn-begin"]
         assert len(saved_ids(recovered)) == 2
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 2
 
 
@@ -453,7 +452,7 @@ async def test_scope_isolation_and_widened_scope_refusal(
             http._transport,
         )
         assert "custody receipt" not in widened["systemMessage"]
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
 
 
@@ -507,7 +506,7 @@ async def test_prompt_and_failed_tool_recall_are_bounded_untrusted_context(
         )
         assert interrupted == {} and empty == {}
         assert set(transport.paths) <= READS, transport.paths
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
 
 
@@ -713,7 +712,7 @@ def test_settings_commands_dispatch_restart_and_fresh_session_recall(
                 event("user-prompt-submit", session="host-session-2", prompt="port"),
             )
             assert "The build uses port 8123." in context(prompt)
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             stored = sorted(r[0] for r in con.execute("SELECT fact_id FROM facts"))
         assert stored == sorted(ids)
         refused = subprocess.run(

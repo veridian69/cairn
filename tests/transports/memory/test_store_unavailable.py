@@ -12,9 +12,7 @@ constraint violation stays ``internal_error``/``never``.
 """
 
 import json
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -25,8 +23,7 @@ from memory_support import REPO, SCOPE, Api, Instance, serve
 
 from cairn.authority.memory import CairnMemory
 from cairn.authority.mutations import CairnAuthority
-from cairn.catalogue import sqlite_store
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
+from cairn.catalogue import postgres_store
 from cairn.catalogue.store import (
     StoreConstraintViolation,
     StoreError,
@@ -54,9 +51,8 @@ def anyio_backend() -> str:
 
 
 def _audit_count(instance: Instance) -> int:
-    with closing(sqlite3.connect(instance.data_path / CATALOGUE_FILENAME)) as con:
-        row = con.execute("SELECT count(*) FROM audit_events").fetchone()
-    return int(row[0])
+    ((count,),) = instance.rows("SELECT count(*) FROM audit_events")
+    return int(count)
 
 
 def _assert_unavailable(result: dict[str, Any]) -> None:
@@ -181,7 +177,7 @@ async def test_a_mutation_lost_before_commit_is_retryable_and_left_nothing(
     retry, which the idempotency key makes safe."""
     instance = Instance(tmp_path)
     _, token = instance.add_actor()
-    real = sqlite_store._WriteConnection.execute
+    real = postgres_store._WriteConnection.execute
 
     def failing(self: Any, sql: str, parameters: Any = (), /) -> Any:
         if sql.startswith("INSERT INTO idempotency_records"):
@@ -191,11 +187,11 @@ async def test_a_mutation_lost_before_commit_is_retryable_and_left_nothing(
     async with serve(instance) as http:
         api = Api(http, token, transport)
         before = _audit_count(instance)
-        monkeypatch.setattr(sqlite_store._WriteConnection, "execute", failing)
+        monkeypatch.setattr(postgres_store._WriteConnection, "execute", failing)
         key = str(uuid4())
         _assert_unavailable(await api.remember("Kept only once.", key=key))
         assert _audit_count(instance) == before
-        monkeypatch.setattr(sqlite_store._WriteConnection, "execute", real)
+        monkeypatch.setattr(postgres_store._WriteConnection, "execute", real)
         retried = await api.remember("Kept only once.", key=key)
         assert retried["outcome"] == "committed", retried
         recalled = await api.call("recall", {"scope": SCOPE, "query": "Kept"})
@@ -223,7 +219,7 @@ async def test_authentication_against_a_lost_store_is_retryable(
         raise make()
 
     async with serve(instance) as http:
-        monkeypatch.setattr(sqlite_store.SqliteStore, "read", fail)
+        monkeypatch.setattr(postgres_store.PostgresStore, "read", fail)
         response = await http.post(
             path,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},

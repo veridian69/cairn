@@ -37,7 +37,6 @@ import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -96,12 +95,9 @@ from cairn.catalogue.audit import (
     TrustTransition,
 )
 from cairn.catalogue.descriptors import DESCRIPTORS_ABSENT as DESCRIPTORS_ABSENT
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import CatalogueStore, Utf8Text
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
@@ -127,7 +123,6 @@ from cairn.screening import (
     SecretScreen,
     audit_reason_code,
     first_finding,
-    normalise_for_screening,
 )
 
 if TYPE_CHECKING:
@@ -313,10 +308,6 @@ class CairnAuthority:
         logger: SafeLogger | None = None,
     ) -> None:
         self._store = store
-        # The data directory, for ``retrieve`` alone: its Attic modality
-        # hands it to ``cairn.evidence.reconciliation``, which still takes
-        # a path. Every catalogue read here goes through the store.
-        self._data_path: Path | None = getattr(self._store, "data_path", None)
         self._transactions = transactions
         self._clock = clock
         self._uuid_factory = uuid_factory
@@ -324,7 +315,7 @@ class CairnAuthority:
         self._screen = screen
         # P-39: with no index configured there is no deliverer, so queueing
         # projection work would grow the outbox without bound in every
-        # graphiti-disabled deployment. The catalogue is authoritative and
+        # deployment without an index. The catalogue is authoritative and
         # ``rebuild-index`` re-projects from it, so nothing is lost by not
         # queueing. Defaulted true because that is slice 4's accepted
         # behaviour, which every existing caller is entitled to keep.
@@ -332,7 +323,7 @@ class CairnAuthority:
         # P-14's rule applied to the index: a disabled retrieval index is
         # represented by absence, not by a null adapter object. The flag
         # above gates outbox writes; the adapter's absence gates retrieve.
-        # Composition supplies both from the one graphiti.enabled setting.
+        # Composition supplies both from the one index it builds.
         self._index = index
         # P-43's second retrieval modality. Held here and not in the flag
         # above because a mutation still must not touch Attic: P-14 keeps
@@ -379,11 +370,9 @@ class CairnAuthority:
 
         ``descriptors``, from the same remember only, is empty or holds one
         entry per fact in draft order, None for a fact without any. Its
-        shape is refused before standing, after the supersedes shape; on a
-        SQLite catalogue, which has no table for them, well-formed
-        descriptors are refused after standing (``not_supported_on_sqlite``).
+        shape is refused before standing, after the supersedes shape.
         ``advise``, from the memory surface's remember only, asks for the
-        receipt's ``advice`` on PostgreSQL: ``descriptors_absent`` for each
+        receipt's ``advice``: ``descriptors_absent`` for each
         new fact saved without questions, carried on a
         ``SupersedingIngested``. v1 ingest never advises.
         """
@@ -473,19 +462,6 @@ class CairnAuthority:
                 limit_failure,
                 action_code=_INGEST,
             )
-        if descriptors and self._store.dialect != "postgres":
-            # Well-formed descriptors, but no table to hold them (Q10).
-            return self._deny(
-                actor,
-                scope,
-                grant_id,
-                correlation_id,
-                FailureCode.INVALID_REQUEST,
-                _INVALID_REQUEST_MESSAGE,
-                "not_supported_on_sqlite",
-                action_code=_INGEST,
-            )
-
         # Deterministic identity assignment: assertion, then facts in draft
         # order, then evidence, then work rows. The receipt's fact_ids are
         # sorted by string, which is a different order — assignment order and
@@ -562,9 +538,7 @@ class CairnAuthority:
             fact_ids=tuple(sorted(fact_ids, key=str)),
             evidence_id=None if evidence is None else evidence.record.evidence_id,
         )
-        advice = _advice(
-            descriptors, fact_ids, advise and self._store.dialect == "postgres"
-        )
+        advice = _advice(descriptors, fact_ids, advise)
         locked_visibility: _CorrectionVisibility | None = None
         locked_grants: _GrantCache | None = None
         draft = _realm_draft(
@@ -1837,7 +1811,7 @@ def _stored_scope(realm_id: str, scope_segments: str) -> Scope:
     """The single reader of a ``scope_segments`` column, mirroring
     ``_segments_column`` as its single writer.
 
-    Migration 0003 constrains these columns to minified JSON arrays and
+    The schema constrains these columns to minified JSON arrays and
     nothing more: it cannot express that each element is an object with
     exactly ``kind`` and ``id``, nor that their contents are well-formed. So
     a row the schema accepts can still carry ``[{"kind": 7, "id": 1}]``, and
@@ -1861,10 +1835,8 @@ def _stored_timestamp(value: str) -> datetime:
     """The single reader of a stored custody timestamp, and the companion to
     ``_stored_scope``.
 
-    ``ck_facts_valid_from`` and its siblings pin the *shape* — 27 characters
-    matching the canonical GLOB — but nothing checks that the instant exists,
-    so ``2026-13-45T99:99:99.000000Z`` is a row SQLite accepts.
-    ``parse_timestamp`` answers that with ``CatalogueStorageError``, which is
+    Schema checks validate the shape. An impossible date raises
+    ``CatalogueStorageError`` when parsed, which is
     neither a ``CustodyValueError`` nor an ``AuditValueError`` and so would
     escape the command layer's typed-denial handling entirely: a raw exception
     to the caller and no durable event, which is the failure mode durable
@@ -1881,9 +1853,8 @@ def _stored_timestamp(value: str) -> datetime:
 
 def _load_sources(fetch: _Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, _SourceFact]:
     # Only the scope and the two timestamps are converted through guards. The
-    # rest are backed by migration 0003 CHECK constraints strong enough to make
-    # the conversion total: fact_id is pinned to the UUID4 GLOB, and trust and
-    # classification to their exact enum spellings. scope_segments and the
+    # fact identities are already validated, and the CHECKs pin the enum
+    # spellings for trust and classification. Scope segments and the
     # timestamps are different in kind — their CHECKs constrain shape without
     # constraining meaning, so those are the two that need reading guards.
     placeholders = ",".join("?" * len(fact_ids))
@@ -3054,23 +3025,6 @@ def _promoted_fact(
 # --- limits and values -------------------------------------------------------
 
 
-# I-96's fixed placeholder. Angle brackets sit outside every candidate
-# charset in the policy, so the substitution can neither read as part of a
-# longer token nor bridge two runs into one.
-_ATTESTED_DIGEST_PLACEHOLDER = "<attested-digest>"
-
-# The boundary for a standalone occurrence (Operator's F1 ruling on the I-96
-# review, 23 August 2026). A digest flanked by any of these characters is
-# part of a larger value — a constructed credential, a longer hex run — and
-# is not itself the attested digest, so it stays unmasked and every rule
-# still judges the full value. The class is the union of the policy's value
-# charsets (the entropy candidate, authorization-header value, provider-token
-# and hex classes), so the guard can never be narrower than the patterns it
-# protects; the envelope's own digests sit quote-delimited in canonical JSON
-# and are untouched by it.
-_TOKEN_CHARSET = r"[A-Za-z0-9+/=_%.~-]"
-
-
 def _ingest_screened_fields(
     command: IngestAssertion, descriptors: tuple["Descriptors | None", ...] = ()
 ) -> Iterator[tuple[str, str]]:
@@ -3086,40 +3040,17 @@ def _ingest_screened_fields(
     The payload is bytes and the screen takes text, so the decode is itself a
     policy choice. UTF-8 with replacement keeps text screenable and lets
     binary collapse harmlessly; ``latin-1`` would never raise but would mangle
-    multi-byte UTF-8 into mojibake and defeat the P-36 fold on every non-ASCII
-    payload. Stated residual: a UTF-16 or otherwise re-encoded payload evades,
-    which is the policy module's standing position on determined encoders
-    rather than a new hole. The fold is on a discarded copy, so I-30's
-    prohibition on normalising stored content is untouched — exact evidence
-    still keeps the bytes it arrived with.
+    multi-byte UTF-8 into mojibake. A UTF-16 or otherwise re-encoded payload
+    passes, as I-107 accepts for anything encoded. The decoded text is a
+    discarded copy: exact evidence keeps the bytes it arrived with (I-30).
 
-    I-96: the metadata and payload renderings are screened with every
-    *standalone* occurrence of an *attested digest* — the lowercase 64-hex
-    SHA-256 of a sibling fact body in this command — replaced by a fixed
-    placeholder, on the screening copy only (the same I-30 posture as the
-    fold). A provenance envelope honestly quoting its own body's digest —
-    the migration's ``content_sha256`` in metadata, repeated in the P-74
-    verbatim-row payload — is otherwise exactly what ``HexHighEntropyString``
-    exists to catch. The exemption is semantic rather than syntactic: a
-    string is masked only if it *is* the SHA-256 of a body that is itself
-    fully screened, so smuggling a secret through it requires a preimage, and
-    there is no allowlist, baseline or per-principal bypass — I-31's posture
-    holds. Standalone is load-bearing (Operator's F1 ruling on the review of this
-    change): an occurrence flanked by ``_TOKEN_CHARSET`` characters is part
-    of a larger value — a credential constructed around a known digest needs
-    no preimage — and masking inside it would destroy a pattern finding that
-    fired before this decision existed, so such occurrences stay unmasked and
-    the full value is judged. Fact bodies are
-    never masked, because the digest attests the body and the body's own text
-    must stay fully screened; metadata member keys are not masked, because
-    the ruling names the canonical string, the member values and the payload,
-    and a key is never the envelope's digest carrier. The digests are
-    computed only after the body yields, so a dirty body still stops the scan
-    before paying for the hashing or the payload decode.
+    Every field is screened as sent, each under its own path. I-96's
+    attested-digest mask is gone (I-107): no rule refuses a bare digest, so
+    a provenance envelope quoting its own body's SHA-256 passes as it is.
     """
     for index, draft in enumerate(command.facts):
         yield f"facts[{index}].body", draft.body
-    # Descriptors are caller text like bodies, screened unmasked and whole,
+    # Descriptors are caller text like bodies, screened whole,
     # each string under its own path.
     for index, entry in enumerate(descriptors):
         if entry is None:
@@ -3130,38 +3061,11 @@ def _ingest_screened_fields(
             yield f"facts[{index}].questions[{position}]", question
         for position, identifier in enumerate(entry.identifiers):
             yield f"facts[{index}].identifiers[{position}]", identifier
-    digests = tuple(
-        hashlib.sha256(draft.body.encode("utf-8")).hexdigest()
-        for draft in command.facts
-    )
-    attested = (
-        re.compile(
-            f"(?<!{_TOKEN_CHARSET})(?:" + "|".join(digests) + f")(?!{_TOKEN_CHARSET})"
-        )
-        if digests
-        else None
-    )
-
-    def masked(text: str) -> str:
-        # The boundary decision is made over the policy's own fold (the
-        # re-review finding over ``db8b510``): a format separator or a
-        # fullwidth prefix must not make an embedded digest look standalone
-        # to a raw-text boundary the screen would then never see. The fold
-        # is idempotent, so the screen's own pass leaves this copy
-        # unchanged; stored content is untouched either way (I-30).
-        if attested is None:
-            return text
-        return attested.sub(_ATTESTED_DIGEST_PLACEHOLDER, normalise_for_screening(text))
-
     if command.metadata is not None:
-        yield "metadata", masked(command.metadata)
-        for path, text in _metadata_members(command.metadata):
-            yield path, text if path.endswith(".key") else masked(text)
+        yield "metadata", command.metadata
+        yield from _metadata_members(command.metadata)
     if command.evidence_payload is not None:
-        yield (
-            "evidence_payload",
-            masked(command.evidence_payload.decode("utf-8", "replace")),
-        )
+        yield "evidence_payload", command.evidence_payload.decode("utf-8", "replace")
 
 
 def _metadata_members(canonical: str) -> Iterator[tuple[str, str]]:
@@ -3170,12 +3074,12 @@ def _metadata_members(canonical: str) -> Iterator[tuple[str, str]]:
 
     The whole string alone is not sufficient, and the Task 11 leak sweep
     proved it rather than argued it: wrapped as ``{"note":"<secret>"}`` a
-    corpus positive that trips ``HexHighEntropyString`` as a fact body
-    trips nothing at all, and seven further rules lose their finding, so
-    an ingest that is refused with the secret in ``facts[0].body`` commits
-    it durably in ``metadata``. The cause is tokenisation: the pinned
-    detectors read text, and JSON quoting, escaping and key punctuation
-    join the secret to its delimiters. Screening the members restores
+    corpus positive refused as a fact body could trip nothing at all, so an
+    ingest that is refused with the secret in ``facts[0].body`` would commit
+    it durably in ``metadata``. The cause is tokenisation: JSON quoting,
+    escaping and key punctuation join the secret to its delimiters: an
+    escaped newline puts an "n" where a provider token's left boundary must
+    be. Screening the members restores
     every corpus verdict; the canonical string stays screened because it
     is what is stored, so no existing finding is lost.
 
@@ -3822,7 +3726,7 @@ def _insert_assertion(
 
 
 def _insert_fact(transaction: _MutationTransaction, fact: FactRecord) -> None:
-    # The two provenance forms are exclusive, and migration 0003's
+    # The two provenance forms are exclusive. The
     # ck_facts_provenance_form CHECK enforces exactly that shape in SQL: an
     # ingested fact names its assertion and nothing else, a promoted fact
     # names its source, promoter and evidence and no assertion.
@@ -3886,7 +3790,6 @@ def _insert_descriptor(
     entry: Descriptors,
     effective_at: datetime,
 ) -> None:
-    """PostgreSQL only: ingest refuses descriptors on SQLite before this."""
     transaction.execute(
         "INSERT INTO fact_descriptors (fact_id, descriptor, recorded_at) "
         "VALUES (?, ?, ?)",

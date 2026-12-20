@@ -116,7 +116,7 @@ def _revoking(
 
 
 def _one_write(catalogue: Catalogue) -> list[int]:
-    return [1 if catalogue.backend == "postgres" else 0]
+    return [(1)]
 
 
 def _retrieve_guard(
@@ -323,7 +323,7 @@ def test_another_realms_grant_revocation_neither_denies_a_write_nor_holds_it_pas
     own transaction reads the grants of the command's realm only
     (``mutations._revalidate``), so a grant of another realm revoked
     meanwhile, the same principal's included, does not change its outcome;
-    and every write of the instance passes the one writer gate (SQLite's
+    and every write of the instance passes the one writer gate.
     write lock, PostgreSQL's gate row), so the write is admitted once the
     revocation's transaction has ended, and is then neither refused nor
     held any longer: there is no lock per realm.
@@ -603,7 +603,7 @@ def test_a_credential_revoked_in_another_realm_stops_only_the_next_authenticatio
         (revocation,) = [race.result(timeout=10) for race in revocations]
     # The administration command fired once: its outer read and its write,
     # one admission each on PostgreSQL, where every admission is counted.
-    assert fires == [2 if catalogue.backend == "postgres" else 0]
+    assert fires == [(2)]
     assert isinstance(revocation, Committed)
     assert isinstance(written, Committed)
     assert seen == (
@@ -693,7 +693,8 @@ def test_nonwriting_screen_matches_custody_denial(
     catalogue: Catalogue, tmp_path: Path, field: str
 ) -> None:
     _seed(tmp_path)
-    secret = "-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----"
+    material = "MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+    secret = f"-----BEGIN PRIVATE KEY-----\n{material}\n-----END PRIVATE KEY-----"
     command = _command()
     if field == "body":
         command = replace(command, facts=(FactDraft(secret, None, None),))
@@ -712,7 +713,7 @@ def test_nonwriting_screen_matches_custody_denial(
         screen=SecretScreen(),
     )
     assert finding is not None
-    assert secret not in repr(finding)
+    assert secret not in repr(finding) and material not in repr(finding)
     assert _inventory(tmp_path) == before
     outcome = _authority(tmp_path, lambda: fixture._NOW).ingest(
         fixture._agent_actor(),

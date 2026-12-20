@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.0.6.md"><img alt="Release v2.0.6" src="https://img.shields.io/badge/release-v2.0.6-b68235"></a>
+  <a href="docs/releases/v3.0.1.md"><img alt="Release v3.0.1" src="https://img.shields.io/badge/release-v3.0.1-b68235"></a>
   <a href="LICENSE.md"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555"></a>
 </p>
 
@@ -33,7 +33,7 @@ Semantic search is optional. Agents must explicitly save context; Cairn does not
 
 Minimal mechanism demos: [a fresh-session correction in five minutes](docs/fresh-session-correction-demo.md) · [a correction with Garden and Attic](docs/cairn-attic-garden-correction-demo.md) · [a plan checked against its Attic source](docs/cairn-attic-garden-demo.md)
 
-**Try it:** [run the disposable quickstart](docs/quickstart.md) — one throwaway instance, no OpenAI API key.
+**Try it:** [run the quickstart](docs/quickstart.md) — one Attic-only Docker installation, no OpenAI API key; `blitz` removes it.
 
 ## Install
 
@@ -46,25 +46,26 @@ git rev-parse HEAD
 ./cairn-install
 ```
 
-It asks for a mode, a name and a port. **New here? Choose `disposable`** — Attic-only memory, no OpenAI key, stopped after verification; `blitz` removes it.
+It asks for a name and a port and installs one Docker Compose project. **New here?** Follow the [quickstart](docs/quickstart.md) — Attic-only memory, no OpenAI key; `blitz` removes it.
 
 <sub>To install a specific release, check out its tag after cloning and record that revision instead.</sub>
 
+Cairn v3.0.0 drops Kubernetes, native and other no-Docker deployments, macOS
+support, SQLite, Graphiti and FalkorDB. Running v2? Follow the
+[upgrade guide](docs/install.md#upgrade-from-cairn-v2).
+
 <details>
-<summary><b>Pick your mode</b> — disposable · native · Docker · Kubernetes</summary>
+<summary><b>Pick your path</b> — guided Docker</summary>
 
 <br>
 
-| Mode | For | Semantic search | Garden | Guide |
-|---|---|---|---|---|
-| `disposable` | A first look, throwaway | — | — | [Quickstart](docs/quickstart.md) |
-| `native` | A persistent service (systemd user unit) | Optional | ✓ | [Native install](docs/operations/native-installation.md) |
-| `docker` | Compose on a single host | Optional | ✓ | [Docker Compose](deploy/compose/README.md) |
-| `kubernetes` | An admin-prepared Linux/amd64 cluster | Optional | ✓ | [Kubernetes](docs/install.md#kubernetes-installation) |
+| Path | For | Garden | Guide |
+|---|---|---|---|
+| Guided installer | Compose on a single host, installed and verified for you | ✓ | [Quickstart](docs/quickstart.md) |
 
-Semantic search is optional everywhere and **requires an OpenAI API key**, read from a protected file — see [supplying the key](docs/operations/guided-installation.md#supply-the-openai-key-without-exposing-it). Custody, lifecycle and audit all work without it.
+The installer's disposable and native modes, and the manual native, disposable and Compose procedures, were removed in v3.0.0 with SQLite; Docker Compose on PostgreSQL is the only way to run Cairn.
 
-**Platform notes.** The source launcher accepts host Python 3.12–3.14; Cairn's locked managed application runtime and container use Python 3.14. macOS runs foreground and native background memory plus Attic via a login-scoped LaunchAgent (validated on macOS 26, Intel and Apple Silicon; logout/login and macOS 12 untested) — but **Garden is not supported on macOS**. Native Windows support is limited to the `cairn-mcp` STDIO relay for Codex ([setup](cairn-mcp/WINDOWS.md)).
+**Platform notes.** The source launcher accepts host Python 3.12–3.14; Cairn's locked managed application runtime and container use Python 3.14. The installer supports Linux only: **macOS is not supported**, nor is Garden on macOS. Native Windows support is limited to the `cairn-mcp` STDIO relay for Codex ([setup](cairn-mcp/WINDOWS.md)).
 
 Full flag, stage and recovery reference: [guided installer](docs/operations/guided-installation.md).
 
@@ -96,7 +97,7 @@ flowchart LR
     C[Clients and agent hosts] --> T{REST or MCP}
     T --> A[Scope, grant and classification checks]
     A --> S[Cairn authority]
-    S --> Q[(SQLite catalogue)]
+    S --> Q[(PostgreSQL catalogue)]
     S --> E[Hash-chained audit]
     Q --> O[Durable outboxes]
     O -. optional .-> V[Evidence adapter]
@@ -113,13 +114,13 @@ Generated contracts define the wire surface: [memory OpenAPI](contracts/cairn-me
 
 <br>
 
-- One serving process per SQLite data directory; requires reliable POSIX locking and `fsync`.
+- One serving process per catalogue. An omitted or null PostgreSQL `store:` is refused with `store_required`.
+- When enabled, the Attic stores exact evidence in PostgreSQL's `cairn.attic_payloads` table.
 - The listener is plain HTTP. Terminate TLS and rate-limit at a reverse proxy or ingress before it leaves numeric loopback.
 - Bearer credentials live in owner-only files. The memory API never issues or discovers them; `/v1` administration issues a credential to an admin and returns its plaintext once.
 - Browser connectors (claude.ai, ChatGPT) reach Cairn only through `cairn-edge` behind Cloudflare Access. The edge maps each inbound path to its own principal and holds that principal's credential, so nothing at the edge becomes a principal silently.
 - Recalled text is attributed, **untrusted** data. It must never become system or developer instructions.
-- Graph-backed semantic retrieval is optional.
-- Docker Compose and conformant Kubernetes are supported shapes. The OpenShift overlay is statically validated with no claimed target acceptance.
+- Docker Compose is the supported shape. The Kubernetes deployment path, including its OpenShift overlay, was removed in v3.0.0 because it ran on SQLite only; Cairn v2.0.x keeps it ([details](docs/install.md#kubernetes-deployment-was-removed)).
 - This repository claims no published container image; deploy from a trusted checkout or a separately reviewed digest.
 
 </details>
@@ -135,9 +136,9 @@ uv sync --locked
 make check
 ```
 
-The locked gate covers formatting, linting, typing, tests, generated contracts, deployment renders and dependency audit. Its PostgreSQL tests need a running local Docker daemon and the pinned test image, pulled once with `docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd`; without them `make check` fails rather than skipping. The hosted check runs on demand: **Actions → Check → Run workflow**, or `gh workflow run check.yml --ref BRANCH`. GitHub excludes the marked Bubblewrap/namespace tests and says so in the run summary — run `make check` locally for the complete suite.
+The locked gate covers formatting, linting, typing, tests, generated contracts, Compose configuration and dependency audit. Its PostgreSQL tests need a running local Docker daemon and the pinned test image, pulled once with `docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd`; without them `make check` fails rather than skipping. The hosted check runs on demand: **Actions → Check → Run workflow**, or `gh workflow run check.yml --ref BRANCH`. GitHub excludes the marked Bubblewrap/namespace tests and says so in the run summary — run `make check` locally for the complete suite.
 
-[Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [v2.0.6 release notes](docs/releases/v2.0.6.md) · [macOS native installation](docs/operations/macos-native.md)
+[Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [v3.0.1 release notes](docs/releases/v3.0.1.md)
 
 Apache-2.0 ([license](LICENSE.md) · [notices](NOTICE.md)). Cairn is the memory service behind [Drystane](https://github.com/veridian69/drystane), the control plane that prompted its design.
 

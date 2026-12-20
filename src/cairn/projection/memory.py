@@ -1,12 +1,8 @@
-"""A deterministic in-memory retrieval index, for test-mode instances only.
+"""A deterministic in-memory retrieval index, for tests only.
 
-This exists so a real running instance — the image smoke's container, an
-operator kicking the tyres — can exercise ingest, delivery and
-`/v1/retrieve` end to end without FalkorDB and model providers. It is
-product code because the image needs it, and it is fenced accordingly:
-``build_memory_index`` refuses to construct under ``mode: production``,
-so no deployment can serve a fake index, however the configuration is
-written (Operator's ruling, 9 August 2026, for slice 6 task 12).
+Tests inject it where an instance needs an index without PostgreSQL or a
+model provider. Composition never builds it, so no deployment can serve a
+fake index, however the configuration is written.
 
 It is not a search engine and does not pretend to be one. ``search``
 matches a case-folded substring of the projected body and returns
@@ -17,9 +13,7 @@ weak index can do is find too little. The conformance suite makes the
 same bet deliberately, which is why the hostile adapter — an index doing
 its worst — is the case that actually proves the security property.
 
-State lives in the process and dies with it. A restarted instance has an
-empty index until ``rebuild-index`` re-projects from the catalogue, which
-is the documented recovery path for exactly this situation.
+State lives in the process and dies with it.
 """
 
 import threading
@@ -84,20 +78,3 @@ class MemoryIndex:
                 for fact_id, state in self._facts.items()
                 if state.partition_key not in wanted
             }
-
-
-class MemoryIndexRefused(Exception):
-    """Raised when a production-mode instance asks for the in-memory index.
-
-    A start failure, like an unreadable contract: the operator asked for
-    something that cannot be honoured, and serving a fake index while
-    reporting success would be the worse answer.
-    """
-
-
-def build_memory_index(mode: str) -> MemoryIndex:
-    if mode != "test":
-        raise MemoryIndexRefused(
-            "the in-memory retrieval index is available only in test mode"
-        )
-    return MemoryIndex()

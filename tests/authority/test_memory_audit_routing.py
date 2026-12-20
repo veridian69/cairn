@@ -11,7 +11,6 @@ from support.catalogue_fixture import Catalogue
 from support.catalogue_scan import failing_at
 from support.store import catalogue_store
 from test_memory import _memory, _seed
-from test_mutations import _tampered
 from test_retrieval import (
     _CORRELATION_ID,
     _NOW,
@@ -33,7 +32,6 @@ from cairn.catalogue.audit import (
     Scope,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite_store import SqliteConstraintViolation
 from cairn.catalogue.store import StoreConstraintViolation
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
@@ -43,7 +41,10 @@ from cairn.catalogue.transactions import (
 )
 from cairn.screening import SecretScreen
 
-_SECRET = "-----BEGIN RSA PRIVATE KEY-----"
+# The key material is the secret itself; absence is asserted for it alone
+# as well as for the whole text.
+_MATERIAL = "MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+_SECRET = f"-----BEGIN RSA PRIVATE KEY----- {_MATERIAL}"
 _OUTCOME = "ck_audit_events_outcome"
 
 
@@ -149,7 +150,8 @@ def test_post_standing_denial_enters_realm_chain(
     assert event.reason_code == reason
     assert event.affected_fact_ids == ()
     assert event.affected_evidence_ids == ()
-    assert _SECRET not in repr(_rows(tmp_path, "SELECT * FROM audit_events"))
+    audit = repr(_rows(tmp_path, "SELECT * FROM audit_events"))
+    assert _SECRET not in audit and _MATERIAL not in audit
     assert "resolution explanation" not in repr(events)
 
 
@@ -170,7 +172,7 @@ def test_without_standing_denial_stays_on_instance_chain(
     event = parse_canonical_audit_bytes(cast(bytes, rows[0][0])).draft
     assert event.chain_kind == ChainKind.INSTANCE
     assert event.requested_scope is None
-    assert _SECRET not in repr(rows)
+    assert _SECRET not in repr(rows) and _MATERIAL not in repr(rows)
 
 
 @pytest.mark.parametrize("keep_retrieve", [False, True])
@@ -237,32 +239,19 @@ def test_denial_audit_failure_propagates_without_a_response(
 ) -> None:
     """The recall denial's audit insert fails: the audit write rolls back
     and the backend's exception propagates before any response is built.
-    On SQLite the insert is refused by a trigger, written through the
-    fixture's schema tamper, and the exception is the driver's
-    (``SqliteConstraintViolation``, an ``IntegrityError``) with the
-    trigger's message; on PostgreSQL a trigger would change the definition
-    digest, so the fault is injected at the store's send (``failing_at``,
+    Inject a schema-legal statement with invalid data at the store's send (``failing_at``,
     decision 6): the registered insert with ``outcome`` invalid, refused by
     its CHECK, and the exception is ``StoreConstraintViolation`` named by
     it, with no commit in the failed audit transaction."""
     _seed(tmp_path)
     before = _rows(tmp_path, "SELECT * FROM audit_events")
     recall = memory.Recall(_SCOPE, "memory", 0)
-    if catalogue.backend == "sqlite":
-        with _tampered(catalogue, tmp_path, "schema") as connection:
-            connection.execute(
-                "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events "
-                "BEGIN SELECT RAISE(ABORT, 'synthetic audit failure'); END"
-            )
-        with pytest.raises(SqliteConstraintViolation, match="synthetic audit failure"):
+    with failing_at(tmp_path, _AUDIT, 10, b"invalid", _OUTCOME) as fault:
+        with pytest.raises(StoreConstraintViolation) as raised:
             _memory(tmp_path).recall(_agent_actor(), recall, correlation_id=uuid4())
-    else:
-        with failing_at(tmp_path, _AUDIT, 10, b"invalid", _OUTCOME) as fault:
-            with pytest.raises(StoreConstraintViolation) as raised:
-                _memory(tmp_path).recall(_agent_actor(), recall, correlation_id=uuid4())
-        assert type(raised.value) is StoreConstraintViolation
-        assert raised.value.name == _OUTCOME
-        after = [text for text, _ in fault.after()]
-        assert after[0] == "ROLLBACK"
-        assert "COMMIT" not in after
+    assert type(raised.value) is StoreConstraintViolation
+    assert raised.value.name == _OUTCOME
+    after = [text for text, _ in fault.after()]
+    assert after[0] == "ROLLBACK"
+    assert "COMMIT" not in after
     assert _rows(tmp_path, "SELECT * FROM audit_events") == before

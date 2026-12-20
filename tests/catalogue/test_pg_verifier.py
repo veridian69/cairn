@@ -27,11 +27,13 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import timedelta
 from importlib.resources import files
 from io import StringIO
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -41,38 +43,59 @@ from support import catalogue_scan, pg_catalogue, served
 from support.catalogue_fixture import Catalogue
 from support.postgres import PostgresDatabase, PostgresLogin
 from test_verification import (
+    _CUSTODY_AGENT_ID,
+    _CUSTODY_CREDENTIAL_ID,
+    _CUSTODY_SCOPE,
     _EVIDENCE_PAYLOAD,
     _EXACT_EVIDENCE_ID,
     _EXTERNAL_EVIDENCE_ID,
     _INTACT_EVIDENCE,
     _INTACT_EVIDENCE_OUTBOX,
     _INTACT_EXACT_EVIDENCE,
+    _LATER,
+    _PROMOTED_FACT_ID,
     _SECOND_TAMPER_ID,
+    _SEGMENTS,
+    _SOURCE_FACT_ID,
+    _TAMPER_ID,
     INSTANCE_ID,
     NOW,
     Step,
     _copier,
+    _custody_authority,
     _draft,
     _row,
     _seed_custody_catalogue,
     _tamper,
 )
 
+from cairn.authority.custody import FactDraft, SourceType
+from cairn.authority.gate import Actor
+from cairn.authority.memory import CairnMemory, Disagree, Resolve
+from cairn.authority.mutations import IngestAssertion
 from cairn.catalogue import (
     pg_definition,
     postgres_store,
     postgres_verifier,
     verification,
 )
-from cairn.catalogue.audit import ZERO_HASH, ChainKind, Scope, ScopeSegment
+from cairn.catalogue.audit import (
+    ZERO_HASH,
+    ChainKind,
+    Classification,
+    Scope,
+    ScopeSegment,
+    TrustClass,
+)
 from cairn.catalogue.pg_migration import PgMigrationError, initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.sql_scan import to_numbered
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import StoreError, StoreIdentity
-from cairn.catalogue.transactions import CatalogueTransactions
+from cairn.catalogue.timestamps import canonical_timestamp
+from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.catalogue.verification import (
     VerificationError,
+    _rebuild_scope_index,
     rebuild_scope_index_store,
     verify_store,
 )
@@ -81,6 +104,7 @@ from cairn.evidence.pg_attic import PostgresAttic
 from cairn.runtime import cli, composition
 from cairn.runtime.config import CairnConfig
 from cairn.runtime.logging import configure_logging
+from cairn.screening import SecretScreen
 
 pytestmark = pytest.mark.postgres
 
@@ -247,7 +271,7 @@ def test_a_clean_initialised_clone_verifies(store: PostgresStore) -> None:
         0,
         0,
     )
-    # The baseline's version, as describe() gives it; not SQLite's 13.
+    # The baseline's version, as describe() gives it.
     assert report.schema_version == store.describe().schema_version == 1
 
 
@@ -273,12 +297,15 @@ def test_another_instance_is_instance_mismatch(store: PostgresStore) -> None:
 
 
 def test_describe_reports_the_postgres_identity(store: PostgresStore) -> None:
-    assert store.describe() == StoreIdentity(
+    identity = store.describe()
+    assert identity == StoreIdentity(
         backend="postgres",
         schema_version=1,
         store_marker=postgres_verifier.STORE_MARKER,
         instance_id=str(INSTANCE_ID),
     )
+    with pytest.raises(AttributeError):
+        identity.schema_version = 99  # type: ignore[misc]
 
 
 def test_describe_reports_a_missing_marker_without_judging_it(
@@ -313,6 +340,19 @@ def test_a_wrong_history_row_is_migration_history_invalid(
         "UPDATE cairn.schema_migrations SET sql_sha256 = '\\x" + "00" * 32 + "'::bytea",
     )
     assert _code(store) == "migration_history_invalid"
+
+
+def test_a_failure_reading_live_history_is_migration_history_invalid(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_: object) -> None:
+        raise StoreError("the live schema identity could not be read")
+
+    monkeypatch.setattr(postgres_verifier, "read_schema_identity", refuse)
+    assert _code(store) == "migration_history_invalid"
+    with pytest.raises(VerificationError) as caught:
+        rebuild_scope_index_store(store, INSTANCE_ID)
+    assert caught.value.code == "migration_history_invalid"
 
 
 # --- A definition that differs from the pin ------------------------------------
@@ -1215,6 +1255,32 @@ def test_an_unreachable_server_is_catalogue_unavailable(
     assert caught.value.code == "catalogue_unavailable"
 
 
+def test_a_store_failure_during_the_engine_check_has_a_closed_code(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_: object) -> None:
+        raise StoreError("the engine check could not run")
+
+    monkeypatch.setattr(postgres_verifier, "check_engine", refuse)
+    assert _code(store) == "catalogue_invalid"
+    with pytest.raises(VerificationError) as caught:
+        rebuild_scope_index_store(store, INSTANCE_ID)
+    assert caught.value.code == "catalogue_unavailable"
+
+
+def test_rebuild_refuses_a_held_lease_and_succeeds_after_release(
+    catalogue: Catalogue,
+) -> None:
+    catalogue.create("c", INSTANCE_ID, NOW)
+    config = served.configured(catalogue, "c", INSTANCE_ID)
+    assert catalogue.verify("c", INSTANCE_ID).event_count == 0
+    with pytest.raises(VerificationError) as caught:
+        _rebuild_scope_index(config)
+    assert caught.value.code == "catalogue_unavailable"
+    catalogue.hand_over("c")
+    assert _rebuild_scope_index(config).event_count == 0
+
+
 # --- Ownership at the end of a run (plan slice 4, Task A3 Step 5) -------------------
 
 
@@ -1347,8 +1413,8 @@ def test_a_rebuild_that_lost_its_lease_before_its_commit_changes_nothing(
     _replica(database, "DELETE FROM cairn.audit_scope_index")
     real = verification._confirm_unchanged
 
-    def losing(connection: Any, engine: Any) -> None:
-        real(connection, engine)
+    def losing(connection: Any) -> None:
+        real(connection)
         _end_lease(database, postgres_leases)
 
     monkeypatch.setattr(verification, "_confirm_unchanged", losing)
@@ -1476,6 +1542,108 @@ def _finding(catalogue: Catalogue, config: CairnConfig) -> VerificationError:
     return caught.value
 
 
+@pytest.mark.parametrize(
+    "reason", [b"valid text", b"\xff"], ids=["control", "invalid-utf8"]
+)
+def test_postgres_undecodable_reason_does_not_mask_a_memory_reference(
+    catalogue: Catalogue,
+    custody: Callable[[str], CairnConfig],
+    reason: bytes,
+) -> None:
+    config = custody("unreadable-disagreement-reason")
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (
+            _row(
+                "memory_disagreements",
+                {
+                    "relationship_id": str(_TAMPER_ID),
+                    "realm_id": "local",
+                    "scope_segments": _SEGMENTS,
+                    "left_fact_id": str(_SOURCE_FACT_ID),
+                    "right_fact_id": str(_PROMOTED_FACT_ID),
+                    "classification": "public",
+                    "principal_id": str(_CUSTODY_AGENT_ID),
+                    "reason": reason,
+                    "recorded_at": _LATER,
+                    "mutation_id": str(_SECOND_TAMPER_ID),
+                },
+            ),
+        ),
+    )
+
+    # A public disagreement cannot name internal facts.
+    assert _finding(catalogue, config).code == "memory_reference_invalid"
+
+
+@pytest.mark.parametrize("table", ["memory_disagreements", "memory_resolutions"])
+def test_postgres_undecodable_memory_reason_is_a_value_finding(
+    catalogue: Catalogue,
+    custody: Callable[[str], CairnConfig],
+    table: str,
+) -> None:
+    config = custody("unreadable-memory-reason")
+    store = catalogue.store(config.paths.data.name)
+    now = NOW + timedelta(seconds=5)
+    actor = Actor(principal_id=_CUSTODY_AGENT_ID, credential_id=_CUSTODY_CREDENTIAL_ID)
+    ingested = _custody_authority(store, 0x60000000, now).ingest(
+        actor,
+        IngestAssertion(
+            scope=_CUSTODY_SCOPE,
+            classification=Classification.INTERNAL,
+            source_type=SourceType.AGENT_CLAIM,
+            facts=(
+                FactDraft(body="first account", valid_from=None, valid_to=None),
+                FactDraft(body="second account", valid_from=None, valid_to=None),
+            ),
+            requested_trust=TrustClass.CANDIDATE,
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(ingested, Committed)
+    left, right = ingested.value.fact_ids
+    memory = CairnMemory(
+        store,
+        CatalogueTransactions(
+            store, writer_gate=threading.Lock(), clock=lambda: now, uuid_factory=uuid4
+        ),
+        lambda: now,
+        uuid4,
+        SecretScreen(),
+    )
+    disagreement = memory.disagree(
+        actor,
+        Disagree(
+            _CUSTODY_SCOPE, left, right, Classification.INTERNAL, "accounts differ"
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(disagreement, Committed)
+    resolution = memory.resolve(
+        actor,
+        Resolve(
+            _CUSTODY_SCOPE,
+            disagreement.value.relationship_id,
+            _EXACT_EVIDENCE_ID,
+            left,
+            "first account confirmed",
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(resolution, Committed)
+    _verified(catalogue, config)
+
+    _tamper(
+        catalogue, config, "data", ((f"UPDATE {table} SET reason = ?", (b"\xff",)),)
+    )
+    assert _finding(catalogue, config).code == "memory_value_invalid"
+
+
 # Every row of "Custody states", by record, outbox entries and payload row:
 # the blocks that write it over the fixture, and the code (None: intact) and
 # the outbox depth an intact one reports.
@@ -1541,7 +1709,6 @@ _STATES: dict[str, tuple[list[Block], str | None]] = {
 }
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("state", sorted(_STATES))
 def test_each_custody_state_gives_its_verdict(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig], state: str
@@ -1610,7 +1777,6 @@ _OVERLAPS: dict[str, tuple[list[Block], str]] = {
 }
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("overlap", sorted(_OVERLAPS))
 def test_overlapping_custody_failures_give_the_precedences_code(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig], overlap: str
@@ -1621,7 +1787,6 @@ def test_overlapping_custody_failures_give_the_precedences_code(
     assert _finding(catalogue, config).code == code
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("differs", [False, True], ids=["equal", "differing"])
 def test_check_four_compares_the_two_copies_byte_for_byte(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig], differs: bool
@@ -1643,7 +1808,6 @@ def test_check_four_compares_the_two_copies_byte_for_byte(
             verification._verify_copies_agree(connection)
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_the_whole_verifier_runs_check_four_on_the_imported_pair(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -1765,7 +1929,6 @@ def _crossing_attic(damaged: bool) -> list[Block]:
     ]
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("damaged", [False, True], ids=["intact", "damaged"])
 def test_attic_ranges_cross_both_boundaries_and_never_fetch_a_skipped_row(
     catalogue: Catalogue,
@@ -1850,7 +2013,6 @@ def _crossing_outbox(oversized_at: int | None) -> list[Block]:
     return blocks
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("oversized_at", [None, 270], ids=["intact", "oversized"])
 def test_outbox_ranges_cross_both_boundaries_and_never_fetch_an_oversized_entry(
     catalogue: Catalogue,
@@ -1859,7 +2021,7 @@ def test_outbox_ranges_cross_both_boundaries_and_never_fetch_an_oversized_entry(
     oversized_at: int | None,
 ) -> None:
     """The fixture's one entry sorts first, then the 300. The walk keeps
-    the row order of the SQLite scan and its first failure: an oversized
+    the row order and the first failure: an oversized
     entry is ``custody_outbox_invalid`` from its metadata, and no range
     the store sent, before or at it, holds it."""
     config = custody(f"custody-crossing-outbox-{oversized_at}")
@@ -1927,7 +2089,6 @@ def _unexpected_on_a_later_page() -> list[Block]:
     return [_ordinary(*records, *rows)]
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_hash_mismatch_early_does_not_end_the_pass_before_a_later_page(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2039,7 +2200,6 @@ def _megabyte_copies(count: int, *, queued: bool) -> list[Block]:
     return [_ordinary(*records, *copies)]
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("queued", [True, False], ids=["outbox", "attic"])
 def test_no_payload_outlives_its_range_into_the_next_statement(
     catalogue: Catalogue,
@@ -2056,9 +2216,9 @@ def test_no_payload_outlives_its_range_into_the_next_statement(
     wrapped: list[_Reclaimed] = []
     original = verification._verify_custody
 
-    def custody_phase(connection: Any, events: Any, engine: Any, *rest: Any) -> Any:
+    def custody_phase(connection: Any, events: Any, *rest: Any) -> Any:
         wrapped.append(_Reclaimed(connection))
-        return original(wrapped[-1], events, engine, *rest)
+        return original(wrapped[-1], events, *rest)
 
     monkeypatch.setattr(verification, "_verify_custody", custody_phase)
     _verified(catalogue, config)
@@ -2072,7 +2232,6 @@ def test_no_payload_outlives_its_range_into_the_next_statement(
     assert tracker.late == []
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_an_oversized_payload_row_is_judged_unfetched(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2096,7 +2255,6 @@ def test_an_oversized_payload_row_is_judged_unfetched(
     assert (ranges.bounds(), ranges.fetched) == ([], [])
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_an_oversized_outbox_entry_is_judged_unfetched(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2123,7 +2281,6 @@ def test_an_oversized_outbox_entry_is_judged_unfetched(
 # --- The first key ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("identity", [0, -1])
 def test_a_payload_row_at_an_identity_of_zero_or_below_is_read(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig], identity: int
@@ -2150,7 +2307,6 @@ def test_a_payload_row_at_an_identity_of_zero_or_below_is_read(
     assert _finding(catalogue, config).code == "custody_payload_invalid"
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_an_empty_work_id_sorts_first_and_is_read(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig]
 ) -> None:
@@ -2277,7 +2433,7 @@ _CUSTODY_READS: dict[str, Callable[[Any], object]] = {
     # after a legal page, and the derived table.
     "descriptor-page": lambda c: verification._verify_descriptors(c, {}, {}),
     "descriptor-payload": _descriptor_payloads,
-    "derived": verification._verify_derived_descriptors,
+    "derived": lambda c: verification._verify_derived_descriptors(c, {}, {}),
     "outbox": lambda c: verification._paged_evidence_outbox(c, {}, set()),
     "attic": lambda c: verification._verify_attic_payloads(c, {}),
     "unique": verification._verify_outbox_unique,
@@ -2327,7 +2483,6 @@ _TIMEOUTS = {
 }
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 @pytest.mark.parametrize("sqlstate", sorted(_TIMEOUTS))
 @pytest.mark.parametrize(
     ("statement", "table"),
@@ -2365,7 +2520,6 @@ def test_a_timeout_at_a_custody_statement_is_catalogue_unavailable(
     assert verify_store(store, INSTANCE_ID).evidence_outbox_depth == 1
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_rebuild_that_times_out_at_a_custody_statement_is_unavailable(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig]
 ) -> None:
@@ -2382,7 +2536,6 @@ def test_a_rebuild_that_times_out_at_a_custody_statement_is_unavailable(
     assert fault.index is not None
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_rebuild_inherits_the_custody_checks(
     catalogue: Catalogue, custody: Callable[[str], CairnConfig]
 ) -> None:
@@ -2456,7 +2609,6 @@ def _search_runs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return runs
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_custody_finding_is_exit_4_and_refuses_the_start(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2485,7 +2637,6 @@ def test_a_custody_finding_is_exit_4_and_refuses_the_start(
     assert [line for line in events if line["event"] == "runtime_started"] == []
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_custody_timeout_is_exit_3_and_data_unavailable_at_the_start(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2535,7 +2686,6 @@ def _searched(outcome: str, **counts: int) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_cairn_verify_reports_the_search_check_apart_from_custody(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2584,7 +2734,6 @@ def test_cairn_verify_reports_the_search_check_apart_from_custody(
     assert len(runs) == 4
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_healthy_start_verifies_custody_and_never_runs_the_search_check(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],
@@ -2625,7 +2774,6 @@ def test_a_healthy_start_verifies_custody_and_never_runs_the_search_check(
     assert runs == []
 
 
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_successor_before_the_search_check_is_exit_3_catalogue_unavailable(
     catalogue: Catalogue,
     custody: Callable[[str], CairnConfig],

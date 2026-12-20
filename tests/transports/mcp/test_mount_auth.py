@@ -30,9 +30,8 @@ modules by basename, ``tests`` has no package markers, and
 
 import hashlib
 import json
-import sqlite3
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -44,14 +43,11 @@ from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.transports.mcp.framing import MOUNT_ACTION_CODE, MOUNT_ACTION_KIND
@@ -108,8 +104,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -117,21 +113,18 @@ def credential_factory(data_path: Path) -> IssueCredential:
     """Writes the one principal, then issues distinct credentials against
     it on demand — valid, or revoked at the moment of issue."""
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
             (str(PRINCIPAL_ID), "human", "operator", timestamp),
         )
-        connection.commit()
     ordinals = count(1)
 
     def issue(*, revoked: bool = False) -> str:
         credential_id = UUID(f"{next(ordinals):08x}-6666-4666-8666-666666666666")
         minted = mint_token(credential_id, lambda size: bytes(range(size)))
-        with _open_write_connection(data_path, create=False) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with catalogue_rows.write(data_path) as connection:
             connection.execute(
                 "INSERT INTO credentials "
                 "(credential_id, principal_id, verifier, created_at, expires_at) "
@@ -151,7 +144,6 @@ def credential_factory(data_path: Path) -> IssueCredential:
                     "VALUES (?, ?, ?, ?)",
                     (str(credential_id), timestamp, str(PRINCIPAL_ID), "superseded"),
                 )
-            connection.commit()
         return f"Bearer {minted.text}"
 
     return issue
@@ -196,13 +188,9 @@ def audit_events(data_path: Path) -> list[dict[str, Any]]:
     below are that *nothing* was appended anywhere, and a filter would
     make a realm-chain write invisible to them.
     """
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events ORDER BY sequence"
-        ).fetchall()
+    rows = catalogue_rows.rows(
+        data_path, "SELECT canonical_event FROM audit_events ORDER BY sequence"
+    )
     parsed: list[dict[str, Any]] = []
     for row in rows:
         document = json.loads(row[0])
@@ -261,6 +249,7 @@ def credential_cases() -> Iterator[Any]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("key", "frame"), list(credential_cases()))
+@pytest.mark.postgres
 async def test_every_bad_credential_is_refused_on_a_tool_call_and_the_handshake(
     tmp_path: Path,
     key: str,
@@ -305,6 +294,7 @@ async def test_every_bad_credential_is_refused_on_a_tool_call_and_the_handshake(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_denial_fingerprints_what_was_presented(
     tmp_path: Path,
 ) -> None:
@@ -326,6 +316,7 @@ async def test_the_denial_fingerprints_what_was_presented(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_absent_credential_fingerprints_nothing(
     tmp_path: Path,
 ) -> None:
@@ -341,6 +332,7 @@ async def test_an_absent_credential_fingerprints_nothing(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_malformed_frame_from_an_unauthenticated_caller_is_a_401(
     tmp_path: Path,
 ) -> None:
@@ -366,6 +358,7 @@ async def test_a_malformed_frame_from_an_unauthenticated_caller_is_a_401(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_oversized_frame_from_an_unauthenticated_caller_is_a_401(
     tmp_path: Path,
 ) -> None:
@@ -390,6 +383,7 @@ async def test_an_oversized_frame_from_an_unauthenticated_caller_is_a_401(
         pytest.param(PING, id="ping"),
     ],
 )
+@pytest.mark.postgres
 async def test_an_authenticated_protocol_method_appends_no_audit_event(
     tmp_path: Path,
     frame: dict[str, object],
@@ -415,6 +409,7 @@ async def test_an_authenticated_protocol_method_appends_no_audit_event(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unknown_method_from_an_authenticated_caller_appends_nothing(
     tmp_path: Path,
 ) -> None:
@@ -436,6 +431,7 @@ async def test_an_unknown_method_from_an_authenticated_caller_appends_nothing(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_wrong_method_is_refused_before_authentication(
     tmp_path: Path,
 ) -> None:
@@ -455,6 +451,7 @@ async def test_a_wrong_method_is_refused_before_authentication(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_public_denial_is_identical_to_the_rest_transports(
     tmp_path: Path,
 ) -> None:

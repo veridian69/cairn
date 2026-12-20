@@ -2,16 +2,19 @@ import hashlib
 import importlib
 import itertools
 import json
-import sqlite3
 import threading
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
+import yaml
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import hand_over, store_for
+from support.postgres import PostgresDatabase
+from support.served import lease_free, store_block
 
 import cairn.bootstrap.procedures as procedures_module
 from cairn.authority.credentials import DATA_OPERATIONS, TOKEN_PATTERN, GrantOperation
@@ -23,25 +26,21 @@ from cairn.bootstrap.procedures import (
     recover_realm,
 )
 from cairn.catalogue.audit import AuditEvent, Scope, parse_canonical_audit_bytes
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    CURRENT_SCHEMA_VERSION,
-    CatalogueStorageError,
-)
+from cairn.catalogue.postgres_verifier import current_schema_version
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.transactions import (
-    CatalogueTransactionError,
     CatalogueTransactions,
     CommitAmbiguity,
 )
 from cairn.catalogue.verification import (
+    AtticSearchCheck,
     SupersessionCheck,
     VerificationReport,
     verify_catalogue,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
-from cairn.runtime.lease import DataDirectoryLease
+from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig, StoreConfig
+from cairn.runtime.lease import LeaseError
+from cairn.runtime.ownership import open_owner
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 _OTHER_INSTANCE_ID = UUID("22222222-2222-4222-8222-222222222222")
@@ -50,37 +49,40 @@ _REALM = "acme"
 _LABEL = "operator"
 
 
-def _config(data_path: Path, *, instance_id: UUID = INSTANCE_ID) -> CairnConfig:
+def _config(
+    data_path: Path, store: StoreConfig, *, instance_id: UUID = INSTANCE_ID
+) -> CairnConfig:
     return CairnConfig(
         schema_version="cairn.config/v1",
         instance_id=instance_id,
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
+        store=store,
     )
 
 
 def _write_config(path: Path, config: CairnConfig) -> None:
-    path.write_text(
-        "schema_version: cairn.config/v1\n"
-        f"instance_id: {config.instance_id}\n"
-        "mode: test\n"
-        "http:\n"
-        "  host: 127.0.0.1\n"
-        "  port: 8000\n"
-        "paths:\n"
-        f"  data: {config.paths.data}\n"
-        f"  credentials: {config.paths.credentials}\n",
-        encoding="utf-8",
-    )
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")), "utf-8")
+    hand_over(config.paths.data)
 
 
-def _migrated(tmp_path: Path) -> CairnConfig:
+def _pg_migrated(tmp_path: Path) -> CairnConfig:
+    """A configuration for the test's provisioned PostgreSQL catalogue."""
     data_path = tmp_path / "data"
     data_path.mkdir()
-    config = _config(data_path)
-    migrate_catalogue(config, lambda: NOW)
-    return config
+    return _config(data_path, store_for(data_path, INSTANCE_ID, NOW))
+
+
+def _owning[T](config: CairnConfig, call: Callable[[], T]) -> T:
+    """``call()``, an offline command that owns the catalogue by ``config``
+    for its length: on PostgreSQL the catalogue is handed over before it
+    and after it (``support.memory_catalogue.hand_over``)."""
+    hand_over(config.paths.data)
+    try:
+        return call()
+    finally:
+        hand_over(config.paths.data)
 
 
 def _uuid_seq(start: int) -> Callable[[], UUID]:
@@ -97,14 +99,21 @@ def _fixed_entropy(value: int = 7) -> Callable[[int], bytes]:
 
 
 def _bootstrap(config: CairnConfig, *, realm_id: str = _REALM) -> BootstrapResult:
-    return bootstrap_realm(
+    return _owning(
         config,
-        realm_id=realm_id,
-        label=_LABEL,
-        clock=lambda: NOW,
-        uuid_factory=_uuid_seq(0x10000000),
-        entropy=_fixed_entropy(),
+        lambda: bootstrap_realm(
+            config,
+            realm_id=realm_id,
+            label=_LABEL,
+            clock=lambda: NOW,
+            uuid_factory=_uuid_seq(0x10000000),
+            entropy=_fixed_entropy(),
+        ),
     )
+
+
+def _recover(config: CairnConfig, **arguments: Any) -> RecoveryResult:
+    return _owning(config, lambda: recover_realm(config, **arguments))
 
 
 def _lose_after_commit(connection: StoreWriteConnection) -> None:
@@ -126,61 +135,48 @@ def _ambiguous_transactions(
     )
 
 
-def _catalogue_bytes(data_path: Path) -> bytes:
-    # Recursive and unfiltered: by the time a procedure returns, SQLite has
-    # already checkpointed and removed the -wal file on last-connection
-    # close, so a scan limited to files named after CATALOGUE_FILENAME would
-    # only ever see the main database file post-hoc. Scanning the whole tree
-    # (lock file included) is what actually backs "nowhere in the data
-    # directory" rather than silently proving nothing about the WAL.
-    return b"".join(
-        path.read_bytes() for path in sorted(data_path.rglob("*")) if path.is_file()
-    )
-
-
-def _connection(data_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(data_path / CATALOGUE_FILENAME)
-
-
 def _count(data_path: Path, table: str) -> int:
-    connection = _connection(data_path)
-    try:
-        return int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
-    finally:
-        connection.close()
+    ((count,),) = catalogue_rows.rows(data_path, f"SELECT count(*) FROM {table}")
+    return int(count)
 
 
 def _audit_event(data_path: Path, chain_identity: str, sequence: int) -> AuditEvent:
-    connection = _connection(data_path)
-    try:
-        row = connection.execute(
-            "SELECT canonical_event FROM audit_events WHERE chain_kind = 'realm' "
-            "AND chain_identity = ? AND sequence = ?",
-            (chain_identity, sequence),
-        ).fetchone()
-    finally:
-        connection.close()
-    assert row is not None
-    return parse_canonical_audit_bytes(row[0])
+    found = catalogue_rows.rows(
+        data_path,
+        "SELECT canonical_event FROM audit_events WHERE chain_kind = 'realm' "
+        "AND chain_identity = ? AND sequence = ?",
+        (chain_identity, sequence),
+    )
+    assert len(found) == 1
+    return parse_canonical_audit_bytes(found[0][0])
+
+
+def _snapshot(data_path: Path) -> dict[str, list[str]]:
+    """Every row of every table, in an order of its own."""
+    return {
+        table: sorted(
+            repr(row)
+            for row in catalogue_rows.rows(data_path, f"SELECT * FROM {table}")
+        )
+        for table in catalogue_rows.tables(data_path)
+    }
 
 
 def _grant_rows(data_path: Path, realm_id: str) -> list[Any]:
-    connection = _connection(data_path)
-    try:
-        return connection.execute(
-            "SELECT grant_id, principal_id, operations, delegable_operations, "
-            "issued_by, expires_at FROM grants WHERE realm_id = ? ORDER BY grant_id",
-            (realm_id,),
-        ).fetchall()
-    finally:
-        connection.close()
+    return catalogue_rows.rows(
+        data_path,
+        "SELECT grant_id, principal_id, operations, delegable_operations, "
+        "issued_by, expires_at FROM grants WHERE realm_id = ? ORDER BY grant_id",
+        (realm_id,),
+    )
 
 
 # === Step 1: bootstrap_realm =================================================
 
 
+@pytest.mark.postgres
 def test_bootstrap_creates_everything_in_one_transaction(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
 
     result = _bootstrap(config)
 
@@ -236,16 +232,18 @@ def test_bootstrap_creates_everything_in_one_transaction(tmp_path: Path) -> None
     ]
 
 
-def test_bootstrap_realm_output_verifies_cleanly(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+@pytest.mark.postgres
+def test_postgres_bootstrap_realm_output_verifies_cleanly(tmp_path: Path) -> None:
+    config = _pg_migrated(tmp_path)
+    before = _owning(config, lambda: verify_catalogue(config))
 
     _bootstrap(config)
 
-    assert verify_catalogue(config) == VerificationReport(
-        schema_version=CURRENT_SCHEMA_VERSION,
+    assert _owning(config, lambda: verify_catalogue(config)) == VerificationReport(
+        schema_version=current_schema_version(),
         instance_id=INSTANCE_ID,
         realm_count=1,
-        event_count=2,
+        event_count=before.event_count + 2,
         idempotency_count=0,
         principal_count=1,
         credential_count=1,
@@ -256,73 +254,44 @@ def test_bootstrap_realm_output_verifies_cleanly(tmp_path: Path) -> None:
         evidence_count=0,
         evidence_outbox_depth=0,
         projection_outbox_depth=0,
+        attic_search=AtticSearchCheck(
+            complete=True, searchable=0, unsearchable=0, missing=0, mismatched=0
+        ),
         supersession=SupersessionCheck("supersession_consistent", 0, 0, ()),
     )
 
 
-def test_bootstrap_refuses_existing_realm_without_residue(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
-    _bootstrap(config)
-    before = verify_catalogue(config)
-
-    with pytest.raises(BootstrapError) as caught:
-        _bootstrap(config)
-
-    assert caught.value.code == "realm_exists"
-    assert verify_catalogue(config) == before
-
-
-def test_injected_failure_after_genesis_leaves_nothing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.postgres
+def test_postgres_failure_after_genesis_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
+    before = _snapshot(config.paths.data)
 
     def raise_after_genesis(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("injected failure")
+        raise RuntimeError("injected failure after genesis")
 
     monkeypatch.setattr(procedures_module, "_insert_root_grant", raise_after_genesis)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="^injected failure after genesis$"):
         _bootstrap(config)
 
-    assert _count(config.paths.data, "realms") == 0
-    assert _count(config.paths.data, "principals") == 0
-    assert _count(config.paths.data, "credentials") == 0
-    assert _count(config.paths.data, "grants") == 0
-    assert _count(config.paths.data, "audit_events") == 0
+    after = _snapshot(config.paths.data)
+    # The bootstrap command legitimately publishes ownership before it writes.
+    before.pop("instance_gate")
+    after.pop("instance_gate")
+    assert after == before
 
 
-def test_bootstrap_refuses_absent_catalogue(tmp_path: Path) -> None:
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config = _config(data_path)
+@pytest.mark.postgres
+def test_postgres_bootstrap_refuses_absent_catalogue(
+    tmp_path: Path, postgres_empty_database: PostgresDatabase
+) -> None:
+    config = _config(tmp_path, store_block(postgres_empty_database, tmp_path))
 
-    with pytest.raises(CatalogueStorageError):
-        _bootstrap(config)
-
-
-def test_bootstrap_refuses_non_current_catalogue(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    connection.execute("PRAGMA user_version = 1")
-    connection.close()
-
-    with pytest.raises(BootstrapError) as caught:
-        _bootstrap(config)
-
-    assert caught.value.code == "catalogue_not_current"
-
-
-def test_bootstrap_refuses_instance_mismatch(tmp_path: Path) -> None:
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    migrate_catalogue(_config(data_path, instance_id=INSTANCE_ID), lambda: NOW)
-    mismatched_config = _config(data_path, instance_id=_OTHER_INSTANCE_ID)
-
-    with pytest.raises(BootstrapError) as caught:
+    with pytest.raises(LeaseError) as caught:
         bootstrap_realm(
-            mismatched_config,
+            config,
             realm_id=_REALM,
             label=_LABEL,
             clock=lambda: NOW,
@@ -330,91 +299,68 @@ def test_bootstrap_refuses_instance_mismatch(tmp_path: Path) -> None:
             entropy=_fixed_entropy(),
         )
 
+    assert (caught.value.code, caught.value.detail) == (
+        "data_unavailable",
+        "catalogue_not_migrated",
+    )
+    lease_free(postgres_empty_database)
+
+
+@pytest.mark.postgres
+def test_postgres_bootstrap_refuses_instance_mismatch(tmp_path: Path) -> None:
+    config = _pg_migrated(tmp_path)
+    before = _snapshot(config.paths.data)
+    mismatched = config.model_copy(update={"instance_id": _OTHER_INSTANCE_ID})
+
+    with pytest.raises(BootstrapError) as caught:
+        _bootstrap(mismatched)
+
     assert caught.value.code == "instance_mismatch"
-    assert _count(data_path, "realms") == 0
+    assert _count(config.paths.data, "realms") == 0
+    assert _snapshot(config.paths.data) == before
 
 
-def test_bootstrap_ambiguous_commit_fails_closed(
+@pytest.mark.postgres
+def test_bootstrap_token_secret_never_reaches_the_postgres_store(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = _migrated(tmp_path)
-    monkeypatch.setattr(procedures_module, "_transactions", _ambiguous_transactions)
+    """The token's secret component is in nothing the store sent during bootstrap
+    procedure, statement text or bound value, and in no committed value of
+    any table; only its SHA-256 verifier is stored. A logical scan sees
+    committed rows only, so the recording carries the claim for everything
+    the server could have written (``support.catalogue_scan``'s stated
+    limits)."""
+    config = _pg_migrated(tmp_path)
 
-    with pytest.raises(CatalogueTransactionError) as caught:
-        _bootstrap(config)
-
-    assert caught.value.code == "commit_outcome_unknown"
-    # the write actually landed despite the ambiguous acknowledgement, so a
-    # re-run correctly refuses with realm_exists rather than double-creating.
-    assert _count(config.paths.data, "realms") == 1
-
-
-def test_bootstrap_token_secret_never_touches_stored_bytes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = _migrated(tmp_path)
-    # Capture the data directory's bytes right after COMMIT but before the
-    # connection closes — confirmed empirically that this, not any point
-    # mid-transaction, is where the -wal file genuinely holds the just
-    # written pages (a small transaction like this stays entirely in
-    # SQLite's private page cache until commit, so a mid-transaction capture
-    # sees a 0-byte -wal file). SQLite checkpoints and removes -wal/-shm
-    # when the last connection closes, so a post-return-only scan can never
-    # observe this window at all.
-    commit_snapshot: list[bytes] = []
-
-    def commit_and_capture(connection: StoreWriteConnection) -> None:
-        connection.commit()
-        commit_snapshot.append(_catalogue_bytes(config.paths.data))
-
-    def capturing_transactions(
-        data_path: CatalogueStore,
-        clock: Callable[[], datetime],
-        uuid_factory: Callable[[], UUID],
-    ) -> CatalogueTransactions:
-        return CatalogueTransactions(
-            data_path,
-            writer_gate=threading.Lock(),
-            clock=clock,
-            uuid_factory=uuid_factory,
-            commit=commit_and_capture,
-        )
-
-    monkeypatch.setattr(procedures_module, "_transactions", capturing_transactions)
-
-    result = _bootstrap(config)
+    with catalogue_scan.recording(config.paths.data) as sent:
+        result = _bootstrap(config)
 
     assert TOKEN_PATTERN.fullmatch(result.token) is not None
     secret_component = result.token.rsplit(".", 1)[1].encode()
+    verifier = hashlib.sha256(secret_component).digest()
 
-    connection = _connection(config.paths.data)
-    try:
-        stored_verifier = connection.execute(
-            "SELECT verifier FROM credentials WHERE credential_id = ?",
-            (str(result.credential_id),),
-        ).fetchone()[0]
-    finally:
-        connection.close()
-
-    assert stored_verifier == hashlib.sha256(secret_component).digest()
-    assert len(commit_snapshot) == 1
-    assert len(commit_snapshot[0]) > 0
-    assert secret_component not in commit_snapshot[0]
-    assert secret_component not in _catalogue_bytes(config.paths.data)
+    assert sent.find(secret_component) == []
+    assert sent.find(verifier) != []
+    assert catalogue_scan.scan(config.paths.data).find(secret_component) == []
+    ((stored_verifier,),) = catalogue_rows.rows(
+        config.paths.data,
+        "SELECT verifier FROM credentials WHERE credential_id = ?",
+        (str(result.credential_id),),
+    )
+    assert bytes(stored_verifier) == verifier
 
 
 # === Step 2: recover_realm ====================================================
 
 
+@pytest.mark.postgres
 def test_recover_with_principal_creates_replacement_grant_manage_grant(
     tmp_path: Path,
 ) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
 
-    result = recover_realm(
+    result = _recover(
         config,
         realm_id=_REALM,
         principal_id=bootstrapped.principal_id,
@@ -451,13 +397,14 @@ def test_recover_with_principal_creates_replacement_grant_manage_grant(
     assert event.draft.affected_grant_ids == (result.grant_id,)
 
 
+@pytest.mark.postgres
 def test_recover_with_label_creates_new_principal_and_credential(
     tmp_path: Path,
 ) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
 
-    result = recover_realm(
+    result = _recover(
         config,
         realm_id=_REALM,
         principal_id=None,
@@ -479,9 +426,19 @@ def test_recover_with_label_creates_new_principal_and_credential(
 def test_bootstrap_and_recover_refuse_an_invalid_realm_id_before_the_store(
     tmp_path: Path, realm_id: str
 ) -> None:
-    # The configuration names a data directory that does not exist: reaching
-    # the store would fail differently, so invalid_realm proves the order.
-    config = _config(tmp_path / "absent")
+    # Reaching the store would fail on the missing password file.
+    data_path = tmp_path / "absent"
+    config = _config(
+        data_path,
+        StoreConfig(
+            host="127.0.0.1",
+            port=5432,
+            database="cairn",
+            user="cairn_app",
+            password_file=data_path / "absent-password",
+            sslmode="disable",
+        ),
+    )
 
     with pytest.raises(BootstrapError) as bootstrapped:
         bootstrap_realm(
@@ -509,11 +466,12 @@ def test_bootstrap_and_recover_refuse_an_invalid_realm_id_before_the_store(
     )
 
 
+@pytest.mark.postgres
 def test_recover_refuses_unknown_realm(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
 
     with pytest.raises(BootstrapError) as caught:
-        recover_realm(
+        _recover(
             config,
             realm_id=_REALM,
             principal_id=UUID("22222222-0000-4000-8000-000000000000"),
@@ -526,12 +484,13 @@ def test_recover_refuses_unknown_realm(tmp_path: Path) -> None:
     assert caught.value.code == "realm_unknown"
 
 
+@pytest.mark.postgres
 def test_recover_refuses_unknown_principal(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     _bootstrap(config)
 
     with pytest.raises(BootstrapError) as caught:
-        recover_realm(
+        _recover(
             config,
             realm_id=_REALM,
             principal_id=UUID("99999999-0000-4000-8000-000000000000"),
@@ -544,12 +503,13 @@ def test_recover_refuses_unknown_principal(tmp_path: Path) -> None:
     assert caught.value.code == "principal_unknown"
 
 
+@pytest.mark.postgres
 def test_recover_refuses_both_selectors(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
 
     with pytest.raises(BootstrapError) as caught:
-        recover_realm(
+        _recover(
             config,
             realm_id=_REALM,
             principal_id=bootstrapped.principal_id,
@@ -562,12 +522,13 @@ def test_recover_refuses_both_selectors(tmp_path: Path) -> None:
     assert caught.value.code == "invalid_selector"
 
 
+@pytest.mark.postgres
 def test_recover_refuses_neither_selector(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     _bootstrap(config)
 
     with pytest.raises(BootstrapError) as caught:
-        recover_realm(
+        _recover(
             config,
             realm_id=_REALM,
             principal_id=None,
@@ -580,11 +541,12 @@ def test_recover_refuses_neither_selector(tmp_path: Path) -> None:
     assert caught.value.code == "invalid_selector"
 
 
+@pytest.mark.postgres
 def test_recover_rerun_creates_further_replacement_grant(tmp_path: Path) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
 
-    first = recover_realm(
+    first = _recover(
         config,
         realm_id=_REALM,
         principal_id=bootstrapped.principal_id,
@@ -593,7 +555,7 @@ def test_recover_rerun_creates_further_replacement_grant(tmp_path: Path) -> None
         uuid_factory=_uuid_seq(0x30000000),
         entropy=_fixed_entropy(9),
     )
-    second = recover_realm(
+    second = _recover(
         config,
         realm_id=_REALM,
         principal_id=bootstrapped.principal_id,
@@ -604,26 +566,23 @@ def test_recover_rerun_creates_further_replacement_grant(tmp_path: Path) -> None
     )
 
     assert first.grant_id != second.grant_id
-    connection = _connection(config.paths.data)
-    try:
-        revoked = connection.execute(
-            "SELECT grant_id FROM grant_revocations"
-        ).fetchall()
-    finally:
-        connection.close()
+    revoked = catalogue_rows.rows(
+        config.paths.data, "SELECT grant_id FROM grant_revocations"
+    )
     assert revoked == []
     grants = _grant_rows(config.paths.data, _REALM)
     grant_ids = {row[0] for row in grants}
     assert {str(first.grant_id), str(second.grant_id)} <= grant_ids
 
 
+@pytest.mark.postgres
 def test_recover_new_grant_delegable_operations_never_contains_grant_manage(
     tmp_path: Path,
 ) -> None:
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
 
-    result = recover_realm(
+    result = _recover(
         config,
         realm_id=_REALM,
         principal_id=bootstrapped.principal_id,
@@ -641,12 +600,13 @@ def test_recover_new_grant_delegable_operations_never_contains_grant_manage(
 # === Step 3: CLI ==============================================================
 
 
+@pytest.mark.postgres
 def test_bootstrap_cli_outputs_one_sorted_json_object_with_token(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
 
@@ -677,12 +637,13 @@ def test_bootstrap_cli_outputs_one_sorted_json_object_with_token(
     assert captured.err == ""
 
 
+@pytest.mark.postgres
 def test_recover_cli_with_principal_omits_credential_and_token(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     bootstrapped = _bootstrap(config)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
@@ -709,12 +670,13 @@ def test_recover_cli_with_principal_omits_credential_and_token(
     assert captured.err == ""
 
 
+@pytest.mark.postgres
 def test_recover_cli_with_label_returns_token_once(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     _bootstrap(config)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
@@ -738,90 +700,51 @@ def test_recover_cli_with_label_returns_token_once(
     assert TOKEN_PATTERN.fullmatch(payload["token"]) is not None
 
 
-def test_bootstrap_cli_missing_label_exits_two(
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("command", "selectors"),
+    [
+        ("bootstrap", []),
+        ("recover", []),
+        ("recover", ["--principal", str(INSTANCE_ID), "--label", "rescuer"]),
+    ],
+    ids=["bootstrap-missing-label", "recover-neither", "recover-both"],
+)
+def test_postgres_cli_invalid_selectors_exit_two(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    command: str,
+    selectors: list[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
+    if command == "recover":
+        _bootstrap(config)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
+    before = _snapshot(config.paths.data)
 
     with pytest.raises(SystemExit) as raised:
-        cli.main(["bootstrap", "--config", str(config_path), "--realm", _REALM])
+        cli.main([command, "--config", str(config_path), "--realm", _REALM, *selectors])
 
     captured = capsys.readouterr()
     assert raised.value.code == 2
-    assert json.loads(captured.err) == {
-        "code": "invalid_arguments",
-        "status": "error",
-    }
     assert captured.out == ""
+    assert json.loads(captured.err) == {"code": "invalid_arguments", "status": "error"}
+    assert _snapshot(config.paths.data) == before
 
 
-def test_recover_cli_both_selectors_exits_two(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
-    bootstrapped = _bootstrap(config)
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, config)
-
-    with pytest.raises(SystemExit) as raised:
-        cli.main(
-            [
-                "recover",
-                "--config",
-                str(config_path),
-                "--realm",
-                _REALM,
-                "--principal",
-                str(bootstrapped.principal_id),
-                "--label",
-                "rescuer",
-            ]
-        )
-
-    captured = capsys.readouterr()
-    assert raised.value.code == 2
-    assert json.loads(captured.err) == {
-        "code": "invalid_arguments",
-        "status": "error",
-    }
-
-
-def test_recover_cli_neither_selector_exits_two(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
-    _bootstrap(config)
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, config)
-
-    with pytest.raises(SystemExit) as raised:
-        cli.main(["recover", "--config", str(config_path), "--realm", _REALM])
-
-    captured = capsys.readouterr()
-    assert raised.value.code == 2
-    assert json.loads(captured.err) == {
-        "code": "invalid_arguments",
-        "status": "error",
-    }
-
-
+@pytest.mark.postgres
 def test_bootstrap_cli_existing_realm_exits_four(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     _bootstrap(config)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
+    before = _owning(config, lambda: verify_catalogue(config))
 
     result = cli.main(
         [
@@ -842,14 +765,16 @@ def test_bootstrap_cli_existing_realm_exits_four(
         "status": "error",
     }
     assert captured.out == ""
+    assert _owning(config, lambda: verify_catalogue(config)) == before
 
 
+@pytest.mark.postgres
 def test_recover_cli_unknown_realm_exits_four(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
 
@@ -874,13 +799,14 @@ def test_recover_cli_unknown_realm_exits_four(
     assert captured.out == ""
 
 
+@pytest.mark.postgres
 def test_bootstrap_cli_ambiguous_commit_exits_three(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
     monkeypatch.setattr(procedures_module, "_transactions", _ambiguous_transactions)
@@ -904,15 +830,17 @@ def test_bootstrap_cli_ambiguous_commit_exits_three(
         "status": "error",
     }
     assert captured.out == ""
+    assert _count(config.paths.data, "realms") == 1
 
 
+@pytest.mark.postgres
 def test_bootstrap_cli_unexpected_exception_is_bounded(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
     sentinel = "raw-exception-secret-sentinel"
@@ -944,138 +872,7 @@ def test_bootstrap_cli_unexpected_exception_is_bounded(
     assert sentinel not in captured.err
 
 
-def test_bootstrap_cli_non_current_catalogue_exits_four_without_leak(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
-    connection = sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)
-    connection.execute("PRAGMA user_version = 1")
-    connection.close()
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, config)
-
-    result = cli.main(
-        [
-            "bootstrap",
-            "--config",
-            str(config_path),
-            "--realm",
-            _REALM,
-            "--label",
-            _LABEL,
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert result == 4
-    assert json.loads(captured.err) == {
-        "code": "catalogue_not_current",
-        "status": "error",
-    }
-    assert captured.out == ""
-    assert "PRAGMA" not in captured.err
-
-
-def test_bootstrap_cli_absent_catalogue_exits_three(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, _config(data_path))
-
-    result = cli.main(
-        [
-            "bootstrap",
-            "--config",
-            str(config_path),
-            "--realm",
-            _REALM,
-            "--label",
-            _LABEL,
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert result == 3
-    assert json.loads(captured.err) == {
-        "code": "catalogue_unavailable",
-        "status": "error",
-    }
-    assert captured.out == ""
-
-
-def test_bootstrap_cli_instance_mismatch_exits_four(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    data_path = tmp_path / "data"
-    data_path.mkdir()
-    migrate_catalogue(_config(data_path, instance_id=INSTANCE_ID), lambda: NOW)
-    mismatched_config = _config(data_path, instance_id=_OTHER_INSTANCE_ID)
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, mismatched_config)
-
-    result = cli.main(
-        [
-            "bootstrap",
-            "--config",
-            str(config_path),
-            "--realm",
-            _REALM,
-            "--label",
-            _LABEL,
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert result == 4
-    assert json.loads(captured.err) == {
-        "code": "instance_mismatch",
-        "status": "error",
-    }
-    assert captured.out == ""
-
-
-def test_bootstrap_cli_refuses_serving_instance(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
-    config_path = tmp_path / "config.yaml"
-    _write_config(config_path, config)
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
-    try:
-        result = cli.main(
-            [
-                "bootstrap",
-                "--config",
-                str(config_path),
-                "--realm",
-                _REALM,
-                "--label",
-                _LABEL,
-            ]
-        )
-    finally:
-        lease.release()
-
-    captured = capsys.readouterr()
-    assert result == 3
-    assert json.loads(captured.err) == {
-        "code": "catalogue_unavailable",
-        "status": "error",
-    }
-    assert captured.out == ""
-
-
+@pytest.mark.postgres
 @pytest.mark.parametrize("command", ["bootstrap", "recover"])
 @pytest.mark.parametrize(
     "label",
@@ -1088,16 +885,12 @@ def test_cli_invalid_label_is_explicit_and_leaves_catalogue_unchanged(
     label: str,
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     if command == "recover":
         _bootstrap(config)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        before = tuple(connection.iterdump())
+    before = _snapshot(config.paths.data)
 
     result = cli.main(
         [command, "--config", str(config_path), "--realm", _REALM, f"--label={label}"]
@@ -1107,13 +900,10 @@ def test_cli_invalid_label_is_explicit_and_leaves_catalogue_unchanged(
     assert result == 4
     assert captured.out == ""
     assert json.loads(captured.err) == {"status": "error", "code": "invalid_label"}
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        assert tuple(connection.iterdump()) == before
+    assert _snapshot(config.paths.data) == before
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("command", ["bootstrap", "recover"])
 @pytest.mark.parametrize("label", ["a", "local-administrator", "a" * 63])
 def test_cli_accepts_valid_label_boundaries(
@@ -1123,7 +913,7 @@ def test_cli_accepts_valid_label_boundaries(
     label: str,
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     if command == "recover":
         _bootstrap(config)
     config_path = tmp_path / "config.yaml"
@@ -1138,28 +928,29 @@ def test_cli_accepts_valid_label_boundaries(
     assert captured.err == ""
     payload = json.loads(captured.out)
     assert TOKEN_PATTERN.fullmatch(payload["token"]) is not None
-    with (
-        closing(sqlite3.connect(config.paths.data / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        assert connection.execute(
-            "SELECT label FROM principals WHERE principal_id = ?",
-            (payload["principal_id"],),
-        ).fetchone() == (label,)
+    assert catalogue_rows.rows(
+        config.paths.data,
+        "SELECT label FROM principals WHERE principal_id = ?",
+        (payload["principal_id"],),
+    ) == [(label,)]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("command", ["bootstrap", "recover"])
-def test_cli_invalid_label_is_rejected_before_catalogue_lease(
+def test_cli_invalid_label_is_rejected_before_the_postgres_lease(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     command: str,
 ) -> None:
+    """The label is checked before the catalogue's lease is asked for: with
+    another owner holding it, an invalid label is still ``invalid_label``,
+    not ``already_locked``."""
     cli = importlib.import_module("cairn.runtime.cli")
-    config = _migrated(tmp_path)
+    config = _pg_migrated(tmp_path)
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, config)
-    lease = DataDirectoryLease(config.paths.data, config.instance_id)
-    lease.acquire()
+    owner = open_owner(config)
+    owner.acquire()
     try:
         result = cli.main(
             [
@@ -1173,7 +964,7 @@ def test_cli_invalid_label_is_rejected_before_catalogue_lease(
             ]
         )
     finally:
-        lease.release()
+        owner.release()
     captured = capsys.readouterr()
     assert result == 4
     assert captured.out == ""

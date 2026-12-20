@@ -14,17 +14,11 @@ dist/
 *.db
 *.db-shm
 *.db-wal
-# The catalogue is named catalogue.sqlite3, so SQLite's WAL sidecars are
-# *.sqlite3-shm/-wal and the *.db-* patterns above never matched them.
-# Opening a WAL database creates both, read-only connections included, so
-# merely inspecting a committed fixture in place leaves two untracked files
-# beside an artefact that is meant to be immutable.
-*.sqlite3-shm
-*.sqlite3-wal
 # P-69: an operator's own copies inside the Compose project. `.env` is
 # already covered above; these are the files and directories the
-# first-boot procedure creates beside it, and two of them hold
-# credentials — `falkordb.conf` carries the index's `requirepass` line.
+# first-boot procedure creates beside it. `falkordb.conf` is no longer
+# created, but an earlier checkout's copy carries the retired index's
+# `requirepass` line, so it stays ignored.
 deploy/compose/config.yaml
 deploy/compose/falkordb.conf
 deploy/compose/credentials/

@@ -6,8 +6,7 @@ import secrets
 import signal
 import sys
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from io import UnsupportedOperation
 from pathlib import Path
@@ -24,16 +23,13 @@ from cairn.bootstrap.procedures import (
     bootstrap_realm,
     recover_realm,
 )
-from cairn.catalogue.migration import (
-    Advanced,
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.migration_common import (
     Created,
     Current,
-    MigrationError,
-    migrate_catalogue,
+    Migrated,
 )
-from cairn.catalogue.sqlite import CatalogueStorageError
 from cairn.catalogue.transactions import (
-    CatalogueContention,
     CatalogueTransactionError,
     CatalogueTransactions,
 )
@@ -42,9 +38,7 @@ from cairn.catalogue.verification import (
     VerificationReport,
     verify_catalogue,
 )
-from cairn.operations.backup import BackupError, BackupResult, create_backup
-from cairn.operations.restore import RestoreError, RestoreResult, restore_bundle
-from cairn.projection.delivery import deliver_projection_outbox
+from cairn.operations import derive_descriptors
 from cairn.projection.embedding import EmbeddingCode, EmbeddingError
 from cairn.projection.models import resolve_embedding_recipe
 from cairn.projection.pg_index import (
@@ -52,12 +46,11 @@ from cairn.projection.pg_index import (
     PostgresIndexError,
     offline_index,
 )
-from cairn.projection.rebuild import rebuild_index, stage_rebuild
-from cairn.projection.repair import coverage_auditor, repair_index
+from cairn.projection.rebuild import stage_rebuild
+from cairn.projection.repair import repair_index
 from cairn.runtime.composition import (
     AdapterCredentialError,
     StartRefusal,
-    _default_index,
     build_application,
 )
 from cairn.runtime.config import (
@@ -104,11 +97,14 @@ UVICORN_LOGGING_CONFIG: dict[str, object] = {
 # uvicorn's exit status for a server whose start-up failed (uvicorn.main).
 _UVICORN_STARTUP_FAILURE = 3
 
-# Commands with no PostgreSQL implementation (plan slice 4, PR D, Step 5):
-# with ``store:`` set each is refused before dispatch, so none opens or
-# creates anything under ``paths.data``. ``backup`` and ``restore`` route
-# to the PostgreSQL engines since slice 8, PR 8.7.
-_NOT_ON_POSTGRES = frozenset({"migrate"})
+# Cairn v3.0.0 reads no SQLite, so ``store move`` and its alias
+# ``store-move`` are gone. Whoever runs either is told where the move
+# lives rather than refused as a mistyped command (``store_move_removed``).
+_STORE_MOVE_REMOVED_HINT = (
+    "cairn store-move was removed in Cairn v3.0.0, which reads no SQLite. "
+    "Move a SQLite installation to PostgreSQL with cairn store-move on Cairn "
+    "v2.0.x, then upgrade (docs/install.md#deprecated-sqlite-graphiti-and-falkordb)."
+)
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -126,7 +122,7 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _SafeArgumentParser(prog="cairn", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("check-config", "migrate", "verify", "serve"):
+    for command in ("check-config", "verify", "serve"):
         command_parser = commands.add_parser(command, allow_abbrev=False)
         command_parser.add_argument("--config", type=Path)
 
@@ -137,16 +133,20 @@ def _parser() -> argparse.ArgumentParser:
     repair_parser.add_argument("--config", type=Path)
     repair_parser.add_argument("--dry-run", action="store_true")
 
+    derive_descriptors.add_arguments(
+        commands.add_parser("derive-descriptors", allow_abbrev=False)
+    )
+
     backup_parser = commands.add_parser("backup", allow_abbrev=False)
     backup_parser.add_argument("--config", type=Path)
     backup_parser.add_argument("--output", type=Path, required=True)
-    # PostgreSQL only: the cairn_backup role's password file.
+    # The cairn_backup role's password file.
     backup_parser.add_argument("--backup-password-file", type=Path)
 
     restore_parser = commands.add_parser("restore", allow_abbrev=False)
     restore_parser.add_argument("--config", type=Path)
     restore_parser.add_argument("--bundle", type=Path, required=True)
-    # PostgreSQL only: the cairn_owner role's password file, and the
+    # The cairn_owner role's password file, and the
     # operator's statement that the bundle comes from this instance's own
     # backup chain and stayed in their custody (D10).
     restore_parser.add_argument("--owner-password-file", type=Path)
@@ -196,39 +196,22 @@ def _parser() -> argparse.ArgumentParser:
     migrate_store = store_commands.add_parser("migrate", allow_abbrev=False)
     migrate_store.add_argument("--config", type=Path)
     migrate_store.add_argument("--owner-password-file", type=Path, required=True)
-    _move_arguments(store_commands.add_parser("move", allow_abbrev=False))
-    _move_arguments(commands.add_parser("store-move", allow_abbrev=False))
     return parser
-
-
-def _move_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.description = (
-        "Move a stopped SQLite installation into a dedicated empty PostgreSQL database."
-    )
-    parser.epilog = (
-        "If the result is unknown, keep the target out of service. As the owner, "
-        "check that the original transaction has settled, then inspect the schema "
-        "and loaded instance, check the effective object grants, or compare the exact "
-        "activation run ID and archive digest. "
-        "Keep an activated target. Recreate a disposable target only after confirming "
-        "a failure before activation. Save the receipt fields from stdout if activated "
-        "and the receipt file could not be written."
-    )
-    parser.add_argument("--config", type=Path)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--source-dir", type=Path, help="Stopped SQLite data directory")
-    source.add_argument("--bundle", type=Path, help="v0.11 SQLite backup directory")
-    parser.add_argument("--owner-password-file", type=Path, required=True)
-    parser.add_argument("--receipt", type=Path, required=True, metavar="DIR")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if list(argv[:1]) == ["store-move"] or list(argv[:2]) == ["store", "move"]:
-        try:
-            return _run_store_move(argv)
-        finally:
-            del argv
+        # As the PostgreSQL commands' refusals: if stderr is broken or
+        # closed, the line stays with the exit status (``_ReportExit``).
+        return _emit_line_error(
+            {
+                "status": "error",
+                "code": "store_move_removed",
+                "hint": _STORE_MOVE_REMOVED_HINT,
+            },
+            2,
+        )
     arguments = _parser().parse_args(argv)
     if arguments.command == "store":
         if arguments.store_command == "secrets":
@@ -238,43 +221,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         cast(Path | None, arguments.config),
         os.environ,
     )
+    command = cast(str, arguments.command)
     try:
         config = load_config(config_path)
     except ConfigError as error:
         return _emit_config_error(error)
 
-    command = cast(str, arguments.command)
-    if config.store is not None and command in _NOT_ON_POSTGRES:
-        return _emit_error("not_supported_on_postgres", 4)
-    if command in {"migrate", "verify"}:
-        return _run_catalogue_command(command, config)
-    if command == "rebuild-index" and config.store is not None:
+    if command == "verify":
+        return _run_verify(config)
+    if command == "derive-descriptors":
+        return derive_descriptors.run(arguments, config)
+    if command == "rebuild-index":
         return _stage_postgres_index(config, rebuild=True, dry_run=False)
-    if command == "repair-index" and config.store is not None:
+    if command == "repair-index":
         return _stage_postgres_index(
             config, rebuild=False, dry_run=cast(bool, arguments.dry_run)
         )
-    if command == "rebuild-index":
-        return _run_rebuild_index(config)
-    if command == "repair-index":
-        return _run_repair_index(config, dry_run=cast(bool, arguments.dry_run))
     if command == "backup":
-        password = cast(Path | None, arguments.backup_password_file)
-        if config.store is not None:
-            return _run_pg_backup(config, cast(Path, arguments.output), password)
-        if password is not None:
-            return _emit_error("invalid_arguments", 2)
-        return _run_backup(config, cast(Path, arguments.output))
+        return _run_pg_backup(
+            config,
+            cast(Path, arguments.output),
+            cast(Path | None, arguments.backup_password_file),
+        )
     if command == "restore":
-        password = cast(Path | None, arguments.owner_password_file)
-        attested = cast(bool, arguments.attest_trusted_source)
-        if config.store is not None:
-            return _run_pg_restore(
-                config, cast(Path, arguments.bundle), password, attested=attested
-            )
-        if password is not None or attested:
-            return _emit_error("invalid_arguments", 2)
-        return _run_restore(config, cast(Path, arguments.bundle))
+        return _run_pg_restore(
+            config,
+            cast(Path, arguments.bundle),
+            cast(Path | None, arguments.owner_password_file),
+            attested=cast(bool, arguments.attest_trusted_source),
+        )
     if command in {"bootstrap", "recover"}:
         return _run_bootstrap_command(command, config, arguments)
     if command == "serve":
@@ -294,73 +269,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-class _InvalidMoveArguments(Exception):
-    pass
-
-
-class _MoveArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        raise _InvalidMoveArguments
-
-    def print_help(self, file: "SupportsWrite[str] | None" = None) -> None:
-        document = self.format_help().removesuffix("\n")
-        with suppress(BaseException):
-            _write_move_line(sys.stdout if file is None else file, document)
-
-
-class _MoveInterrupted(BaseException):
-    """Checkpoint unwind, including through reader error translation."""
-
-
-class _MoveSignalOwnerRequired(Exception):
-    pass
-
-
-class _MoveCancellation:
-    pending = False
-
-    def _record(self, signum: int, frame: object) -> None:
-        self.pending = True
-
-    def checkpoint(self) -> None:
-        if self.pending:
-            raise _MoveInterrupted("move_interrupted")
-
-
-@contextmanager
-def _move_signals() -> Iterator[_MoveCancellation]:
-    if threading.current_thread() is not threading.main_thread():
-        raise _MoveSignalOwnerRequired
-    interrupt = signal.getsignal(signal.SIGINT)
-    terminate = signal.getsignal(signal.SIGTERM)
-    if interrupt is None or terminate is None:
-        raise _MoveSignalOwnerRequired
-
-    cancellation = _MoveCancellation()
-    with ExitStack() as handlers:
-        for signum, previous in (
-            (signal.SIGINT, interrupt),
-            (signal.SIGTERM, terminate),
-        ):
-            handlers.callback(signal.signal, signum, previous)
-            signal.signal(signum, cancellation._record)
-        yield cancellation
-
-
-class _MoveExit(int):
+class _ReportExit(int):
     """Expose the closed diagnostic to embedded callers if stderr fails."""
 
     diagnostic: dict[str, object]
 
-    def __new__(cls, code: int, diagnostic: dict[str, object]) -> "_MoveExit":
+    def __new__(cls, code: int, diagnostic: dict[str, object]) -> "_ReportExit":
         result = super().__new__(cls, code)
         result.diagnostic = diagnostic
         return result
 
 
-def _write_move_line(stream: "SupportsWrite[str] | None", document: str) -> None:
+def _write_line(stream: "SupportsWrite[str] | None", document: str) -> None:
     if stream is None:
-        raise OSError("move output unavailable")
+        raise OSError("output unavailable")
     line = document + "\n"
     fileno = getattr(stream, "fileno", None)
     try:
@@ -371,7 +293,7 @@ def _write_move_line(stream: "SupportsWrite[str] | None", document: str) -> None
     if fd is None:
         # Embedded callers can supply a stream without an OS descriptor.
         if stream.write(line) != len(line):
-            raise OSError("incomplete move output")
+            raise OSError("incomplete output")
         flush = getattr(stream, "flush", None)
         if flush is not None:
             flush()
@@ -382,138 +304,16 @@ def _write_move_line(stream: "SupportsWrite[str] | None", document: str) -> None
     while remaining:
         count = os.write(fd, remaining)
         if count == 0:
-            raise OSError("incomplete move output")
+            raise OSError("incomplete output")
         remaining = remaining[count:]
 
 
-def _emit_move_error(
-    payload: dict[str, object],
-    exit_code: int,
-    *,
-    scrub: Callable[[BaseException], None] | None = None,
-) -> int:
+def _emit_line_error(payload: dict[str, object], exit_code: int) -> int:
     try:
-        _write_move_line(sys.stderr, json.dumps(payload, sort_keys=True))
-    except BaseException as error:
-        if scrub is not None:
-            with suppress(BaseException):
-                scrub(error)
-        return _MoveExit(exit_code, payload)
+        _write_line(sys.stderr, json.dumps(payload, sort_keys=True))
+    except BaseException:
+        return _ReportExit(exit_code, payload)
     return exit_code
-
-
-def _move_entry_error(code: str, exit_code: int) -> int:
-    return _emit_move_error(
-        {"status": "error", "code": code, "recovery": "fix_and_retry"}, exit_code
-    )
-
-
-def _run_store_move(argv: Sequence[str]) -> int:
-    if sys.exception() is not None:
-        return _move_entry_error("move_called_while_handling_error", 4)
-
-    with ExitStack() as handlers:
-        cancellation = None
-        entry_error = None
-        try:
-            cancellation = handlers.enter_context(_move_signals())
-            from cairn.operations.move import MoveError, _scrub_move_error, move_store
-        except _MoveSignalOwnerRequired:
-            entry_error = ("move_requires_signal_owner", 4)
-        except BaseException as error:
-            interrupted = not isinstance(error, Exception) or (
-                cancellation is not None and cancellation.pending
-            )
-            entry_error = ("move_interrupted" if interrupted else "move_failed", 3)
-        if entry_error is not None:
-            del argv
-            return _move_entry_error(*entry_error)
-
-        assert cancellation is not None
-        failure: MoveError | None = None
-        arguments = None
-        try:
-            cancellation.checkpoint()
-            offset = 2 if argv[0] == "store" else 1
-            parser = _MoveArgumentParser(
-                prog="cairn " + " ".join(argv[:offset]), allow_abbrev=False
-            )
-            _move_arguments(parser)
-            arguments = parser.parse_args(argv[offset:])
-            cancellation.checkpoint()
-            try:
-                config = load_config(resolve_config_path(arguments.config, os.environ))
-            finally:
-                cancellation.checkpoint()
-        except BaseException as error:
-            if arguments is None and isinstance(error, SystemExit) and error.code == 0:
-                return 0
-            if isinstance(error, _InvalidMoveArguments):
-                code, exit_code = "invalid_arguments", 2
-            elif isinstance(error, ConfigError):
-                # The configuration reader owns the code. Its field may be caller text.
-                code, exit_code = error.code, 2
-            elif isinstance(error, Exception):
-                code, exit_code = "invalid_config", 2
-            else:
-                code, exit_code = "move_interrupted", 3
-            _scrub_move_error(error)
-        else:
-            try:
-                move_store(
-                    config,
-                    source_dir=arguments.source_dir,
-                    bundle=arguments.bundle,
-                    owner_password_file=arguments.owner_password_file,
-                    receipt_dir=arguments.receipt,
-                    _cancellation=cancellation,
-                    show_receipt=lambda document: _write_move_line(
-                        sys.stdout, document
-                    ),
-                )
-                return 0
-            except MoveError as error:
-                code = error.code
-                exit_code = (
-                    3
-                    if code
-                    in {
-                        "activation_outcome_unknown",
-                        "catalogue_unavailable",
-                        "data_unavailable",
-                        "move_failed",
-                        "move_interrupted",
-                        "move_outcome_unknown",
-                        "move_receipt_failed",
-                    }
-                    else 4
-                )
-                failure = error
-                _scrub_move_error(error)
-            finally:
-                del config
-        finally:
-            del argv, arguments
-
-        payload: dict[str, object] = {"status": "error", "code": code}
-        if failure is not None:
-            payload["recovery"] = failure.recovery
-            if failure.phase is not None:
-                payload["phase"] = failure.phase
-            if failure.table:
-                payload["table"] = failure.table
-            if failure.constraint:
-                payload["constraint"] = failure.constraint
-            if failure.receipt is not None:
-                payload["run_id"] = str(failure.receipt.run_id)
-                payload["archive_sha256"] = failure.receipt.archive_sha256
-            if failure.transaction_id is not None:
-                payload["transaction_id"] = failure.transaction_id
-                if failure.phase == "grants":
-                    payload["owner_check"] = "effective_object_grants"
-        elif code == "move_interrupted":
-            payload["recovery"] = "fix_and_retry"
-        return _emit_move_error(payload, exit_code, scrub=_scrub_move_error)
 
 
 def _run_store_secrets(arguments: argparse.Namespace) -> int:
@@ -550,6 +350,7 @@ def _run_store_provisioning(arguments: argparse.Namespace) -> int:
     from cairn.catalogue.pg_migration import _RECREATE, _RECREATE_DEFINITION
 
     operation = arguments.store_command
+    payload: dict[str, object]
     try:
         if operation == "bootstrap":
             outcome = pg_provisioning.bootstrap_store(
@@ -561,47 +362,63 @@ def _run_store_provisioning(arguments: argparse.Namespace) -> int:
                 marker_file=arguments.marker,
             )
         else:
+            # A configuration without ``store:`` is refused at load
+            # (``store_required``).
             config = load_config(resolve_config_path(arguments.config, os.environ))
-            if config.store is None:
-                return _emit_error("postgres_store_required", 4)
-            outcome = pg_provisioning.migrate_store(
+            result = pg_provisioning.migrate_store(
                 config.store, config.instance_id, arguments.owner_password_file
             )
     except ConfigError as error:
         return _emit_config_error(error)
     except pg_provisioning.PgProvisionError as error:
-        payload: dict[str, object] = {"status": "error", "code": error.code}
+        payload = {"status": "error", "code": error.code}
         if error.missing_usage is not None:
             payload["role"], payload["schema"] = error.missing_usage
         if error.code == "catalogue_history_mismatch":
             payload["hint"] = _RECREATE
         if error.code == "catalogue_definition_mismatch":
             payload["hint"] = _RECREATE_DEFINITION
+        if error.code == "catalogue_schema_ahead" and error.hint is not None:
+            payload["hint"] = error.hint
         print(json.dumps(payload, sort_keys=True), file=sys.stderr)
         return error.exit_code
     except KeyboardInterrupt:
         return _emit_error("provisioning_interrupted", 3)
-    print(
-        json.dumps(
-            {"status": "ok", "operation": operation, "outcome": outcome}, sort_keys=True
-        )
-    )
+    if operation == "bootstrap":
+        payload = {"status": "ok", "operation": operation, "outcome": outcome}
+    else:
+        payload = _store_migration_payload(result)
+    print(json.dumps(payload, sort_keys=True))
     return 0
 
 
-def _run_catalogue_command(command: str, config: CairnConfig) -> int:
+def _store_migration_payload(result: Created | Current | Migrated) -> dict[str, object]:
+    """``cairn store migrate``'s result: its outcome and the schema version
+    the catalogue now holds; ``migrated`` adds the version it held and the
+    names of the steps applied, in order."""
+    payload: dict[str, object] = {
+        "status": "ok",
+        "operation": "migrate",
+        "schema_version": result.version,
+    }
+    if isinstance(result, Created):
+        payload["outcome"] = "created"
+    elif isinstance(result, Current):
+        payload["outcome"] = "current"
+    else:
+        payload["outcome"] = "migrated"
+        payload["previous_schema_version"] = result.previous_version
+        payload["applied"] = list(result.applied)
+    return payload
+
+
+def _run_verify(config: CairnConfig) -> int:
     try:
-        if command == "migrate":
-            result = migrate_catalogue(config, lambda: datetime.now(UTC))
-            payload = _migration_payload(result, config.instance_id)
-        else:
-            report = verify_catalogue(config)
-            payload = _verification_payload(report)
+        report = verify_catalogue(config)
+        payload = _verification_payload(report)
     except VerificationError as error:
         exit_code = 3 if error.code == "catalogue_unavailable" else 4
         return _emit_error(error.code, exit_code, detail=error.detail)
-    except MigrationError as error:
-        return _emit_error(error.code, 4)
     except ConfigError as error:
         return _emit_config_error(error)
     except PackagingError as error:
@@ -614,207 +431,6 @@ def _run_catalogue_command(command: str, config: CairnConfig) -> int:
         return _emit_error("internal_error", 3)
     print(json.dumps(payload, sort_keys=True))
     return 0
-
-
-def _run_rebuild_index(config: CairnConfig) -> int:
-    """P-45: clear the retrieval index and re-project every fact from the
-    catalogue, under the instance lease so it cannot run beneath a serving
-    instance.
-
-    Exits non-zero on any projection failure. A partial rebuild that
-    reported success would be the worst outcome available: the index would
-    be quietly missing facts with nothing to say so, and retrieval's
-    silent-discard discipline means a caller could never tell.
-    """
-    if not config.graphiti.enabled:
-        return _emit_error("retrieval_index_disabled", 4)
-
-    owner = open_owner(config)
-    try:
-        owned = owner.acquire()
-    except LeaseError as error:
-        return _emit_error(error.code, 3 if error.code == "data_unavailable" else 4)
-    # Graphiti may query FalkorDB while constructing the adapter. Install the
-    # dependency-log quarantine before that boundary so a failed setup query
-    # cannot emit its full parameters (I-32).
-    logger = configure_logging(sys.stderr)
-    owned_index = None
-    # R5/I-25: one in-process writer gate for the whole rebuild — the
-    # extraction-cache store inside ``_default_index`` and
-    # ``CatalogueTransactions`` must serialise on the same lock, not two.
-    writer_gate = threading.Lock()
-    try:
-        store = owned.store
-        index, owned_index = _default_index(
-            config, store=store, writer_gate=writer_gate, safe_logger=logger
-        )
-        if index is None:
-            return _emit_error("retrieval_index_disabled", 4)
-        report = rebuild_index(
-            store,
-            CatalogueTransactions(
-                store,
-                writer_gate=writer_gate,
-                clock=lambda: datetime.now(UTC),
-                uuid_factory=uuid4,
-            ),
-            index,
-            uuid_factory=uuid4,
-            chunk_size=config.delivery.chunk_size,
-            # Safe events to stderr, the JSON report to stdout: a chunked
-            # rebuild that demotes must say so (P-82 gate-4 ruling,
-            # 25 August 2026), and only ``projection_bulk_demoted`` and
-            # its fellow safe events travel this way.
-            logger=logger,
-        )
-    except AdapterCredentialError as error:
-        # Caught ahead of the blanket handler below, which would otherwise
-        # turn a nameable credential refusal into "internal_error". This
-        # command builds the real adapter too, so I-92 governs it as much
-        # as it governs ``serve``.
-        return _emit_credential_error(error)
-    except (CatalogueStorageError, CatalogueTransactionError):
-        return _emit_error("catalogue_unavailable", 3)
-    except Exception:
-        return _emit_error("internal_error", 3)
-    finally:
-        # This command builds the real adapter too, so it owns the same
-        # driver and event-loop thread the server does and closes it on
-        # every exit path it can reach. The process is about to end either
-        # way, but a command that leaves a daemon thread and an open
-        # connection for interpreter shutdown to deal with is relying on
-        # luck rather than releasing what it took.
-        #
-        # The one path this cannot cover: if ``_default_index`` raises
-        # after constructing the adapter internally — the compatibility
-        # guards in ``_construct_graphiti`` do exactly that on a
-        # graphiti-core version drift — the assignment above never
-        # completed, so there is no handle here to close and the driver
-        # and its daemon loop thread are left to interpreter shutdown.
-        # Bounded, because that raise ends the command (and the process)
-        # rather than being retried; closing it properly would mean
-        # giving the constructor its own cleanup, not widening this.
-        if owned_index is not None:
-            owned_index.close()
-        owner.release()
-
-    complete = report.failed == 0 and report.unreadable == 0
-    # "ok" beside exit 4 told the operator the opposite of what the exit
-    # code did, on the one path where the index is left incomplete and
-    # believing the wrong one of the two matters most. The counts stay on
-    # stdout either way — a partial rebuild is a reportable outcome, not an
-    # error with nothing to say.
-    print(
-        json.dumps(
-            {
-                "status": "ok" if complete else "partial",
-                "instance_id": str(config.instance_id),
-                "projected": report.projected,
-                "failed": report.failed,
-                "unreadable": report.unreadable,
-                "superseded_rows": report.superseded_rows,
-            },
-            sort_keys=True,
-        )
-    )
-    return 0 if complete else 4
-
-
-def _run_repair_index(config: CairnConfig, *, dry_run: bool) -> int:
-    """I-99: re-project only the facts the index owes, uncapped,
-    under the instance lease like ``rebuild-index``.
-
-    Enqueues a row per torn or absent fact, then drains the whole outbox
-    as a serving instance would on start, until it empties or a pass
-    delivers nothing. ``--dry-run`` audits and reports without writing.
-    Exits non-zero while anything is still owed, including refused
-    episodes no fact explains, which only ``rebuild-index`` clears.
-    """
-    if not config.graphiti.enabled:
-        return _emit_error("retrieval_index_disabled", 4)
-
-    owner = open_owner(config)
-    try:
-        owned = owner.acquire()
-    except LeaseError as error:
-        return _emit_error(error.code, 3 if error.code == "data_unavailable" else 4)
-    logger = configure_logging(sys.stderr)
-    owned_index = None
-    writer_gate = threading.Lock()
-    delivered = 0
-    remaining = 0
-    try:
-        store = owned.store
-        index, owned_index = _default_index(
-            config, store=store, writer_gate=writer_gate, safe_logger=logger
-        )
-        if index is None:
-            return _emit_error("retrieval_index_disabled", 4)
-        auditor = coverage_auditor(index)
-        if auditor is None:
-            return _emit_error("repair_unsupported", 4)
-        transactions = CatalogueTransactions(
-            store,
-            writer_gate=writer_gate,
-            clock=lambda: datetime.now(UTC),
-            uuid_factory=uuid4,
-        )
-        report = repair_index(
-            transactions,
-            auditor,
-            uuid_factory=uuid4,
-            cap=None,
-            dry_run=dry_run,
-            logger=logger,
-        )
-        while not dry_run:
-            drained = deliver_projection_outbox(
-                transactions,
-                index,
-                clock=lambda: datetime.now(UTC),
-                limit=max(100, config.delivery.chunk_size),
-                chunk_size=config.delivery.chunk_size,
-                logger=logger,
-            )
-            delivered += drained.delivered
-            remaining = drained.remaining
-            if remaining == 0 or drained.delivered == 0:
-                break
-    except AdapterCredentialError as error:
-        return _emit_credential_error(error)
-    except (CatalogueStorageError, CatalogueTransactionError):
-        return _emit_error("catalogue_unavailable", 3)
-    except Exception:
-        return _emit_error("internal_error", 3)
-    finally:
-        # The same ownership, and the same uncovered constructor path, as
-        # ``_run_rebuild_index``.
-        if owned_index is not None:
-            owned_index.close()
-        owner.release()
-
-    # A dry run drains nothing, so a fact the audit found torn or missing is
-    # still owed when a row already covers it (an interrupted repair): only
-    # its new rows are in ``targets``.
-    owed = len(report.affected) if dry_run else remaining
-    complete = owed == 0 and report.unrepairable == 0
-    print(
-        json.dumps(
-            {
-                "status": "ok" if complete else "partial",
-                "instance_id": str(config.instance_id),
-                "dry_run": dry_run,
-                "affected": len(report.affected),
-                "targets": report.targets,
-                "enqueued": report.enqueued,
-                "unrepairable": report.unrepairable,
-                "delivered": delivered,
-                "remaining": remaining,
-            },
-            sort_keys=True,
-        )
-    )
-    return 0 if complete else 4
 
 
 def _stage_postgres_index(config: CairnConfig, *, rebuild: bool, dry_run: bool) -> int:
@@ -911,140 +527,9 @@ def _stage_postgres_index(config: CairnConfig, *, rebuild: bool, dry_run: bool) 
     return 0 if payload["status"] == "ok" else 4
 
 
-def _run_backup(config: CairnConfig, output: Path) -> int:
-    """P-65: the coordinated backup bundle, as a local command that never
-    becomes an HTTP route (I-35). Runs beside a live ``serve`` without the
-    data-directory lease; the ``BEGIN IMMEDIATE`` barrier inside
-    ``create_backup`` is what fixes the audit boundary."""
-    try:
-        result = create_backup(config, output, clock=lambda: datetime.now(UTC))
-    except BackupError as error:
-        return _emit_error(error.code, 4)
-    except CatalogueContention:
-        # Another writer outlasted the busy timeout while the barrier was
-        # being taken — the I-49 retryable failure, surfaced by its code.
-        return _emit_error("dependency_unavailable", 3)
-    except CatalogueStorageError:
-        return _emit_error("catalogue_unavailable", 3)
-    except Exception:
-        return _emit_error("internal_error", 3)
-    print(json.dumps(_backup_payload(result), sort_keys=True))
-    return 0
-
-
-def _backup_payload(result: BackupResult) -> dict[str, object]:
-    return {
-        "status": "ok",
-        "operation": "backup",
-        "instance_id": str(result.instance_id),
-        "bundle": str(result.bundle_path),
-        # The measured barrier window P-65 requires the acceptance run to
-        # record; the command is where the measurement exists.
-        "barrier_ms": round(result.barrier_ms, 3),
-        "members": [
-            {
-                "name": member.name,
-                "bytes": member.byte_count,
-                "sha256": member.sha256,
-            }
-            for member in result.members
-        ],
-    }
-
-
-# Every restore refusal raised after the lease is taken leaves the target
-# dirty and so carries P-66's recovery instruction. Four are post-install
-# and leave the members in place for diagnosis — including a boundary
-# read the installed catalogue refuses, and a lease release that fails
-# after a restore that otherwise succeeded; ``install_failed`` can leave
-# a partly written member, and even ``digest_mismatch`` — which installs
-# nothing — leaves the lease file, which is enough to make the next
-# attempt refuse the directory as non-empty. The target is a disposable
-# empty volume, so the answer is the same in every case: delete it and
-# retry (P-66's failure posture). Refusals before the lease leave the
-# directory untouched and carry no recovery.
-_DIRTY_TARGET_RESTORE_CODES = frozenset(
-    {
-        "digest_mismatch",
-        "install_failed",
-        "attic_integrity_failed",
-        "audit_boundary_mismatch",
-        "audit_boundary_unreadable",
-        "lease_release_failed",
-    }
-)
-
-
-def _run_restore(config: CairnConfig, bundle: Path) -> int:
-    """P-66: the inverse local command (I-35), targeting a replacement
-    deployment. Refusals before install leave the data directory holding
-    at most the lease file; failures after install leave the members for
-    diagnosis."""
-    try:
-        result = restore_bundle(config, bundle)
-    except RestoreError as error:
-        payload: dict[str, object] = {"status": "error", "code": error.code}
-        if error.member is not None:
-            payload["member"] = error.member
-        if error.recovery_required or error.code in _DIRTY_TARGET_RESTORE_CODES:
-            payload["recovery"] = "delete_data_directory_and_retry"
-        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
-        return 4
-    except VerificationError as error:
-        # Reachable only after the members are installed; the files stay.
-        print(
-            json.dumps(
-                {
-                    "status": "error",
-                    "code": error.code,
-                    "recovery": "delete_data_directory_and_retry",
-                },
-                sort_keys=True,
-            ),
-            file=sys.stderr,
-        )
-        return 3 if error.code == "catalogue_unavailable" else 4
-    except LeaseError as error:
-        return _emit_error(error.code, 3 if error.code == "data_unavailable" else 4)
-    except CatalogueStorageError:
-        return _emit_error("catalogue_unavailable", 3)
-    except Exception:
-        return _emit_error("internal_error", 3)
-    print(json.dumps(_restore_payload(result), sort_keys=True))
-    return 0
-
-
-def _restore_payload(result: RestoreResult) -> dict[str, object]:
-    return {
-        "status": "ok",
-        "operation": "restore",
-        "instance_id": str(result.instance_id),
-        "bundle": str(result.bundle_path),
-        "members": [
-            {
-                "name": member.name,
-                "bytes": member.byte_count,
-                "sha256": member.sha256,
-            }
-            for member in result.members
-        ],
-        # The verified boundary (P-66 step 7): the installed catalogue's
-        # heads, proven equal to the manifest's declaration.
-        "audit_boundary": [
-            {
-                "chain_kind": head.chain_kind,
-                "chain_identity": head.chain_identity,
-                "sequence": head.sequence,
-                "head_digest": head.head_digest,
-            }
-            for head in result.audit_boundary
-        ],
-    }
-
-
 # PostgreSQL backup and restore (plan slice 8, PR 8.7). Exit 3 for an
 # unavailable dependency, a timeout, an interrupt or an unknown outcome;
-# exit 4 for every other closed refusal, as ``_run_store_move`` splits them.
+# exit 4 for every other closed refusal.
 _PG_BACKUP_EXIT_3 = frozenset({"data_unavailable", "tool_failed", "tool_timeout"})
 _PG_RESTORE_EXIT_3 = _PG_BACKUP_EXIT_3 | {
     "restore_interrupted",
@@ -1054,8 +539,8 @@ _PG_RESTORE_EXIT_3 = _PG_BACKUP_EXIT_3 | {
 }
 
 # What restore guarantees about its target for each code, as ``recovery``
-# (the vocabulary of ``store move``). ``restore_pg_bundle`` does not say
-# which step refused, so a code raised both before and after the load
+# (the vocabulary of the v2 ``store move``). ``restore_pg_bundle`` does not
+# say which step refused, so a code raised both before and after the load
 # carries the weaker guarantee, ``owner_check_required``, the default.
 # Refused before the load started: no Cairn schema was created by this run,
 # and the same target can be used again once the cause is fixed. Every
@@ -1088,6 +573,8 @@ _RESTORE_TARGET_LOADED = frozenset(
         "catalogue_history_mismatch",
         "catalogue_identity_mismatch",
         "catalogue_not_migrated",
+        "catalogue_schema_ahead",
+        "catalogue_schema_behind",
         "post_load_failed",
         "post_load_outcome_unknown",
         "store_default_privileges",
@@ -1116,8 +603,8 @@ _ACTIVATION_UNKNOWN_NOTE = "activation_outcome_unknown: "
 
 def _emit_pg_error(code: str, exit_code: int, **fields: str) -> int:
     """One closed line on stderr. If stderr itself fails, the line stays
-    with the exit status (``_MoveExit``) and no traceback is printed."""
-    return _emit_move_error({"status": "error", "code": code, **fields}, exit_code)
+    with the exit status (``_ReportExit``) and no traceback is printed."""
+    return _emit_line_error({"status": "error", "code": code, **fields}, exit_code)
 
 
 def _sigint_handler() -> object | None:
@@ -1143,11 +630,11 @@ def _restore_sigint(previous: object | None) -> None:
 def _report_pg_success(payload: dict[str, object], failure: dict[str, str]) -> int:
     """The success line on stdout, written once. The operation has already
     succeeded, so if the stream is closed or broken, ``failure``'s closed
-    fields say so on stderr with exit 3 (as ``store move`` does)."""
+    fields say so on stderr with exit 3."""
     try:
-        _write_move_line(sys.stdout, json.dumps(payload, sort_keys=True))
+        _write_line(sys.stdout, json.dumps(payload, sort_keys=True))
     except (OSError, ValueError):
-        return _emit_move_error({"status": "error", **failure}, 3)
+        return _emit_line_error({"status": "error", **failure}, 3)
     return 0
 
 
@@ -1400,26 +887,6 @@ def _recovery_payload(
     }
 
 
-def _migration_payload(
-    result: Created | Advanced | Current,
-    instance_id: UUID,
-) -> dict[str, object]:
-    if isinstance(result, Created):
-        starting_version = 0
-    elif isinstance(result, Advanced):
-        starting_version = result.previous_version
-    else:
-        starting_version = result.version
-    return {
-        "status": "ok",
-        "operation": "migrate",
-        "instance_id": str(instance_id),
-        "starting_version": starting_version,
-        "ending_version": result.version,
-        "applied_versions": list(range(starting_version + 1, result.version + 1)),
-    }
-
-
 def _verification_payload(report: VerificationReport) -> dict[str, object]:
     """The inventory of a verification that found nothing. On PostgreSQL it
     also carries the Attic's search check, apart from custody, which has
@@ -1608,6 +1075,8 @@ def _emit_config_error(error: ConfigError) -> int:
         payload["field"] = error.field
     if error.variable is not None:
         payload["variable"] = error.variable
+    if error.hint is not None:
+        payload["hint"] = error.hint
     print(json.dumps(payload, sort_keys=True), file=sys.stderr)
     return 2
 

@@ -41,6 +41,7 @@ from psycopg import sql
 from psycopg.abc import PQGen
 
 from cairn.catalogue import pg_migration
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.pg_definition import SCHEMAS, definition_digest
 from cairn.catalogue.pg_lease import (
     READ_GATE,
@@ -88,17 +89,16 @@ from cairn.catalogue.pg_startup import (
 from cairn.catalogue.pg_startup import (
     CODES as STARTUP_CODES,
 )
-from cairn.catalogue.postgres_store import DEFAULT_TIMEOUT_MS, PostgresStore
+from cairn.catalogue.postgres_store import DEFAULT_TIMEOUT_MS
 from cairn.catalogue.postgres_verifier import STORE_MARKER
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.verification import VerificationError, verify_store
 from cairn.operations import pg_tools
-from cairn.operations.backup import MANIFEST_FILENAME, AuditChainHead, BundleMember
-from cairn.operations.move_inventory import TARGET_TABLES
+from cairn.operations.backup_common import (
+    MANIFEST_FILENAME,
+    AuditChainHead,
+    BundleMember,
+)
 from cairn.operations.pg_backup import (
     ARCHIVE_NAME,
     PG_BACKUP_SCHEMA_VERSION,
@@ -109,7 +109,12 @@ from cairn.operations.pg_backup import (
     _check_archive,
     _write_all,
 )
-from cairn.operations.restore import RestoreError, _hex_digest, _validated_boundary
+from cairn.operations.pg_tables import TARGET_TABLES
+from cairn.operations.restore_common import (
+    RestoreError,
+    _hex_digest,
+    _validated_boundary,
+)
 from cairn.runtime.config import CairnConfig, ConfigError, StoreConfig
 from cairn.runtime.lease import LeaseError
 from cairn.runtime.logging import quiet_postgres_driver
@@ -438,8 +443,6 @@ def _load_bundle(
         raise PgRestoreError("instance_mismatch")
     if attested is not True:
         raise PgRestoreError("provenance_unattested")
-    if config.store is None:
-        raise PgRestoreError("store_value_invalid")
     baseline = load_pg_migration_set()
     _check_baseline(manifest, baseline)
     owner, app = _logins(config.store, password_file, baseline)
@@ -556,19 +559,15 @@ def _verify_loaded(
     )
     try:
         owned = owner.acquire()
-        store = owned.store
-        assert isinstance(store, PostgresStore)
 
         def check_heads(rows: list[Any]) -> None:
             if _audit_heads(rows) != manifest.audit_boundary:
                 raise VerificationError("audit_boundary_mismatch")
 
         report = verify_store(
-            store, manifest.instance_id, check_audit_heads=check_heads
+            owned.store, manifest.instance_id, check_audit_heads=check_heads
         )
-        generation = owned.postgres_generation
-        assert generation is not None
-        return generation, report.projection_outbox_depth
+        return owned.postgres_generation, report.projection_outbox_depth
     finally:
         owner.release()
 

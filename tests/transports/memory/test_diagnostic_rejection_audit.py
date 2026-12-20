@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
-from cairn.catalogue.sqlite import read_connection
 from cairn.catalogue.transactions import CatalogueContention, CatalogueTransactions
 
 
@@ -47,7 +46,7 @@ async def test_diagnostic_wire_denial_is_audited_without_untrusted_values(
         )
         assert result["failure"]["code"] == "invalid_request"
         assert result["failure"]["detail"]["rule"] == rule
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             rows = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose'"
             ).fetchall()
@@ -91,7 +90,7 @@ async def test_diagnostic_forbidden_idempotency_key_is_audited(
             key="11111111-1111-4111-8111-111111111111",
         )
         assert result["failure"]["detail"]["rule"] == "idempotency_key_forbidden"
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert (
                 con.execute(
                     "SELECT COUNT(*) FROM audit_events WHERE action_code = 'memory-diagnose' AND outcome = 'deny'"
@@ -116,7 +115,7 @@ async def test_rest_diagnostic_malformed_json_is_audited_after_authentication(
             content=b'{"PRIVATE-RAW-BODY":',
         )
         assert response.status_code == 400
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             rows = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose'"
             ).fetchall()
@@ -173,7 +172,7 @@ async def test_diagnostic_fingerprint_tracks_malformed_arguments_without_raw_sto
                 },
             )
             assert result["failure"]["code"] == "invalid_request"
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             rows = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose' ORDER BY sequence"
             ).fetchall()
@@ -207,7 +206,7 @@ async def test_rest_malformed_admission_fingerprint_tracks_read_bytes(
                 content=content,
             )
             assert response.status_code == 400
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             rows = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose' ORDER BY sequence"
             ).fetchall()

@@ -9,7 +9,7 @@ for its ``__post_init__`` side effect, so a violation there raises
 
 ``Classification`` and UUID-typed fields are deliberately not validated at
 this layer: no code in the closed ``CustodyValueError`` vocabulary covers
-them, mypy enforces their static type, migration 0003's ``CHECK`` constraints
+them, mypy enforces their static type, the catalogue's ``CHECK`` constraints
 back them at the storage layer, and Task 12's custody verification checks
 stored values. ``SourceType`` and ``TrustClass`` differ only because the
 approved vocabulary gave them dedicated codes.

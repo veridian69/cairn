@@ -1,48 +1,25 @@
-"""Every CHECK of SQLite schema 13 against its PostgreSQL translation (plan
-slice 3, Task A3).
+"""Independently stated PostgreSQL catalogue CHECK invariants.
 
-``pg_check_cases.json`` maps each SQLite CHECK to one PostgreSQL constraint
-and gives its cases, through a shape or directly. A shape is a template of
-the SQLite expression: the test matches the expression against it and builds
-the cases from the constants it finds there, so a bound or a class is never
-typed twice. Before any case runs, the test checks that the cases contain
-what the plan requires of them, derived from the expression on its own:
-an accepted and a refused value, both sides of every numeric bound, every
-enumeration member and a non-member, a value failing each position class
-of a pattern, NULL for a nullable column and one case per branch.
-
-Each case runs over the same prerequisite rows on both backends, in two
-transactions that are both rolled back: a control row valid in every
-column, then the same row with one value changed. A verdict counts only if
-the refusal is a CHECK of the right name: 23514 with the mapped constraint
-on PostgreSQL, ``SQLITE_CONSTRAINT_CHECK`` naming the constraint or its
-expression on SQLite. Two disagreements are recorded, once per constraint
-they reach, each with the outcome and the stage it is expected at on each
-backend.
-
-SQLite's side is a catalogue of schema 13 built by the packaged migrations
-without the runner's own rows (``sqlite_ddl.build_empty_catalogue``), so
-the singleton tables can take a row too. Its schema is held to the one the
-runner builds. The prerequisite rows satisfy the foreign keys and the
-insert guards (Task A4) of both.
+The case document declares rule parameters and positive and negative witnesses.
+Every whole-row case inserts a control and a one-value variant, checking the
+named CHECK, the earlier trigger or the deferred key at its own stage.
+Isolated probes exercise CHECKs that other constraints can mask. Their temporary
+tables take the predicate under test from PostgreSQL; all verdicts come from
+the case document and its boundary generators.
 """
 
 from __future__ import annotations
 
-import copy
 import functools
 import hashlib
 import itertools
 import json
 import random
 import re
-import shutil
-import sqlite3
 import string
 import zlib
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -50,14 +27,11 @@ from uuid import UUID
 
 import psycopg
 import pytest
-import test_pg_baseline as baseline
 from psycopg import errors
-from support import pg_catalogue, sqlite_ddl
+from support import pg_catalogue, served
+from support.catalogue_fixture import Catalogue
+from support.pg_schema_expectations import COLUMNS, FOREIGN_KEYS, ForeignKey
 from support.postgres import PostgresDatabase
-
-from cairn.bootstrap.procedures import bootstrap_realm
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME, _open_write_connection
 
 CHECK_CASES = Path(__file__).with_name("pg_check_cases.json")
 SCHEMA = pg_catalogue.SCHEMA
@@ -76,10 +50,6 @@ def _document() -> dict[str, Any]:
 DOCUMENT = _document()
 
 
-def _sqlite() -> sqlite_ddl.Schema:
-    return sqlite_ddl.final_schema()
-
-
 # --- Prerequisite rows -------------------------------------------------------------
 
 
@@ -90,7 +60,7 @@ def _uuid(n: int) -> str:
 AT = "2026-11-26T12:00:00.000000Z"
 DIGEST = bytes(32)
 REALM = "default"
-INSTANCE = str(sqlite_ddl.INSTANCE_ID)
+INSTANCE = "11111111-1111-4111-8111-111111111111"
 REFS = {
     "PRINCIPAL": _uuid(1),
     "EVENT": _uuid(2),
@@ -488,7 +458,7 @@ def _proposal_row(proposal: str, key: str, mutation: str) -> Row:
 
 
 def _world() -> list[tuple[str, Row]]:
-    """The rows every case stands on, valid under SQLite's CHECKs, keys and
+    """The rows every case stands on, valid under PostgreSQL's CHECKs, keys and
     insert guards, in an order that satisfies the immediate keys. Every
     deferred key of a control row has its parent here too."""
     d = _defaults()
@@ -627,27 +597,19 @@ def _decode_row(raw: dict[str, Any] | None) -> Row:
     return {column: _decode(value) for column, value in (raw or {}).items()}
 
 
-def _identity(entry: dict[str, Any]) -> tuple[str, str, str]:
-    if "name" in entry:
-        return (entry["table"], "name", entry["name"])
-    return (entry["table"], "expression", entry["expression"])
-
-
 @dataclass(frozen=True)
 class Spec:
-    """One SQLite CHECK, its entry and its PostgreSQL name."""
+    """One named PostgreSQL CHECK and its independent test declaration."""
 
-    entry: dict[str, Any] = field(hash=False, compare=False)
-    check: sqlite_ddl.Check
-    table: sqlite_ddl.Table = field(hash=False, compare=False)
+    entry: dict[str, Any]
 
     @property
-    def postgres(self) -> str:
-        return str(self.entry["postgres"])
+    def table(self) -> str:
+        return str(self.entry["table"])
 
     @property
-    def expression(self) -> str:
-        return self.check.expression
+    def constraint(self) -> str:
+        return str(self.entry["constraint"])
 
     @property
     def control(self) -> Row:
@@ -657,18 +619,8 @@ class Spec:
     def null_control(self) -> Row:
         return _decode_row(self.entry.get("null_control", self.entry.get("control")))
 
-    def column_type(self, column: str) -> str:
-        return self.table.column(column).declared_type.upper()
-
     def __str__(self) -> str:
-        return f"{self.table.name}.{self.postgres}"
-
-
-def _spec(entry: dict[str, Any]) -> Spec:
-    table = _sqlite().tables[entry["table"]]
-    found = [check for check in table.checks if check.identity() == _identity(entry)]
-    assert len(found) == 1, f"{_identity(entry)} is not one SQLite CHECK"
-    return Spec(entry, found[0], table)
+        return f"{self.table}.{self.constraint}"
 
 
 def _entries() -> list[dict[str, Any]]:
@@ -677,62 +629,32 @@ def _entries() -> list[dict[str, Any]]:
 
 
 def _entry_id(entry: dict[str, Any]) -> str:
-    return f"{entry['table']}:{entry['postgres']}"
+    return f"{entry['table']}:{entry['constraint']}"
 
 
-@functools.cache
-def _names() -> dict[tuple[str, tuple[str, str, str]], str]:
-    """(table, SQLite identity) to PostgreSQL name."""
-    return {
-        (entry["table"], _identity(entry)): entry["postgres"] for entry in _entries()
-    }
+# --- Values around the declared boundaries --------------------------------------------
 
-
-def _declaration_order(table: sqlite_ddl.Table) -> dict[str, int]:
-    """PostgreSQL name to the CHECK's position in SQLite's DDL."""
-    return {
-        _names()[(table.name, check.identity())]: index
-        for index, check in enumerate(table.checks)
-    }
-
-
-# --- Shapes ----------------------------------------------------------------------------
-
-TEMPLATES = {
-    "fixed_pattern": r"length\((?P<c>\w+)\) = (?P<n>\d+) AND (?P=c) GLOB "
-    r"'(?P<p>[^'*]*)' AND (?P=c) NOT GLOB '\*\[\^(?P<k>[^\]']*)\]\*'",
-    "label": r"length\((?P<c>\w+)\) BETWEEN (?P<lo>\d+) AND (?P<hi>\d+) AND "
-    r"substr\((?P=c), 1, 1\) GLOB '\[(?P<f>[^\]']*)\]'(?: AND substr\((?P=c), "
-    r"-1, 1\) GLOB '\[(?P<l>[^\]']*)\]')? AND (?P=c) NOT GLOB "
-    r"'\*\[\^(?P<k>[^\]']*)\]\*'",
-    "enumeration": r"(?P<c>\w+) (?:IN \((?P<m>'[^']*'(?:, ?'[^']*')*)\)"
-    r"|= '(?P<one>[^']*)')",
-    "integer_bound": r"(?P<c>\w+) (?:(?P<op>>=|>|=) (?P<n>-?\d+)"
-    r"|BETWEEN (?P<lo>-?\d+) AND (?P<hi>-?\d+))",
-    "byte_length": r"(?:typeof\((?P<t>\w+)\) = 'blob' AND )?length\((?P<c>\w+)\) "
-    r"(?:(?P<op>=|>) (?P<n>\d+)|BETWEEN (?P<lo>\d+) AND (?P<hi>\d+))",
-    "text_octets": r"length\(CAST\((?P<c>\w+) AS BLOB\)\) BETWEEN (?P<lo>\d+) "
-    r"AND (?P<hi>\d+)",
-    "char_length": r"length\((?P<c>\w+)\) = (?P<n>\d+)",
-    "json_array": r"json_valid\((?P<c>\w+)\) AND json_type\((?P=c)\) = 'array'"
-    r"(?: AND json_array_length\((?P=c)\) <= (?P<n>\d+))?"
-    r"(?P<canonical> AND (?P=c) = json\((?P=c)\))?",
-    "json_text": r"json_valid\((?P<c>\w+)\) AND length\(CAST\((?P=c) AS BLOB\)\) "
-    r"<= (?P<n>\d+)",
-    "json_bytes": r"(?:length\((?P<c>\w+)\) BETWEEN (?P<lo>\d+) AND (?P<hi>\d+) "
-    r"AND )?json_valid\(CAST\((?P<d>\w+) AS TEXT\)\)",
-    "uri": r"length\(CAST\((?P<c>\w+) AS BLOB\)\) BETWEEN (?P<lo>\d+) AND "
-    r"(?P<hi>\d+) AND (?P=c) NOT GLOB '\*\[\^(?P<k>[^\]']*)\]\*' AND "
-    r"instr\((?P=c), char\(58\)\) > (?P<at>\d+) AND substr\((?P=c), 1, 1\) GLOB "
-    r"'\[(?P<f>[^\]']*)\]' AND substr\((?P=c), 1, instr\((?P=c), char\(58\)\) "
-    r"- 1\) NOT GLOB '\*\[\^(?P<s>[^\]']*)\]\*'",
-    "chain": r"\( (?P<k>\w+) = '(?P<v1>[^']*)' AND (?P<a1>.+) \) OR "
-    r"\( (?P=k) = '(?P<v2>[^']*)' AND (?P<a2>.+) \)",
-    "rebuild": r"\( (?P<k>\w+) = '(?P<v>[^']*)' AND (?P<c>\w+) IS NULL \) OR "
-    r"\( (?P=k) <> '(?P=v)' AND (?P=c) IS NOT NULL AND (?P<a>.+) \)",
+UUID4 = {
+    "size": 36,
+    "pattern": "????????-????-4???-[89ab]???-????????????",
+    "characters": "0-9a-f-",
+}
+IDEMPOTENCY_UUID = {
+    "size": 36,
+    "pattern": "????????-????-????-[89ab]???-????????????",
+    "characters": "0-9a-f-",
+}
+TIMESTAMP = {
+    "size": 27,
+    "pattern": "????-??-??T??:??:??.??????Z",
+    "characters": "0-9TZ:.-",
+}
+FIXED_PATTERNS = {
+    "uuid4": UUID4,
+    "idempotency_uuid": IDEMPOTENCY_UUID,
+    "timestamp": TIMESTAMP,
 }
 
-# Characters outside most classes, ASCII and not, one of them four bytes.
 FOREIGN = ("x", "G", "A", " ", "\t", "\n", "é", "\u00a0", "\U0001f600", "_", ".")
 
 
@@ -741,35 +663,14 @@ class Case:
     label: str
     control: Row
     change: Row
-    # None: the spike's values, held to agreement only.
-    expect: str | None
+    expect: str
     branch: int | None = None
     # Other constraints the variant also violates, by PostgreSQL name.
     violates: tuple[str, ...] = ()
 
 
-def _unwrap(expression: str) -> tuple[str | None, str]:
-    """``c IS NULL OR inner``, with one pair of enclosing parentheses
-    removed from ``inner``: the column and the inner expression."""
-    match = re.fullmatch(r"(?P<c>\w+) IS NULL OR (?P<inner>.+)", expression)
-    if match is None:
-        return None, expression
-    inner = match["inner"]
-    if inner.startswith("( ") and inner.endswith(" )"):
-        tokens = sqlite_ddl.tokenise(inner)
-        if sqlite_ddl._closing(tokens, 0) == len(tokens) - 1:
-            inner = inner[2:-2]
-    return match["c"], inner
-
-
-def _template(name: str, expression: str) -> re.Match[str]:
-    match = re.fullmatch(TEMPLATES[name], expression)
-    assert match is not None, f"not of the shape {name}: {expression}"
-    return match
-
-
 def _members(spec: str) -> frozenset[str]:
-    """The characters of a GLOB class body: ranges, and '-' first or last
+    """The characters of a character class: ranges, and '-' first or last
     as itself."""
     members: set[str] = set()
     index = 0
@@ -786,7 +687,7 @@ def _members(spec: str) -> frozenset[str]:
 
 
 def _positions(pattern: str) -> list[frozenset[str] | None]:
-    """A GLOB pattern without '*', one entry per character: None for '?',
+    """A positional pattern without '*', one entry per character: None for '?',
     the allowed characters for a literal or a class."""
     positions: list[frozenset[str] | None] = []
     index = 0
@@ -825,11 +726,11 @@ def _substitute(value: str, index: int, character: str) -> str:
 
 
 def _fixed_pattern_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    size = int(match["n"])
-    allowed = _members(match["k"])
-    positions = _positions(match["p"])
+    size = int(rule["size"])
+    allowed = _members(rule["characters"])
+    positions = _positions(rule["pattern"])
     assert len(positions) == size, f"{column}: the pattern is not {size} long"
     digit = sorted(c for c in allowed if c.isalnum())[0]
     base = "".join(digit if p is None else sorted(p)[0] for p in positions)
@@ -915,12 +816,12 @@ def _fixed_pattern_cases(
 
 
 def _label_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    low, high = int(match["lo"]), int(match["hi"])
-    first = _members(match["f"])
-    last = _members(match["l"]) if match["l"] else None
-    allowed = _members(match["k"])
+    low, high = int(rule["minimum"]), int(rule["maximum"])
+    first = _members(rule["first"])
+    last = _members(rule["last"]) if "last" in rule else None
+    allowed = _members(rule["characters"])
     filler = sorted(first & (last or allowed) & allowed)[0]
     foreign = [c for c in FOREIGN if c not in allowed]
     cases = [Case("base", control, {column: filler * 3}, ACCEPT, branch)]
@@ -972,14 +873,33 @@ def _label_cases(
 
 
 def _enumeration_cases(
-    spec: Spec, match: re.Match[str], branch: int | None
+    spec: Spec,
+    rule: dict[str, Any],
+    branch: int | None,
+    *,
+    live_predicate: str | None = None,
 ) -> list[Case]:
-    column = match["c"]
-    members = (
-        [match["one"]]
-        if match["one"] is not None
-        else re.findall(r"'([^']*)'", match["m"])
-    )
+    column = rule["column"]
+    members: list[str] = rule["members"]
+    if live_predicate is not None:
+        # PostgreSQL deparses IN as = ANY (ARRAY[...]), or as equality
+        # for a singleton. Require the complete predicate to have this
+        # shape so a list in an unrelated branch cannot pass the check.
+        literal = r"'(?:[^']|'')*'::text"
+        if rule.get("nullable"):
+            prefix, suffix = rf"{column} IS NULL OR \(", r"\)"
+        else:
+            prefix = suffix = ""
+        match = re.fullmatch(
+            rf"{prefix}{column} = (?:ANY \(ARRAY\[({literal}(?:, {literal})*)\]\)|({literal})){suffix}",
+            live_predicate,
+        )
+        assert match is not None, f"{spec}: unexpected enumeration {live_predicate}"
+        live = {
+            value.replace("''", "'")
+            for value in re.findall(r"'((?:[^']|'')*)'::text", match[1] or match[2])
+        }
+        assert set(members) == live, f"{spec}: declared {members}, live {sorted(live)}"
     controls = {
         member: _decode_row(row)
         for member, row in spec.entry.get("member_controls", {}).items()
@@ -1013,16 +933,16 @@ def _enumeration_cases(
     return cases
 
 
-def _bounds(match: re.Match[str]) -> tuple[list[int], Callable[[int], bool]]:
-    if match["op"] is not None:
-        limit = int(match["n"])
+def _bounds(rule: dict[str, Any]) -> tuple[list[int], Callable[[int], bool]]:
+    if rule.get("operator") is not None:
+        limit = int(rule["size"])
         test: Callable[[int], bool] = {
             ">": lambda v: v > limit,
             ">=": lambda v: v >= limit,
             "=": lambda v: v == limit,
-        }[match["op"]]
+        }[rule["operator"]]
         return [limit], test
-    low, high = int(match["lo"]), int(match["hi"])
+    low, high = int(rule["minimum"]), int(rule["maximum"])
     return [low, high], lambda v: low <= v <= high
 
 
@@ -1032,9 +952,9 @@ def _points(bounds: list[int], floor: int | None = None) -> list[int]:
 
 
 def _integer_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    bounds, test = _bounds(match)
+    bounds, test = _bounds(rule)
     values = _points(bounds) + [2**63 - 1, -(2**63)]
     return [
         Case(
@@ -1049,15 +969,15 @@ def _integer_cases(
 
 
 def _byte_length_cases(
-    spec: Spec, match: re.Match[str], branch: int | None
+    spec: Spec, rule: dict[str, Any], branch: int | None
 ) -> list[Case]:
-    column = match["c"]
+    column = rule["column"]
     control = spec.control
-    base: bytes = (_defaults()[spec.table.name] | control)[column]
+    base: bytes = (_defaults()[spec.table] | control)[column]
     if spec.entry.get("only_control"):
         return [Case("the control value", control, {column: base}, ACCEPT, branch)]
     keyed = bool(spec.entry.get("keyed"))
-    bounds, test = _bounds(match)
+    bounds, test = _bounds(rule)
 
     def sized(size: int) -> bytes:
         return (base * (size // len(base) + 1))[:size]
@@ -1090,9 +1010,9 @@ def _byte_length_cases(
 
 
 def _text_octets_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    low, high = int(match["lo"]), int(match["hi"])
+    low, high = int(rule["minimum"]), int(rule["maximum"])
 
     def verdict(value: str) -> str:
         return ACCEPT if low <= len(value.encode()) <= high else REFUSE
@@ -1119,11 +1039,11 @@ def _text_octets_cases(
     ]
 
 
-def _char_length_cases(spec: Spec, match: re.Match[str]) -> list[Case]:
-    column, size = match["c"], int(match["n"])
+def _char_length_cases(spec: Spec, rule: dict[str, Any]) -> list[Case]:
+    column, size = rule["column"], int(rule["size"])
     control = spec.control
     if spec.entry.get("only_control"):
-        value = (_defaults()[spec.table.name] | control)[column]
+        value = (_defaults()[spec.table] | control)[column]
         return [Case("the control value", control, {column: value}, ACCEPT)]
     values = {
         "a" * (size - 1): REFUSE,
@@ -1238,10 +1158,10 @@ ARRAYS_SPACED = [
 
 
 def _json_array_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    bound = int(match["n"]) if match["n"] is not None else None
-    canonical = bool(match["canonical"])
+    bound = rule.get("size")
+    canonical = bool(rule["compact"])
     cases = [
         Case("valid", control, {column: value}, ACCEPT, branch)
         for value in ARRAYS_VALID
@@ -1306,9 +1226,9 @@ DOCUMENTS_INVALID = [
 
 
 def _json_text_cases(
-    column: str, match: re.Match[str], control: Row, branch: int | None
+    column: str, rule: dict[str, Any], control: Row, branch: int | None
 ) -> list[Case]:
-    limit = int(match["n"])
+    limit = int(rule["size"])
     cases = [
         Case("valid", control, {column: v}, ACCEPT, branch) for v in DOCUMENTS_VALID
     ]
@@ -1366,11 +1286,11 @@ BYTES_INVALID = [
 ]
 
 
-def _json_bytes_cases(column: str, match: re.Match[str], control: Row) -> list[Case]:
+def _json_bytes_cases(column: str, rule: dict[str, Any], control: Row) -> list[Case]:
     cases = [Case("valid", control, {column: v}, ACCEPT) for v in BYTES_VALID]
     cases += [Case("invalid", control, {column: v}, REFUSE) for v in BYTES_INVALID]
-    if match["lo"] is not None:
-        low, high = int(match["lo"]), int(match["hi"])
+    if "minimum" in rule:
+        low, high = int(rule["minimum"]), int(rule["maximum"])
         for size in _points([low, high], floor=0):
             if size <= 2:
                 value = b"12"[:size]
@@ -1381,9 +1301,13 @@ def _json_bytes_cases(column: str, match: re.Match[str], control: Row) -> list[C
     return cases
 
 
-def _uri_cases(spec: Spec, match: re.Match[str], branch: int | None) -> list[Case]:
-    column, control = match["c"], spec.control
-    low, high, at = int(match["lo"]), int(match["hi"]), int(match["at"])
+def _uri_cases(spec: Spec, rule: dict[str, Any], branch: int | None) -> list[Case]:
+    column, control = rule["column"], spec.control
+    low, high, at = (
+        int(rule["minimum"]),
+        int(rule["maximum"]),
+        int(rule["scheme_minimum"]),
+    )
     # The colon comes after at least ``at`` characters of scheme; the
     # shortest URI, a scheme of ``at`` characters and the colon, must
     # reach the lower bound for the values below to mean what they say.
@@ -1435,71 +1359,57 @@ def _nullable(spec: Spec, column: str | None, cases: list[Case]) -> list[Case]:
     return [Case("NULL", spec.null_control, {column: None}, ACCEPT, 1), *cases]
 
 
-def _shape_cases(spec: Spec) -> list[Case]:
-    shape = spec.entry["shape"]
+def _shape_cases(spec: Spec, *, live_predicate: str | None = None) -> list[Case]:
+    rule = spec.entry
+    shape = rule["shape"]
     if shape == "cases":
         return []
-    if shape in ("chain", "rebuild"):
-        return _composite_cases(spec, shape)
-    nullable, inner = _unwrap(spec.expression)
-    match = _template(shape, inner)
-    column = match["d"] if shape == "json_bytes" else match["c"]
-    assert nullable in (None, column), f"{spec}: NULL is tested on another column"
-    branch = 2 if nullable is not None else None
+    if shape == "chain":
+        instance, realm = rule["branches"]
+        instance_control, realm_control = [
+            _decode_row(row) | {"chain_kind": branch["kind"]}
+            for row, branch in zip(
+                rule["branch_controls"], (instance, realm), strict=True
+            )
+        ]
+        return [
+            *_fixed_pattern_cases(instance["column"], instance, instance_control, 1),
+            *_label_cases(realm["column"], realm, realm_control, 2),
+        ]
+    column = rule["column"]
+    nullable = bool(rule.get("nullable"))
+    branch = 2 if nullable else None
     control = spec.control
-    if shape == "fixed_pattern":
-        cases = _fixed_pattern_cases(column, match, control, branch)
+    if shape in FIXED_PATTERNS:
+        cases = _fixed_pattern_cases(column, FIXED_PATTERNS[shape], control, branch)
+    elif shape == "rebuild":
+        assert (_defaults()[spec.table] | control)["kind"] != "fact-rebuild"
+        cases = _fixed_pattern_cases(column, rule, control, 2)
+    elif shape == "fixed_pattern":
+        cases = _fixed_pattern_cases(column, rule, control, branch)
     elif shape == "label":
-        cases = _label_cases(column, match, control, branch)
+        cases = _label_cases(column, rule, control, branch)
     elif shape == "enumeration":
-        cases = _enumeration_cases(spec, match, branch)
+        cases = _enumeration_cases(spec, rule, branch, live_predicate=live_predicate)
     elif shape == "integer_bound":
-        cases = _integer_cases(column, match, control, branch)
+        cases = _integer_cases(column, rule, control, branch)
     elif shape == "byte_length":
-        assert spec.column_type(column) == "BLOB", spec
-        assert match["t"] in (None, column), spec
-        cases = _byte_length_cases(spec, match, branch)
+        cases = _byte_length_cases(spec, rule, branch)
     elif shape == "text_octets":
-        cases = _text_octets_cases(column, match, control, branch)
+        cases = _text_octets_cases(column, rule, control, branch)
     elif shape == "char_length":
-        assert spec.column_type(column) == "TEXT", spec
-        cases = _char_length_cases(spec, match)
+        cases = _char_length_cases(spec, rule)
     elif shape == "json_array":
-        cases = _json_array_cases(column, match, control, branch)
+        cases = _json_array_cases(column, rule, control, branch)
     elif shape == "json_text":
-        cases = _json_text_cases(column, match, control, branch)
+        cases = _json_text_cases(column, rule, control, branch)
     elif shape == "json_bytes":
-        assert match["c"] in (None, column), spec
-        cases = _json_bytes_cases(column, match, control)
+        cases = _json_bytes_cases(column, rule, control)
     elif shape == "uri":
-        cases = _uri_cases(spec, match, branch)
+        cases = _uri_cases(spec, rule, branch)
     else:
         raise AssertionError(f"{spec}: unknown shape {shape}")
-    return _nullable(spec, nullable, cases)
-
-
-def _composite_cases(spec: Spec, shape: str) -> list[Case]:
-    match = _template(shape, spec.expression)
-    if shape == "chain":
-        # Each branch's control carries its discriminator as the
-        # expression names it.
-        controls = [
-            _decode_row(row) | {match["k"]: match[f"v{number}"]}
-            for number, row in enumerate(spec.entry["branch_controls"], 1)
-        ]
-        uuid = _template("fixed_pattern", match["a1"])
-        label = _template("label", match["a2"])
-        assert uuid["c"] == label["c"], spec
-        return [
-            *_fixed_pattern_cases(uuid["c"], uuid, controls[0], 1),
-            *_label_cases(label["c"], label, controls[1], 2),
-        ]
-    uuid = _template("fixed_pattern", match["a"])
-    assert uuid["c"] == match["c"], spec
-    # The second branch needs a discriminator other than the expression's.
-    held = (_defaults()[spec.table.name] | spec.control)[match["k"]]
-    assert held != match["v"], f"{spec}: the control is in the first branch"
-    return _fixed_pattern_cases(uuid["c"], uuid, spec.control, 2)
+    return _nullable(spec, column if nullable else None, cases)
 
 
 def _listed_cases(spec: Spec) -> list[Case]:
@@ -1520,466 +1430,49 @@ def _spike_cases(spec: Spec) -> list[Case]:
     group = spec.entry.get("spike")
     if group is None:
         return []
-    _, inner = _unwrap(spec.expression)
-    column = _template(spec.entry["shape"], inner)["c"]
+    values = DOCUMENT["spike"][group]
+    column = spec.entry["column"]
     return [
-        Case(f"spike {value!r}", spec.control, {column: value}, None)
-        for value in DOCUMENT["spike"][group]
+        Case(f"corpus {value!r}", spec.control, {column: value}, verdict)
+        for verdict, samples in (
+            (ACCEPT, values[ACCEPT]),
+            (REFUSE, values[REFUSE]),
+            (
+                REFUSE if spec.entry.get("compact") else ACCEPT,
+                values.get("whitespace", []),
+            ),
+        )
+        for value in samples
     ]
 
 
 @functools.cache
-def _cases_for(identity: tuple[str, str, str]) -> tuple[Case, ...]:
-    (entry,) = [e for e in _entries() if _identity(e) == identity]
-    spec = _spec(entry)
-    return tuple(_shape_cases(spec) + _listed_cases(spec) + _spike_cases(spec))
+def _cases_for(entry_id: str, live_predicate: str | None = None) -> tuple[Case, ...]:
+    (entry,) = [entry for entry in _entries() if _entry_id(entry) == entry_id]
+    spec = Spec(entry)
+    return tuple(
+        _shape_cases(spec, live_predicate=live_predicate)
+        + _listed_cases(spec)
+        + _spike_cases(spec)
+    )
 
 
-def _cases(spec: Spec) -> list[Case]:
-    return list(_cases_for(spec.check.identity()))
+def _cases(
+    spec: Spec, connection: psycopg.Connection[Any] | None = None
+) -> tuple[Case, ...]:
+    if connection is not None and spec.entry["shape"] == "enumeration":
+        ((predicate,),) = connection.execute(
+            "SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint"
+            " WHERE conrelid = %s::regclass AND conname = %s AND contype = 'c'",
+            (f'"{SCHEMA}"."{spec.table}"', spec.constraint),
+        ).fetchall()
+        return _cases_for(_entry_id(spec.entry), predicate)
+    return _cases_for(_entry_id(spec.entry))
 
 
 def _rows(spec: Spec, case: Case) -> tuple[Row, Row]:
-    control = _defaults()[spec.table.name] | case.control
+    control = _defaults()[spec.table] | case.control
     return control, control | case.change
-
-
-# --- What the cases must contain ----------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Requirement:
-    key: str
-    met: Callable[[Case, Row], bool]
-
-
-_LITERAL = re.compile(r"'(?:[^']|'')*'")
-_MEASURE = (
-    r"(?:length\(CAST\((?P<octets>\w+) AS BLOB\)\)|json_array_length\((?P<elements>\w+)\)"
-    r"|instr\((?P<colon>\w+), char\(58\)\)|length\((?P<length>\w+)\)"
-    r"|(?<![\w(.])(?P<value>\w+))"
-)
-_BOUND = re.compile(
-    _MEASURE + r" ?(?:(?:==|=|!=|<>|<=|>=|<|>) ?(?P<n>-?\d+)\b"
-    r"|BETWEEN (?P<lo>-?\d+) AND (?P<hi>-?\d+))"
-)
-# The measures that cannot be negative.
-_NON_NEGATIVE = ("octets", "elements", "colon", "length")
-
-
-def _measure(kind: str, value: Any) -> int | None:
-    if value is None:
-        return None
-    if kind == "value":
-        return value if type(value) is int else None
-    if kind == "length":
-        return len(value) if isinstance(value, str | bytes) else None
-    if kind == "octets":
-        if isinstance(value, str):
-            return len(value.encode())
-        return len(value) if isinstance(value, bytes) else None
-    if kind == "colon":
-        return value.find(":") + 1 if isinstance(value, str) else None
-    if kind == "elements" and isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except (ValueError, RecursionError):
-            return None
-        return len(parsed) if isinstance(parsed, list) else None
-    return None
-
-
-def _fold(text: str) -> str:
-    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in text)
-
-
-def _requirements(spec: Spec) -> tuple[list[Requirement], list[str]]:
-    """What the plan requires of this CHECK's cases, from its expression;
-    and the points no value can reach, with the reason."""
-    columns = {column.name for column in spec.table.columns}
-    expression = spec.expression
-    blank = _LITERAL.sub("''", expression)
-    found = [
-        Requirement(ACCEPT, lambda case, row: case.expect == ACCEPT),
-        Requirement(REFUSE, lambda case, row: case.expect == REFUSE),
-    ]
-    unreachable: list[str] = []
-
-    def at(kind: str, column: str, point: int) -> Callable[[Case, Row], bool]:
-        return lambda case, row: _measure(kind, row.get(column)) == point
-
-    for match in _BOUND.finditer(blank):
-        kind = next(
-            k for k in ("octets", "elements", "colon", "length", "value") if match[k]
-        )
-        column = match[kind]
-        if column not in columns:
-            continue
-        text = match[0].split(" BETWEEN")[0]
-        text = re.split(r" ?(?:==|=|!=|<>|<=|>=|<|>) ?-?\d+$", text)[0]
-        bounds = (
-            [int(match["n"])] if match["n"] else [int(match["lo"]), int(match["hi"])]
-        )
-        for point in _points(bounds):
-            key = f"bound {text} {point}"
-            if kind in _NON_NEGATIVE and point < 0:
-                unreachable.append(f"{key}: a length or position is never negative")
-                continue
-            found.append(Requirement(key, at(kind, column, point)))
-
-    def member(column: str, value: str) -> Callable[[Case, Row], bool]:
-        return lambda case, row: row.get(column) == value
-
-    def non_member(column: str, values: frozenset[str]) -> Callable[[Case, Row], bool]:
-        return lambda case, row: (
-            isinstance(row.get(column), str) and row[column] not in values
-        )
-
-    enumerations: list[tuple[str, list[str]]] = []
-    for match in re.finditer(
-        r"(?<![\w)'])(\w+) IN \(((?:'[^']*'\s*,?\s*)+)\)", expression
-    ):
-        enumerations.append((match[1], re.findall(r"'([^']*)'", match[2])))
-    for match in re.finditer(r"(?<![\w)'])(\w+) ?(?:=|!=|<>) ?'([^']*)'", expression):
-        enumerations.append((match[1], [match[2]]))
-    for column, values in enumerations:
-        if column not in columns:
-            continue
-        for value in values:
-            found.append(
-                Requirement(f"member {column} {value!r}", member(column, value))
-            )
-        found.append(
-            Requirement(
-                f"non-member {column} {sorted(values)}",
-                non_member(column, frozenset(values)),
-            )
-        )
-
-    def position(column: str, pattern: str, index: int) -> Callable[[Case, Row], bool]:
-        positions = _positions(pattern)
-
-        def met(case: Case, row: Row) -> bool:
-            value = row.get(column)
-            if not isinstance(value, str) or len(value) != len(positions):
-                return False
-            fails = [
-                p is not None and value[i] not in p for i, p in enumerate(positions)
-            ]
-            return fails[index] and sum(fails) == 1
-
-        return met
-
-    def outside(
-        column: str, allowed: frozenset[str], where: Callable[[str], str]
-    ) -> Callable[[Case, Row], bool]:
-        def met(case: Case, row: Row) -> bool:
-            value = row.get(column)
-            return (
-                isinstance(value, str)
-                and bool(value)
-                and any(c not in allowed for c in where(value))
-            )
-
-        return met
-
-    for match in re.finditer(r"(?<![\w)])(\w+) GLOB '([^']*)'", expression):
-        column, pattern = match[1], match[2]
-        if column in columns and "*" not in pattern:
-            for index, allowed_here in enumerate(_positions(pattern)):
-                if allowed_here is not None:
-                    found.append(
-                        Requirement(
-                            f"pattern {column} {pattern!r} position {index}",
-                            position(column, pattern, index),
-                        )
-                    )
-    for match in re.finditer(r"(\w+) NOT GLOB '\*\[\^([^\]']*)\]\*'", expression):
-        if match[1] in columns:
-            found.append(
-                Requirement(
-                    f"class {match[1]} [^{match[2]}]",
-                    outside(match[1], _members(match[2]), lambda v: v),
-                )
-            )
-    for match in re.finditer(r"substr\((\w+), 1, 1\) GLOB '\[([^\]']*)\]'", expression):
-        found.append(
-            Requirement(
-                f"first {match[1]} [{match[2]}]",
-                outside(match[1], _members(match[2]), lambda v: v[0]),
-            )
-        )
-    for match in re.finditer(
-        r"substr\((\w+), -1, 1\) GLOB '\[([^\]']*)\]'", expression
-    ):
-        found.append(
-            Requirement(
-                f"last {match[1]} [{match[2]}]",
-                outside(match[1], _members(match[2]), lambda v: v[-1]),
-            )
-        )
-    for match in re.finditer(
-        r"substr\((\w+), 1, instr\(\1, char\(58\)\) - 1\) NOT GLOB '\*\[\^([^\]']*)\]\*'",
-        expression,
-    ):
-        found.append(
-            Requirement(
-                f"scheme {match[1]} [^{match[2]}]",
-                outside(
-                    match[1],
-                    _members(match[2]),
-                    lambda v: v[: v.find(":")] if v.find(":") > 0 else "",
-                ),
-            )
-        )
-
-    def like(column: str, literal: str, how: str) -> Callable[[Case, Row], bool]:
-        def met(case: Case, row: Row) -> bool:
-            value = row.get(column)
-            if not isinstance(value, str):
-                return False
-            exact, folded = literal in value, _fold(literal) in _fold(value)
-            return {
-                "exact": exact,
-                "folded": folded and not exact,
-                "absent": not folded,
-            }[how]
-
-        return met
-
-    for match in re.finditer(r"(\w+) (?:NOT )?LIKE '%([^%']*)%'", expression):
-        for how in ("exact", "folded", "absent"):
-            found.append(
-                Requirement(
-                    f"like {match[1]} {match[2]!r} {how}", like(match[1], match[2], how)
-                )
-            )
-
-    def null(column: str) -> Callable[[Case, Row], bool]:
-        return lambda case, row: column in row and row[column] is None
-
-    words = {t.text for t in sqlite_ddl.tokenise(expression) if t.kind == "word"}
-    for column in spec.table.columns:
-        if column.name in words and not column.not_null:
-            found.append(Requirement(f"null {column.name}", null(column.name)))
-
-    for key, (conjuncts, index) in _isolations(expression).items():
-        found.append(Requirement(key, _isolates(expression, conjuncts, index)))
-
-    def branch(number: int) -> Callable[[Case, Row], bool]:
-        return lambda case, row: case.expect == ACCEPT and case.branch == number
-
-    for number in range(1, len(_branches(expression)[1]) + 1):
-        found.append(Requirement(f"branch {number}", branch(number)))
-    return found, unreachable
-
-
-def _isolations(expression: str) -> dict[str, tuple[list[str], int]]:
-    """One requirement per conjunct of each top-level disjunct that is a
-    conjunction: its key, the disjunct's conjuncts and the conjunct's index."""
-    disjuncts = sqlite_ddl.split_top_level(expression, "OR")
-    found: dict[str, tuple[list[str], int]] = {}
-    for number, disjunct in enumerate(disjuncts, 1):
-        conjuncts = sqlite_ddl.split_top_level(disjunct, "AND")
-        if len(conjuncts) < 2:
-            continue
-        where = f"branch {number} " if len(disjuncts) > 1 else ""
-        for index, conjunct in enumerate(conjuncts):
-            found[f"isolate {where}{conjunct}"] = (conjuncts, index)
-    return found
-
-
-def _truth(expression: str, row: Row) -> Any:
-    """As ``_evaluate``, with an error as its own value: json_type() of
-    malformed JSON raises rather than returning false."""
-    try:
-        return _evaluate(expression, row)
-    except sqlite3.Error:
-        return "error"
-
-
-def _isolates(
-    expression: str, conjuncts: list[str], index: int
-) -> Callable[[Case, Row], bool]:
-    """A refusing case in which this conjunct is false and every other
-    conjunct of its disjunct satisfied as a CHECK is, true or NULL, by
-    SQLite's evaluation of each; an evaluation error satisfies nothing."""
-
-    def met(case: Case, row: Row) -> bool:
-        if case.expect != REFUSE or _truth(expression, row) != 0:
-            return False
-        values = [_truth(conjunct, row) for conjunct in conjuncts]
-        return values[index] == 0 and all(
-            value in (1, None) for i, value in enumerate(values) if i != index
-        )
-
-    return met
-
-
-def _branches(expression: str) -> tuple[str, list[str]]:
-    """The top-level structure: ``("or", disjuncts)``, ``("equal", [left,
-    right])`` for two booleans compared, or ``("none", [])``."""
-    tokens = sqlite_ddl.tokenise(expression)
-    parts: list[list[sqlite_ddl.Token]] = [[]]
-    equal: list[list[sqlite_ddl.Token]] = [[]]
-    depth = 0
-    for token in tokens:
-        if token.text == "(":
-            depth += 1
-        elif token.text == ")":
-            depth -= 1
-        if depth == 0 and token.is_word("OR"):
-            parts.append([])
-            continue
-        if depth == 0 and token.text == "=":
-            equal.append([])
-        else:
-            equal[-1].append(token)
-        parts[-1].append(token)
-    if len(parts) > 1:
-        return "or", [sqlite_ddl.collapse(expression, part) for part in parts]
-    if len(equal) == 2 and all(side[0].text == "(" for side in equal):
-        return "equal", [sqlite_ddl.collapse(expression, side) for side in equal]
-    return "none", []
-
-
-@functools.cache
-def _scratch() -> sqlite3.Connection:
-    return sqlite3.connect(":memory:", check_same_thread=False)
-
-
-def _evaluate(expression: str, row: Row) -> Any:
-    """SQLite's value of ``expression`` over ``row``, outside any table."""
-    names = list(row)
-    select = ", ".join(f'? AS "{name}"' for name in names)
-    found = (
-        _scratch()
-        .execute(
-            f"SELECT ({expression}) FROM (SELECT {select})", [row[n] for n in names]
-        )
-        .fetchone()
-    )
-    return found[0]
-
-
-def _json_byte_columns(table: sqlite_ddl.Table) -> set[str]:
-    return {
-        match[1]
-        for check in table.checks
-        for match in re.finditer(
-            r"json_valid\(CAST\((\w+) AS TEXT\)\)", check.expression
-        )
-    }
-
-
-def _verify(spec: Spec, cases: Sequence[Case]) -> list[str]:
-    """Problems with the cases themselves, before any runs."""
-    problems: list[str] = []
-    columns = {column.name for column in spec.table.columns}
-    kind, sides = _branches(spec.expression)
-    json_bytes = _json_byte_columns(spec.table)
-    by_name = {
-        _names()[(spec.table.name, check.identity())]: check.expression
-        for check in spec.table.checks
-    }
-    for case in cases:
-        control, variant = _rows(spec, case)
-        where = f"{case.label} {case.change!r:.80}"
-        if len(case.change) != 1:
-            problems.append(f"{where}: a variant changes exactly one value")
-        if not set(case.control) | set(case.change) <= columns:
-            problems.append(f"{where}: unknown column")
-        if case.expect not in (ACCEPT, REFUSE, None):
-            problems.append(f"{where}: unknown verdict {case.expect!r}")
-        for column, value in variant.items():
-            utf8 = (spec.table.name, column) in pg_catalogue.UTF8_BYTES_COLUMNS
-            if isinstance(value, str) and "\x00" in value and not utf8:
-                problems.append(
-                    f"{where}: a raw NUL in {column} is a recorded exception"
-                )
-            if isinstance(value, bytes) and column in json_bytes:
-                try:
-                    value.decode("utf-8")
-                except UnicodeDecodeError:
-                    problems.append(
-                        f"{where}: invalid UTF-8 in {column} is a recorded exception"
-                    )
-                accepted = _evaluate("json_valid(CAST(v AS TEXT))", {"v": value})
-                if b"\x00" in value and accepted == 1:
-                    problems.append(
-                        f"{where}: a raw NUL SQLite accepts in {column} is a "
-                        "recorded exception"
-                    )
-        if case.branch is not None:
-            if kind == "or":
-                held = _evaluate(sides[case.branch - 1], variant) == 1
-            elif kind == "equal":
-                wanted = 1 if case.branch == 1 else 0
-                held = all(_evaluate(side, variant) == wanted for side in sides)
-            else:
-                held = False
-            if not held:
-                problems.append(f"{where}: branch {case.branch} does not hold")
-        for other in case.violates:
-            if other not in by_name or _evaluate(by_name[other], variant) != 0:
-                problems.append(f"{where}: does not violate {other}")
-        if case.violates and _evaluate(spec.expression, variant) != 0:
-            problems.append(f"{where}: does not violate {spec.postgres}")
-    return problems
-
-
-def _missing(spec: Spec, cases: Sequence[Case]) -> tuple[set[str], list[str]]:
-    requirements, unreachable = _requirements(spec)
-    met = {
-        requirement.key
-        for requirement in requirements
-        for case in cases
-        if requirement.met(case, _rows(spec, case)[1])
-    }
-    return {r.key for r in requirements} - met, unreachable
-
-
-def _impossible(spec: Spec) -> dict[str, str]:
-    return {
-        item["requirement"]: item["reason"] for item in spec.entry.get("impossible", [])
-    }
-
-
-def _unisolable(spec: Spec) -> dict[str, str]:
-    """Conjuncts no value can make false alone, each with the kind of
-    reason, which ``test_an_unisolable_conjunct_is_so_by_its_reason``
-    verifies rather than trusts."""
-    return {
-        item["requirement"]: item["reason"] for item in spec.entry.get("unisolable", [])
-    }
-
-
-def _assert_cases_complete(spec: Spec, cases: Sequence[Case] | None = None) -> None:
-    cases = _cases(spec) if cases is None else cases
-    problems = _verify(spec, cases)
-    missing, _ = _missing(spec, cases)
-    impossible = _impossible(spec) | _unisolable(spec)
-    assert not problems, f"{spec}:\n" + "\n".join(problems)
-    assert missing == set(impossible), (
-        f"{spec}: missing {sorted(missing - set(impossible))}, "
-        f"recorded as impossible but present {sorted(set(impossible) - missing)}"
-    )
-
-
-# --- Backends -------------------------------------------------------------------------
-
-
-def _key_name(
-    table: str, columns: Sequence[str], parent: str, parent_columns: Sequence[str]
-) -> str:
-    """A foreign key by what identifies it on both backends."""
-    return f"{table}({', '.join(columns)}) -> {parent}({', '.join(parent_columns)})"
-
-
-SQLITE_KEYS = frozenset(
-    _key_name(key.table, key.columns, key.parent, key.parent_columns)
-    for key in _sqlite().foreign_keys()
-)
 
 
 def _insert_sql(table: str, row: Row, marker: str, schema: str = "") -> str:
@@ -1989,95 +1482,9 @@ def _insert_sql(table: str, row: Row, marker: str, schema: str = "") -> str:
     return f'INSERT INTO {prefix}"{table}" ({columns}) VALUES ({values})'
 
 
-class SqliteSide:
-    def __init__(
-        self, connection: sqlite3.Connection, schema: sqlite_ddl.Schema
-    ) -> None:
-        self.connection = connection
-        self.schema = schema
-
-    def refusal(self, table: str, message: str) -> str | None:
-        """The PostgreSQL name of the CHECK a refusal message names."""
-        prefix = "CHECK constraint failed: "
-        if not message.startswith(prefix):
-            return None
-        text = message[len(prefix) :]
-        collapsed = sqlite_ddl.collapse(text, sqlite_ddl.tokenise(text))
-        for check in self.schema.tables[table].checks:
-            if check.name == text or (
-                check.name is None and check.expression == collapsed
-            ):
-                return _names()[(table, check.identity())]
-        return None
-
-    def insert(self, table: str, row: Row) -> Outcome:
-        try:
-            self.connection.execute(_insert_sql(table, row, "?"), list(row.values()))
-        except sqlite3.IntegrityError as error:
-            if error.sqlite_errorname == "SQLITE_CONSTRAINT_CHECK":
-                name = self.refusal(table, str(error))
-                if name is not None:
-                    return ("check", name)
-            return ("other", f"{error.sqlite_errorname}: {error}")
-        except sqlite3.Error as error:
-            return ("other", f"{type(error).__name__}: {error}")
-        return ACCEPTED
-
-    def unresolved(self) -> list[str]:
-        """The foreign keys left unresolved now, as COMMIT would find them,
-        each by its child table, key columns and parent (``_key_name``):
-        ``foreign_key_check`` names the key by its position in the child's
-        ``foreign_key_list``."""
-        found = set()
-        for table, _, parent, key_id in self.connection.execute(
-            "PRAGMA foreign_key_check"
-        ).fetchall():
-            pairs = sorted(
-                (seq, source, target)
-                for key, seq, _, source, target, *_ in self.connection.execute(
-                    f'PRAGMA foreign_key_list("{table}")'
-                )
-                if key == key_id
-            )
-            assert pairs and all(target is not None for *_, target in pairs), table
-            found.add(
-                _key_name(
-                    table,
-                    tuple(source for _, source, _ in pairs),
-                    parent,
-                    tuple(target for *_, target in pairs),
-                )
-            )
-        return sorted(found)
-
-    def attempt(self, table: str, row: Row) -> Outcome:
-        """The insert's outcome, and if accepted whether it could commit:
-        an accepted row whose deferred keys are unresolved is a failure."""
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            outcome = self.insert(table, row)
-            if outcome == ACCEPTED:
-                unresolved = self.unresolved()
-                if unresolved:
-                    return ("uncommittable", "; ".join(unresolved))
-            return outcome
-        finally:
-            self.connection.execute("ROLLBACK")
-
-    def write(self, rows: Sequence[tuple[str, Row]]) -> None:
-        self.connection.execute("BEGIN IMMEDIATE")
-        for table, row in rows:
-            outcome = self.insert(table, row)
-            assert outcome == ACCEPTED, (
-                f"SQLite refused a prerequisite {table} row: {outcome}"
-            )
-        self.connection.execute("COMMIT")
-
-
 class PostgresSide:
     def __init__(self, connection: psycopg.Connection[Any]) -> None:
         self.connection = connection
-        self.keys: dict[str, str] | None = None
 
     @staticmethod
     def bind(table: str, row: Row) -> list[Any]:
@@ -2106,24 +1513,9 @@ class PostgresSide:
             return ("other", f"{error.sqlstate}: {str(error).splitlines()[0]}")
         return ACCEPTED
 
-    def key(self, name: str) -> str:
-        """The foreign key constraint ``name`` as ``_key_name`` gives it,
-        held to its SQLite key by the correspondence of the baseline's
-        parity test: child table, key columns, parent and parent columns."""
-        if self.keys is None:
-            self.keys = {
-                held.name: _key_name(
-                    table, held.columns, held.parent, held.parent_columns
-                )
-                for table, pg_table in baseline.read_pg(self.connection).tables.items()
-                for held in pg_table.foreign_keys
-            }
-        assert self.keys[name] in SQLITE_KEYS, name
-        return self.keys[name]
-
     def unresolved(self) -> list[str]:
-        """The deferred foreign keys left unresolved now, as COMMIT would
-        find them, by ``_key_name``. PostgreSQL stops at the first, so this
+        """The deferred foreign key a COMMIT would fail, by constraint name.
+        PostgreSQL stops at the first unresolved key, so this
         names one at most. Only 23503 counts: any other error at this point
         (a timeout, a failing constraint trigger) is raised."""
         self.connection.execute("SAVEPOINT deferred")
@@ -2133,14 +1525,12 @@ class PostgresSide:
             self.connection.execute("ROLLBACK TO SAVEPOINT deferred")
             if error.sqlstate != "23503":
                 raise
-            return [self.key(error.diag.constraint_name or "")]
+            return [error.diag.constraint_name or ""]
         self.connection.execute("RELEASE SAVEPOINT deferred")
         return []
 
     def attempt(self, table: str, row: Row) -> Outcome:
-        """As ``SqliteSide.attempt``; an error other than 23503 at the
-        deferred check is the outcome ``deferred_error``, which no case
-        expects."""
+        """Attempt the insert and deferred checks, then roll back."""
         try:
             outcome = self.insert(table, row)
             if outcome == ACCEPTED:
@@ -2163,20 +1553,6 @@ class PostgresSide:
         self.connection.commit()
 
 
-@pytest.fixture(scope="session")
-def empty_catalogue(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Built once per process; each test works on a copy."""
-    return sqlite_ddl.build_empty_catalogue(tmp_path_factory.mktemp("empty"))
-
-
-@pytest.fixture
-def sqlite_side(tmp_path: Path, empty_catalogue: Path) -> Iterator[SqliteSide]:
-    shutil.copyfile(empty_catalogue, tmp_path / CATALOGUE_FILENAME)
-    with ExitStack() as stack:
-        connection = stack.enter_context(_open_write_connection(tmp_path, create=False))
-        yield SqliteSide(connection, _sqlite())
-
-
 @pytest.fixture
 def postgres_side(postgres_database: PostgresDatabase) -> Iterator[PostgresSide]:
     with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
@@ -2193,7 +1569,7 @@ def _parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]]:
 
 
 def _deferred_parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]]:
-    keys = [key for key in spec.table.foreign_keys if key.deferred]
+    keys = [key for key in FOREIGN_KEYS if key.table == spec.table and key.deferred]
     held: dict[str, set[tuple[str, ...]]] = {}
     for table, row in _world():
         for key in keys:
@@ -2214,7 +1590,7 @@ def _deferred_parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]
                 if None in values or values in found:
                     continue
                 parent = _deferred_parent(key, values, row, serial)
-                if _refused_by_parent(key.parent, parent):
+                if not _valid_idempotency_parent(parent):
                     continue
                 added.append((key.parent, parent))
                 for other in keys:
@@ -2226,7 +1602,7 @@ def _deferred_parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]
 
 
 def _deferred_parent(
-    key: sqlite_ddl.ForeignKey,
+    key: ForeignKey,
     values: tuple[Any, ...],
     row: Row,
     serial: Iterator[int],
@@ -2240,56 +1616,51 @@ def _deferred_parent(
     return base | dict(zip(key.parent_columns, values, strict=True))
 
 
-def _refused_by_parent(parent: str, row: Row) -> list[str]:
-    """The parent's CHECKs that refuse ``row``, by SQLite's evaluation."""
-    return [
-        check.expression
-        for check in _sqlite().tables[parent].checks
-        if _evaluate(check.expression, row) == 0
-    ]
+def _valid_idempotency_parent(row: Row) -> bool:
+    """Rules for the candidate parent columns varied by the child cases."""
+    return (
+        re.fullmatch(
+            r"[0-9a-f-]{8}-[0-9a-f-]{4}-4[0-9a-f-]{3}-[89ab][0-9a-f-]{3}-[0-9a-f-]{12}",
+            row["principal_id"],
+        )
+        is not None
+        and re.fullmatch(
+            r"[0-9a-f-]{8}-[0-9a-f-]{4}-[0-9a-f-]{4}-[89ab][0-9a-f-]{3}-[0-9a-f-]{12}",
+            row["idempotency_key"],
+        )
+        is not None
+        and re.fullmatch(
+            r"[0-9a-f-]{8}-[0-9a-f-]{4}-4[0-9a-f-]{3}-[89ab][0-9a-f-]{3}-[0-9a-f-]{12}",
+            row["mutation_id"],
+        )
+        is not None
+        and re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", row["operation"])
+        is not None
+    )
 
 
-def _unparentable(spec: Spec, row: Row) -> list[str]:
-    """Deferred keys of ``row`` whose parent no backend could hold: the
-    child's CHECKs accept a key value the parent's CHECKs refuse, so the
-    row is accepted at the statement and can never commit, on either."""
+def _unparentable(spec: Spec, row: Row) -> list[ForeignKey]:
+    """Deferred keys whose candidate parents violate the idempotency rules."""
     serial = itertools.count(0xE000)
     found = []
-    for key in spec.table.foreign_keys:
+    for key in FOREIGN_KEYS:
+        if key.table != spec.table or not key.deferred:
+            continue
         values = tuple(row[c] for c in key.columns)
-        if not key.deferred or None in values:
+        if None in values:
             continue
         parent = _deferred_parent(key, values, row, serial)
-        if _refused_by_parent(key.parent, parent):
-            found.append(
-                _key_name(key.table, key.columns, key.parent, key.parent_columns)
-            )
-    return sorted(found)
+        if not _valid_idempotency_parent(parent):
+            found.append(key)
+    return found
 
 
-def _orphan_failures(
-    where: str, case: Case, keys: Sequence[str], lite: Outcome, post: Outcome
-) -> list[str]:
-    """An accepted variant whose deferred keys ``keys`` no parent can
-    resolve: SQLite must name exactly those keys, PostgreSQL the first it
-    meets, which must be one of them. ``keys`` comes from the columns of
-    the table's deferred keys, and one of them is a column the case varied."""
-    failures = []
-    varied = {
-        column
-        for key in _sqlite().foreign_keys()
-        if _key_name(key.table, key.columns, key.parent, key.parent_columns) in keys
-        for column in key.columns
-    }
-    if not keys or not varied & set(case.change):
-        failures.append(f"{where}: no expected key involves a varied column {keys}")
-    if lite != ("uncommittable", "; ".join(keys)):
-        failures.append(f"{where}: sqlite {lite}, expected uncommittable {keys}")
-    if post[0] != "uncommittable" or post[1] not in keys:
-        failures.append(f"{where}: postgres {post}, expected uncommittable {keys}")
-    elif post[1] not in lite[1].split("; "):
-        failures.append(f"{where}: postgres {post} is not among sqlite's {lite}")
-    return failures
+def _matches_deferred(case: Case, keys: Sequence[ForeignKey], outcome: Outcome) -> bool:
+    involved = {column for key in keys for column in key.columns}
+    expected = {key.name for key in keys}
+    return bool(involved.intersection(case.change)) and (
+        outcome[0] == "uncommittable" and outcome[1] in expected
+    )
 
 
 def _event_parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]]:
@@ -2314,273 +1685,184 @@ def _event_parents(spec: Spec, cases: Sequence[Case]) -> list[tuple[str, Row]]:
 # --- The document ---------------------------------------------------------------------
 
 
-def test_every_sqlite_check_has_exactly_one_entry() -> None:
-    identities = [_identity(entry) for entry in _entries()]
-    assert sorted(identities) == sorted(
-        check.identity() for check in _sqlite().checks()
-    )
-    names = [(entry["table"], entry["postgres"]) for entry in _entries()]
-    assert len(set(names)) == len(names)
-    assert all(len(name) <= 63 for _, name in names)
+def test_every_baseline_check_is_accounted_for(postgres_side: PostgresSide) -> None:
+    # The other schema suites exercise these storage-specific CHECKs.
+    elsewhere = {
+        ("store_marker", "ck_store_marker_singleton"),
+        ("store_marker", "ck_store_marker_marker"),
+        ("instance_gate", "ck_instance_gate_singleton"),
+        ("instance_gate", "ck_instance_gate_epoch"),
+        ("store_activation", "ck_store_activation_singleton"),
+        ("store_activation", "ck_store_activation_run_id"),
+        ("store_activation", "ck_store_activation_archive"),
+        ("store_activation", "ck_store_activation_created_at"),
+        ("attic_payloads", "ck_attic_payloads_payload"),
+        ("attic_payloads", "ck_attic_payloads_digest"),
+    }
+    cases = [(entry["table"], entry["constraint"]) for entry in _entries()]
+    assert len(set(cases)) == len(cases)
+    assert set(cases).isdisjoint(elsewhere)
+    live = postgres_side.connection.execute(
+        "SELECT c.relname, k.conname FROM pg_constraint k"
+        " JOIN pg_class c ON c.oid = k.conrelid"
+        " JOIN pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE n.nspname = %s AND k.contype = 'c'",
+        (SCHEMA,),
+    ).fetchall()
+    assert set(live) == set(cases) | elsewhere
 
 
-def test_the_control_rows_name_every_column() -> None:
-    tables = {spec.table.name for spec in map(_spec, _entries())}
+def test_the_control_rows_name_every_non_identity_column() -> None:
+    tables = {entry["table"] for entry in _entries()}
     defaults = _defaults()
     assert set(defaults) == tables
     for table in tables:
-        held = _sqlite().tables[table]
         assert list(defaults[table]) == [
-            c.name for c in held.columns if c.name not in held.autoincrement
+            column.name for column in COLUMNS[table] if not column.identity
         ], table
 
 
-def test_the_empty_catalogue_is_schema_13(
-    tmp_path: Path, empty_catalogue: Path
-) -> None:
-    def objects(path: Path) -> list[tuple[str, str, str, str]]:
-        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-        try:
-            return connection.execute(
-                "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"
-            ).fetchall()
-        finally:
-            connection.close()
-
-    built = sqlite_ddl.build_catalogue(tmp_path)
-    empty = empty_catalogue
-    assert objects(empty) == objects(built)
-    connection = sqlite3.connect(f"{empty.as_uri()}?mode=ro", uri=True)
-    try:
-        for table in _sqlite().tables:
-            assert connection.execute(f'SELECT count(*) FROM "{table}"').fetchone() == (
-                0,
-            )
-    finally:
-        connection.close()
-
-
-@pytest.mark.parametrize("entry", _entries(), ids=_entry_id)
-def test_the_cases_hold_what_the_plan_requires(entry: dict[str, Any]) -> None:
-    _assert_cases_complete(_spec(entry))
-
-
-def test_the_checker_misses_a_last_character_rule_without_its_cases() -> None:
-    """Without the values whose only fault is the last character, the last
-    position rule of a realm id has no case: a value also failing the class
-    no longer counts for it."""
-    (entry,) = [e for e in _entries() if e["postgres"] == "ck_realms_realm_id"]
-    spec = _spec(entry)
-    last = next(
-        key
-        for key in _isolations(spec.expression)
-        if key.startswith("isolate substr(realm_id, -1, 1)")
-    )
-    cases = _cases(spec)
-    isolating = [
-        case
-        for case in cases
-        if _isolates(spec.expression, *_isolations(spec.expression)[last])(
-            case, _rows(spec, case)[1]
-        )
-    ]
-    assert isolating, "no case isolates the last character"
-    _assert_cases_complete(spec, cases)
-    kept = [case for case in cases if case not in isolating]
-    with pytest.raises(AssertionError, match=re.escape(last)):
-        _assert_cases_complete(spec, kept)
-
-
-# The spike's corpus: its value lists as the document holds them. uuid4
-# lists 11111111-1111-4111-8111-111111111111 twice, a plain duplicate:
-# both entries make the same case for every constraint that uses the list.
-SPIKE_SIZES = {"realm": 14, "uuid4": 8, "timestamp": 6, "json_array": 16}
-SPIKE_DISTINCT = 43
-# These pin the spike's inputs, a fixed historical record: the SHA-256 of
-# each group's values as canonical JSON (``_canonical``). The digests are
-# held here and not in the document, so that changing a value there, even
-# for another of the same count, fails the check.
-SPIKE_DIGESTS = {
-    "realm": "8454fec88952614aeb181553050a05e466d14f520208e424bcf52be45910e8e3",
-    "uuid4": "081154c0261b23f8279c89b923fdb07a71ec71b5e254086f3b18e6fd4203a4b7",
-    "timestamp": "0bf5f34e9bb930a8487ff763604cd9a318219a3f80959da9839892ea3268a7c9",
-    "json_array": "dfaf9049f08cbb3e81af46e12820b2d2b8daeb5708d6e1e77dd3cf46960eae9e",
-}
-
-
-def _canonical(values: list[Any]) -> bytes:
-    return json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()
-
-
-def _assert_spike_corpus(document: dict[str, Any] | None = None) -> None:
-    """The spike's values are all there, unchanged, and each is a case of at
-    least one constraint, which the differential test runs on both
-    backends. ``document`` stands in for the loaded one, for the values."""
-    spike = (document or DOCUMENT)["spike"]
-    assert {group: len(values) for group, values in spike.items()} == SPIKE_SIZES
-    assert sum(SPIKE_SIZES.values()) == 44
-    distinct = {json.dumps(v) for values in spike.values() for v in values}
-    assert len(distinct) == SPIKE_DISTINCT, len(distinct)
-    digests = {
-        group: hashlib.sha256(_canonical(values)).hexdigest()
-        for group, values in spike.items()
+def test_the_listed_check_cases_are_whole() -> None:
+    # The generators cover single-field rules. Keep the hand-written witnesses
+    # for compound and cross-field rules accounted for separately.
+    assert {
+        entry["constraint"]: len(entry["cases"])
+        for entry in _entries()
+        if entry.get("cases")
+    } == {
+        "ck_audit_events_chain_identity": 3,
+        "ck_audit_heads_chain_identity": 3,
+        "ck_audit_scope_index_ordinal": 9,
+        "ck_audit_scope_index_root_or_segment": 13,
+        "ck_audit_scope_index_segment_id": 1,
+        "ck_evidence_outbox_attempts": 2,
+        "ck_evidence_records_custody_form": 8,
+        "ck_facts_provenance_form": 10,
+        "ck_facts_validity_order": 10,
+        "ck_grants_delegable_operations_presence": 12,
+        "ck_grants_delegable_operations_no_grant_manage": 7,
+        "ck_memory_disagreements_distinct_facts": 3,
+        "ck_memory_proposal_decisions_state_form": 16,
+        "ck_memory_session_terminals_state_form": 11,
+        "ck_memory_session_turns_replaces_turn_id": 3,
+        "ck_projection_outbox_mutation_id": 5,
     }
-    assert digests == SPIKE_DIGESTS, "spike digest changed"
-    for group, values in spike.items():
-        users = [_spec(e) for e in _entries() if e.get("spike") == group]
-        assert users, f"no constraint uses the spike group {group}"
-        exercised = {
-            json.dumps(value)
-            for spec in users
-            for case in _cases(spec)
-            if case.expect is None
-            for value in case.change.values()
-        }
-        unused = [v for v in values if json.dumps(v) not in exercised]
-        assert not unused, f"{group}: {unused}"
 
 
 def test_the_spike_corpus_is_whole_and_exercised() -> None:
-    _assert_spike_corpus()
+    # Pin the historical samples with their PostgreSQL verdict groupings.
+    digests = {
+        group: hashlib.sha256(
+            json.dumps(
+                values, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        for group, values in DOCUMENT["spike"].items()
+    }
+    assert digests == {
+        "realm": "0090f05429a6ded89ee16f959653b60c2336e2a38b1a99eec8c48d58f591f852",
+        "uuid4": "f302508c03d26d912dd9f8f373f41332d5e269a98043570436198cc136415d45",
+        "timestamp": "43985eb1fca17cf52dfb128f91ea1e47a9bce60a2a7bc12065008528e8bedd8f",
+        "json_array": "e9c028deb5222d4313d840f036c160a022c11c1854bea11387e8105aba644f13",
+    }
+    for group, samples in DOCUMENT["spike"].items():
+        exercised = {
+            case.change[entry["column"]]
+            for entry in _entries()
+            if entry.get("spike") == group
+            for case in _cases(Spec(entry))
+            if case.label.startswith("corpus ")
+        }
+        assert exercised == set(itertools.chain.from_iterable(samples.values())), group
 
 
-@pytest.mark.parametrize("group", sorted(SPIKE_SIZES))
-def test_an_emptied_spike_group_fails_the_corpus_check(group: str) -> None:
-    held = DOCUMENT["spike"][group]
-    DOCUMENT["spike"][group] = []
-    _cases_for.cache_clear()
-    try:
-        with pytest.raises(AssertionError):
-            _assert_spike_corpus()
-    finally:
-        DOCUMENT["spike"][group] = held
-        _cases_for.cache_clear()
-    _assert_spike_corpus()
-
-
-@pytest.mark.parametrize("group", sorted(SPIKE_SIZES))
-def test_a_substituted_spike_value_fails_the_corpus_check(group: str) -> None:
-    """One value replaced by a new one: same count, same number of distinct
-    values, a different digest."""
-    document = copy.deepcopy(DOCUMENT)
-    values = document["spike"][group]
-    values[-1] = "substituted"
-    assert len(values) == SPIKE_SIZES[group]
-    with pytest.raises(AssertionError, match="spike digest changed"):
-        _assert_spike_corpus(document)
-    _assert_spike_corpus()
-
-
-# --- The differential test ------------------------------------------------------------
-
-
-def _expected(spec: Spec, case: Case, backend: str) -> Outcome:
-    """Accepted, or refused by the CHECK: when the variant violates others
-    too, SQLite names the first in its DDL and PostgreSQL the first by name,
-    the order in which each evaluates a table's CHECKs."""
+def _expected(spec: Spec, case: Case) -> Outcome:
     if case.expect == ACCEPT:
         return ACCEPTED
-    names = (spec.postgres, *case.violates)
-    if backend == "sqlite":
-        order = _declaration_order(spec.table)
-        return ("check", min(names, key=order.__getitem__))
-    return ("check", min(names))
+    assert case.expect == REFUSE
+    # PostgreSQL evaluates a relation's CHECK constraints in name order.
+    return (
+        ("check", min(spec.constraint, *case.violates))
+        if case.violates
+        else ("check", spec.constraint)
+    )
 
 
 @pytest.mark.parametrize("entry", _entries(), ids=_entry_id)
-def test_postgres_accepts_what_sqlite_accepts(
-    entry: dict[str, Any], sqlite_side: SqliteSide, postgres_side: PostgresSide
+def test_postgres_enforces_each_declared_check(
+    entry: dict[str, Any], postgres_side: PostgresSide
 ) -> None:
-    spec = _spec(entry)
-    _assert_cases_complete(spec)
-    cases = _cases(spec)
-    prerequisites = _world() + _parents(spec, cases)
-    sqlite_side.write(prerequisites)
-    postgres_side.write(prerequisites)
-    table = spec.table.name
+    spec = Spec(entry)
+    cases = _cases(spec, postgres_side.connection)
+    assert any(case.expect == ACCEPT for case in cases), spec
+    assert any(case.expect == REFUSE for case in cases) or "demonstration" in entry, (
+        spec
+    )
+    postgres_side.write(_world() + _parents(spec, cases))
     failures = []
     for case in cases:
         control, variant = _rows(spec, case)
-        outcomes = {
-            "sqlite": (
-                sqlite_side.attempt(table, control),
-                sqlite_side.attempt(table, variant),
-            ),
-            "postgres": (
-                postgres_side.attempt(table, control),
-                postgres_side.attempt(table, variant),
-            ),
-        }
         where = f"{case.label}: {case.change!r:.120}"
-        for backend, (held, _) in outcomes.items():
-            if held != ACCEPTED:
-                failures.append(f"{where}: {backend} refused the control row: {held}")
-        lite, post = outcomes["sqlite"][1], outcomes["postgres"][1]
-        if case.expect is None:
-            if lite not in (ACCEPTED, ("check", spec.postgres)) or post != lite:
-                failures.append(f"{where}: sqlite {lite}, postgres {post}")
-            continue
-        orphan = case.expect == ACCEPT and _unparentable(spec, variant)
-        assert not _unparentable(spec, control), f"{where}: control row"
+        assert len(case.change) == 1 and set(case.change) <= control.keys(), where
+        held = postgres_side.attempt(spec.table, control)
+        if held != ACCEPTED:
+            failures.append(f"{where}: refused the control row: {held}")
+        outcome = postgres_side.attempt(spec.table, variant)
+        orphan = _unparentable(spec, variant) if case.expect == ACCEPT else []
         if orphan:
-            # Accepted by every CHECK, then refused by the deferred key.
-            failures += _orphan_failures(where, case, orphan, lite, post)
-            continue
-        for backend, got in (("sqlite", lite), ("postgres", post)):
-            wanted = _expected(spec, case, backend)
-            if got != wanted:
-                failures.append(f"{where}: {backend} {got}, expected {wanted}")
+            if not _matches_deferred(case, orphan, outcome):
+                failures.append(
+                    f"{where}: {outcome}, expected deferred key from {orphan}"
+                )
+        else:
+            wanted = _expected(spec, case)
+            if outcome != wanted:
+                failures.append(f"{where}: {outcome}, expected {wanted}")
     assert not failures, f"{spec}: {len(failures)} of {len(cases)} cases\n" + "\n".join(
         failures
     )
 
 
+def test_an_added_enumeration_member_must_be_declared(
+    postgres_side: PostgresSide,
+) -> None:
+    (entry,) = [
+        entry for entry in _entries() if entry["constraint"] == "ck_principals_kind"
+    ]
+    connection = postgres_side.connection
+    connection.execute(
+        f'ALTER TABLE "{SCHEMA}".principals DROP CONSTRAINT ck_principals_kind, '
+        "ADD CONSTRAINT ck_principals_kind CHECK (kind IN ('human', 'workload', 'extra'))"
+    )
+
+    with pytest.raises(AssertionError, match="declared .* live .*extra"):
+        _cases(Spec(entry), connection)
+
+
 def _orphan_cases() -> list[tuple[Spec, Case]]:
-    """The variants every CHECK accepts and a deferred key refuses."""
     return [
         (spec, case)
-        for spec in map(_spec, _entries())
+        for spec in map(Spec, _entries())
         for case in _cases(spec)
         if case.expect == ACCEPT and _unparentable(spec, _rows(spec, case)[1])
     ]
 
 
-def test_twenty_five_variants_are_uncommittable_on_both_backends() -> None:
+def test_twenty_five_variants_reach_the_deferred_keys() -> None:
     assert len(_orphan_cases()) == 25
 
 
-def _orphan_outcomes(
-    spec: Spec, case: Case, sqlite_side: SqliteSide, postgres_side: PostgresSide
-) -> tuple[Row, Outcome]:
-    cases = _cases(spec)
-    prerequisites = _world() + _parents(spec, cases)
-    sqlite_side.write(prerequisites)
-    postgres_side.write(prerequisites)
-    variant = _rows(spec, case)[1]
-    return variant, sqlite_side.attempt(spec.table.name, variant)
-
-
-def test_an_orphan_expecting_the_wrong_key_fails(
-    sqlite_side: SqliteSide, postgres_side: PostgresSide
-) -> None:
-    """The comparison names the key: every other deferred key, put in the
-    place of the one the case derives, fails it on both backends."""
+def test_an_orphan_expecting_the_wrong_key_fails(postgres_side: PostgresSide) -> None:
     spec, case = _orphan_cases()[0]
-    variant, lite = _orphan_outcomes(spec, case, sqlite_side, postgres_side)
-    post = postgres_side.attempt(spec.table.name, variant)
+    postgres_side.write(_world() + _parents(spec, _cases(spec)))
+    variant = _rows(spec, case)[1]
+    outcome = postgres_side.attempt(spec.table, variant)
     keys = _unparentable(spec, variant)
-    assert not _orphan_failures("right", case, keys, lite, post)
-    deferred = {
-        _key_name(key.table, key.columns, key.parent, key.parent_columns)
-        for key in _sqlite().foreign_keys()
-        if key.deferred
-    }
-    wrong = sorted(deferred - set(keys))
-    assert wrong
-    for key in wrong:
-        failures = _orphan_failures("wrong", case, [key], lite, post)
-        assert any(": sqlite " in f for f in failures), (key, failures)
-        assert any(": postgres " in f for f in failures), (key, failures)
+    assert _matches_deferred(case, keys, outcome)
+    wrong_keys = [key for key in FOREIGN_KEYS if key.deferred and key not in keys]
+    assert wrong_keys and all(
+        not _matches_deferred(case, [key], outcome) for key in wrong_keys
+    )
 
 
 def _failing_deferred_trigger(connection: psycopg.Connection[Any], table: str) -> None:
@@ -2599,76 +1881,29 @@ def _failing_deferred_trigger(connection: psycopg.Connection[Any], table: str) -
 
 
 def test_a_non_23503_error_at_the_deferred_check_fails_the_case(
-    sqlite_side: SqliteSide, postgres_side: PostgresSide
+    postgres_side: PostgresSide,
 ) -> None:
-    """Any error but 23503 at the deferred check fails the case, whether the
-    row was expected to commit or to be uncommittable. Each attempt rolls
-    back, and the trigger with it."""
     spec, case = _orphan_cases()[0]
-    variant, lite = _orphan_outcomes(spec, case, sqlite_side, postgres_side)
-    table = spec.table.name
-    _failing_deferred_trigger(postgres_side.connection, table)
-    post = postgres_side.attempt(table, variant)
-    assert post[0] == "deferred_error" and post[1].startswith("57014"), post
-    failures = _orphan_failures(
-        "orphan", case, _unparentable(spec, variant), lite, post
-    )
-    assert failures and all(": postgres " in f for f in failures), failures
-    control = _rows(spec, case)[0]
-    _failing_deferred_trigger(postgres_side.connection, table)
-    post = postgres_side.attempt(table, control)
-    assert post[0] == "deferred_error" and post != ACCEPTED, post
-    assert postgres_side.attempt(table, control) == ACCEPTED
+    postgres_side.write(_world() + _parents(spec, _cases(spec)))
+    control, variant = _rows(spec, case)
+    _failing_deferred_trigger(postgres_side.connection, spec.table)
+    outcome = postgres_side.attempt(spec.table, variant)
+    assert outcome[0] == "deferred_error" and outcome[1].startswith("57014"), outcome
+    assert not _matches_deferred(case, _unparentable(spec, variant), outcome)
+    _failing_deferred_trigger(postgres_side.connection, spec.table)
+    outcome = postgres_side.attempt(spec.table, control)
+    assert outcome[0] == "deferred_error" and outcome[1].startswith("57014"), outcome
+    assert postgres_side.attempt(spec.table, control) == ACCEPTED
 
 
-# --- The three recorded exceptions --------------------------------------------------------
-
-
-# Known adapter differences: of binding, not of a CHECK, so held apart from
-# the three exception classes. The store's bind check in PR C, Task C3 must
-# refuse each; until then this test keeps the record from going stale.
-def _adapter_differences() -> list[dict[str, Any]]:
-    differences: list[dict[str, Any]] = DOCUMENT["known_adapter_differences"]
-    return differences
-
-
-def test_the_known_adapter_differences_are_recorded() -> None:
-    """The test below runs once per record, so an emptied list would run
-    nothing. This names what must be there."""
-    assert [d["name"] for d in _adapter_differences()] == ["untyped_str_to_bytea"]
-
-
-@pytest.mark.parametrize("difference", _adapter_differences(), ids=lambda d: d["name"])
-def test_a_known_adapter_difference_holds_on_both_backends(
-    difference: dict[str, Any], sqlite_side: SqliteSide, postgres_side: PostgresSide
-) -> None:
-    """A Python str bound untyped to a bytea column: SQLite refuses it in its
-    STRICT BLOB column; PostgreSQL parses it as a bytea literal and stores
-    its bytes. The control row, the same with bytes, is accepted on both."""
-    table, column, value = (
-        difference["table"],
-        difference["column"],
-        difference["value"],
-    )
-    assert difference["name"] == "untyped_str_to_bytea"
-    assert isinstance(value, str) and _declared_type(table, column) == "BLOB"
-    assert (table, column) not in pg_catalogue.UTF8_BYTES_COLUMNS
-    assert sqlite_side.connection.execute(
-        "SELECT strict FROM pragma_table_list WHERE name = ?", (table,)
-    ).fetchone() == (1,)
+def test_psycopg_untyped_string_is_stored_as_bytea(postgres_side: PostgresSide) -> None:
+    table = "idempotency_records"
+    column = "command_digest"
+    value = "a" * 32
     control = _defaults()[table]
-    assert isinstance(control[column], bytes)
     variant = control | {column: value}
-    prerequisites = _world()
-    sqlite_side.write(prerequisites)
-    postgres_side.write(prerequisites)
-    assert sqlite_side.attempt(table, control) == ACCEPTED
+    postgres_side.write(_world())
     assert postgres_side.attempt(table, control) == ACCEPTED
-    lite = sqlite_side.attempt(table, variant)
-    assert lite[0] == "other" and difference["sqlite"] in lite[1], lite
-    assert difference["postgres"] == "accepted"
-    assert PostgresSide.bind(table, variant)[list(variant).index(column)] == value
-    assert postgres_side.attempt(table, variant) == ACCEPTED
     connection = postgres_side.connection
     try:
         (stored,) = connection.execute(
@@ -2677,234 +1912,63 @@ def test_a_known_adapter_difference_holds_on_both_backends(
         ).fetchone() or (None,)
     finally:
         connection.rollback()
-    assert stored == bytes.fromhex(difference["postgres_stored_hex"]) == value.encode()
-
-
-def _declared_type(table: str, column: str) -> str:
-    (held,) = [c for c in _sqlite().tables[table].columns if c.name == column]
-    return held.declared_type
-
-
-def _exceptions() -> list[dict[str, Any]]:
-    exceptions: list[dict[str, Any]] = DOCUMENT["exceptions"]
-    return exceptions
-
-
-# Classes whose entries all carry one value; nul_in_text has one per kind
-# of text column it reaches.
-ONE_VALUE_CLASSES = ("invalid_utf8_in_json_bytes", "raw_nul_in_json_bytes")
-
-
-def test_there_are_exactly_three_classes_of_recorded_exception() -> None:
-    """Each class is one disagreement, recorded once per constraint it
-    reaches, every entry with the same outcomes and reason."""
-    classes: dict[str, set[str]] = {}
-    for e in _exceptions():
-        held = [e["on_sqlite"], e["on_postgres"], e["why"]]
-        if e["class"] in ONE_VALUE_CLASSES:
-            held.append(e["value"])
-        classes.setdefault(e["class"], set()).add(json.dumps(held, sort_keys=True))
-    assert all(len(found) == 1 for found in classes.values()), classes
-    found = {
-        name: (
-            e["on_sqlite"]["outcome"],
-            e["on_postgres"]["outcome"],
-            e["on_postgres"]["stage"],
-        )
-        for e in _exceptions()
-        for name in [e["class"]]
-    }
-    assert found == {
-        "invalid_utf8_in_json_bytes": ("accepted", "refused", "check"),
-        "raw_nul_in_json_bytes": ("accepted", "refused", "check"),
-        "nul_in_text": ("accepted", "refused", "client"),
-    }
-    constraints = [(e["class"], e["postgres"]) for e in _exceptions()]
-    assert len(constraints) == len(set(constraints))
-    # Each JSON-as-bytes constraint has its own probe of each bytes class.
-    json_bytes = {
-        _names()[(table.name, check.identity())]
-        for table in _sqlite().tables.values()
-        for check in table.checks
-        if re.search(r"json_valid\(CAST\(\w+ AS TEXT\)\)", check.expression)
-    }
-    assert len(json_bytes) == 2, json_bytes
-    for name in ONE_VALUE_CLASSES:
-        assert {e["postgres"] for e in _exceptions() if e["class"] == name} == (
-            json_bytes
-        ), name
-    # A raw NUL in text, in an identifier and in a JSON document.
-    assert {
-        (e["table"], e["column"]) for e in _exceptions() if e["class"] == "nul_in_text"
-    } == {("principals", "label"), ("assertions", "metadata")}
-    for exception in _exceptions():
-        assert (
-            _names()[(exception["table"], _identity(exception))]
-            == exception["postgres"]
-        )
+    assert stored == value.encode()
 
 
 @pytest.mark.parametrize(
-    "exception", _exceptions(), ids=lambda e: f"{e['class']}-{e['postgres']}"
+    "probe", DOCUMENT["probes"], ids=lambda e: f"{e['kind']}-{e['constraint']}"
 )
-def test_a_recorded_exception_holds_at_its_stage(
-    exception: dict[str, Any], sqlite_side: SqliteSide, postgres_side: PostgresSide
+def test_postgres_refuses_malformed_text_and_json_at_the_declared_stage(
+    probe: dict[str, Any], postgres_side: PostgresSide
 ) -> None:
-    table, column = exception["table"], exception["column"]
-    value = _decode(exception["value"])
-    control = _defaults()[table] | _decode_row(exception.get("control"))
-    variant = control | {column: value}
-    world = _world()
-    sqlite_side.write(world)
-    postgres_side.write(world)
-    assert sqlite_side.attempt(table, control) == ACCEPTED
+    table, column = probe["table"], probe["column"]
+    control = _defaults()[table]
+    variant = control | {column: _decode(probe["value"])}
+    postgres_side.write(_world())
     assert postgres_side.attempt(table, control) == ACCEPTED
-
-    # SQLite: every CHECK passed and the value is stored as bound.
-    assert exception["on_sqlite"] == {"outcome": "accepted", "stage": "check"}
-    connection = sqlite_side.connection
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        assert sqlite_side.insert(table, variant) == ACCEPTED
-        stored, measured = connection.execute(
-            f'SELECT CAST("{column}" AS BLOB), length("{column}") FROM "{table}" '
-            "WHERE rowid = last_insert_rowid()"
-        ).fetchone()
-    finally:
-        connection.execute("ROLLBACK")
-    assert stored == (value if isinstance(value, bytes) else value.encode())
-    if isinstance(value, str):
-        # length() stopped at the NUL, as the CHECK's did.
-        assert measured == value.index("\x00")
-
-    expected = exception["on_postgres"]
-    outcome = postgres_side.attempt(table, variant)
-    if expected["stage"] == "check":
-        assert expected["sqlstate"] == "23514"
-        assert outcome == ("check", exception["postgres"])
-    else:
-        assert expected == {
-            "outcome": "refused",
-            "stage": "client",
-            "error": "DataError",
-            "sqlstate": None,
-        }
-        assert outcome == ("client", "DataError")
+    expected = (
+        ("check", probe["constraint"])
+        if probe["stage"] == "check"
+        else ("client", "DataError")
+    )
+    assert postgres_side.attempt(table, variant) == expected
 
 
-# --- What cannot be reached --------------------------------------------------------------
-
-
-def _demonstrated() -> list[dict[str, Any]]:
-    return [entry for entry in _entries() if "demonstration" in entry]
-
-
-@pytest.mark.parametrize("entry", _demonstrated(), ids=_entry_id)
-def test_an_impossible_refusal_is_refused_earlier_on_both_backends(
-    entry: dict[str, Any], sqlite_side: SqliteSide, postgres_side: PostgresSide
+@pytest.mark.parametrize(
+    "entry", [e for e in _entries() if "demonstration" in e], ids=_entry_id
+)
+def test_insert_guards_can_refuse_before_a_check(
+    entry: dict[str, Any], postgres_side: PostgresSide
 ) -> None:
-    """The values that would show these CHECKs refusing never reach them: an
-    insert guard refuses first, on SQLite and on PostgreSQL, where a BEFORE
-    trigger also fires before any CHECK (Task A4)."""
-    spec = _spec(entry)
-    demonstration = entry["demonstration"]
-    control = _defaults()[spec.table.name] | spec.control
-    variant = control | _decode_row(demonstration["change"])
-    world = _world()
-    sqlite_side.write(world)
-    postgres_side.write(world)
-    assert sqlite_side.attempt(spec.table.name, control) == ACCEPTED
-    assert postgres_side.attempt(spec.table.name, control) == ACCEPTED
-    outcome = sqlite_side.attempt(spec.table.name, variant)
-    assert outcome == (
+    spec = Spec(entry)
+    demo = entry["demonstration"]
+    control = _defaults()[spec.table] | spec.control
+    variant = control | _decode_row(demo["change"])
+    postgres_side.write(_world())
+    assert postgres_side.attempt(spec.table, control) == ACCEPTED
+    assert postgres_side.attempt(spec.table, variant) == (
         "other",
-        f"SQLITE_CONSTRAINT_TRIGGER: {demonstration['refused_by']}",
-    )
-    assert postgres_side.attempt(spec.table.name, variant) == (
-        "other",
-        f"23Q01: {demonstration['refused_by']}",
-    )
-    assert _evaluate(spec.expression, variant) == 0
-
-
-# --- Each masked CHECK on its own ----------------------------------------------------------
-
-BACKENDS = ("sqlite", "postgres")
-
-
-def _attributed(spec: Spec, backend: str) -> int:
-    """The refusing cases the whole-row test holds to this CHECK's own name
-    on ``backend``."""
-    return sum(
-        1
-        for case in _cases(spec)
-        if case.expect == REFUSE
-        and _expected(spec, case, backend) == ("check", spec.postgres)
+        f"23Q01: {demo['refused_by']}",
     )
 
 
-@functools.cache
-def _needs_isolation() -> tuple[str, ...]:
-    """Entry ids of the CHECKs no whole-row refusal proves: on one backend
-    or both every refusing case is named for another CHECK, or a value
-    refusing it cannot reach it (``impossible``)."""
-    return tuple(
-        _entry_id(entry)
-        for entry in _entries()
-        if "impossible" in entry
-        or any(_attributed(_spec(entry), backend) == 0 for backend in BACKENDS)
+def _needs_isolation(entry: dict[str, Any]) -> bool:
+    spec = Spec(entry)
+    return "demonstration" in entry or not any(
+        _expected(spec, case) == ("check", spec.constraint) for case in _cases(spec)
     )
 
 
-def _isolated_entries() -> list[dict[str, Any]]:
-    wanted = set(_needs_isolation())
-    return [entry for entry in _entries() if _entry_id(entry) in wanted]
-
-
-def _isolated_cases(spec: Spec) -> list[Case]:
-    """The cases with a verdict; for a CHECK whose whole row can carry only
-    the control value, every case its shape generates."""
+def _isolated_cases(spec: Spec) -> Sequence[Case]:
     if spec.entry.get("only_control"):
-        entry = {k: v for k, v in spec.entry.items() if k != "only_control"}
-        cases = _shape_cases(Spec(entry, spec.check, spec.table))
-    else:
-        cases = _cases(spec)
-    return [case for case in cases if case.expect in (ACCEPT, REFUSE)]
+        entry = {
+            key: value for key, value in spec.entry.items() if key != "only_control"
+        }
+        return _shape_cases(Spec(entry))
+    return _cases(spec)
 
 
 ISOLATED = "isolated_check"
-
-
-def _sqlite_isolated(
-    spec: Spec, weaken: bool, predicate: str | None = None
-) -> sqlite3.Connection:
-    """A table with the CHECK's columns as SQLite declares them and only
-    this CHECK, its expression as the live schema holds it (or
-    ``predicate``)."""
-    columns = ", ".join(f'"{c.name}" {c.declared_type}' for c in spec.table.columns)
-    predicate = "true" if weaken else predicate or spec.expression
-    connection = sqlite3.connect(":memory:")
-    connection.execute(
-        f'CREATE TABLE "{ISOLATED}" ({columns}, '
-        f'CONSTRAINT "{spec.postgres}" CHECK ({predicate}))'
-    )
-    return connection
-
-
-def _sqlite_isolated_insert(connection: sqlite3.Connection, row: Row) -> Outcome:
-    try:
-        connection.execute(_insert_sql(ISOLATED, row, "?"), list(row.values()))
-    except sqlite3.IntegrityError as error:
-        prefix = "CHECK constraint failed: "
-        if error.sqlite_errorname == "SQLITE_CONSTRAINT_CHECK" and str(
-            error
-        ).startswith(prefix):
-            return ("check", str(error)[len(prefix) :])
-        return ("other", f"{error.sqlite_errorname}: {error}")
-    except sqlite3.Error as error:
-        return ("other", f"{type(error).__name__}: {error}")
-    connection.execute(f'DELETE FROM "{ISOLATED}"')
-    return ACCEPTED
 
 
 def _postgres_isolated(
@@ -2913,7 +1977,7 @@ def _postgres_isolated(
     """A temporary table with the CHECK's columns, their types and
     collations as the live table has them, and only this constraint, its
     definition read back from the live constraint."""
-    relation = f'"{SCHEMA}"."{spec.table.name}"'
+    relation = f'"{SCHEMA}"."{spec.table}"'
     columns = connection.execute(
         "SELECT a.attname,"
         " format('%%I %%s', a.attname, format_type(a.atttypid, a.atttypmod))"
@@ -2930,15 +1994,15 @@ def _postgres_isolated(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
         " WHERE conrelid = %s::regclass"
         " AND conname = %s AND contype = 'c'",
-        (relation, spec.postgres),
+        (relation, spec.constraint),
     ).fetchall()
     assert len(definitions) == 1, f"{spec}: {definitions}"
-    assert [name for name, _ in columns] == [c.name for c in spec.table.columns], spec
+    assert [name for name, _ in columns] == [c.name for c in COLUMNS[spec.table]], spec
     definition = "CHECK (true)" if weaken else definitions[0][0]
     body = ", ".join(column for _, column in columns)
     connection.execute(
         f'CREATE TEMPORARY TABLE "{ISOLATED}" ({body}, '
-        f'CONSTRAINT "{spec.postgres}" {definition})'
+        f'CONSTRAINT "{spec.constraint}" {definition})'
     )
     connection.commit()
 
@@ -2964,259 +2028,126 @@ def _postgres_isolated_insert(
 
 
 def _isolated_failures(
-    spec: Spec, connection: psycopg.Connection[Any], weaken: str | None = None
+    spec: Spec, connection: psycopg.Connection[Any], *, weaken: bool = False
 ) -> list[str]:
-    """Each case's value against this CHECK alone on both backends: a
-    refusing value refused by this CHECK, an accepting one accepted.
-    ``weaken`` names a backend whose copy is built as ``CHECK (true)``."""
     cases = _isolated_cases(spec)
-    assert any(case.expect == REFUSE for case in cases), f"{spec}: nothing refuses"
-    assert any(case.expect == ACCEPT for case in cases), f"{spec}: nothing accepts"
-    lite = _sqlite_isolated(spec, weaken == "sqlite")
-    _postgres_isolated(connection, spec, weaken == "postgres")
+    assert {case.expect for case in cases} == {ACCEPT, REFUSE}, spec
+    _postgres_isolated(connection, spec, weaken)
     failures = []
     try:
         for case in cases:
             variant = _rows(spec, case)[1]
-            wanted = ACCEPTED if case.expect == ACCEPT else ("check", spec.postgres)
-            for backend, got in (
-                ("sqlite", _sqlite_isolated_insert(lite, variant)),
-                (
-                    "postgres",
-                    _postgres_isolated_insert(connection, spec.table.name, variant),
-                ),
-            ):
-                if got != wanted:
-                    failures.append(
-                        f"{backend} {case.label}: {case.change!r:.80}: {got}, "
-                        f"expected {wanted}"
-                    )
+            wanted = ACCEPTED if case.expect == ACCEPT else ("check", spec.constraint)
+            outcome = _postgres_isolated_insert(connection, spec.table, variant)
+            if outcome != wanted:
+                failures.append(
+                    f"{case.label}: {case.change!r:.80}: {outcome}, expected {wanted}"
+                )
     finally:
-        lite.close()
         connection.rollback()
         connection.execute(f'DROP TABLE "{ISOLATED}"')
         connection.commit()
     return failures
 
 
-# --- Conjuncts no value can make false alone ---------------------------------------------
-
-
-def _unisolable_records(*reasons: str) -> list[tuple[dict[str, Any], str, str]]:
-    return [
-        (entry, item["requirement"], item["reason"])
-        for entry in _entries()
-        for item in entry.get("unisolable", [])
-        if not reasons or item["reason"] in reasons
-    ]
-
-
-def _record_id(record: tuple[dict[str, Any], str, str]) -> str:
-    return f"{_entry_id(record[0])}:{record[1]}"
-
-
-def _words(expression: str) -> set[str]:
-    return {t.text for t in sqlite_ddl.tokenise(expression) if t.kind == "word"}
-
-
-def _conjunct(spec: Spec, key: str) -> tuple[str, list[str]]:
-    conjuncts, index = _isolations(spec.expression)[key]
-    return conjuncts[index], conjuncts[:index] + conjuncts[index + 1 :]
-
-
-def test_every_unisolable_reason_is_explained() -> None:
-    used = {reason for _, _, reason in _unisolable_records()}
-    assert used == set(DOCUMENT["unisolable"]), used
-
-
-@pytest.mark.parametrize(
-    "record",
-    _unisolable_records("pattern_fixes_length", "canonical_json"),
-    ids=_record_id,
-)
-def test_an_unisolable_conjunct_is_so_by_its_reason(
-    record: tuple[dict[str, Any], str, str],
+def test_realm_last_character_check_cannot_be_weakened(
+    postgres_side: PostgresSide,
 ) -> None:
-    entry, key, reason = record
-    spec = _spec(entry)
-    conjunct, others = _conjunct(spec, key)
-    if reason == "pattern_fixes_length":
-        length = re.fullmatch(r"length\((\w+)\) = (\d+)", conjunct)
-        assert length is not None, conjunct
-        column, size = length[1], int(length[2])
-        patterns = [
-            found[1]
-            for other in others
-            if (found := re.fullmatch(rf"{column} GLOB '([^']*)'", other))
-        ]
-        assert len(patterns) == 1, others
-        (pattern,) = patterns
-        positions = _positions(pattern)
-        assert "*" not in pattern and len(positions) == size, pattern
-        base = "".join("0" if p is None else sorted(p)[0] for p in positions)
-        glob = f"{column} GLOB '{pattern}'"
-        assert _evaluate(glob, {column: base}) == 1
-        assert _evaluate(conjunct, {column: base}) == 1
-        assert _evaluate(glob, {column: base[:-1]}) == 0
-        assert _evaluate(glob, {column: base + base[-1]}) == 0
-        # A CHECK passes on NULL too: a NULL column makes both NULL, so the
-        # length conjunct is not false there either.
-        assert _evaluate(conjunct, {column: None}) is None
-    else:
-        assert reason == "canonical_json", reason
-        valid = re.fullmatch(r"json_valid\((\w+)\)", conjunct)
-        assert valid is not None, conjunct
-        column = valid[1]
-        assert f"{column} = json({column})" in others, others
-        # NULL leaves json_valid() NULL, not false.
-        assert _evaluate(conjunct, {column: None}) is None
-        corpus = {
-            value
-            for other in _entries()
-            if other.get("shape") == "json_array"
-            for case in _cases(_spec(other))
-            for value in case.change.values()
-            if isinstance(value, str)
-        } | set(DOCUMENT["spike"]["json_array"])
-        written = 0
-        for value in sorted(corpus):
-            canonical = _truth("json(v)", {"v": value})
-            if canonical == "error":
-                continue
-            written += 1
-            assert _evaluate("json_valid(v)", {"v": canonical}) == 1, value
-            if _evaluate("json_valid(v)", {"v": value}) == 0:
-                assert canonical != value, value
-        assert written > 20, written
+    (entry,) = [e for e in _entries() if e["constraint"] == "ck_realms_realm_id"]
+    spec = Spec(entry)
+    connection = postgres_side.connection
+    _postgres_isolated(connection, spec, weaken=False)
+    control = _defaults()["realms"] | {"realm_id": "a-b"}
+    terminal_hyphen = control | {"realm_id": "ab-"}
+    assert _postgres_isolated_insert(connection, "realms", control) == ACCEPTED
+    assert _postgres_isolated_insert(connection, "realms", terminal_hyphen) == (
+        "check",
+        spec.constraint,
+    )
+    (definition,) = connection.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+        " WHERE conrelid = %s::regclass AND conname = %s",
+        (ISOLATED, spec.constraint),
+    ).fetchone() or (None,)
+    assert isinstance(definition, str)
+    weakened, count = re.subn(
+        r"""\(\s*"?right"?\(realm_id, 1\) ~ '\^\[a-z0-9\]\$'::text\s*\)""",
+        "true",
+        definition,
+    )
+    assert count == 1, definition
+    connection.execute(
+        f'ALTER TABLE "{ISOLATED}" DROP CONSTRAINT "{spec.constraint}", '
+        f'ADD CONSTRAINT "{spec.constraint}" {weakened}'
+    )
+    assert _postgres_isolated_insert(connection, "realms", terminal_hyphen) == ACCEPTED
+    assert connection.execute(f'SELECT count(*) FROM "{ISOLATED}"').fetchone() == (0,)
 
 
 def test_a_null_mutation_id_isolates_its_not_null_conjunct(
     postgres_side: PostgresSide,
 ) -> None:
-    """Once recorded as unisolable (kind ``null_propagates``) by a rule that
-    wanted every other conjunct true. A CHECK passes on NULL as on TRUE: with
-    a kind other than fact-rebuild, a NULL mutation_id leaves every other
-    conjunct of branch 2 NULL, so the CHECK refuses the row by this conjunct
-    and accepts it without the conjunct, on both backends."""
+    """The non-rebuild branch must explicitly refuse NULL mutation IDs."""
     (entry,) = [
-        e for e in _entries() if e["postgres"] == "ck_projection_outbox_mutation_id"
+        e for e in _entries() if e["constraint"] == "ck_projection_outbox_mutation_id"
     ]
-    spec = _spec(entry)
-    key = "isolate branch 2 mutation_id IS NOT NULL"
-    assert key not in _unisolable(spec)
+    spec = Spec(entry)
     (case,) = [
-        c
-        for c in _cases(spec)
-        if c.expect == REFUSE and not c.control and c.change == {"mutation_id": None}
+        case
+        for case in _cases(spec)
+        if case.expect == REFUSE
+        and not case.control
+        and case.change == {"mutation_id": None}
     ]
     row = _rows(spec, case)[1]
     assert row["mutation_id"] is None and row["kind"] != "fact-rebuild"
-    assert _isolates(spec.expression, *_isolations(spec.expression)[key])(case, row)
-    lite_without = spec.expression.replace("mutation_id IS NOT NULL AND ", "", 1)
-    assert lite_without != spec.expression
-    for predicate, wanted in (
-        (spec.expression, ("check", spec.postgres)),
-        (lite_without, ACCEPTED),
-    ):
-        lite = _sqlite_isolated(spec, weaken=False, predicate=predicate)
-        try:
-            assert _sqlite_isolated_insert(lite, row) == wanted, predicate
-        finally:
-            lite.close()
     connection = postgres_side.connection
     _postgres_isolated(connection, spec, weaken=False)
     try:
-        assert _postgres_isolated_insert(connection, spec.table.name, row) == (
+        assert _postgres_isolated_insert(connection, spec.table, row) == (
             "check",
-            spec.postgres,
+            spec.constraint,
         )
         (definition,) = connection.execute(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
             " WHERE conrelid = %s::regclass AND conname = %s",
-            (ISOLATED, spec.postgres),
+            (ISOLATED, spec.constraint),
         ).fetchone() or (None,)
         assert isinstance(definition, str)
         without = definition.replace("(mutation_id IS NOT NULL) AND ", "", 1)
         assert without != definition, definition
         connection.execute(
-            f'ALTER TABLE "{ISOLATED}" DROP CONSTRAINT "{spec.postgres}", '
-            f'ADD CONSTRAINT "{spec.postgres}" {without}'
+            f'ALTER TABLE "{ISOLATED}" DROP CONSTRAINT "{spec.constraint}", '
+            f'ADD CONSTRAINT "{spec.constraint}" {without}'
         )
-        assert _postgres_isolated_insert(connection, spec.table.name, row) == ACCEPTED
+        assert _postgres_isolated_insert(connection, spec.table, row) == ACCEPTED
     finally:
         connection.rollback()
         connection.execute(f'DROP TABLE "{ISOLATED}"')
         connection.commit()
 
 
-@pytest.mark.parametrize(
-    "record", _unisolable_records("enforced_by_column_type"), ids=_record_id
-)
-def test_a_blob_type_conjunct_is_the_postgres_column_type(
-    record: tuple[dict[str, Any], str, str], postgres_side: PostgresSide
-) -> None:
-    """SQLite refuses a text value of an accepted length by this CHECK
-    alone; on PostgreSQL the column is bytea, so the conjunct is its type."""
-    entry, key, _ = record
-    spec = _spec(entry)
-    conjunct, _ = _conjunct(spec, key)
-    typed = re.fullmatch(r"typeof\((\w+)\) = 'blob'", conjunct)
-    assert typed is not None, conjunct
-    column = typed[1]
-    assert spec.column_type(column) == "BLOB", spec
-    (declared,) = postgres_side.connection.execute(
-        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute"
-        " WHERE attrelid = %s::regclass AND attname = %s",
-        (f'"{SCHEMA}"."{spec.table.name}"', column),
-    ).fetchone() or (None,)
-    assert declared == "bytea", declared
-    accepted = [
-        case
-        for case in _cases(spec)
-        if case.expect == ACCEPT and isinstance(case.change.get(column), bytes)
-    ]
-    assert accepted, spec
-    size = len(accepted[0].change[column])
-    text = Case("text", accepted[0].control, {column: "a" * size}, REFUSE)
-    row = _rows(spec, text)[1]
-    assert _isolations(spec.expression)[key] and _isolates(
-        spec.expression, *_isolations(spec.expression)[key]
-    )(text, row), "the text value does not isolate the conjunct"
-    lite = _sqlite_isolated(spec, weaken=False)
-    try:
-        assert _sqlite_isolated_insert(lite, row) == ("check", spec.postgres)
-    finally:
-        lite.close()
-
-
-MASKED = {
-    "audit_events:ck_audit_events_chain_kind",
-    "audit_heads:ck_audit_heads_chain_kind",
-    "memory_session_terminals:ck_memory_session_terminals_idempotency_key",
-    "memory_session_terminals:ck_memory_session_terminals_command_digest",
-    "memory_session_terminals:ck_memory_session_terminals_preparation_digest",
-}
-
-
 def test_the_masked_checks_are_found_from_the_cases() -> None:
-    """The set is computed, not listed; it must reach the CHECKs known to be
-    masked in the whole row, so the isolated test cannot cover nothing."""
-    found = set(_needs_isolation())
-    assert found >= MASKED, sorted(MASKED - found)
-    impossible = {_entry_id(e) for e in _entries() if "impossible" in e}
-    assert impossible <= found and len(impossible) == 3, impossible
+    assert {_entry_id(entry) for entry in _entries() if _needs_isolation(entry)} == {
+        "audit_events:ck_audit_events_chain_kind",
+        "audit_heads:ck_audit_heads_chain_kind",
+        "memory_session_terminals:ck_memory_session_terminals_idempotency_key",
+        "memory_session_terminals:ck_memory_session_terminals_command_digest",
+        "memory_session_terminals:ck_memory_session_terminals_preparation_digest",
+    }
 
 
-@pytest.mark.parametrize("entry", _isolated_entries(), ids=_entry_id)
+@pytest.mark.parametrize(
+    "entry", [e for e in _entries() if _needs_isolation(e)], ids=_entry_id
+)
 def test_a_masked_check_holds_on_its_own(
     entry: dict[str, Any], postgres_side: PostgresSide
 ) -> None:
-    spec = _spec(entry)
+    spec = Spec(entry)
     failures = _isolated_failures(spec, postgres_side.connection)
     assert not failures, f"{spec}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     "entry_id",
     [
@@ -3225,75 +2156,53 @@ def test_a_masked_check_holds_on_its_own(
     ],
 )
 def test_the_isolated_check_fails_when_its_predicate_is_true(
-    entry_id: str, backend: str, postgres_side: PostgresSide
+    entry_id: str, postgres_side: PostgresSide
 ) -> None:
-    assert entry_id in _needs_isolation()
     (entry,) = [e for e in _entries() if _entry_id(e) == entry_id]
-    failures = _isolated_failures(_spec(entry), postgres_side.connection, backend)
-    assert failures, f"{entry_id}: CHECK (true) on {backend} went unnoticed"
-    assert all(failure.startswith(f"{backend} ") for failure in failures), failures
+    assert _needs_isolation(entry)
+    assert _isolated_failures(Spec(entry), postgres_side.connection, weaken=True)
 
 
-def _topological(schema: sqlite_ddl.Schema) -> list[str]:
+def _topological() -> list[str]:
+    tables = _defaults()
     order: list[str] = []
 
     def visit(table: str) -> None:
         if table in order:
             return
-        for key in schema.tables[table].foreign_keys:
-            if key.parent != table:
+        for key in FOREIGN_KEYS:
+            if key.table == table and key.parent != table and key.parent in tables:
                 visit(key.parent)
         order.append(table)
 
-    for table in sorted(schema.tables):
+    for table in sorted(tables):
         visit(table)
     return order
 
 
-def test_the_bootstrap_of_a_normal_realm_is_accepted_on_postgres(
-    tmp_path: Path, postgres_database: PostgresDatabase
+@pytest.mark.postgres
+def test_normal_realm_bootstrap_satisfies_postgres_constraints(
+    catalogue: Catalogue,
 ) -> None:
-    """Every row the runner and ``bootstrap_realm`` write on SQLite is
-    accepted by PostgreSQL's CHECKs."""
-    config = sqlite_ddl.catalogue_config(tmp_path)
-    migrate_catalogue(config, lambda: sqlite_ddl.BUILT_AT)
+    instance_id = UUID(INSTANCE)
+    now = datetime.fromisoformat("2026-11-26T12:00:01+00:00")
     serial = itertools.count(0x1000)
-    bootstrap_realm(
-        config,
+    catalogue.create("bootstrap", instance_id, now)
+    served.bootstrap(
+        catalogue,
+        "bootstrap",
+        instance_id,
         realm_id=REALM,
         label="operator",
-        clock=lambda: datetime.fromisoformat("2026-11-26T12:00:01+00:00"),
+        clock=lambda: now,
         uuid_factory=lambda: UUID(_uuid(next(serial))),
-        entropy=lambda size: bytes(range(size)),
+        entropy=bytes,
     )
-    schema = _sqlite()
-    source = sqlite3.connect(
-        f"{(tmp_path / CATALOGUE_FILENAME).as_uri()}?mode=ro", uri=True
-    )
-    try:
-        rows = {
-            table: [
-                dict(zip(names, values, strict=True))
-                for values in source.execute(f'SELECT * FROM "{table}" ORDER BY rowid')
-                for names in [[c.name for c in schema.tables[table].columns]]
-            ]
-            for table in _topological(schema)
-        }
-    finally:
-        source.close()
-    assert rows["realms"] and rows["grants"] and rows["catalogue_metadata"]
-    assert not any(rows[t] for t in rows if schema.tables[t].autoincrement)
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
-        pg_catalogue.without_recorded_baseline(connection)
-        side = PostgresSide(connection)
-        side.write([(table, row) for table, held in rows.items() for row in held])
-        counts = {
-            table: connection.execute(
-                f'SELECT count(*) FROM "{SCHEMA}"."{table}"'
-            ).fetchone()
-            for table in rows
-        }
-    assert counts == {table: (len(held),) for table, held in rows.items()}
+    report = catalogue.verify("bootstrap", instance_id)
+    assert report.realm_count == 1
+    assert report.principal_count == 1
+    assert report.credential_count == 1
+    assert report.grant_count == 3
 
 
 # --- The largest rows -------------------------------------------------------------------
@@ -3335,13 +2244,14 @@ def _random_bytes(size: int, rng: random.Random) -> bytes:
     return bytes(rng.randrange(256) for _ in range(size))
 
 
-def _segments(rng: random.Random) -> str:
+def _segments(rng: random.Random, *, compact: bool = False) -> str:
     return json.dumps(
         [
             rng.choice(_LOWER)
             + "".join(rng.choice(_ALNUM) for _ in range(SEGMENT_LENGTH - 1))
             for _ in range(SEGMENTS)
-        ]
+        ],
+        separators=(",", ":") if compact else None,
     )
 
 
@@ -3359,62 +2269,70 @@ def _weight(value: Any) -> int:
     return len(zlib.compress(value, 9)) if isinstance(value, bytes) else 0
 
 
-def _largest_row(table: str) -> Row:
-    """The control row with every column not in a foreign key or an insert
-    guard's condition set to the
-    least compressible value its CHECKs accept, among the accepted values of the cases,
-    each made poorly compressible, random bytes of each accepted length, and
-    a 16-by-255 segment array: chosen column by column, largest first, so
-    that every CHECK of the table holds on the row (SQLite's evaluation)."""
-    held = _sqlite().tables[table]
-    keyed = {c for key in held.foreign_keys for c in key.columns}
-    # And every column an insert guard matches against another table.
-    keyed |= {
-        column
-        for trigger in _sqlite().triggers
-        if trigger.table == table and trigger.event == "INSERT"
-        for column in re.findall(r"NEW\.(\w+)", trigger.when or "")
-    }
+# Keep guard inputs and the grant's coupled nullable delegation field fixed.
+WIDE_ROW_FIXED_COLUMNS = {
+    "grants": {"principal_id", "expires_at", "delegable_operations"},
+    "memory_session_abandonments": {"session_id", "turn_id"},
+    "memory_session_preparations": {"session_id", "turn_id"},
+    "memory_session_turns": {"session_id", "replaces_turn_id"},
+    "memory_session_terminals": {
+        "principal_id",
+        "idempotency_key",
+        "command_digest",
+        "session_id",
+        "turn_id",
+        "preparation_mutation_id",
+        "preparation_digest",
+    },
+}
+
+
+def _large_row(table: str) -> Row:
+    """Combine large accepted values from the independent boundary cases."""
+    fixed = {c for key in FOREIGN_KEYS if key.table == table for c in key.columns}
+    fixed |= WIDE_ROW_FIXED_COLUMNS.get(table, set())
     row = dict(_defaults()[table])
     pool: dict[str, list[Any]] = {}
-    for spec in (_spec(e) for e in _entries() if e["table"] == table):
-        for case in _cases(spec):
-            if case.expect == ACCEPT:
-                for column, value in _rows(spec, case)[1].items():
-                    pool.setdefault(column, []).append(value)
-    for column in row:
-        if column in keyed:
+    for spec in (Spec(e) for e in _entries() if e["table"] == table):
+        shape = spec.entry["shape"]
+        column = spec.entry.get("column")
+        if column is None or column in fixed:
             continue
         rng = random.Random(f"{table}.{column}")
-        found = [v for v in pool.get(column, []) if isinstance(v, (str, bytes))]
-        candidates = [_scramble(v, rng) for v in found] + found
-        candidates += [
-            _random_bytes(len(v), rng) for v in found if isinstance(v, bytes)
-        ]
-        if isinstance(row[column], str):
-            candidates.append(_segments(rng))
-        for value in sorted(candidates, key=_weight, reverse=True):
-            trial = row | {column: value}
-            if _weight(value) > _weight(row[column]) and all(
-                _evaluate(check.expression, trial) in (1, None) for check in held.checks
+        if column.endswith("_segments") and shape == "json_array":
+            assert spec.entry.get("size", SEGMENTS) >= SEGMENTS
+            pool.setdefault(column, []).append(
+                _segments(rng, compact=bool(spec.entry.get("compact")))
+            )
+            continue
+        for case in _cases(spec):
+            if case.expect != ACCEPT or any(
+                row[k] != v for k, v in case.control.items()
             ):
-                row = trial
-                break
-    return row
+                continue
+            value = case.change.get(column)
+            if not isinstance(value, (str, bytes)) or _size(value) < 64:
+                continue
+            if shape == "byte_length":
+                value = _random_bytes(len(value), rng)
+            else:
+                value = _scramble(value, rng)
+            pool.setdefault(column, []).append(value)
+    return row | {
+        column: max(values, key=lambda value: (_size(value), _weight(value)))
+        for column, values in pool.items()
+    }
 
 
-# The value PostgreSQL once refused with 54000 in memory_proposals_source,
-# when that index keyed on scope_segments as SQLite's does.
+# The index regression payload exceeds a raw B-tree entry. The deployed
+# index can store it because its indexed scope component is a digest.
 REGRESSION_SEGMENTS = _segments(random.Random(0))
 # A B-tree (version 4) entry's maximum, from PostgreSQL's 54000 message.
 BTREE_ENTRY = 2704
 
 
 def test_the_largest_segment_array_is_poorly_compressible() -> None:
-    """Even zlib at level 9 leaves the array above a B-tree entry's maximum.
-    This bounds nothing PostgreSQL stores, which compresses an index entry
-    with its own method if at all; the server's refusal of this value under
-    SQLite's index is the next test's."""
+    """The deliberately poorly compressible value exercises the B-tree limit."""
     value = REGRESSION_SEGMENTS.encode()
     assert len(value) > 4096
     assert len(zlib.compress(value, 9)) > BTREE_ENTRY
@@ -3448,30 +2366,17 @@ def _scratch_insert(
     return ACCEPTED
 
 
-def test_the_segment_regression_row_is_accepted_on_both_backends(
-    sqlite_side: SqliteSide, postgres_side: PostgresSide
-) -> None:
-    """16 identifiers of 255 poorly compressible characters, accepted and
-    committable with the baseline's index on both backends."""
-    row = _regression_row()
-    prerequisites = _world()
-    sqlite_side.write(prerequisites)
-    postgres_side.write(prerequisites)
-    assert sqlite_side.attempt("memory_proposals", row) == ACCEPTED
-    assert postgres_side.attempt("memory_proposals", row) == ACCEPTED
+def test_the_segment_regression_row_can_commit(postgres_side: PostgresSide) -> None:
+    postgres_side.write(_world())
+    assert postgres_side.attempt("memory_proposals", _regression_row()) == ACCEPTED
 
 
-def test_sqlites_index_definition_refuses_the_regression_row_on_postgres(
+def test_indexing_raw_segments_would_refuse_the_regression_row(
     postgres_side: PostgresSide,
 ) -> None:
-    """SQLite's memory_proposals_source, a plain B-tree including
-    scope_segments, on a scratch copy of the table: 54000 for the regression
-    row, which the same copy takes under the baseline's definition."""
     connection = postgres_side.connection
-    (index,) = [i for i in _sqlite().indexes() if i.name == "memory_proposals_source"]
-    assert "scope_segments" in index.columns and not index.unique
     row = _regression_row()
-    outcome = _scratch_insert(connection, ", ".join(index.columns), row)
+    outcome = _scratch_insert(connection, "scope_segments", row)
     assert outcome[0] == "other" and outcome[1].startswith("54000: "), outcome
     assert f"maximum {BTREE_ENTRY} " in outcome[1], outcome
     (definition,) = connection.execute(
@@ -3485,17 +2390,12 @@ def test_sqlites_index_definition_refuses_the_regression_row_on_postgres(
 
 
 @pytest.mark.parametrize("table", sorted(_defaults()))
-def test_the_largest_row_is_accepted_and_could_commit_on_both_backends(
-    table: str, sqlite_side: SqliteSide, postgres_side: PostgresSide
+def test_a_large_check_valid_row_can_commit(
+    table: str, postgres_side: PostgresSide
 ) -> None:
-    """Every index and UNIQUE constraint takes the largest row SQLite does,
-    and the row's deferred keys resolve. A finite, greedy search: the row
-    PostgreSQL once refused (54000 from memory_proposals_source, now keyed on
-    a digest of scope_segments, test_pg_baseline.INDEX_DEPARTURES) is pinned
-    by the regression tests above."""
-    row = _largest_row(table)
-    prerequisites = _world()
-    sqlite_side.write(prerequisites)
-    postgres_side.write(prerequisites)
-    assert sqlite_side.attempt(table, row) == ACCEPTED
+    row = _large_row(table)
+    if table == "assertions":
+        assert _size(row["metadata"]) == 65_536
+        assert len(json.loads(row["scope_segments"])) == SEGMENTS
+    postgres_side.write(_world())
     assert postgres_side.attempt(table, row) == ACCEPTED

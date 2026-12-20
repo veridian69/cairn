@@ -13,98 +13,22 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 
 from cairn_install.core import Context, InstallError
 from cairn_install.docker import Backend, _check_loopback_port
 from cairn_install.docker_assets import _SECRET_INIT, render_compose
+
+from .pg_support import POSTGRES_IMAGE, is_store_command, store_secrets
 
 OWNER_LABELS = {
     "io.cairn.install.instance": "11111111-1111-4111-8111-111111111111",
     "io.cairn.install.run": "22222222-2222-4222-8222-222222222222",
 }
 
-LOCAL_FALKORDB_IMAGE = "cairn.local/falkordb-runtime@sha256:" + "b" * 64
-
-
-def test_local_runtime_compose_cannot_fall_back_to_registry(tmp_path: Path) -> None:
-    import yaml
-
-    ctx = FakeContext(tmp_path, semantic=True)
-    ctx.state["falkordb_runtime"] = {"image": LOCAL_FALKORDB_IMAGE}
-    ctx.outputs[("docker", "image", "inspect", LOCAL_FALKORDB_IMAGE)] = json.dumps(
-        [
-            {
-                "RepoDigests": [LOCAL_FALKORDB_IMAGE],
-                "Os": "linux",
-                "Architecture": "amd64",
-            }
-        ]
-    )
-    backend = Backend(cast(Context, ctx))
-    backend.prepare()
-
-    services = yaml.safe_load(backend.compose_path.read_text())["services"]
-    assert services["falkordb"]["image"] == LOCAL_FALKORDB_IMAGE
-    assert services["falkordb"]["pull_policy"] == "never"
-    assert (
-        ctx.state["resources"]["docker"]["semantic"]["falkordb_image"]
-        == LOCAL_FALKORDB_IMAGE
-    )
-    assert not any(command[:2] == ["docker", "pull"] for command, _, _ in ctx.commands)
-
-
-@pytest.mark.parametrize("digests", [[], ["other@sha256:" + "b" * 64]])
-def test_local_runtime_refuses_missing_exact_engine_digest(
-    tmp_path: Path, digests: list[str]
-) -> None:
-    ctx = FakeContext(tmp_path, semantic=True)
-    ctx.state["falkordb_runtime"] = {"image": LOCAL_FALKORDB_IMAGE}
-    ctx.outputs[("docker", "image", "inspect", LOCAL_FALKORDB_IMAGE)] = json.dumps(
-        [{"RepoDigests": digests, "Os": "linux", "Architecture": "amd64"}]
-    )
-    backend = Backend(cast(Context, ctx))
-    with pytest.raises(InstallError, match="local.*FalkorDB|FalkorDB.*local"):
-        backend.prepare()
-    assert not any(command[:2] == ["docker", "build"] for command, _, _ in ctx.commands)
-
-
-def test_local_runtime_refuses_changed_retained_semantic_image(tmp_path: Path) -> None:
-    ctx = FakeContext(tmp_path, semantic=True)
-    ctx.state["falkordb_runtime"] = {"image": LOCAL_FALKORDB_IMAGE}
-    backend = Backend(cast(Context, ctx))
-    ctx.state["resources"]["docker"]["semantic"] = {
-        "falkordb_image": "other@sha256:" + "a" * 64
-    }
-    with pytest.raises(InstallError, match="FalkorDB.*changed"):
-        backend.prepare()
-
-
-def test_local_runtime_resume_refuses_changed_image_without_preflight(
-    tmp_path: Path,
-) -> None:
-    ctx = FakeContext(tmp_path, semantic=True)
-    ctx.state["falkordb_runtime"] = {"image": LOCAL_FALKORDB_IMAGE}
-    backend = Backend(cast(Context, ctx))
-    ctx.state["resources"]["docker"]["semantic"] = {
-        "falkordb_image": "other@sha256:" + "a" * 64
-    }
-    with pytest.raises(InstallError, match="FalkorDB.*changed"):
-        backend.validate_ownership()
-
-
-def test_legacy_semantic_resume_retains_its_recorded_falkordb_image(
-    tmp_path: Path,
-) -> None:
-    ctx = FakeContext(tmp_path, semantic=True)
-    legacy = "ghcr.io/example/legacy-falkordb@sha256:" + "a" * 64
-    backend = Backend(cast(Context, ctx))
-    backend._docker["semantic"] = {"falkordb_image": legacy}  # noqa: SLF001
-
-    assert backend._falkordb_image() == legacy  # noqa: SLF001
-
 
 class FakeContext:
-    def __init__(self, tmp_path: Path, *, semantic: bool = False) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.directory = tmp_path / "journal"
         self.root = tmp_path / "instance"
         self.source = tmp_path / "source"
@@ -116,28 +40,33 @@ class FakeContext:
             '[project]\nname = "drystane-cairn"\nversion = "7.8.9"\n',
             encoding="utf-8",
         )
-        credentials = self.root / "credentials"
-        credentials.mkdir(mode=0o700)
-        provider = credentials / "openai-api-key"
-        provider.write_text("provider-secret\n", encoding="utf-8")
-        provider.chmod(0o600)
+        (self.root / "credentials").mkdir(mode=0o700)
         self.state: dict[str, Any] = {
             "name": "alpha",
             "mode": "docker",
+            "store": "postgres",
             "port": 18080,
-            "semantic": semantic,
+            "semantic": False,
             "instance_id": OWNER_LABELS["io.cairn.install.instance"],
             "run_id": OWNER_LABELS["io.cairn.install.run"],
             "source_fingerprint": "a" * 64,
-            "provider_key_file": str(provider),
-            "resources": {},
+            # The Docker record as a preflight leaves it, with the pinned
+            # PostgreSQL image; these tests start from prepare.
+            "resources": {
+                "docker": {
+                    "project": "cairn-install-alpha",
+                    "image": {"reference": "cairn-install-alpha:" + "a" * 24},
+                    "owner_labels": OWNER_LABELS,
+                    "containers": {},
+                    "network": {},
+                    "volumes": {},
+                    "postgres_image": POSTGRES_IMAGE,
+                }
+            },
             "owned_files": {},
             "steps": {},
             "receipts": {},
         }
-        self.state["owned_files"][str(provider)] = hashlib.sha256(
-            provider.read_bytes()
-        ).hexdigest()
         self.commands: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
         self.saved = 0
         self.checked: list[Path] = []
@@ -156,10 +85,6 @@ class FakeContext:
     @property
     def port(self) -> int:
         return int(self.state["port"])
-
-    @property
-    def semantic(self) -> bool:
-        return bool(self.state["semantic"])
 
     @property
     def instance_id(self) -> str:
@@ -194,6 +119,8 @@ class FakeContext:
         exact = self.outputs.get(tuple(command))
         if exact is not None:
             return exact
+        if is_store_command(command, "secrets"):
+            return store_secrets(command)
         if (
             command[:3]
             in (["docker", "network", "inspect"], ["docker", "container", "inspect"])
@@ -294,12 +221,30 @@ def test_lifecycle_argv_pins_every_compose_input_outside_the_checkout(
         "cairn-install-alpha",
         "run",
         "--rm",
-        "--no-deps",
         "cairn",
         "verify",
         "--config",
         "/etc/cairn/config.yaml",
     ]
+
+
+@pytest.mark.parametrize("operation", ["bootstrap", "recover"])
+def test_minting_one_off_disables_docker_logging(
+    tmp_path: Path, operation: str
+) -> None:
+    ctx = FakeContext(tmp_path)
+    backend = Backend(cast(Context, ctx))
+
+    argv = backend.lifecycle_argv(operation)
+
+    run = argv.index("run")
+    override = ctx.root / "compose.mint.yaml"
+    assert argv[run - 2 : run] == ["-f", str(override)]
+    assert argv[run : run + 4] == ["run", "--rm", "cairn", operation]
+    assert yaml.safe_load(override.read_text(encoding="utf-8")) == {
+        "services": {"cairn": {"logging": {"driver": "none"}}}
+    }
+    assert str(override) not in backend.lifecycle_argv("verify")
 
 
 def test_preflight_rejects_an_unsupported_host_python(
@@ -358,7 +303,8 @@ def test_prepare_materialises_an_interpolation_free_locked_stack(
     assert "source: cairn-data" in compose
     assert f"instance_id: {ctx.instance_id}" in config
     assert "  data: /var/lib/cairn" in config
-    assert "  enabled: false" in config
+    assert "attic:\n  enabled: true\n" in config
+    assert "graphiti" not in config
     assert (ctx.root / "compose.env").read_text(encoding="utf-8") == "\n"
     build = next(
         command for command, _, _ in ctx.commands if command[:2] == ["docker", "build"]
@@ -431,36 +377,7 @@ def test_dirty_git_source_uses_digest_without_claiming_commit(tmp_path: Path) ->
     assert "io.cairn.source.digest=sha256:" + "a" * 64 in build
 
 
-def test_semantic_prepare_copies_secrets_through_an_isolated_init_container(
-    tmp_path: Path,
-) -> None:
-    """Mounting the owner-only provider file directly into Cairn would make it unreadable."""
-    ctx = FakeContext(tmp_path, semantic=True)
-    backend = Backend(cast(Context, ctx))
-
-    backend.prepare()
-
-    compose = (ctx.root / "compose.yaml").read_text(encoding="utf-8")
-    config = (ctx.root / "config.yaml").read_text(encoding="utf-8")
-    lock = Path(__file__).resolve().parents[2] / "deploy/images.lock"
-    locked_images = dict(
-        line.split("=", 1)
-        for line in lock.read_text(encoding="utf-8").splitlines()
-        if line and not line.startswith("#")
-    )
-    assert f'image: "{locked_images["FALKORDB_IMAGE"]}"' in compose
-    assert "network_mode: none" in compose
-    assert "source: cairn-credentials" in compose
-    assert "source: falkordb-config" in compose
-    assert "source: falkordb-data" in compose
-    assert 'source: "./credentials/openai-api-key"' in compose
-    assert "provider-secret" not in compose
-    assert "provider-secret" not in repr(ctx.commands)
-    assert "  enabled: true\n  host: falkordb\n  port: 6379" in config
-    assert "provider-secret" in ctx.secrets
-
-
-def test_semantic_secret_publish_can_replay_after_interruption_before_link(
+def test_secret_publish_can_replay_after_interruption_before_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An interruption must leave no truncated destination that blocks safe replay."""
@@ -481,17 +398,17 @@ def test_semantic_secret_publish_can_replay_after_interruption_before_link(
         del args, kwargs
         raise KeyboardInterrupt
 
-    target = tmp_path / "volume" / "openai-api-key"
+    target = tmp_path / "volume" / "server.key"
     target.parent.mkdir()
     monkeypatch.setattr(os, "link", interrupt_link)
     with pytest.raises(KeyboardInterrupt):
-        publish(target, b"provider-secret\n", os.getuid())
+        publish(target, b"tls-secret\n", os.getuid())
     assert not target.exists()
     assert list(target.parent.glob(".install-*")) == []
 
     monkeypatch.setattr(os, "link", real_link)
-    publish(target, b"provider-secret\n", os.getuid())
-    assert target.read_bytes() == b"provider-secret\n"
+    publish(target, b"tls-secret\n", os.getuid())
+    assert target.read_bytes() == b"tls-secret\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o400
 
 
@@ -509,7 +426,7 @@ def test_compose_preserves_a_literal_dollar_in_an_absolute_source_path(
             root=root,
             instance_id=OWNER_LABELS["io.cairn.install.instance"],
             run_id=OWNER_LABELS["io.cairn.install.run"],
-            semantic=False,
+            postgres_image=POSTGRES_IMAGE,
         ),
         encoding="utf-8",
     )
@@ -549,21 +466,6 @@ def test_compose_preserves_a_literal_dollar_in_an_absolute_source_path(
     assert str(root / "config.yaml").replace("$", "$$") in sources
     assert str(root / "credentials").replace("$", "$$") in sources
     assert not any(os.environ["HOME"] in source for source in sources)
-
-
-def test_semantic_prepare_refuses_a_preexisting_unowned_index_password(
-    tmp_path: Path,
-) -> None:
-    """An owner-readable file at the expected path is still not installer-owned."""
-    ctx = FakeContext(tmp_path, semantic=True)
-    password = ctx.root / "credentials" / "falkordb-password.source"
-    password.parent.mkdir(mode=0o700, exist_ok=True)
-    password.write_text("foreign-password\n", encoding="utf-8")
-    password.chmod(0o600)
-    backend = Backend(cast(Context, ctx))
-
-    with pytest.raises(InstallError, match="unowned FalkorDB credential"):
-        backend.prepare()
 
 
 def test_validate_ownership_refuses_a_foreign_project_container(tmp_path: Path) -> None:
@@ -612,6 +514,24 @@ def test_validate_ownership_refuses_to_recreate_a_missing_recorded_volume(
         backend.validate_ownership()
 
 
+def test_prepare_refuses_a_cairn_2_configuration_before_any_change(
+    tmp_path: Path,
+) -> None:
+    ctx = FakeContext(tmp_path)
+    backend = Backend(cast(Context, ctx))
+    config = ctx.root / "config.yaml"
+    config.write_text("attic:\n  enabled: true\ngraphiti:\n  enabled: false\n")
+    config.chmod(0o644)
+
+    with pytest.raises(InstallError) as refused:
+        backend.prepare()
+
+    assert refused.value.code == "graphiti_removed"
+    assert "graphiti" in config.read_text()
+    assert ctx.commands == []
+    assert ctx.saved == 0
+
+
 def test_prepare_refuses_a_preexisting_unlabelled_volume(tmp_path: Path) -> None:
     """A matching Compose name alone provides no authority to adopt existing data."""
     ctx = FakeContext(tmp_path)
@@ -640,54 +560,6 @@ def test_prepare_refuses_a_preexisting_unlabelled_volume(tmp_path: Path) -> None
 
     with pytest.raises(InstallError, match="foreign Docker volume"):
         backend.prepare()
-
-
-def test_index_down_does_not_hide_a_running_cairn_lease_from_stop(
-    tmp_path: Path,
-) -> None:
-    """Bootstrap must stop Cairn even when the semantic dependency is already down."""
-    ctx = FakeContext(tmp_path, semantic=True)
-    backend = Backend(cast(Context, ctx))
-    project = "cairn-install-alpha"
-    container_query = (
-        "docker",
-        "container",
-        "ls",
-        "--all",
-        "--quiet",
-        "--filter",
-        f"label=com.docker.compose.project={project}",
-    )
-    ctx.outputs[container_query] = "cairn-container\nfalkordb-container\n"
-    for identifier, service in (
-        ("cairn-container", "cairn"),
-        ("falkordb-container", "falkordb"),
-    ):
-        ctx.outputs[
-            (
-                "docker",
-                "container",
-                "inspect",
-                "--format",
-                "{{json .Config.Labels}}",
-                identifier,
-            )
-        ] = _labels_json(
-            **{
-                "com.docker.compose.project": project,
-                "com.docker.compose.service": service,
-            }
-        )
-    ctx.outputs[
-        tuple([*backend._compose, "ps", "--status", "running", "--services"])
-    ] = "cairn\n"
-
-    assert backend.is_running() is True
-    backend.stop()
-
-    assert any(
-        command[-3:] == ["stop", "--timeout", "60"] for command, _, _ in ctx.commands
-    )
 
 
 def test_rollback_cleans_a_recorded_interrupted_bridge_preflight(

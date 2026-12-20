@@ -23,11 +23,12 @@ from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
 from mcp.server.lowlevel import Server
 from starlette.routing import Mount, Route
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.runtime.logging import Operation
@@ -80,8 +81,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -97,8 +98,7 @@ def seed_bearer(data_path: Path) -> str:
     """
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -110,7 +110,6 @@ def seed_bearer(data_path: Path) -> str:
             "VALUES (?, ?, ?, ?, ?)",
             (str(CREDENTIAL_ID), str(PRINCIPAL_ID), minted.verifier, timestamp, None),
         )
-        connection.commit()
     return f"Bearer {minted.text}"
 
 
@@ -126,6 +125,7 @@ async def call(
     )
 
 
+@pytest.mark.postgres
 def test_the_endpoint_is_registered_at_the_exact_v1_path(
     tmp_path: Path,
 ) -> None:
@@ -156,6 +156,7 @@ def test_the_mount_name_is_not_an_operation_label() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_initialize_negotiates_the_pinned_protocol_revision(
     tmp_path: Path,
 ) -> None:
@@ -176,6 +177,7 @@ async def test_initialize_negotiates_the_pinned_protocol_revision(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_response_is_json_rather_than_an_event_stream(
     tmp_path: Path,
 ) -> None:
@@ -195,6 +197,7 @@ async def test_the_response_is_json_rather_than_an_event_stream(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_no_session_identifier_is_issued(
     tmp_path: Path,
 ) -> None:
@@ -216,6 +219,7 @@ async def test_no_session_identifier_is_issued(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_endpoint_advertises_the_tools_capability(
     tmp_path: Path,
 ) -> None:
@@ -255,6 +259,7 @@ async def test_the_endpoint_advertises_the_tools_capability(
         pytest.param("PATCH", id="patch"),
     ],
 )
+@pytest.mark.postgres
 async def test_every_method_but_post_is_refused(tmp_path: Path, method: str) -> None:
     """I-84 has no server-to-client stream (GET) and no session to
     terminate (DELETE). Cairn owns the refusal rather than inheriting the
@@ -283,6 +288,7 @@ async def test_every_method_but_post_is_refused(tmp_path: Path, method: str) -> 
         pytest.param(f"{MOUNT_PATH}/messages", id="sdk-style-sub-path"),
     ],
 )
+@pytest.mark.postgres
 async def test_only_the_exact_mount_path_is_served(tmp_path: Path, path: str) -> None:
     """P-52: a Starlette mount matches by prefix, and the surface I-84
     fixed is one endpoint. A prefix that quietly accepts sub-paths is a
@@ -304,6 +310,7 @@ async def test_only_the_exact_mount_path_is_served(tmp_path: Path, path: str) ->
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_trailing_slash_redirects_to_the_canonical_path(
     tmp_path: Path,
 ) -> None:
@@ -327,6 +334,7 @@ async def test_the_trailing_slash_redirects_to_the_canonical_path(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_verb_named_routes_still_answer_their_own_boundary(
     tmp_path: Path,
 ) -> None:
@@ -345,6 +353,7 @@ async def test_the_verb_named_routes_still_answer_their_own_boundary(
     assert response.json()["failure"]["code"] == "not_found"
 
 
+@pytest.mark.postgres
 def test_the_v1_route_inventory_is_unchanged_by_the_mount(
     tmp_path: Path,
 ) -> None:

@@ -117,19 +117,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "only store_value_unreadable from result decoding, and the parse "
         "errors ValueError and CatalogueStorageError, restart lazy assembly "
         "on the same read; other store failures propagate",
-        "4598a05e0f2aaae4",
-    ),
-    Site("cairn/legacy_sqlite/schema13.py", "Schema13.verify", 1): (
-        "propagates",
-        "verification has unwound; the reader raises a closed code outside "
-        "the handler without touching the store again",
-        "e1c84a997a3eeb08",
-    ),
-    Site("cairn/legacy_sqlite/schema13.py", "_inspect", 1): (
-        "propagates",
-        "reference schema replay has closed its in-memory SQLite connection; "
-        "the reader refuses before any inspection of the scratch catalogue",
-        "e1198a5f6d355f78",
+        "9710c5fba8ff8ab0",
     ),
     Site(PROPOSALS, "CairnProposals._mutate.mutation", 1): (
         "attempt",
@@ -145,19 +133,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "leaves",
         "the handler returns a refusal from read D without another statement; "
         "the read closes before retrieve writes the DENY",
-        "b456df5e42191567",
-    ),
-    _catalogue("extraction_cache.py", "ExtractionCacheStore._read"): (
-        "leaves",
-        "the try encloses the whole with self._store.read() block; the "
-        "handler logs a miss and returns None",
-        "89c127cc7e8fc7df",
-    ),
-    _catalogue("extraction_cache.py", "ExtractionCacheStore._write"): (
-        "leaves",
-        "the try encloses the writer gate and the whole with "
-        "self._store.write() block; the handler logs the dropped write",
-        "4675f6e5a4a81a91",
+        "9195acba43a38c7a",
     ),
     _catalogue("postgres_store.py", "_Connection._run"): (
         "propagates",
@@ -220,12 +196,12 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
     _catalogue("proposal_verification.py", "verify_proposals"): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "552af708eb21eb23",
+        "135f9008fbca39d3",
     ),
     _catalogue("session_verification.py", "verify_sessions"): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "541f56871bc3d477",
+        "521ae85cc370e412",
     ),
     _catalogue("transactions.py", "CatalogueTransactions._resolve_commit_ambiguity"): (
         "leaves",
@@ -235,33 +211,17 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "is raised after it",
         "8f62d8c7775f2eb1",
     ),
-    _catalogue("sqlite_store.py", "_WriteConnection.attempt"): (
-        "leaves",
-        "attempt() itself: the handler rolls back to and releases the "
-        "savepoint the try's body ran under, ending that part, and re-raises",
-        "8bbd9155dd11e245",
-    ),
-    _catalogue("sqlite_verifier.py", "check_engine", 1): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "f0a571e1fc61a12e",
-    ),
-    _catalogue("sqlite_verifier.py", "check_engine", 2): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "6b21b6a7b0364c04",
-    ),
     _catalogue("verification.py", "_verify_store"): (
         "propagates",
         "the try checks coverage with the configured recipe after the custody "
         "snapshot closes. The handlers raise without touching a connection",
-        "ed572b3e54516e0f",
+        "aff596bb950ecde3",
     ),
     _catalogue("verification.py", "rebuild_scope_index_store"): (
         "propagates",
         "the handler is one raise of VerificationError; the with block it "
         "encloses has already ended",
-        "edfc821f2a99093e",
+        "561b5d5c9930b21c",
     ),
     _catalogue("postgres_verifier.py", "check_engine"): (
         "propagates",
@@ -301,10 +261,15 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         _PROPAGATES_VERIFIER,
         "568ba0c49b2f2ea5",
     ),
+    _catalogue("verification.py", "_verify_derived_descriptors", 2): (
+        "propagates",
+        _PROPAGATES_VERIFIER,
+        "d6bb2a87c3777b9c",
+    ),
     _catalogue("verification.py", "_verify_migrations", 2): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "1a52ec7cfdf20353",
+        "456eaf348b596d8e",
     ),
     **{
         _catalogue("verification.py", function): (
@@ -330,8 +295,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
             "_verify_invalidations": "e319564b9184d047",
             # Recall v2's descriptor tables (slice S2), PostgreSQL only.
             "_verify_descriptors": "393ccf0800f56590",
-            "_verify_derived_descriptors": "0f2aac339f072602",
-            "_verify_evidence_outbox": "e69f25acf7a9643b",
+            "_verify_derived_descriptors": "639064534a0972ec",
             # PostgreSQL's custody reads (slice 5): each maps a timeout to
             # catalogue_unavailable first, then raises the phase's code.
             "_paged_evidence_outbox": "b220fde9161f21c9",
@@ -715,8 +679,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
     assert {
         "StoreConstraintViolation",
         "StoreImmutableViolation",
-        "SqliteConstraintViolation",
-        "SqliteImmutableViolation",
+        "StatementRefused",
     } <= _classes()
     found = _found(_trees())
     assert sorted(map(str, found.keys() - INVENTORY.keys())) == []
@@ -726,7 +689,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 2, "leaves": 16, "propagates": 45, "row_decode": 2}
+    assert counts == {"attempt": 2, "leaves": 13, "propagates": 41, "row_decode": 2}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 
@@ -930,7 +893,7 @@ def _handler(caught: str, prelude: str = "") -> str:
         (_handler("StoreConstraintViolation"), 1),
         (_handler("(KeyError, StoreConstraintViolation)"), 1),
         (_handler("StoreError"), 1),
-        (_handler("SqliteConstraintViolation"), 1),
+        (_handler("StatementRefused"), 1),
         (_handler("store.StoreImmutableViolation"), 1),
         (_handler("E", "from cairn.catalogue.store import StoreError as E"), 1),
         (_handler("Exception"), 0),
@@ -1048,7 +1011,6 @@ def test_the_modules_defining_a_store_exception_are_refused_locally() -> None:
     }
     assert defining == {
         "cairn.catalogue.store",
-        "cairn.catalogue.sqlite_store",
         "cairn.catalogue.pg_statements",
     }
     assert [
@@ -1058,34 +1020,11 @@ def test_the_modules_defining_a_store_exception_are_refused_locally() -> None:
     ] == []
 
 
-@pytest.mark.parametrize(
-    ("source", "where"),
-    [
-        (
-            "def f():\n"
-            "    from cairn.catalogue.sqlite_store import "
-            "SqliteConstraintViolation as Base\n"
-            "    class X(Base): pass\n"
-            "    try:\n        pass\n    except X:\n        pass",
-            "2: Base",
-        ),
-        ("def f():\n    import cairn.catalogue.sqlite_store as s", "2: s"),
-        ("class Y:\n    from cairn.catalogue import sqlite_store", "2: sqlite_store"),
-    ],
-    ids=["subclass-alias", "module-alias", "from-package-module"],
-)
-def test_a_local_import_of_a_module_defining_a_store_exception_is_refused(
-    source: str, where: str
-) -> None:
-    with pytest.raises(AssertionError, match=rf"\['<case>:{where}'\]"):
-        _hierarchy_in_src(source)
-
-
 def test_a_local_import_of_a_module_defining_none_is_not_refused() -> None:
     source = (
         "from cairn.catalogue.store import StoreError as Base\n"
-        "def f():\n    from cairn.catalogue import extraction_cache\n"
-        "    from cairn.catalogue.extraction_cache import ExtractionCacheStore\n"
+        "def f():\n    from cairn.catalogue import audit\n"
+        "    from cairn.catalogue.audit import Scope\n"
         "class X(Base): pass"
     )
     assert "X" in _hierarchy_in_src(source)

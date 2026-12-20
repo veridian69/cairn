@@ -6,8 +6,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
-from typing import Literal
 from uuid import UUID
 
 from cairn.catalogue.audit import (
@@ -20,7 +18,6 @@ from cairn.catalogue.audit import (
     canonical_audit_bytes,
     hash_audit_event,
 )
-from cairn.catalogue.sqlite import canonical_timestamp
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreCommitUnknown,
@@ -30,6 +27,7 @@ from cairn.catalogue.store import (
     StoreUnavailable,
     StoreWriteConnection,
 )
+from cairn.catalogue.timestamps import canonical_timestamp
 
 
 class CatalogueTransactionError(Exception):
@@ -391,9 +389,6 @@ class CatalogueTransactions:
         commit: Callable[[StoreWriteConnection], None] | None = None,
     ) -> None:
         self._store = store
-        # The data directory, where the store is SQLite. Tests that tamper
-        # with the catalogue file behind a transaction read it from here.
-        self._data_path: Path | None = getattr(self._store, "data_path", None)
         self._writer_gate = writer_gate
         self._clock = clock
         self._uuid_factory = uuid_factory
@@ -404,11 +399,6 @@ class CatalogueTransactions:
         """The store every transaction of this object runs on, for a
         reader that must see the same catalogue it writes."""
         return self._store
-
-    @property
-    def dialect(self) -> Literal["sqlite", "postgres"]:
-        """The store's dialect, for a caller whose path differs by backend."""
-        return self._store.dialect
 
     def append_audit(self, draft: AuditDraft) -> AuditReceipt:
         with self._writer_gate:
@@ -495,9 +485,8 @@ class CatalogueTransactions:
                 except BaseException:
                     connection.rollback()
                     raise
-                # The commit was lost. On SQLite this ends the transaction
-                # it may have left open; a PostgreSQL store has closed the
-                # connection already, and this sends nothing.
+                # The lost commit closed the connection, so rollback sends
+                # nothing. Leave the store block before resolving the outcome.
                 connection.rollback()
             # The failed write's block has been left, so its connection is
             # back with the store, and the writer gate is still held.

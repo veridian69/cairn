@@ -1,8 +1,7 @@
 """The catalogue seam: what the rest of Cairn may ask of its store.
 
-Nothing here names a database engine. ``sqlite_store`` and
-``postgres_store`` implement it side by side. Callers hold a
-``CatalogueStore`` and never a path or a driver connection.
+Callers hold a ``CatalogueStore``. The store owns connection admission and
+translates driver failures into store errors.
 """
 
 from collections.abc import Iterator, Sequence
@@ -77,8 +76,7 @@ class StoreFenced(Exception):
 class Utf8Text(str):
     """Caller-supplied text bound to a column that may hold U+0000.
 
-    A store that cannot keep such a value in a text column binds its
-    UTF-8 bytes instead. On SQLite it binds as the string it is.
+    The store binds the value as UTF-8 bytes.
     """
 
     __slots__ = ()
@@ -170,22 +168,19 @@ class StoreIdentity:
     """What a store says it is, read as stored and not checked: the
     verifier is what judges it.
 
-    ``schema_version`` is SQLite's ``user_version`` or the newest
-    ``schema_migrations`` version on PostgreSQL, 0 if there is none;
-    ``store_marker`` is SQLite's ``application_id`` or the marker row on
-    PostgreSQL, None if there is none; ``instance_id`` is
-    ``catalogue_metadata``'s, None if the row is absent.
+    ``schema_version`` is the newest ``schema_migrations`` version, or 0
+    before the baseline. ``store_marker`` and ``instance_id`` are the stored
+    marker and the catalogue metadata's instance ID, respectively, or
+    None when their row is absent.
     """
 
-    backend: Literal["sqlite", "postgres"]
+    backend: Literal["postgres"]
     schema_version: int
     store_marker: int | None
     instance_id: str | None
 
 
 class CatalogueStore(Protocol):
-    dialect: Literal["sqlite", "postgres"]
-
     def describe(self) -> StoreIdentity:
         """The store's identity, in one read transaction of its own."""
         ...

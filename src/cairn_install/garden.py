@@ -15,8 +15,10 @@ import re
 import socket
 import ssl
 import stat
+import sys
 import time
 import tomllib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from cairn_install.core import TOKEN, Context, InstallError, read_owned
+from cairn_install.output import paint
 from cairn_install.verification import request as _request
 from cairn_install.verification import validate_instance
 
@@ -38,10 +41,16 @@ FIELDS = {
     "participants",
     "expires_at",
     "image",
-    "kubernetes_service_type",
-    "allowed_cidrs",
     "listen_address",
     "stream",
+}
+NETWORK_OPTION_REMOVED = "garden_network_option_removed"
+RESTRICT_ACCESS = (
+    'See "Restrict access to Garden" in docs/operations/managed-garden.md.'
+)
+_RETIRED_NETWORK_OPTIONS = {
+    "kubernetes_service_type": "Docker never enforced it.",
+    "allowed_cidrs": f"Docker never enforced it. No restriction was applied. {RESTRICT_ACCESS}",
 }
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 KIND = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -130,11 +139,8 @@ def _uuid(value: Any) -> str:
 
 
 def garden_realm(ctx: Context) -> str:
-    return (
-        str(ctx.state["server"]["cairn"]["realm"])
-        if ctx.mode == "garden-server"
-        else "local"
-    )
+    """Managed Garden binds the installation's own local realm."""
+    return "local"
 
 
 def request(
@@ -145,22 +151,18 @@ def request(
     data: bytes | None = None,
     key: str = "",
 ) -> dict[str, Any]:
-    if ctx.mode == "garden-server":
-        from .garden_server import request as external_request
-
-        return external_request(ctx, endpoint, token, data=data, key=key)
     return _request(ctx, endpoint, token, data=data, key=key)
 
 
 def load_options(
-    path: Path | str, mode: str, *, realm: str = "local"
+    path: Path | str, mode: str, *, retained: object = None
 ) -> dict[str, Any]:
     """Validate strict input and snapshot paths and PEM digests."""
-    if mode not in {"native", "docker", "kubernetes", "garden-server"}:
-        raise InstallError("Managed Garden requires native, docker or kubernetes mode")
+    if mode != "docker":
+        raise InstallError("Managed Garden requires docker mode")
     value = _document(read_owned(Path(path).absolute(), 128 * 1024))
     try:
-        if set(value) - FIELDS:
+        if set(value) - FIELDS - _RETIRED_NETWORK_OPTIONS.keys():
             raise ValueError("unknown option")
         port = value.setdefault("port", 8443)
         if type(port) is not int or not 1024 <= port <= 65535:
@@ -206,20 +208,11 @@ def load_options(
         if (
             not isinstance(scope, dict)
             or set(scope) != {"realm", "segments"}
-            or scope["realm"] != (realm if mode == "garden-server" else "local")
+            or scope["realm"] != "local"
             or not isinstance(scope["segments"], list)
             or len(scope["segments"]) > 16
         ):
-            raise ValueError(
-                "explicit binding scope required"
-                if mode == "garden-server"
-                else "explicit local scope required"
-            )
-        if mode == "garden-server" and {
-            "kubernetes_service_type",
-            "allowed_cidrs",
-        } & set(value):
-            raise ValueError("Kubernetes options are unavailable in garden-server mode")
+            raise ValueError("explicit local scope required")
         for segment in scope["segments"]:
             if (
                 not isinstance(segment, dict)
@@ -247,31 +240,34 @@ def load_options(
         if expiry <= datetime.now(UTC):
             raise ValueError("expires_at must be in the future")
         value["expires_at"] = expiry.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        image = value.get("image")
-        if image is not None and mode != "kubernetes":
+        if value.get("image") is not None:
             raise ValueError(
-                "Native and Docker Garden use the included source; image is Kubernetes-only"
+                "Docker Garden uses the included source; image was for "
+                "Kubernetes mode, removed in v3.0.0"
             )
-        if image is not None and (
-            not isinstance(image, str)
-            or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image)
-        ):
-            raise ValueError("image must use an immutable sha256 digest")
-        if value.setdefault("kubernetes_service_type", "ClusterIP") not in (
+        for field, explanation in _RETIRED_NETWORK_OPTIONS.items():
+            if field in value and (
+                not isinstance(retained, dict) or field not in retained
+            ):
+                raise InstallError(
+                    f"Garden option {field} was removed with Kubernetes mode "
+                    f"in v3.0.0. {explanation}",
+                    NETWORK_OPTION_REMOVED,
+                )
+        if "kubernetes_service_type" in value and value[
+            "kubernetes_service_type"
+        ] not in (
             "ClusterIP",
             "LoadBalancer",
         ):
             raise ValueError("invalid Kubernetes Service type")
-        cidrs = value.get("allowed_cidrs", [])
-        if not isinstance(cidrs, list) or any(
-            not isinstance(cidr, str) for cidr in cidrs
-        ):
-            raise ValueError("allowed_cidrs must be a list")
-        value["allowed_cidrs"] = [str(ipaddress.ip_network(cidr)) for cidr in cidrs]
-        if mode == "kubernetes" and (not image or not cidrs):
-            raise ValueError(
-                "Kubernetes requires a pinned image and explicit allowed_cidrs"
-            )
+        if "allowed_cidrs" in value:
+            cidrs = value["allowed_cidrs"]
+            if not isinstance(cidrs, list) or any(
+                not isinstance(cidr, str) for cidr in cidrs
+            ):
+                raise ValueError("allowed_cidrs must be a list")
+            value["allowed_cidrs"] = [str(ipaddress.ip_network(cidr)) for cidr in cidrs]
         # Optional keys are normalised only when present, so existing option
         # files keep their stored bytes and digests.
         if "listen_address" in value:
@@ -301,6 +297,19 @@ def load_options(
         return value
     except (KeyError, TypeError, ValueError, OSError) as error:
         raise InstallError("Invalid Garden options: " + str(error)) from None
+
+
+def options_match(retained: object, requested: dict[str, Any] | None) -> bool:
+    """Allow omission of retired fields, after checking any supplied values."""
+    if retained is None or requested is None:
+        return retained is requested
+    if not isinstance(retained, dict):
+        return False
+    return requested == {
+        key: value
+        for key, value in retained.items()
+        if key not in _RETIRED_NETWORK_OPTIONS or key in requested
+    }
 
 
 def _listen_address(value: Any) -> str:
@@ -338,6 +347,28 @@ def _stream(value: Any) -> None:
         raise ValueError("stream max_bytes must be a nonnegative integer")
 
 
+def recorded_cidrs_warning(state: Mapping[str, Any]) -> str | None:
+    record = state.get("garden")
+    options = record.get("options") if isinstance(record, dict) else None
+    cidrs = options.get("allowed_cidrs") if isinstance(options, dict) else None
+    # Any recorded value warns, a hand-edited one that is not a list too.
+    if state.get("mode") == "docker" and cidrs:
+        return (
+            "Docker never enforced the recorded Garden allowed_cidrs option. "
+            "No restriction was applied."
+        )
+    return None
+
+
+def warn_recorded_cidrs(state: Mapping[str, Any]) -> None:
+    if warning := recorded_cidrs_warning(state):
+        print(
+            f"{paint('warning', 'warning', fd=2)}: {warning} {RESTRICT_ACCESS}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def listen_address(options: dict[str, Any]) -> str:
     """Host Garden binds; options without the key keep the wildcard listener."""
     address: str = options.get("listen_address", "0.0.0.0")
@@ -354,14 +385,6 @@ def connect_address(options: dict[str, Any]) -> str:
     if address.is_unspecified:
         return "::1" if address.version == 6 else "127.0.0.1"
     return str(address)
-
-
-def listen(options: dict[str, Any], port: int) -> str:
-    """host:port for the listener, with IPv6 literals bracketed."""
-    address = listen_address(options)
-    if ":" in address:
-        return f"[{address}]:{port}"
-    return f"{address}:{port}"
 
 
 def retention(
@@ -611,19 +634,6 @@ def _diagnose(ctx: Context, name: str, agent: dict[str, Any], token: str) -> Non
         raise InstallError(
             "Garden diagnostic product version differs from authenticated Cairn identity"
         )
-    if ctx.mode == "garden-server":
-        observed = {
-            field: response[field]
-            for field in ("contract_digest", "mcp_contract_digest")
-        }
-        pins = ctx.state["server"].setdefault("memory_contracts", observed)
-        if pins != observed:
-            raise InstallError(
-                "External Cairn memory contract digests changed; explicit recovery is required"
-            )
-        agent["diagnostic"] = response
-        ctx.save()
-        return
     for field, filename in (
         ("contract_digest", "cairn-memory-openapi-v2.json"),
         ("mcp_contract_digest", "cairn-memory-mcp-tools-v2.json"),
@@ -1105,14 +1115,11 @@ def _rpc(
     return result
 
 
-def verify(
-    ctx: Context, connect_host: str | None = None, connect_port: int | None = None
-) -> None:
+def verify(ctx: Context, connect_port: int | None = None) -> None:
     """Bounded TLS readiness and per-agent MCP status; validate public-name SNI."""
     garden = _state(ctx)
     options = garden["options"]
-    if connect_host is None:
-        connect_host = connect_address(options)
+    connect_host = connect_address(options)
     endpoint = urlsplit(options["endpoint"])
     if garden["tls"].get("ca_file"):
         ctx.check_file(Path(garden["tls"]["ca_file"]))

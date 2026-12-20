@@ -1,7 +1,7 @@
 """remember with descriptors (recall v2, slice S2): ``subject``,
 ``questions`` and ``identifiers`` stored with a new fact on PostgreSQL in
 its own transaction, screened like bodies, shown in history with their
-author and never in a recall hit; refused on SQLite; a remember without
+author and never in a recall hit. A remember without
 them is byte for byte what it was.
 """
 
@@ -90,8 +90,7 @@ def _remember(
 
 
 def _stored(path: Path, catalogue: Catalogue) -> list[tuple[object, ...]]:
-    if catalogue.backend == "sqlite":
-        return []
+
     return _rows(path, "SELECT fact_id, descriptor FROM fact_descriptors")
 
 
@@ -133,11 +132,7 @@ def test_a_plain_remember_keeps_its_digest_and_is_advised_only_on_postgres(
     document = json.loads(cast(bytes, stored[0]))
     wire = remember_result(result.value).model_dump()
     assert _stored(tmp_path, catalogue) == []
-    if catalogue.backend == "sqlite":
-        # SQLite cannot store descriptors, so it never asks for them.
-        assert type(result.value) is AssertionIngested
-        assert set(document["result"]) == _PLAIN and set(wire) == _PLAIN
-        return
+
     (fact,) = result.value.fact_ids
     advice = [{"fact_id": str(fact), "codes": [DESCRIPTORS_ABSENT]}]
     assert document["result"]["advice"] == advice and wire["advice"] == advice
@@ -167,26 +162,18 @@ def test_a_receipt_stored_without_advice_replays_without_it(
     assert set(remember_result(again.value).model_dump()) == _PLAIN
 
 
-# --- SQLite refuses ----------------------------------------------------------------
-
-
-def test_sqlite_refuses_any_descriptor_and_stores_nothing(
+def test_well_formed_descriptors_are_committed(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     _seed(tmp_path)
-    facts = _facts(tmp_path)
-    result = _remember(tmp_path, ("body",), (Descriptors(identifiers=("PR 1",)),))
-    if catalogue.backend == "postgres":
-        assert isinstance(result, Committed)
-        return
-    assert isinstance(result, Rejected)
-    assert _reason(tmp_path, result) == (
-        FailureCode.INVALID_REQUEST,
-        "realm",
-        "ingest",
-        "not_supported_on_sqlite",
+    assert not _facts(tmp_path)
+    result = _remember(
+        tmp_path, ("body",), (Descriptors(identifiers=("manual-entry",)),)
     )
-    assert _facts(tmp_path) == facts
+    assert isinstance(result, Committed)
+    (fact_id,) = result.value.fact_ids
+    assert _facts(tmp_path) == 1
+    assert _rows(tmp_path, "SELECT fact_id FROM fact_descriptors") == [(str(fact_id),)]
 
 
 # --- the shape ---------------------------------------------------------------------
@@ -238,8 +225,7 @@ def test_each_shape_limit_is_refused_before_standing_and_stores_nothing(
     facts = _facts(tmp_path)
     result = _remember(tmp_path, ("body",), (descriptors,))
     assert isinstance(result, Rejected)
-    # On both backends: the shape is decided before standing, so before
-    # SQLite's refusal of well-formed descriptors.
+    # The shape is decided before standing, so the denial is instance-chain.
     assert _reason(tmp_path, result) == (
         FailureCode.INVALID_REQUEST,
         "instance",
@@ -253,8 +239,7 @@ def test_each_shape_limit_is_refused_before_standing_and_stores_nothing(
 def test_the_limits_themselves_are_accepted(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     _seed(tmp_path)
     widest = Descriptors(
         subject="s" * 160,
@@ -294,6 +279,42 @@ def test_a_shape_refusal_comes_before_ingest_standing(
     assert json.loads(cast(bytes, row[0]))["safe_request_fingerprint"] is None
 
 
+@pytest.mark.parametrize(
+    "descriptors",
+    [
+        _DESCRIBED,
+        Descriptors(
+            subject="-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+        ),
+    ],
+    ids=["well-formed", "secret-bearing"],
+)
+def test_descriptors_from_a_caller_without_ingest_standing_store_nothing(
+    catalogue: Catalogue, tmp_path: Path, descriptors: Descriptors
+) -> None:
+    """Well-formed descriptors do not replace standing: the caller is denied
+    before screening, so a secret in one is not even reported."""
+    _seed(tmp_path)
+    facts = _facts(tmp_path)
+    result = _authority(tmp_path).ingest(
+        _outsider_actor(),
+        _command(("body",)),
+        idempotency_key=_KEY,
+        correlation_id=_CORRELATION_ID,
+        reauthorise_at_commit=True,
+        descriptors=(descriptors,),
+        advise=True,
+    )
+    assert _reason(tmp_path, result) == (
+        FailureCode.AUTHORISATION_DENIED,
+        "instance",
+        "ingest",
+        "ingest_grant_not_held",
+    )
+    assert _facts(tmp_path) == facts
+    assert _stored(tmp_path, catalogue) == []
+
+
 def test_a_bad_supersedes_shape_is_refused_before_a_bad_descriptor_shape(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -318,13 +339,27 @@ def test_a_bad_supersedes_shape_is_refused_before_a_bad_descriptor_shape(
 @pytest.mark.parametrize(
     ("descriptors", "path"),
     [
-        (Descriptors(subject="-----BEGIN RSA PRIVATE KEY-----"), "facts[1].subject"),
         (
-            Descriptors(questions=(_QUESTION, "-----BEGIN RSA PRIVATE KEY-----")),
+            Descriptors(
+                subject="-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+            ),
+            "facts[1].subject",
+        ),
+        (
+            Descriptors(
+                questions=(
+                    _QUESTION,
+                    "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
+                )
+            ),
             "facts[1].questions[1]",
         ),
         (
-            Descriptors(identifiers=("-----BEGIN RSA PRIVATE KEY-----",)),
+            Descriptors(
+                identifiers=(
+                    "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
+                )
+            ),
             "facts[1].identifiers[0]",
         ),
     ],
@@ -332,8 +367,7 @@ def test_a_bad_supersedes_shape_is_refused_before_a_bad_descriptor_shape(
 def test_a_secret_in_a_descriptor_is_refused_with_its_path_and_stores_nothing(
     catalogue: Catalogue, tmp_path: Path, descriptors: Descriptors, path: str
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     _seed(tmp_path)
     facts = _facts(tmp_path)
     result = _remember(tmp_path, ("one", "two"), (None, descriptors))
@@ -351,8 +385,7 @@ def test_a_secret_in_a_descriptor_is_refused_with_its_path_and_stores_nothing(
 def test_descriptors_are_stored_advised_shown_in_history_and_never_recalled(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     _seed(tmp_path)
     result = _remember(
         tmp_path,
@@ -509,8 +542,7 @@ def test_a_history_without_descriptors_is_unchanged(
 def test_a_replay_returns_the_same_receipt_and_a_changed_descriptor_conflicts(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     _seed(tmp_path)
     no_questions = Descriptors(subject=_SUBJECT)
     first = _remember(tmp_path, ("body",), (no_questions,))
@@ -639,9 +671,7 @@ def test_a_remember_with_questions_everywhere_is_advised_empty(
 ) -> None:
     _seed(tmp_path)
     result = _remember(tmp_path, ("body",), (_DESCRIBED,))
-    if catalogue.backend == "sqlite":
-        assert isinstance(result, Rejected)
-        return
+
     assert isinstance(result, Committed)
     assert isinstance(result.value, SupersedingIngested)
     assert result.value.advice == ()
@@ -664,8 +694,7 @@ class _RolledBack(Exception):
 def test_the_descriptor_tables_refuse_update_delete_and_truncate(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     from test_retrieval import _seed_agent, _seed_catalogue
 
     _seed_catalogue(tmp_path, catalogue=catalogue)
@@ -723,8 +752,7 @@ def test_the_descriptor_tables_refuse_update_delete_and_truncate(
 def test_the_verifier_binds_rows_to_their_ingest_and_keeps_derived_empty(
     catalogue: Catalogue, tmp_path: Path, tampering: str
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     from test_retrieval import _AGENT_ID, _seed_agent, _seed_catalogue
 
     from cairn.catalogue.verification import VerificationError
@@ -805,8 +833,6 @@ def test_fact_id_suggest_is_unchanged_by_descriptors(
     """Suggest reads history internally and discards descriptors, so they
     must not spend its budget (review I7): it issues no descriptor query at
     all, and its answer is the same with and without them."""
-    if catalogue.backend == "sqlite":
-        return
 
     def no_descriptor_read(*arguments: object) -> None:
         raise AssertionError("suggest read descriptors")
@@ -845,8 +871,7 @@ def test_fact_id_suggest_is_unchanged_by_descriptors(
 def test_a_superseding_and_advised_remember_replays_both(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    if catalogue.backend == "sqlite":
-        return
+
     from cairn.authority.mutations import Supersede
 
     _seed(tmp_path)
@@ -892,11 +917,7 @@ def test_a_plain_stored_result_keeps_its_canonical_bytes(
     assert isinstance(result, Committed)
     (fact,) = result.value.fact_ids
     receipt = result.mutation_receipt
-    advice = (
-        f'"advice":[{{"codes":["descriptors_absent"],"fact_id":"{fact}"}}],'
-        if catalogue.backend == "postgres"
-        else ""
-    )
+    advice = f'"advice":[{{"codes":["descriptors_absent"],"fact_id":"{fact}"}}],'
     expected = (
         '{"mutation_receipt":{"command_digest":"'
         + receipt.command_digest.hex()
@@ -996,8 +1017,7 @@ def test_descriptor_evidence_cannot_be_claimed_by_another_ingest(
     """Review A: ingest A's stored result claims a descriptor for fact B,
     which ingest B wrote without one; A's hash-chained event names only A's
     fact, so the claim is refused."""
-    if catalogue.backend == "sqlite":
-        return
+
     from test_retrieval import _seed_agent, _seed_catalogue
 
     from cairn.catalogue import descriptors as rules
@@ -1031,13 +1051,10 @@ def test_descriptor_evidence_cannot_be_claimed_by_another_ingest(
     assert caught.value.code == "idempotency_invalid"
 
 
-def test_descriptor_evidence_on_sqlite_is_refused(
+def test_descriptor_evidence_without_a_row_is_refused(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
-    """Review A: a SQLite store can hold no descriptors, so a stored result
-    claiming one is refused even though there is no row to compare. On
-    PostgreSQL the same claim, for the ingest's own fact, is evidence
-    without its row."""
+    """A stored descriptor digest requires a descriptor row for its fact."""
     from test_retrieval import _seed_agent, _seed_catalogue
 
     from cairn.catalogue.verification import VerificationError
@@ -1055,11 +1072,7 @@ def test_descriptor_evidence_on_sqlite_is_refused(
     _rewrite_result(catalogue, tmp_path, plain.mutation_receipt.mutation_id, claim)
     with pytest.raises(VerificationError) as caught:
         _verify(catalogue, tmp_path)
-    assert caught.value.code == (
-        "idempotency_invalid"
-        if catalogue.backend == "sqlite"
-        else "custody_reference_invalid"
-    )
+    assert caught.value.code == ("custody_reference_invalid")
 
 
 def test_an_oversized_timestamp_is_refused_before_any_descriptor_bytes(
@@ -1068,8 +1081,7 @@ def test_an_oversized_timestamp_is_refused_before_any_descriptor_bytes(
     """Review B: the metadata page compares the row's timestamp with the
     fact's in SQL and returns a flag, so a megabyte of timestamp is never
     transferred, and the page is judged before any range is fetched."""
-    if catalogue.backend == "sqlite":
-        return
+
     from test_retrieval import _seed_agent, _seed_catalogue
 
     from cairn.catalogue import verification

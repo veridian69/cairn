@@ -1,81 +1,76 @@
 {
-  "comment": "Task A3 of the slice 3 plan. 'checks' maps each SQLite CHECK of schema 13 (table and name, or table and whitespace-collapsed expression) to one PostgreSQL constraint and gives its cases, through a shape whose constants test_pg_checks.py reads from the SQLite expression, or directly. 'exceptions' are the recorded disagreements, of three classes, one entry per constraint and class; 'spike' the spike's 44 values. 'unisolable' (per check) names the conjuncts of a conjunction that no value can make false alone, each with a reason from the top-level 'unisolable', which test_pg_checks.py verifies by its kind. 'known_adapter_differences' are differences of the adapters' binding, not of a CHECK, and so none of the three exception classes; test_pg_checks.py demonstrates each on both backends.",
+  "comment": "PostgreSQL invariants for named catalogue CHECK constraints. Shapes generate positive and negative boundary cases from the declared parameters. Listed cases cover cross-column rules and masking; probes name client or server rejection stages.",
   "checks": [
     {
       "table": "assertions",
-      "name": "ck_assertions_assertion_id",
-      "postgres": "ck_assertions_assertion_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(assertion_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_assertions_assertion_id",
+      "shape": "uuid4",
+      "column": "assertion_id",
+      "spike": "uuid4"
     },
     {
       "table": "assertions",
-      "name": "ck_assertions_scope_segments",
-      "postgres": "ck_assertions_scope_segments",
+      "constraint": "ck_assertions_scope_segments",
       "shape": "json_array",
-      "spike": "json_array",
-      "unisolable": [
-        {
-          "requirement": "isolate json_valid(scope_segments)",
-          "reason": "canonical_json"
-        }
+      "column": "scope_segments",
+      "size": 16,
+      "compact": true,
+      "spike": "json_array"
+    },
+    {
+      "table": "assertions",
+      "constraint": "ck_assertions_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
       ]
     },
     {
       "table": "assertions",
-      "name": "ck_assertions_classification",
-      "postgres": "ck_assertions_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "assertions",
-      "name": "ck_assertions_source_type",
-      "postgres": "ck_assertions_source_type",
-      "shape": "enumeration"
-    },
-    {
-      "table": "assertions",
-      "name": "ck_assertions_observed_at",
-      "postgres": "ck_assertions_observed_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(observed_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
+      "constraint": "ck_assertions_source_type",
+      "shape": "enumeration",
+      "column": "source_type",
+      "members": [
+        "agent-claim",
+        "verified-check",
+        "human"
       ]
     },
     {
       "table": "assertions",
-      "name": "ck_assertions_metadata",
-      "postgres": "ck_assertions_metadata",
-      "shape": "json_text"
+      "constraint": "ck_assertions_observed_at",
+      "shape": "timestamp",
+      "column": "observed_at",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "assertions",
-      "name": "ck_assertions_recorded_at",
-      "postgres": "ck_assertions_recorded_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(recorded_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_assertions_metadata",
+      "shape": "json_text",
+      "column": "metadata",
+      "nullable": true,
+      "size": 65536
+    },
+    {
+      "table": "assertions",
+      "constraint": "ck_assertions_recorded_at",
+      "shape": "timestamp",
+      "column": "recorded_at",
+      "spike": "timestamp"
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_chain_kind",
-      "postgres": "ck_audit_events_chain_kind",
+      "constraint": "ck_audit_events_chain_kind",
       "shape": "enumeration",
+      "column": "chain_kind",
+      "members": [
+        "instance",
+        "realm"
+      ],
       "member_controls": {
         "realm": {
           "chain_kind": "realm",
@@ -88,9 +83,26 @@
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_chain_identity",
-      "postgres": "ck_audit_events_chain_identity",
+      "constraint": "ck_audit_events_chain_identity",
       "shape": "chain",
+      "branches": [
+        {
+          "kind": "instance",
+          "column": "chain_identity",
+          "size": 36,
+          "characters": "0-9a-f-",
+          "pattern": "????????-????-4???-[89ab]???-????????????"
+        },
+        {
+          "kind": "realm",
+          "column": "chain_identity",
+          "minimum": 1,
+          "maximum": 63,
+          "first": "a-z",
+          "last": "a-z0-9",
+          "characters": "a-z0-9-"
+        }
+      ],
       "branch_controls": [
         {},
         {
@@ -126,112 +138,108 @@
           "branch": 2,
           "note": "a UUID that is also a realm label"
         }
-      ],
-      "unisolable": [
-        {
-          "requirement": "isolate branch 1 length(chain_identity) = 36",
-          "reason": "pattern_fixes_length"
-        }
       ]
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_sequence",
-      "postgres": "ck_audit_events_sequence",
-      "shape": "integer_bound"
+      "constraint": "ck_audit_events_sequence",
+      "shape": "integer_bound",
+      "column": "sequence",
+      "size": 0,
+      "operator": ">"
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_event_id",
-      "postgres": "ck_audit_events_event_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(event_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_audit_events_event_id",
+      "shape": "uuid4",
+      "column": "event_id",
+      "spike": "uuid4"
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_recorded_at",
-      "postgres": "ck_audit_events_recorded_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(recorded_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_audit_events_recorded_at",
+      "shape": "timestamp",
+      "column": "recorded_at",
+      "spike": "timestamp"
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_previous_hash",
-      "postgres": "ck_audit_events_previous_hash",
+      "constraint": "ck_audit_events_previous_hash",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(previous_hash) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "previous_hash",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_event_hash",
-      "postgres": "ck_audit_events_event_hash",
+      "constraint": "ck_audit_events_event_hash",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(event_hash) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
+      "column": "event_hash",
+      "size": 32,
+      "operator": "="
+    },
+    {
+      "table": "audit_events",
+      "constraint": "ck_audit_events_action_kind",
+      "shape": "enumeration",
+      "column": "action_kind",
+      "members": [
+        "data",
+        "administration",
+        "system"
       ]
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_action_kind",
-      "postgres": "ck_audit_events_action_kind",
-      "shape": "enumeration"
-    },
-    {
-      "table": "audit_events",
-      "name": "ck_audit_events_action_code",
-      "postgres": "ck_audit_events_action_code",
+      "constraint": "ck_audit_events_action_code",
       "shape": "label",
+      "column": "action_code",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9-",
       "spike": "realm"
     },
     {
       "table": "audit_events",
-      "name": "ck_audit_events_outcome",
-      "postgres": "ck_audit_events_outcome",
-      "shape": "enumeration"
-    },
-    {
-      "table": "audit_events",
-      "name": "ck_audit_events_reason_code",
-      "postgres": "ck_audit_events_reason_code",
-      "shape": "label"
-    },
-    {
-      "table": "audit_events",
-      "name": "ck_audit_events_canonical_event",
-      "postgres": "ck_audit_events_canonical_event",
-      "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(canonical_event) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
+      "constraint": "ck_audit_events_outcome",
+      "shape": "enumeration",
+      "column": "outcome",
+      "members": [
+        "allow",
+        "deny",
+        "error"
       ]
     },
     {
+      "table": "audit_events",
+      "constraint": "ck_audit_events_reason_code",
+      "shape": "label",
+      "column": "reason_code",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
+    },
+    {
+      "table": "audit_events",
+      "constraint": "ck_audit_events_canonical_event",
+      "shape": "byte_length",
+      "column": "canonical_event",
+      "size": 0,
+      "operator": ">"
+    },
+    {
       "table": "audit_heads",
-      "name": "ck_audit_heads_chain_kind",
-      "postgres": "ck_audit_heads_chain_kind",
+      "constraint": "ck_audit_heads_chain_kind",
       "shape": "enumeration",
+      "column": "chain_kind",
+      "members": [
+        "instance",
+        "realm"
+      ],
       "member_controls": {
         "realm": {
           "chain_kind": "realm",
@@ -244,9 +252,26 @@
     },
     {
       "table": "audit_heads",
-      "name": "ck_audit_heads_chain_identity",
-      "postgres": "ck_audit_heads_chain_identity",
+      "constraint": "ck_audit_heads_chain_identity",
       "shape": "chain",
+      "branches": [
+        {
+          "kind": "instance",
+          "column": "chain_identity",
+          "size": 36,
+          "characters": "0-9a-f-",
+          "pattern": "????????-????-4???-[89ab]???-????????????"
+        },
+        {
+          "kind": "realm",
+          "column": "chain_identity",
+          "minimum": 1,
+          "maximum": 63,
+          "first": "a-z",
+          "last": "a-z0-9",
+          "characters": "a-z0-9-"
+        }
+      ],
       "branch_controls": [
         {},
         {
@@ -281,42 +306,38 @@
           "expect": "accept",
           "branch": 2
         }
-      ],
-      "unisolable": [
-        {
-          "requirement": "isolate branch 1 length(chain_identity) = 36",
-          "reason": "pattern_fixes_length"
-        }
       ]
     },
     {
       "table": "audit_heads",
-      "name": "ck_audit_heads_last_sequence",
-      "postgres": "ck_audit_heads_last_sequence",
-      "shape": "integer_bound"
+      "constraint": "ck_audit_heads_last_sequence",
+      "shape": "integer_bound",
+      "column": "last_sequence",
+      "size": 0,
+      "operator": ">="
     },
     {
       "table": "audit_heads",
-      "name": "ck_audit_heads_last_hash",
-      "postgres": "ck_audit_heads_last_hash",
+      "constraint": "ck_audit_heads_last_hash",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(last_hash) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
+      "column": "last_hash",
+      "size": 32,
+      "operator": "="
+    },
+    {
+      "table": "audit_scope_index",
+      "constraint": "ck_audit_scope_index_role",
+      "shape": "enumeration",
+      "column": "role",
+      "members": [
+        "source",
+        "requested",
+        "target"
       ]
     },
     {
       "table": "audit_scope_index",
-      "name": "ck_audit_scope_index_role",
-      "postgres": "ck_audit_scope_index_role",
-      "shape": "enumeration"
-    },
-    {
-      "table": "audit_scope_index",
-      "name": "ck_audit_scope_index_ordinal",
-      "postgres": "ck_audit_scope_index_ordinal",
+      "constraint": "ck_audit_scope_index_ordinal",
       "shape": "cases",
       "cases": [
         {
@@ -422,8 +443,7 @@
     },
     {
       "table": "audit_scope_index",
-      "name": "ck_audit_scope_index_root_or_segment",
-      "postgres": "ck_audit_scope_index_root_or_segment",
+      "constraint": "ck_audit_scope_index_root_or_segment",
       "shape": "cases",
       "cases": [
         {
@@ -564,9 +584,15 @@
     },
     {
       "table": "audit_scope_index",
-      "name": "ck_audit_scope_index_segment_kind",
-      "postgres": "ck_audit_scope_index_segment_kind",
+      "constraint": "ck_audit_scope_index_segment_kind",
       "shape": "label",
+      "column": "segment_kind",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9-",
       "spike": "realm",
       "control": {
         "ordinal": 0,
@@ -577,9 +603,14 @@
     },
     {
       "table": "audit_scope_index",
-      "name": "ck_audit_scope_index_segment_id",
-      "postgres": "ck_audit_scope_index_segment_id",
+      "constraint": "ck_audit_scope_index_segment_id",
       "shape": "label",
+      "column": "segment_id",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 255,
+      "first": "A-Za-z0-9",
+      "characters": "A-Za-z0-9._~:/@+%-",
       "control": {
         "ordinal": 0,
         "segment_kind": "job",
@@ -603,174 +634,128 @@
     },
     {
       "table": "catalogue_metadata",
-      "name": "ck_catalogue_metadata_singleton",
-      "postgres": "ck_catalogue_metadata_singleton",
-      "shape": "integer_bound"
-    },
-    {
-      "table": "catalogue_metadata",
-      "name": "ck_catalogue_metadata_format",
-      "postgres": "ck_catalogue_metadata_format",
-      "shape": "enumeration"
-    },
-    {
-      "table": "catalogue_metadata",
-      "name": "ck_catalogue_metadata_instance_id",
-      "postgres": "ck_catalogue_metadata_instance_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(instance_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "catalogue_metadata",
-      "name": "ck_catalogue_metadata_created_at",
-      "postgres": "ck_catalogue_metadata_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "credential_revocations",
-      "name": "ck_credential_revocations_revoked_at",
-      "postgres": "ck_credential_revocations_revoked_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(revoked_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "credential_revocations",
-      "name": "ck_credential_revocations_reason_code",
-      "postgres": "ck_credential_revocations_reason_code",
-      "shape": "label"
-    },
-    {
-      "table": "credentials",
-      "name": "ck_credentials_credential_id",
-      "postgres": "ck_credentials_credential_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(credential_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "credentials",
-      "name": "ck_credentials_verifier",
-      "postgres": "ck_credentials_verifier",
-      "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(verifier) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
-    },
-    {
-      "table": "credentials",
-      "name": "ck_credentials_created_at",
-      "postgres": "ck_credentials_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "credentials",
-      "name": "ck_credentials_expires_at",
-      "postgres": "ck_credentials_expires_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(expires_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_work_id",
-      "postgres": "ck_evidence_outbox_work_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(work_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_kind",
-      "postgres": "ck_evidence_outbox_kind",
-      "shape": "enumeration"
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_mutation_id",
-      "postgres": "ck_evidence_outbox_mutation_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(mutation_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_payload",
-      "postgres": "ck_evidence_outbox_payload",
-      "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(payload) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_created_at",
-      "postgres": "ck_evidence_outbox_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    },
-    {
-      "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_attempts",
-      "postgres": "ck_evidence_outbox_attempts",
+      "constraint": "ck_catalogue_metadata_singleton",
       "shape": "integer_bound",
+      "column": "singleton",
+      "size": 1,
+      "operator": "="
+    },
+    {
+      "table": "catalogue_metadata",
+      "constraint": "ck_catalogue_metadata_format",
+      "shape": "enumeration",
+      "column": "format",
+      "members": [
+        "cairn.catalogue/v1"
+      ]
+    },
+    {
+      "table": "catalogue_metadata",
+      "constraint": "ck_catalogue_metadata_instance_id",
+      "shape": "uuid4",
+      "column": "instance_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "catalogue_metadata",
+      "constraint": "ck_catalogue_metadata_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
+    },
+    {
+      "table": "credential_revocations",
+      "constraint": "ck_credential_revocations_revoked_at",
+      "shape": "timestamp",
+      "column": "revoked_at",
+      "spike": "timestamp"
+    },
+    {
+      "table": "credential_revocations",
+      "constraint": "ck_credential_revocations_reason_code",
+      "shape": "label",
+      "column": "reason_code",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
+    },
+    {
+      "table": "credentials",
+      "constraint": "ck_credentials_credential_id",
+      "shape": "uuid4",
+      "column": "credential_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "credentials",
+      "constraint": "ck_credentials_verifier",
+      "shape": "byte_length",
+      "column": "verifier",
+      "size": 32,
+      "operator": "="
+    },
+    {
+      "table": "credentials",
+      "constraint": "ck_credentials_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
+    },
+    {
+      "table": "credentials",
+      "constraint": "ck_credentials_expires_at",
+      "shape": "timestamp",
+      "column": "expires_at",
+      "nullable": true,
+      "spike": "timestamp"
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_work_id",
+      "shape": "uuid4",
+      "column": "work_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_kind",
+      "shape": "enumeration",
+      "column": "kind",
+      "members": [
+        "store-payload"
+      ]
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_mutation_id",
+      "shape": "uuid4",
+      "column": "mutation_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_payload",
+      "shape": "byte_length",
+      "column": "payload",
+      "minimum": 1,
+      "maximum": 1048576
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
+    },
+    {
+      "table": "evidence_outbox",
+      "constraint": "ck_evidence_outbox_attempts",
+      "shape": "integer_bound",
+      "column": "attempts",
+      "size": 0,
+      "operator": ">=",
       "cases": [
         {
           "control": {},
@@ -792,72 +777,67 @@
     },
     {
       "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_last_attempt_at",
-      "postgres": "ck_evidence_outbox_last_attempt_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(last_attempt_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_evidence_outbox_last_attempt_at",
+      "shape": "timestamp",
+      "column": "last_attempt_at",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "evidence_outbox",
-      "name": "ck_evidence_outbox_last_failure_code",
-      "postgres": "ck_evidence_outbox_last_failure_code",
-      "shape": "label"
+      "constraint": "ck_evidence_outbox_last_failure_code",
+      "shape": "label",
+      "column": "last_failure_code",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_evidence_id",
-      "postgres": "ck_evidence_records_evidence_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(evidence_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_evidence_records_evidence_id",
+      "shape": "uuid4",
+      "column": "evidence_id",
+      "spike": "uuid4"
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_scope_segments",
-      "postgres": "ck_evidence_records_scope_segments",
+      "constraint": "ck_evidence_records_scope_segments",
       "shape": "json_array",
-      "spike": "json_array",
-      "unisolable": [
-        {
-          "requirement": "isolate json_valid(scope_segments)",
-          "reason": "canonical_json"
-        }
+      "column": "scope_segments",
+      "size": 16,
+      "compact": true,
+      "spike": "json_array"
+    },
+    {
+      "table": "evidence_records",
+      "constraint": "ck_evidence_records_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
       ]
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_classification",
-      "postgres": "ck_evidence_records_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "evidence_records",
-      "name": "ck_evidence_records_payload_digest",
-      "postgres": "ck_evidence_records_payload_digest",
+      "constraint": "ck_evidence_records_payload_digest",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(payload_digest) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "payload_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_payload_length",
-      "postgres": "ck_evidence_records_payload_length",
+      "constraint": "ck_evidence_records_payload_length",
       "shape": "integer_bound",
+      "column": "payload_length",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 1048576,
       "null_control": {
         "assertion_id": null,
         "payload_length": null,
@@ -866,9 +846,13 @@
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_external_uri",
-      "postgres": "ck_evidence_records_external_uri",
+      "constraint": "ck_evidence_records_external_uri",
       "shape": "uri",
+      "column": "external_uri",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 2048,
+      "scheme_minimum": 1,
       "control": {
         "assertion_id": null,
         "payload_length": null,
@@ -878,8 +862,7 @@
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_custody_form",
-      "postgres": "ck_evidence_records_custody_form",
+      "constraint": "ck_evidence_records_custody_form",
       "shape": "cases",
       "cases": [
         {
@@ -964,84 +947,75 @@
     },
     {
       "table": "evidence_records",
-      "name": "ck_evidence_records_recorded_at",
-      "postgres": "ck_evidence_records_recorded_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(recorded_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_evidence_records_recorded_at",
+      "shape": "timestamp",
+      "column": "recorded_at",
+      "spike": "timestamp"
     },
     {
       "table": "fact_invalidations",
-      "name": "ck_fact_invalidations_invalidated_at",
-      "postgres": "ck_fact_invalidations_invalidated_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(invalidated_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_fact_invalidations_invalidated_at",
+      "shape": "timestamp",
+      "column": "invalidated_at",
+      "spike": "timestamp"
     },
     {
       "table": "fact_invalidations",
-      "name": "ck_fact_invalidations_reason",
-      "postgres": "ck_fact_invalidations_reason",
-      "shape": "text_octets"
+      "constraint": "ck_fact_invalidations_reason",
+      "shape": "text_octets",
+      "column": "reason",
+      "minimum": 1,
+      "maximum": 4096
     },
     {
       "table": "facts",
-      "name": "ck_facts_fact_id",
-      "postgres": "ck_facts_fact_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(fact_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_facts_fact_id",
+      "shape": "uuid4",
+      "column": "fact_id",
+      "spike": "uuid4"
     },
     {
       "table": "facts",
-      "name": "ck_facts_scope_segments",
-      "postgres": "ck_facts_scope_segments",
+      "constraint": "ck_facts_scope_segments",
       "shape": "json_array",
-      "spike": "json_array",
-      "unisolable": [
-        {
-          "requirement": "isolate json_valid(scope_segments)",
-          "reason": "canonical_json"
-        }
+      "column": "scope_segments",
+      "size": 16,
+      "compact": true,
+      "spike": "json_array"
+    },
+    {
+      "table": "facts",
+      "constraint": "ck_facts_body",
+      "shape": "text_octets",
+      "column": "body",
+      "minimum": 1,
+      "maximum": 65536
+    },
+    {
+      "table": "facts",
+      "constraint": "ck_facts_trust",
+      "shape": "enumeration",
+      "column": "trust",
+      "members": [
+        "candidate",
+        "validated",
+        "failed-approach"
       ]
     },
     {
       "table": "facts",
-      "name": "ck_facts_body",
-      "postgres": "ck_facts_body",
-      "shape": "text_octets"
+      "constraint": "ck_facts_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
+      ]
     },
     {
       "table": "facts",
-      "name": "ck_facts_trust",
-      "postgres": "ck_facts_trust",
-      "shape": "enumeration"
-    },
-    {
-      "table": "facts",
-      "name": "ck_facts_classification",
-      "postgres": "ck_facts_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "facts",
-      "name": "ck_facts_provenance_form",
-      "postgres": "ck_facts_provenance_form",
+      "constraint": "ck_facts_provenance_form",
       "shape": "cases",
       "cases": [
         {
@@ -1185,34 +1159,23 @@
     },
     {
       "table": "facts",
-      "name": "ck_facts_valid_from",
-      "postgres": "ck_facts_valid_from",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(valid_from) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_facts_valid_from",
+      "shape": "timestamp",
+      "column": "valid_from",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "facts",
-      "name": "ck_facts_valid_to",
-      "postgres": "ck_facts_valid_to",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(valid_to) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_facts_valid_to",
+      "shape": "timestamp",
+      "column": "valid_to",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "facts",
-      "name": "ck_facts_validity_order",
-      "postgres": "ck_facts_validity_order",
+      "constraint": "ck_facts_validity_order",
       "shape": "cases",
       "cases": [
         {
@@ -1317,81 +1280,79 @@
     },
     {
       "table": "facts",
-      "name": "ck_facts_recorded_at",
-      "postgres": "ck_facts_recorded_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(recorded_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_facts_recorded_at",
+      "shape": "timestamp",
+      "column": "recorded_at",
+      "spike": "timestamp"
     },
     {
       "table": "grant_revocations",
-      "name": "ck_grant_revocations_revoked_at",
-      "postgres": "ck_grant_revocations_revoked_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(revoked_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_grant_revocations_revoked_at",
+      "shape": "timestamp",
+      "column": "revoked_at",
+      "spike": "timestamp"
     },
     {
       "table": "grant_revocations",
-      "name": "ck_grant_revocations_reason_code",
-      "postgres": "ck_grant_revocations_reason_code",
-      "shape": "label"
+      "constraint": "ck_grant_revocations_reason_code",
+      "shape": "label",
+      "column": "reason_code",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
     },
     {
       "table": "grants",
-      "name": "ck_grants_grant_id",
-      "postgres": "ck_grants_grant_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(grant_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
+      "constraint": "ck_grants_grant_id",
+      "shape": "uuid4",
+      "column": "grant_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "grants",
+      "constraint": "ck_grants_scope_segments",
+      "shape": "json_array",
+      "column": "scope_segments",
+      "size": 16,
+      "compact": false,
+      "spike": "json_array"
+    },
+    {
+      "table": "grants",
+      "constraint": "ck_grants_operations",
+      "shape": "json_array",
+      "column": "operations",
+      "compact": false,
+      "spike": "json_array"
+    },
+    {
+      "table": "grants",
+      "constraint": "ck_grants_read_clearance",
+      "shape": "enumeration",
+      "column": "read_clearance",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
       ]
     },
     {
       "table": "grants",
-      "name": "ck_grants_scope_segments",
-      "postgres": "ck_grants_scope_segments",
+      "constraint": "ck_grants_write_classifications",
       "shape": "json_array",
+      "column": "write_classifications",
+      "compact": false,
       "spike": "json_array"
     },
     {
       "table": "grants",
-      "name": "ck_grants_operations",
-      "postgres": "ck_grants_operations",
+      "constraint": "ck_grants_delegable_operations_shape",
       "shape": "json_array",
-      "spike": "json_array"
-    },
-    {
-      "table": "grants",
-      "name": "ck_grants_read_clearance",
-      "postgres": "ck_grants_read_clearance",
-      "shape": "enumeration"
-    },
-    {
-      "table": "grants",
-      "name": "ck_grants_write_classifications",
-      "postgres": "ck_grants_write_classifications",
-      "shape": "json_array",
-      "spike": "json_array"
-    },
-    {
-      "table": "grants",
-      "name": "ck_grants_delegable_operations_shape",
-      "postgres": "ck_grants_delegable_operations_shape",
-      "shape": "json_array",
+      "column": "delegable_operations",
+      "nullable": true,
+      "compact": false,
       "spike": "json_array",
       "control": {
         "operations": "[\"grant-manage\"]",
@@ -1401,8 +1362,7 @@
     },
     {
       "table": "grants",
-      "name": "ck_grants_delegable_operations_presence",
-      "postgres": "ck_grants_delegable_operations_presence",
+      "constraint": "ck_grants_delegable_operations_presence",
       "shape": "cases",
       "cases": [
         {
@@ -1444,7 +1404,7 @@
             "operations": "[\"GRANT-MANAGE\"]"
           },
           "expect": "refuse",
-          "note": "SQLite's LIKE folds ASCII case"
+          "note": "source type restriction folds ASCII case"
         },
         {
           "control": {
@@ -1460,11 +1420,11 @@
         {
           "control": {},
           "change": {
-            "operations": "[\"grant-managÉ\"]"
+            "operations": "[\"grant-manag\u00c9\"]"
           },
           "expect": "accept",
           "branch": 1,
-          "note": "LIKE folds ASCII only: É is not e"
+          "note": "LIKE folds ASCII only: \u00c9 is not e"
         },
         {
           "control": {},
@@ -1513,8 +1473,7 @@
     },
     {
       "table": "grants",
-      "name": "ck_grants_delegable_operations_no_grant_manage",
-      "postgres": "ck_grants_delegable_operations_no_grant_manage",
+      "constraint": "ck_grants_delegable_operations_no_grant_manage",
       "shape": "cases",
       "cases": [
         {
@@ -1572,7 +1531,7 @@
             "delegable_operations": "[\"memory-read\"]"
           },
           "change": {
-            "delegable_operations": "[\"grant-managÉ\"]"
+            "delegable_operations": "[\"grant-manag\u00c9\"]"
           },
           "expect": "accept",
           "branch": 2
@@ -1592,172 +1551,136 @@
     },
     {
       "table": "grants",
-      "name": "ck_grants_expires_at",
-      "postgres": "ck_grants_expires_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(expires_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_grants_expires_at",
+      "shape": "timestamp",
+      "column": "expires_at",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "grants",
-      "name": "ck_grants_created_at",
-      "postgres": "ck_grants_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_grants_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_principal_id",
-      "postgres": "ck_idempotency_records_principal_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(principal_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_idempotency_records_principal_id",
+      "shape": "uuid4",
+      "column": "principal_id",
+      "spike": "uuid4"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_operation",
-      "postgres": "ck_idempotency_records_operation",
+      "constraint": "ck_idempotency_records_operation",
       "shape": "label",
+      "column": "operation",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9-",
       "spike": "realm"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_key",
-      "postgres": "ck_idempotency_records_key",
-      "shape": "fixed_pattern",
-      "unisolable": [
-        {
-          "requirement": "isolate length(idempotency_key) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_idempotency_records_key",
+      "shape": "idempotency_uuid",
+      "column": "idempotency_key"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_command_digest",
-      "postgres": "ck_idempotency_records_command_digest",
+      "constraint": "ck_idempotency_records_command_digest",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(command_digest) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "command_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_result_schema",
-      "postgres": "ck_idempotency_records_result_schema",
-      "shape": "label"
+      "constraint": "ck_idempotency_records_result_schema",
+      "shape": "label",
+      "column": "result_schema",
+      "minimum": 1,
+      "maximum": 127,
+      "first": "a-z",
+      "characters": "a-z0-9._/-"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_result_bytes",
-      "postgres": "ck_idempotency_records_result_bytes",
+      "constraint": "ck_idempotency_records_result_bytes",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(result_bytes) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "result_bytes",
+      "size": 0,
+      "operator": ">"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_result_digest",
-      "postgres": "ck_idempotency_records_result_digest",
+      "constraint": "ck_idempotency_records_result_digest",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(result_digest) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "result_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_mutation_id",
-      "postgres": "ck_idempotency_records_mutation_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(mutation_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_idempotency_records_mutation_id",
+      "shape": "uuid4",
+      "column": "mutation_id",
+      "spike": "uuid4"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_original_event_id",
-      "postgres": "ck_idempotency_records_original_event_id",
-      "shape": "fixed_pattern",
-      "parents": "audit_events",
-      "unisolable": [
-        {
-          "requirement": "isolate length(original_event_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_idempotency_records_original_event_id",
+      "shape": "uuid4",
+      "column": "original_event_id",
+      "parents": "audit_events"
     },
     {
       "table": "idempotency_records",
-      "name": "ck_idempotency_records_created_at",
-      "postgres": "ck_idempotency_records_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_idempotency_records_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
     },
     {
       "table": "memory_disagreements",
-      "expression": "json_valid(scope_segments) AND json_type(scope_segments) = 'array'",
-      "postgres": "ck_memory_disagreements_scope_segments",
+      "constraint": "ck_memory_disagreements_scope_segments",
       "shape": "json_array",
+      "column": "scope_segments",
+      "compact": false,
       "spike": "json_array"
     },
     {
       "table": "memory_disagreements",
-      "expression": "classification IN ('public','internal','restricted')",
-      "postgres": "ck_memory_disagreements_classification",
-      "shape": "enumeration"
+      "constraint": "ck_memory_disagreements_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
+      ]
     },
     {
       "table": "memory_disagreements",
-      "expression": "length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096",
-      "postgres": "ck_memory_disagreements_reason",
-      "shape": "text_octets"
+      "constraint": "ck_memory_disagreements_reason",
+      "shape": "text_octets",
+      "column": "reason",
+      "minimum": 1,
+      "maximum": 4096
     },
     {
       "table": "memory_disagreements",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_disagreements_recorded_at",
-      "shape": "char_length"
+      "constraint": "ck_memory_disagreements_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
     },
     {
       "table": "memory_disagreements",
-      "expression": "left_fact_id != right_fact_id",
-      "postgres": "ck_memory_disagreements_distinct_facts",
+      "constraint": "ck_memory_disagreements_distinct_facts",
       "shape": "cases",
       "cases": [
         {
@@ -1791,22 +1714,20 @@
     },
     {
       "table": "memory_disagreements",
-      "expression": "length(relationship_id) = 36 AND relationship_id GLOB '????????-????-4???-[89ab]???-????????????' AND relationship_id NOT GLOB '*[^0-9a-f-]*'",
-      "postgres": "ck_memory_disagreements_relationship_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(relationship_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_memory_disagreements_relationship_id",
+      "shape": "uuid4",
+      "column": "relationship_id",
+      "spike": "uuid4"
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "state IN ('accepted','rejected')",
-      "postgres": "ck_memory_proposal_decisions_state",
+      "constraint": "ck_memory_proposal_decisions_state",
       "shape": "enumeration",
+      "column": "state",
+      "members": [
+        "accepted",
+        "rejected"
+      ],
       "member_controls": {
         "accepted": {
           "state": "accepted",
@@ -1827,9 +1748,13 @@
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "operation IN ('memory-proposal-accept','memory-proposal-reject')",
-      "postgres": "ck_memory_proposal_decisions_operation",
+      "constraint": "ck_memory_proposal_decisions_operation",
       "shape": "enumeration",
+      "column": "operation",
+      "members": [
+        "memory-proposal-accept",
+        "memory-proposal-reject"
+      ],
       "member_controls": {
         "memory-proposal-accept": {
           "state": "accepted",
@@ -1850,27 +1775,34 @@
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "length(idempotency_key) = 36",
-      "postgres": "ck_memory_proposal_decisions_idempotency_key",
-      "shape": "char_length"
+      "constraint": "ck_memory_proposal_decisions_idempotency_key",
+      "shape": "char_length",
+      "column": "idempotency_key",
+      "size": 36
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "length(command_digest) = 32",
-      "postgres": "ck_memory_proposal_decisions_command_digest",
-      "shape": "byte_length"
+      "constraint": "ck_memory_proposal_decisions_command_digest",
+      "shape": "byte_length",
+      "column": "command_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_proposal_decisions_recorded_at",
-      "shape": "char_length"
+      "constraint": "ck_memory_proposal_decisions_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "reason IS NULL OR length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096",
-      "postgres": "ck_memory_proposal_decisions_reason",
+      "constraint": "ck_memory_proposal_decisions_reason",
       "shape": "text_octets",
+      "column": "reason",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 4096,
       "null_control": {
         "state": "accepted",
         "operation": "memory-proposal-accept",
@@ -1886,9 +1818,15 @@
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "target_classification IS NULL OR target_classification IN ('public','internal','restricted')",
-      "postgres": "ck_memory_proposal_decisions_target_classification",
+      "constraint": "ck_memory_proposal_decisions_target_classification",
       "shape": "enumeration",
+      "column": "target_classification",
+      "nullable": true,
+      "members": [
+        "public",
+        "internal",
+        "restricted"
+      ],
       "control": {
         "state": "accepted",
         "operation": "memory-proposal-accept",
@@ -1905,8 +1843,7 @@
     },
     {
       "table": "memory_proposal_decisions",
-      "expression": "(state='accepted' AND operation='memory-proposal-accept' AND reason IS NULL AND evidence_id IS NOT NULL AND promoted_fact_id IS NOT NULL AND target_classification IS NOT NULL) OR (state='rejected' AND operation='memory-proposal-reject' AND reason IS NOT NULL AND evidence_id IS NULL AND promoted_fact_id IS NULL AND target_classification IS NULL)",
-      "postgres": "ck_memory_proposal_decisions_state_form",
+      "constraint": "ck_memory_proposal_decisions_state_form",
       "shape": "cases",
       "cases": [
         {
@@ -2114,184 +2051,218 @@
     },
     {
       "table": "memory_proposals",
-      "expression": "length(proposal_id) = 36",
-      "postgres": "ck_memory_proposals_proposal_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_proposals_proposal_id",
+      "shape": "char_length",
+      "column": "proposal_id",
+      "size": 36
     },
     {
       "table": "memory_proposals",
-      "expression": "json_valid(scope_segments) AND json_type(scope_segments) = 'array'",
-      "postgres": "ck_memory_proposals_scope_segments",
+      "constraint": "ck_memory_proposals_scope_segments",
       "shape": "json_array",
+      "column": "scope_segments",
+      "compact": false,
       "spike": "json_array"
     },
     {
       "table": "memory_proposals",
-      "expression": "json_valid(target_segments) AND json_type(target_segments) = 'array'",
-      "postgres": "ck_memory_proposals_target_segments",
+      "constraint": "ck_memory_proposals_target_segments",
       "shape": "json_array",
+      "column": "target_segments",
+      "compact": false,
       "spike": "json_array"
     },
     {
       "table": "memory_proposals",
-      "expression": "classification IN ('public','internal','restricted')",
-      "postgres": "ck_memory_proposals_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "memory_proposals",
-      "expression": "length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096",
-      "postgres": "ck_memory_proposals_reason",
-      "shape": "text_octets"
-    },
-    {
-      "table": "memory_proposals",
-      "expression": "operation = 'memory-propose'",
-      "postgres": "ck_memory_proposals_operation",
-      "shape": "enumeration"
-    },
-    {
-      "table": "memory_proposals",
-      "expression": "length(idempotency_key) = 36",
-      "postgres": "ck_memory_proposals_idempotency_key",
-      "shape": "char_length"
-    },
-    {
-      "table": "memory_proposals",
-      "expression": "length(command_digest) = 32",
-      "postgres": "ck_memory_proposals_command_digest",
-      "shape": "byte_length"
-    },
-    {
-      "table": "memory_proposals",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_proposals_recorded_at",
-      "shape": "char_length"
-    },
-    {
-      "table": "memory_resolutions",
-      "expression": "classification IN ('public','internal','restricted')",
-      "postgres": "ck_memory_resolutions_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "memory_resolutions",
-      "expression": "length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096",
-      "postgres": "ck_memory_resolutions_reason",
-      "shape": "text_octets"
-    },
-    {
-      "table": "memory_resolutions",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_resolutions_recorded_at",
-      "shape": "char_length"
-    },
-    {
-      "table": "memory_resolutions",
-      "expression": "length(relationship_id) = 36 AND relationship_id GLOB '????????-????-4???-[89ab]???-????????????' AND relationship_id NOT GLOB '*[^0-9a-f-]*'",
-      "postgres": "ck_memory_resolutions_relationship_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(relationship_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
+      "constraint": "ck_memory_proposals_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
       ]
     },
     {
-      "table": "memory_session_abandonments",
-      "expression": "length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096",
-      "postgres": "ck_memory_session_abandonments_reason",
-      "shape": "text_octets"
+      "table": "memory_proposals",
+      "constraint": "ck_memory_proposals_reason",
+      "shape": "text_octets",
+      "column": "reason",
+      "minimum": 1,
+      "maximum": 4096
     },
     {
-      "table": "memory_session_commit_claims",
-      "expression": "operation = 'session-commit-claim'",
-      "postgres": "ck_memory_session_commit_claims_operation",
-      "shape": "enumeration"
+      "table": "memory_proposals",
+      "constraint": "ck_memory_proposals_operation",
+      "shape": "enumeration",
+      "column": "operation",
+      "members": [
+        "memory-propose"
+      ]
     },
     {
-      "table": "memory_session_commit_claims",
-      "expression": "length(idempotency_key) = 36",
-      "postgres": "ck_memory_session_commit_claims_idempotency_key",
-      "shape": "char_length"
+      "table": "memory_proposals",
+      "constraint": "ck_memory_proposals_idempotency_key",
+      "shape": "char_length",
+      "column": "idempotency_key",
+      "size": 36
     },
     {
-      "table": "memory_session_commit_claims",
-      "expression": "length(command_digest) = 32",
-      "postgres": "ck_memory_session_commit_claims_command_digest",
-      "shape": "byte_length"
-    },
-    {
-      "table": "memory_session_commit_claims",
-      "expression": "length(preparation_digest) = 32",
-      "postgres": "ck_memory_session_commit_claims_preparation_digest",
+      "table": "memory_proposals",
+      "constraint": "ck_memory_proposals_command_digest",
       "shape": "byte_length",
+      "column": "command_digest",
+      "size": 32,
+      "operator": "="
+    },
+    {
+      "table": "memory_proposals",
+      "constraint": "ck_memory_proposals_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
+    },
+    {
+      "table": "memory_resolutions",
+      "constraint": "ck_memory_resolutions_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
+      ]
+    },
+    {
+      "table": "memory_resolutions",
+      "constraint": "ck_memory_resolutions_reason",
+      "shape": "text_octets",
+      "column": "reason",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    {
+      "table": "memory_resolutions",
+      "constraint": "ck_memory_resolutions_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
+    },
+    {
+      "table": "memory_resolutions",
+      "constraint": "ck_memory_resolutions_relationship_id",
+      "shape": "uuid4",
+      "column": "relationship_id",
+      "spike": "uuid4"
+    },
+    {
+      "table": "memory_session_abandonments",
+      "constraint": "ck_memory_session_abandonments_reason",
+      "shape": "text_octets",
+      "column": "reason",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    {
+      "table": "memory_session_commit_claims",
+      "constraint": "ck_memory_session_commit_claims_operation",
+      "shape": "enumeration",
+      "column": "operation",
+      "members": [
+        "session-commit-claim"
+      ]
+    },
+    {
+      "table": "memory_session_commit_claims",
+      "constraint": "ck_memory_session_commit_claims_idempotency_key",
+      "shape": "char_length",
+      "column": "idempotency_key",
+      "size": 36
+    },
+    {
+      "table": "memory_session_commit_claims",
+      "constraint": "ck_memory_session_commit_claims_command_digest",
+      "shape": "byte_length",
+      "column": "command_digest",
+      "size": 32,
+      "operator": "="
+    },
+    {
+      "table": "memory_session_commit_claims",
+      "constraint": "ck_memory_session_commit_claims_preparation_digest",
+      "shape": "byte_length",
+      "column": "preparation_digest",
+      "size": 32,
+      "operator": "=",
       "keyed": true
     },
     {
       "table": "memory_session_operations",
-      "expression": "length(mutation_id) = 36",
-      "postgres": "ck_memory_session_operations_mutation_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_operations_mutation_id",
+      "shape": "char_length",
+      "column": "mutation_id",
+      "size": 36
     },
     {
       "table": "memory_session_operations",
-      "expression": "operation IN ('session-open','session-begin','session-prepare','session-abandon','session-issue-visit','session-acknowledge-visit')",
-      "postgres": "ck_memory_session_operations_operation",
-      "shape": "enumeration"
+      "constraint": "ck_memory_session_operations_operation",
+      "shape": "enumeration",
+      "column": "operation",
+      "members": [
+        "session-open",
+        "session-begin",
+        "session-prepare",
+        "session-abandon",
+        "session-issue-visit",
+        "session-acknowledge-visit"
+      ]
     },
     {
       "table": "memory_session_operations",
-      "expression": "length(idempotency_key) = 36",
-      "postgres": "ck_memory_session_operations_idempotency_key",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_operations_idempotency_key",
+      "shape": "char_length",
+      "column": "idempotency_key",
+      "size": 36
     },
     {
       "table": "memory_session_operations",
-      "expression": "length(command_digest) = 32",
-      "postgres": "ck_memory_session_operations_command_digest",
-      "shape": "byte_length"
+      "constraint": "ck_memory_session_operations_command_digest",
+      "shape": "byte_length",
+      "column": "command_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "memory_session_operations",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_session_operations_recorded_at",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_operations_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
     },
     {
       "table": "memory_session_preparations",
-      "expression": "length(payload) BETWEEN 1 AND 73728 AND json_valid(CAST(payload AS TEXT))",
-      "postgres": "ck_memory_session_preparations_payload",
-      "shape": "json_bytes"
+      "constraint": "ck_memory_session_preparations_payload",
+      "shape": "json_bytes",
+      "column": "payload",
+      "minimum": 1,
+      "maximum": 73728
     },
     {
       "table": "memory_session_preparations",
-      "expression": "length(payload_digest) = 32",
-      "postgres": "ck_memory_session_preparations_payload_digest",
-      "shape": "byte_length"
+      "constraint": "ck_memory_session_preparations_payload_digest",
+      "shape": "byte_length",
+      "column": "payload_digest",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "memory_session_terminals",
-      "expression": "length(preparation_digest) = 32",
-      "postgres": "ck_memory_session_terminals_preparation_digest",
+      "constraint": "ck_memory_session_terminals_preparation_digest",
       "shape": "byte_length",
+      "column": "preparation_digest",
+      "size": 32,
+      "operator": "=",
       "only_control": true,
-      "impossible": [
-        {
-          "requirement": "refuse",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same preparation digest; the claim's own CHECK holds preparation digest to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(preparation_digest) 31",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same preparation digest; the claim's own CHECK holds preparation digest to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(preparation_digest) 33",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same preparation digest; the claim's own CHECK holds preparation digest to the same bound, so no claim can match a value outside it"
-        }
-      ],
       "demonstration": {
         "change": {
           "preparation_digest": {
@@ -2303,9 +2274,13 @@
     },
     {
       "table": "memory_session_terminals",
-      "expression": "state IN ('committed', 'skipped')",
-      "postgres": "ck_memory_session_terminals_state",
+      "constraint": "ck_memory_session_terminals_state",
       "shape": "enumeration",
+      "column": "state",
+      "members": [
+        "committed",
+        "skipped"
+      ],
       "member_controls": {
         "committed": {
           "state": "committed",
@@ -2326,30 +2301,20 @@
     },
     {
       "table": "memory_session_terminals",
-      "expression": "operation = 'session-commit'",
-      "postgres": "ck_memory_session_terminals_operation",
-      "shape": "enumeration"
+      "constraint": "ck_memory_session_terminals_operation",
+      "shape": "enumeration",
+      "column": "operation",
+      "members": [
+        "session-commit"
+      ]
     },
     {
       "table": "memory_session_terminals",
-      "expression": "length(idempotency_key) = 36",
-      "postgres": "ck_memory_session_terminals_idempotency_key",
+      "constraint": "ck_memory_session_terminals_idempotency_key",
       "shape": "char_length",
+      "column": "idempotency_key",
+      "size": 36,
       "only_control": true,
-      "impossible": [
-        {
-          "requirement": "refuse",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same idempotency key; the claim's own CHECK holds idempotency key to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(idempotency_key) 35",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same idempotency key; the claim's own CHECK holds idempotency key to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(idempotency_key) 37",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same idempotency key; the claim's own CHECK holds idempotency key to the same bound, so no claim can match a value outside it"
-        }
-      ],
       "demonstration": {
         "change": {
           "idempotency_key": {
@@ -2362,24 +2327,12 @@
     },
     {
       "table": "memory_session_terminals",
-      "expression": "length(command_digest) = 32",
-      "postgres": "ck_memory_session_terminals_command_digest",
+      "constraint": "ck_memory_session_terminals_command_digest",
       "shape": "byte_length",
+      "column": "command_digest",
+      "size": 32,
+      "operator": "=",
       "only_control": true,
-      "impossible": [
-        {
-          "requirement": "refuse",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same command digest; the claim's own CHECK holds command digest to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(command_digest) 31",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same command digest; the claim's own CHECK holds command digest to the same bound, so no claim can match a value outside it"
-        },
-        {
-          "requirement": "bound length(command_digest) 33",
-          "reason": "memory_session_terminal_claim, a BEFORE INSERT trigger, fires before any CHECK and needs a commit claim with the same command digest; the claim's own CHECK holds command digest to the same bound, so no claim can match a value outside it"
-        }
-      ],
       "demonstration": {
         "change": {
           "command_digest": {
@@ -2391,20 +2344,20 @@
     },
     {
       "table": "memory_session_terminals",
-      "expression": "length(recorded_at) = 27",
-      "postgres": "ck_memory_session_terminals_recorded_at",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_terminals_recorded_at",
+      "shape": "char_length",
+      "column": "recorded_at",
+      "size": 27
     },
     {
       "table": "memory_session_terminals",
-      "expression": "json_valid(CAST(result AS TEXT))",
-      "postgres": "ck_memory_session_terminals_result",
-      "shape": "json_bytes"
+      "constraint": "ck_memory_session_terminals_result",
+      "shape": "json_bytes",
+      "column": "result"
     },
     {
       "table": "memory_session_terminals",
-      "expression": "(state = 'skipped' AND custody_mutation_id IS NULL AND custody_event_id IS NULL AND custody_assertion_id IS NULL) OR (state = 'committed' AND custody_mutation_id IS NOT NULL AND custody_event_id IS NOT NULL AND custody_assertion_id IS NOT NULL)",
-      "postgres": "ck_memory_session_terminals_state_form",
+      "constraint": "ck_memory_session_terminals_state_form",
       "shape": "cases",
       "cases": [
         {
@@ -2554,20 +2507,21 @@
     },
     {
       "table": "memory_session_turns",
-      "expression": "length(turn_id) = 36",
-      "postgres": "ck_memory_session_turns_turn_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_turns_turn_id",
+      "shape": "char_length",
+      "column": "turn_id",
+      "size": 36
     },
     {
       "table": "memory_session_turns",
-      "expression": "length(attempt_id) = 36",
-      "postgres": "ck_memory_session_turns_attempt_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_turns_attempt_id",
+      "shape": "char_length",
+      "column": "attempt_id",
+      "size": 36
     },
     {
       "table": "memory_session_turns",
-      "expression": "replaces_turn_id IS NULL OR replaces_turn_id != turn_id",
-      "postgres": "ck_memory_session_turns_replaces_turn_id",
+      "constraint": "ck_memory_session_turns_replaces_turn_id",
       "shape": "cases",
       "cases": [
         {
@@ -2606,104 +2560,113 @@
     },
     {
       "table": "memory_session_visits",
-      "expression": "length(visit_id) = 36",
-      "postgres": "ck_memory_session_visits_visit_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_visits_visit_id",
+      "shape": "char_length",
+      "column": "visit_id",
+      "size": 36
     },
     {
       "table": "memory_session_visits",
-      "expression": "watermark > 0",
-      "postgres": "ck_memory_session_visits_watermark",
-      "shape": "integer_bound"
+      "constraint": "ck_memory_session_visits_watermark",
+      "shape": "integer_bound",
+      "column": "watermark",
+      "size": 0,
+      "operator": ">"
     },
     {
       "table": "memory_session_visits",
-      "expression": "length(issued_at) = 27",
-      "postgres": "ck_memory_session_visits_issued_at",
-      "shape": "char_length"
+      "constraint": "ck_memory_session_visits_issued_at",
+      "shape": "char_length",
+      "column": "issued_at",
+      "size": 27
     },
     {
       "table": "memory_sessions",
-      "expression": "length(session_id) = 36",
-      "postgres": "ck_memory_sessions_session_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_sessions_session_id",
+      "shape": "char_length",
+      "column": "session_id",
+      "size": 36
     },
     {
       "table": "memory_sessions",
-      "expression": "length(instance_id) = 36",
-      "postgres": "ck_memory_sessions_instance_id",
-      "shape": "char_length"
+      "constraint": "ck_memory_sessions_instance_id",
+      "shape": "char_length",
+      "column": "instance_id",
+      "size": 36
     },
     {
       "table": "memory_sessions",
-      "expression": "json_valid(scope_segments) AND json_type(scope_segments) = 'array'",
-      "postgres": "ck_memory_sessions_scope_segments",
+      "constraint": "ck_memory_sessions_scope_segments",
       "shape": "json_array",
+      "column": "scope_segments",
+      "compact": false,
       "spike": "json_array"
     },
     {
       "table": "memory_sessions",
-      "expression": "classification IN ('public','internal','restricted')",
-      "postgres": "ck_memory_sessions_classification",
-      "shape": "enumeration"
-    },
-    {
-      "table": "principals",
-      "name": "ck_principals_principal_id",
-      "postgres": "ck_principals_principal_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(principal_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
+      "constraint": "ck_memory_sessions_classification",
+      "shape": "enumeration",
+      "column": "classification",
+      "members": [
+        "public",
+        "internal",
+        "restricted"
       ]
     },
     {
       "table": "principals",
-      "name": "ck_principals_kind",
-      "postgres": "ck_principals_kind",
-      "shape": "enumeration"
+      "constraint": "ck_principals_principal_id",
+      "shape": "uuid4",
+      "column": "principal_id",
+      "spike": "uuid4"
     },
     {
       "table": "principals",
-      "name": "ck_principals_label",
-      "postgres": "ck_principals_label",
+      "constraint": "ck_principals_kind",
+      "shape": "enumeration",
+      "column": "kind",
+      "members": [
+        "human",
+        "workload"
+      ]
+    },
+    {
+      "table": "principals",
+      "constraint": "ck_principals_label",
       "shape": "label",
+      "column": "label",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9-",
       "spike": "realm"
     },
     {
       "table": "principals",
-      "name": "ck_principals_created_at",
-      "postgres": "ck_principals_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_principals_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_work_id",
-      "postgres": "ck_projection_outbox_work_id",
-      "shape": "fixed_pattern",
-      "spike": "uuid4",
-      "unisolable": [
-        {
-          "requirement": "isolate length(work_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_projection_outbox_work_id",
+      "shape": "uuid4",
+      "column": "work_id",
+      "spike": "uuid4"
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_kind",
-      "postgres": "ck_projection_outbox_kind",
+      "constraint": "ck_projection_outbox_kind",
       "shape": "enumeration",
+      "column": "kind",
+      "members": [
+        "fact-ingested",
+        "fact-promoted",
+        "fact-invalidated",
+        "fact-rebuild"
+      ],
       "member_controls": {
         "fact-rebuild": {
           "kind": "fact-rebuild",
@@ -2713,9 +2676,12 @@
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_mutation_id",
-      "postgres": "ck_projection_outbox_mutation_id",
+      "constraint": "ck_projection_outbox_mutation_id",
       "shape": "rebuild",
+      "column": "mutation_id",
+      "size": 36,
+      "characters": "0-9a-f-",
+      "pattern": "????????-????-4???-[89ab]???-????????????",
       "cases": [
         {
           "control": {
@@ -2763,299 +2729,225 @@
           "expect": "refuse",
           "note": "isolates branch 2 mutation_id IS NOT NULL"
         }
-      ],
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(mutation_id) = 36",
-          "reason": "pattern_fixes_length"
-        }
       ]
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_created_at",
-      "postgres": "ck_projection_outbox_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_projection_outbox_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_attempts",
-      "postgres": "ck_projection_outbox_attempts",
-      "shape": "integer_bound"
+      "constraint": "ck_projection_outbox_attempts",
+      "shape": "integer_bound",
+      "column": "attempts",
+      "size": 0,
+      "operator": ">="
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_last_attempt_at",
-      "postgres": "ck_projection_outbox_last_attempt_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate branch 2 length(last_attempt_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_projection_outbox_last_attempt_at",
+      "shape": "timestamp",
+      "column": "last_attempt_at",
+      "nullable": true,
+      "spike": "timestamp"
     },
     {
       "table": "projection_outbox",
-      "name": "ck_projection_outbox_last_failure_code",
-      "postgres": "ck_projection_outbox_last_failure_code",
-      "shape": "label"
+      "constraint": "ck_projection_outbox_last_failure_code",
+      "shape": "label",
+      "column": "last_failure_code",
+      "nullable": true,
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
     },
     {
       "table": "realms",
-      "name": "ck_realms_realm_id",
-      "postgres": "ck_realms_realm_id",
+      "constraint": "ck_realms_realm_id",
       "shape": "label",
+      "column": "realm_id",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9-",
       "spike": "realm"
     },
     {
       "table": "realms",
-      "name": "ck_realms_created_at",
-      "postgres": "ck_realms_created_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(created_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
+      "constraint": "ck_realms_created_at",
+      "shape": "timestamp",
+      "column": "created_at",
+      "spike": "timestamp"
     },
     {
       "table": "schema_migrations",
-      "name": "ck_schema_migrations_version",
-      "postgres": "ck_schema_migrations_version",
-      "shape": "integer_bound"
+      "constraint": "ck_schema_migrations_version",
+      "shape": "integer_bound",
+      "column": "version",
+      "size": 0,
+      "operator": ">"
     },
     {
       "table": "schema_migrations",
-      "name": "ck_schema_migrations_name",
-      "postgres": "ck_schema_migrations_name",
-      "shape": "label"
+      "constraint": "ck_schema_migrations_name",
+      "shape": "label",
+      "column": "name",
+      "minimum": 1,
+      "maximum": 63,
+      "first": "a-z",
+      "last": "a-z0-9",
+      "characters": "a-z0-9_"
     },
     {
       "table": "schema_migrations",
-      "name": "ck_schema_migrations_digest",
-      "postgres": "ck_schema_migrations_digest",
+      "constraint": "ck_schema_migrations_digest",
       "shape": "byte_length",
-      "unisolable": [
-        {
-          "requirement": "isolate typeof(sql_sha256) = 'blob'",
-          "reason": "enforced_by_column_type"
-        }
-      ]
+      "column": "sql_sha256",
+      "size": 32,
+      "operator": "="
     },
     {
       "table": "schema_migrations",
-      "name": "ck_schema_migrations_applied_at",
-      "postgres": "ck_schema_migrations_applied_at",
-      "shape": "fixed_pattern",
-      "spike": "timestamp",
-      "unisolable": [
-        {
-          "requirement": "isolate length(applied_at) = 27",
-          "reason": "pattern_fixes_length"
-        }
-      ]
-    }
-  ],
-  "exceptions": [
-    {
-      "table": "memory_session_preparations",
-      "expression": "length(payload) BETWEEN 1 AND 73728 AND json_valid(CAST(payload AS TEXT))",
-      "postgres": "ck_memory_session_preparations_payload",
-      "column": "payload",
-      "value": {
-        "hex": "5b22ff225d"
-      },
-      "class": "invalid_utf8_in_json_bytes",
-      "why": "invalid UTF-8 inside a JSON payload stored as bytes: SQLite's json_valid(CAST(x AS TEXT)) does not check the encoding; PostgreSQL refuses it, by ruling of 26 November 2026",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "check",
-        "sqlstate": "23514"
-      }
-    },
-    {
-      "table": "memory_session_terminals",
-      "expression": "json_valid(CAST(result AS TEXT))",
-      "postgres": "ck_memory_session_terminals_result",
-      "column": "result",
-      "value": {
-        "hex": "5b22ff225d"
-      },
-      "class": "invalid_utf8_in_json_bytes",
-      "why": "invalid UTF-8 inside a JSON payload stored as bytes: SQLite's json_valid(CAST(x AS TEXT)) does not check the encoding; PostgreSQL refuses it, by ruling of 26 November 2026",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "check",
-        "sqlstate": "23514"
-      }
-    },
-    {
-      "table": "principals",
-      "name": "ck_principals_label",
-      "postgres": "ck_principals_label",
-      "column": "label",
-      "value": "ab\u0000XY",
-      "class": "nul_in_text",
-      "why": "a raw U+0000 in a text column, an identifier or not: SQLite's length(), GLOB and json_valid() stop at it, so the CHECK sees only the text before it; psycopg refuses a str holding NUL before sending it, so PostgreSQL's CHECK never runs (spike section 4)",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "client",
-        "error": "DataError",
-        "sqlstate": null
-      }
-    },
-    {
-      "table": "assertions",
-      "name": "ck_assertions_metadata",
-      "postgres": "ck_assertions_metadata",
-      "column": "metadata",
-      "value": "{}\u0000tail",
-      "class": "nul_in_text",
-      "why": "a raw U+0000 in a text column, an identifier or not: SQLite's length(), GLOB and json_valid() stop at it, so the CHECK sees only the text before it; psycopg refuses a str holding NUL before sending it, so PostgreSQL's CHECK never runs (spike section 4)",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "client",
-        "error": "DataError",
-        "sqlstate": null
-      }
-    },
-    {
-      "table": "memory_session_preparations",
-      "expression": "length(payload) BETWEEN 1 AND 73728 AND json_valid(CAST(payload AS TEXT))",
-      "postgres": "ck_memory_session_preparations_payload",
-      "column": "payload",
-      "value": {
-        "hex": "7b7d0067617262616765"
-      },
-      "class": "raw_nul_in_json_bytes",
-      "why": "a raw NUL byte in a JSON payload stored as bytes: SQLite's json_valid(CAST(x AS TEXT)) reads only the bytes before it; PostgreSQL refuses a raw NUL anywhere in the payload, which the application's reader could not parse as a whole, while the escape \\u0000 inside a JSON string stays valid",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "check",
-        "sqlstate": "23514"
-      }
-    },
-    {
-      "table": "memory_session_terminals",
-      "expression": "json_valid(CAST(result AS TEXT))",
-      "postgres": "ck_memory_session_terminals_result",
-      "column": "result",
-      "value": {
-        "hex": "7b7d0067617262616765"
-      },
-      "class": "raw_nul_in_json_bytes",
-      "why": "a raw NUL byte in a JSON payload stored as bytes: SQLite's json_valid(CAST(x AS TEXT)) reads only the bytes before it; PostgreSQL refuses a raw NUL anywhere in the payload, which the application's reader could not parse as a whole, while the escape \\u0000 inside a JSON string stays valid",
-      "on_sqlite": {
-        "outcome": "accepted",
-        "stage": "check"
-      },
-      "on_postgres": {
-        "outcome": "refused",
-        "stage": "check",
-        "sqlstate": "23514"
-      }
+      "constraint": "ck_schema_migrations_applied_at",
+      "shape": "timestamp",
+      "column": "applied_at",
+      "spike": "timestamp"
     }
   ],
   "spike": {
-    "realm": [
-      "a",
-      "alpha",
-      "a-b",
-      "a1",
-      "a-",
-      "-a",
-      "1a",
-      "A",
-      "ab_c",
-      "",
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "a--b",
-      "é"
-    ],
-    "uuid4": [
-      "11111111-1111-4111-8111-111111111111",
-      "11111111-1111-4111-8111-111111111111",
-      "11111111-1111-5111-8111-111111111111",
-      "11111111-1111-4111-c111-111111111111",
-      "--------------4----8----------------",
-      "1111111111111-4111-8111-111111111111-",
-      "11111111-1111-4111-8111-11111111111",
-      "11111111-1111-4111-8111-1111111111110"
-    ],
-    "timestamp": [
-      "2026-11-26T10:00:00.000000Z",
-      "2026-11-26T10:00:00.000000",
-      "2026-11-26 10:00:00.000000Z",
-      "----------T--:--:--.------Z",
-      "TTTT-TT-TTTTT:TT:TT.TTTTTTZ",
-      "2026-11-26T10:00:00.00000aZ"
-    ],
-    "json_array": [
-      "[]",
-      "[1]",
-      " [1] ",
-      "{}",
-      "1",
-      "nope",
-      "[1,]",
-      "[\"\\u0000\"]",
-      "[\"\\ud800\"]",
-      "[1] x",
-      "[\n]",
-      "[01]",
-      "[1e5]",
-      "['a']",
-      "[NaN]",
-      "[\"a\tb\"]"
-    ]
-  },
-  "known_adapter_differences": [
-    {
-      "name": "untyped_str_to_bytea",
-      "table": "idempotency_records",
-      "column": "command_digest",
-      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sqlite": "cannot store TEXT value in BLOB column",
-      "postgres": "accepted",
-      "postgres_stored_hex": "6161616161616161616161616161616161616161616161616161616161616161",
-      "reason": "psycopg binds a Python str untyped, so PostgreSQL parses it as a bytea literal and stores its bytes; SQLite refuses a text value in a STRICT BLOB column. The store's bind check must refuse a str for a bytea column (PR C, Task C3)."
+    "realm": {
+      "accept": [
+        "a",
+        "alpha",
+        "a-b",
+        "a1",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "a--b"
+      ],
+      "refuse": [
+        "a-",
+        "-a",
+        "1a",
+        "A",
+        "ab_c",
+        "",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "\u00e9"
+      ]
+    },
+    "uuid4": {
+      "accept": [
+        "11111111-1111-4111-8111-111111111111",
+        "11111111-1111-4111-8111-111111111111",
+        "--------------4----8----------------"
+      ],
+      "refuse": [
+        "11111111-1111-5111-8111-111111111111",
+        "11111111-1111-4111-c111-111111111111",
+        "1111111111111-4111-8111-111111111111-",
+        "11111111-1111-4111-8111-11111111111",
+        "11111111-1111-4111-8111-1111111111110"
+      ]
+    },
+    "timestamp": {
+      "accept": [
+        "2026-11-26T10:00:00.000000Z",
+        "----------T--:--:--.------Z",
+        "TTTT-TT-TTTTT:TT:TT.TTTTTTZ"
+      ],
+      "refuse": [
+        "2026-11-26T10:00:00.000000",
+        "2026-11-26 10:00:00.000000Z",
+        "2026-11-26T10:00:00.00000aZ"
+      ]
+    },
+    "json_array": {
+      "accept": [
+        "[]",
+        "[1]",
+        "[\"\\u0000\"]",
+        "[\"\\ud800\"]",
+        "[1e5]"
+      ],
+      "refuse": [
+        "{}",
+        "1",
+        "nope",
+        "[1,]",
+        "[1] x",
+        "[01]",
+        "['a']",
+        "[NaN]",
+        "[\"a\tb\"]"
+      ],
+      "whitespace": [
+        " [1] ",
+        "[\n]"
+      ]
     }
-  ],
-  "unisolable": {
-    "pattern_fixes_length": "the conjunct is length(c) = n beside c GLOB p, where p has no '*' and n positions: any value the GLOB accepts is n characters long, so the length conjunct is never false while the GLOB is true or NULL; when c is NULL both are NULL",
-    "enforced_by_column_type": "the conjunct is typeof(c) = 'blob' on a column PostgreSQL declares bytea: both backends enforce the rule through the column's type before any CHECK runs, SQLite because the table is STRICT and the column BLOB, PostgreSQL because the column is bytea, so in the real schema no value reaches the conjunct to fail it; a scratch table that is not STRICT shows SQLite's conjunct refusing a text value of the right length by itself",
-    "canonical_json": "the conjunct is json_valid(c) beside c = json(c): json() writes RFC 8259 JSON, which json_valid() accepts, so a value equal to its json() is never refused by json_valid() alone; json() raises on malformed JSON, which satisfies nothing, and json_valid(NULL) is NULL"
-  }
+  },
+  "probes": [
+    {
+      "table": "memory_session_preparations",
+      "constraint": "ck_memory_session_preparations_payload",
+      "column": "payload",
+      "value": {
+        "hex": "5b22ff225d"
+      },
+      "kind": "invalid_utf8_in_json_bytes",
+      "stage": "check"
+    },
+    {
+      "table": "memory_session_terminals",
+      "constraint": "ck_memory_session_terminals_result",
+      "column": "result",
+      "value": {
+        "hex": "5b22ff225d"
+      },
+      "kind": "invalid_utf8_in_json_bytes",
+      "stage": "check"
+    },
+    {
+      "table": "principals",
+      "constraint": "ck_principals_label",
+      "column": "label",
+      "value": "ab\u0000XY",
+      "kind": "nul_in_text",
+      "stage": "client"
+    },
+    {
+      "table": "assertions",
+      "constraint": "ck_assertions_metadata",
+      "column": "metadata",
+      "value": "{}\u0000tail",
+      "kind": "nul_in_text",
+      "stage": "client"
+    },
+    {
+      "table": "memory_session_preparations",
+      "constraint": "ck_memory_session_preparations_payload",
+      "column": "payload",
+      "value": {
+        "hex": "7b7d0067617262616765"
+      },
+      "kind": "raw_nul_in_json_bytes",
+      "stage": "check"
+    },
+    {
+      "table": "memory_session_terminals",
+      "constraint": "ck_memory_session_terminals_result",
+      "column": "result",
+      "value": {
+        "hex": "7b7d0067617262616765"
+      },
+      "kind": "raw_nul_in_json_bytes",
+      "stage": "check"
+    }
+  ]
 }
