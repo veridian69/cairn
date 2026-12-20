@@ -1,7 +1,7 @@
 """Explicit-source proposal authority. Publication always uses normal promote.
 
 No owner/name policy: current retrieve, ingest and promote grants govern the
-respective operations. One SQLite decision slot fences every reviewer/key.
+respective operations. One decision slot per proposal fences every reviewer and key.
 """
 
 from collections.abc import Callable, Iterator
@@ -59,11 +59,9 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
 )
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import CatalogueStore, StoreConstraintViolation, Utf8Text
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     CompoundTransaction,
@@ -180,10 +178,9 @@ class CairnProposals:
     def _stored_values(
         self, fetch: Fetch, actor: Actor, command: ProposalCommand, correlation_id: UUID
     ) -> Iterator[None]:
-        """Stored values accepted by SQLite still require semantic decoding.
+        """Decode stored values inside the audited authority boundary.
 
-        Keep decoding failures inside the audited authority boundary; callers
-        must not receive the malformed value or learn which stored row failed.
+        Callers must not receive the malformed value or learn which row failed.
         This guard encloses reads/decoding, never opening or committing storage.
         """
         try:

@@ -39,9 +39,9 @@ from transport import MCP, REST, OperationOutcome, TransportClient
 # depend on the seam's own counter agreeing between two clients.
 KEY = "dddddddd-1111-4111-8111-dddddddddddd"
 
-# The detect-secrets example key, as ``tests/screening`` uses it: a
-# published sample, never a live credential.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+# A fabricated AWS-shaped key from ``tests/screening/secret-corpus.json``:
+# a synthetic positive, never a live credential.
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 # I-90's audit comparison, member by member. Deliberately not the whole
 # event: an event's identifier, sequence, timestamp and hash are per-run
@@ -211,22 +211,13 @@ def comparable(outcome: OperationOutcome) -> dict[str, object]:
 
 
 def audit_evidence(instance: Instance) -> list[dict[str, object]]:
-    """Every event the interaction appended, projected onto I-90's four
-    members: on SQLite in the order it appended them across the chains
-    (``rowid``); on PostgreSQL, which keeps no order of insertion across
-    chains, chain by chain in each chain's own sequence. Both transports
-    are read the same way on one backend, so every event of every chain is
-    compared on both; what PostgreSQL's order cannot show is one chain's
-    events interleaved differently with another's."""
-    order = (
-        "rowid"
-        if instance.catalogue.backend == "sqlite"
-        else "chain_kind, chain_identity, sequence"
-    )
+    """Compare the audit projection of every event in each chain's
+    sequence. PostgreSQL does not maintain a global order across chains."""
     evidence: list[dict[str, object]] = []
     for (canonical,) in catalogue_rows.rows(
         instance.data_path,
-        f"SELECT canonical_event FROM audit_events ORDER BY {order}",
+        "SELECT canonical_event FROM audit_events "
+        "ORDER BY chain_kind, chain_identity, sequence",
     ):
         event = json.loads(canonical)
         assert type(event) is dict

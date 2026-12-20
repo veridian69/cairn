@@ -24,7 +24,8 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.sqlite import CatalogueStorageError, parse_timestamp
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import parse_timestamp
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _FACT_FIELDS = frozenset(
@@ -334,8 +335,9 @@ def _fused_hits(hits: list[object], *, intent: str | None) -> int:
 
 
 def _fused(policy: object) -> bool:
-    """The fused/v1 family; every other policy is a legacy one."""
-    return type(policy) is str and policy.startswith("fused/v1")
+    """The fused/v1 and fused/v2 families; every other policy is a legacy
+    one."""
+    return type(policy) is str and policy.startswith(("fused/v1", "fused/v2"))
 
 
 def _list(value: object) -> list[object]:
@@ -519,7 +521,7 @@ def validate_recall(
 ) -> dict[str, object]:
     """Validate the complete current recall packet without discarding fields.
 
-    A packet whose policy is of the fused/v1 family must carry ``omitted``
+    A packet whose policy is of the fused family must carry ``omitted``
     with all five keys and meets ``_fused_hits``; ``intent`` is the one the
     request sent, if any. A legacy packet keeps the legacy rules: ``omitted``
     is checked when present and accepted when absent, from a server older
@@ -789,8 +791,7 @@ def validate_history(value: object, *, budget: int) -> dict[str, object]:
     can withhold its replacement and reason, and the byte budget can omit it.
     A disclosed correction, however, must name only disclosed endpoints.
     """
-    # ``descriptors`` only when a disclosed fact has any (a server older
-    # than the field, or a SQLite one, never sends it).
+    # Older servers can omit descriptors.
     described = type(value) is dict and "descriptors" in cast(dict[str, object], value)
     document = _object(
         value, _HISTORY_FIELDS | {"descriptors"} if described else _HISTORY_FIELDS
@@ -916,9 +917,7 @@ def validate_remember_success(
     fields = frozenset({"assertion_id", "evidence_id", "fact_ids"})
     if supersedes:
         fields |= {"supersessions"}
-    # ``advice`` on any receipt from a PostgreSQL server that saved a fact
-    # without questions; never from SQLite, an older server or a replay of
-    # a receipt stored before the field.
+    # Older servers and replays of earlier receipts can omit advice.
     raw = document["result"]
     if type(raw) is dict and "advice" in cast(dict[str, object], raw):
         fields |= {"advice"}

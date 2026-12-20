@@ -5,11 +5,9 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import io
 import os
 import platform
 import re
-import shutil
 import stat
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -18,7 +16,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import garden, workflow
-from .core import Context, InstallError, open_context, open_read_context, read_owned
+from .core import (
+    Context,
+    InstallError,
+    open_context,
+    open_read_context,
+    read_owned,
+    refuse_removed_record,
+)
 
 _COLD_COPY_LIMIT = 8 * 1024**3
 _PHASES = (
@@ -50,17 +55,10 @@ def _version(value: str) -> tuple[int, ...]:
 
 
 def _mode(ctx: Context) -> None:
-    if ctx.mode == "kubernetes":
-        raise InstallError(
-            "Kubernetes garden-upgrade arrives in a later release", "invalid_arguments"
-        )
-    if (
-        ctx.mode not in {"native", "docker", "garden-server"}
-        or platform.system() != "Linux"
-    ):
-        raise InstallError(
-            "Garden upgrade supports native, docker and garden-server on Linux"
-        )
+    # Refuse a removed mode before open_context, as that would refuse it too.
+    refuse_removed_record(ctx.state)
+    if ctx.mode != "docker" or platform.system() != "Linux":
+        raise InstallError("Garden upgrade supports docker on Linux")
 
 
 def _preconditions(ctx: Context) -> dict[str, Any]:
@@ -114,18 +112,6 @@ def _verify(ctx: Context, adapter: workflow.GardenAdapter, expected: Any) -> Non
 
 
 def _current_artefact(ctx: Context) -> dict[str, str]:
-    if ctx.mode == "native":
-        binary = ctx.root / "garden" / "bin" / "garden"
-        expected = ctx.state["owned_files"].get(str(binary))
-        observed = hashlib.sha256(read_owned(binary, 128 * 1024 * 1024)).hexdigest()
-        if expected != observed or stat.S_IMODE(binary.stat().st_mode) != 0o755:
-            raise InstallError("Owned Garden binary changed")
-        return {"binary_sha256": observed}
-    if ctx.mode == "garden-server":
-        from .garden_server_upgrade import release_artefact
-
-        # validate_ownership proves these recorded digests root-side.
-        return release_artefact(ctx.state["server"]["installed"])
     receipt = ctx.state["resources"].get("docker", {}).get("garden_image", {})
     image, identifier = receipt.get("reference"), receipt.get("id")
     if (
@@ -166,26 +152,15 @@ def _required_diagnose(source: Path) -> str:
 
 def _configured_diagnose(ctx: Context) -> str:
     """Return the diagnose path in the owned configuration an upgrade keeps."""
-    if ctx.mode == "garden-server":
-        from . import sudo
-
-        key = "/etc/garden/garden.json"
-        path = sudo.stage_root(ctx) / key.lstrip("/")
-        expected = ctx.state["server"]["installed"].get(key)
-        # The live file too, as validate_ownership does: a hand edit between
-        # attempts must not pass on the staged copy alone.
-        if expected is None or sudo.digest(ctx, key) != expected:
-            raise InstallError(f"Installed Garden configuration changed: {key}")
-    else:
-        path = ctx.root / "garden" / "host.json"
-        expected = ctx.state["owned_files"].get(str(path))
+    path = ctx.root / "garden" / "host.json"
+    expected = ctx.state["owned_files"].get(str(path))
     raw = read_owned(path)
     if expected is None or hashlib.sha256(raw).hexdigest() != expected:
         raise InstallError(
             f"Owned Garden configuration is unrecorded or changed: {path}"
         )
     document = garden._document(raw)
-    gateway = document if ctx.mode == "garden-server" else document.get("gateway")
+    gateway = document.get("gateway")
     auth = gateway.get("auth") if isinstance(gateway, dict) else None
     endpoint = auth.get("endpoint") if isinstance(auth, dict) else None
     if not isinstance(endpoint, str):
@@ -253,49 +228,6 @@ def _source(ctx: Context, adapter: workflow.Adapter) -> dict[str, Any]:
     if recorded.get("artefact", before) != before:
         raise InstallError("Garden artefact differs from its recorded source")
     return {**recorded, "artefact": before}
-
-
-def _cold_copy_size(root: Path) -> tuple[int, int]:
-    """Return the data size and the size of native garden_copy's archive."""
-    # Serialise each header as garden_copy's writer would (PAX extensions
-    # included), so the archive limit is checked before any downtime.
-    writer = tarfile.open(fileobj=io.BytesIO(), mode="w", dereference=True)
-    size, archive = 0, 2 * tarfile.BLOCKSIZE
-    paths = [root]
-    for directory, directories, files in os.walk(root, followlinks=False):
-        paths.extend(Path(directory) / name for name in directories + files)
-    for path in paths:
-        info = path.lstat()
-        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-            raise InstallError("Garden data contains a non-regular member")
-        member = writer.gettarinfo(path, arcname=str(path.relative_to(root.parent)))
-        archive += len(member.tobuf(writer.format, writer.encoding, writer.errors))
-        if stat.S_ISREG(info.st_mode):
-            size += info.st_size
-            archive += -(-info.st_size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
-    return size, -(-archive // tarfile.RECORDSIZE) * tarfile.RECORDSIZE
-
-
-def _check_space(ctx: Context, adapter: workflow.GardenAdapter) -> None:
-    if ctx.mode == "docker":
-        # Only garden_copy can measure the volume. Its backend must check
-        # capacity before creating the archive; the engine never probes Docker.
-        return
-    if ctx.mode == "garden-server":
-        from .garden_server_upgrade import ServerGarden
-
-        # Only the Garden account can read its data; it also checks the policy.
-        cast(ServerGarden, adapter).garden_preflight()
-        return
-    size, archive = _cold_copy_size(ctx.root / "garden" / "data")
-    if archive > _COLD_COPY_LIMIT:
-        raise InstallError(
-            "Garden data exceeds the 8 GiB cold-copy limit; upgrade cannot proceed"
-        )
-    if shutil.disk_usage(ctx.root).free < size * 2:
-        raise InstallError(
-            "Garden upgrade needs free space of at least twice the data size"
-        )
 
 
 def _cold_copy(path: Path) -> dict[str, Any]:
@@ -522,7 +454,7 @@ def _remove_copy(
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                     raise InstallError(f"Expected an owned regular file: {path}")
-                if ctx.mode == "docker" and stat.S_IMODE(info.st_mode) != 0o600:
+                if stat.S_IMODE(info.st_mode) != 0o600:
                     raise InstallError(f"Garden capture must have mode 0600: {path}")
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 size = info.st_size
@@ -585,10 +517,6 @@ def _finish(
         keep.append(record["previous"]["artefact"])
     adapter.garden_prune(keep=keep)
     _prune_copies(ctx, history)
-    # garden-server clears its upgrade-window flag; other modes hold none.
-    closed = getattr(adapter, "garden_upgrade_closed", None)
-    if closed is not None:
-        closed()
     ctx.state["status"] = "verified"
     ctx.state.pop("last_error", None)
     # Publish the terminal journal with all bookkeeping, never before it.
@@ -650,6 +578,7 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
         args.name, "--name", "Installation name: ", non_interactive=args.non_interactive
     )
     with open_read_context(state_root, name) as readonly:
+        garden.warn_recorded_cidrs(readonly.state)
         _mode(readonly)
     with open_context(state_root, name) as ctx:
         ctx.verbose = args.verbose
@@ -735,7 +664,7 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
         adapter: workflow.Adapter | None = None
         try:
             adapter = workflow.backend(ctx)
-            garden_adapter = workflow._garden_adapter(ctx, adapter)
+            garden_adapter = workflow._garden_adapter(adapter)
             if args.rollback:
                 old = record["upgrade"]
                 if old["direction"] == "upgrade" and old["cold_copy"] is None:
@@ -751,7 +680,6 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
                     raise InstallError(
                         "Garden cannot be verified; run resume first"
                     ) from error
-                _check_space(ctx, garden_adapter)
                 journal = {
                     "id": str(uuid4()),
                     "direction": "upgrade",

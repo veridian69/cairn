@@ -15,7 +15,7 @@ from cairn.authority.session_types import (
     SessionSnapshot,
 )
 from cairn.catalogue.audit import ChainKind, Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import AuditReceipt, MutationReceipt
 
 

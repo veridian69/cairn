@@ -16,8 +16,6 @@ import pytest
 from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import checkpoint, profile
 
-from cairn.catalogue.sqlite import read_connection
-
 DRIVER = Path(__file__).with_name("memory_cli_process_driver.py")
 COMMAND = Path(sys.executable).with_name("cairn-memory")
 
@@ -107,7 +105,7 @@ def test_actual_cli_restart_custody_and_no_regeneration(
             code, failed = command(path, "remember", value)
             assert code == (4 if crash == "turn-begin" else 3), failed
             assert doomed.wait(timeout=5) == 73
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             gap_ids = [
                 row[0]
                 for row in con.execute("SELECT fact_id FROM facts ORDER BY fact_id")
@@ -147,7 +145,7 @@ def test_actual_cli_restart_custody_and_no_regeneration(
                 again["result"]["completed_turn"]
                 == recovered["result"]["completed_turn"]
             )
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
         assert path.read_bytes() == original_profile
 

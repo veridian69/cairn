@@ -47,13 +47,11 @@ import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import FailureCode
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
@@ -103,8 +101,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -112,8 +110,7 @@ def granted_credential(data_path: Path) -> Issue:
     """One principal with one grant over ``acme/repo:cairn``, and
     credentials against it on demand — ``test_calls.py``'s fixture."""
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, timestamp),
@@ -148,14 +145,12 @@ def granted_credential(data_path: Path) -> Issue:
                 timestamp,
             ),
         )
-        connection.commit()
     ordinals = count(1)
 
     def issue() -> str:
         credential_id = UUID(f"{next(ordinals):08x}-6666-4666-8666-666666666666")
         minted = mint_token(credential_id, lambda size: bytes(range(size)))
-        with _open_write_connection(data_path, create=False) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with catalogue_rows.write(data_path) as connection:
             connection.execute(
                 "INSERT INTO credentials "
                 "(credential_id, principal_id, verifier, created_at, expires_at) "
@@ -168,7 +163,6 @@ def granted_credential(data_path: Path) -> Issue:
                     None,
                 ),
             )
-            connection.commit()
         return f"Bearer {minted.text}"
 
     return issue
@@ -248,6 +242,7 @@ async def rest_ingest(client: AsyncClient, token: str) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_mcp_ingest_labels_the_operation_and_the_transport(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -272,6 +267,7 @@ async def test_an_mcp_ingest_labels_the_operation_and_the_transport(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_rest_ingest_labels_the_same_operation_on_the_other_transport(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -291,6 +287,7 @@ async def test_a_rest_ingest_labels_the_same_operation_on_the_other_transport(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_two_transports_differ_in_exactly_one_field(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -322,6 +319,7 @@ async def test_the_two_transports_differ_in_exactly_one_field(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_mcp_refusal_is_still_labelled_mcp(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -355,6 +353,7 @@ async def test_an_mcp_refusal_is_still_labelled_mcp(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_metric_carries_both_transports_separately(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -383,6 +382,7 @@ async def test_the_metric_carries_both_transports_separately(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_neither_the_log_nor_the_metric_carries_caller_content(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -423,7 +423,7 @@ OTHER_SCOPE: dict[str, object] = {
     "realm": REALM,
     "segments": [{"kind": "repo", "identifier": "elsewhere"}],
 }
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 
 async def mcp_call(
@@ -468,6 +468,7 @@ async def mcp_call(
     ],
 )
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_identified_tool_failure_is_not_recorded_as_a_success(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -518,6 +519,7 @@ async def test_an_identified_tool_failure_is_not_recorded_as_a_success(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_two_transports_label_one_failure_alike(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

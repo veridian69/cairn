@@ -118,8 +118,7 @@ class EmbedderIdentity(Protocol):
 
 
 class BatchEmbedder(Protocol):
-    """Exactly what ``FactRepresentation`` uses. Graphiti's ``OpenAIEmbedder``
-    and its caching subclass satisfy it structurally."""
+    """Exactly what ``FactRepresentation`` uses."""
 
     @property
     def config(self) -> EmbedderIdentity: ...
@@ -232,7 +231,7 @@ def _timeout(seconds: float) -> httpx2.Timeout:
 
 
 class OpenAIBatchEmbedder:
-    """Graphiti's batch call on one pinned client, with the response checked."""
+    """One batch call on one pinned client, with the response checked."""
 
     def __init__(self, client: OpenAI) -> None:
         self._client = client
@@ -245,8 +244,8 @@ class OpenAIBatchEmbedder:
     async def create_batch(self, input_data_list: list[str], /) -> list[list[float]]:
         code: EmbeddingCode = "embedding_invalid"
         try:
-            # No dimensions and no encoding_format, as graphiti-core: the
-            # SDK requests base64 and decodes float32 for both alike.
+            # No dimensions and no encoding_format: the SDK requests base64
+            # and decodes float32, and the leading dimensions are kept.
             response = self._client.embeddings.create(
                 input=input_data_list, model=EMBEDDING_MODEL
             )

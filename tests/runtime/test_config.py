@@ -1,7 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -9,15 +9,19 @@ from pydantic import ValidationError
 
 from cairn.projection.models import resolve_embedding_recipe
 from cairn.runtime.config import (
+    GRAPHITI_REMOVED_HINT,
+    STORE_REQUIRED_HINT,
+    CairnConfig,
     ConfigError,
     DeliveryConfig,
-    GraphitiConfig,
+    HttpConfig,
     McpConfig,
+    PathConfig,
     load_config,
     resolve_config_path,
 )
 
-CONFIG = """\
+STORELESS = """\
 schema_version: cairn.config/v1
 instance_id: 11111111-1111-4111-8111-111111111111
 mode: test
@@ -28,6 +32,19 @@ paths:
   data: /tmp/cairn-test/data
   credentials: /tmp/cairn-test/credentials
 """
+# A loopback store: Cairn v3 refuses a configuration without one.
+CONFIG = (
+    STORELESS
+    + """\
+store:
+  host: 127.0.0.1
+  port: 5432
+  database: cairn
+  user: cairn_app
+  password_file: /run/secrets/cairn-store-password
+  sslmode: disable
+"""
+)
 
 
 def write_config(path: Path, contents: str = CONFIG) -> None:
@@ -349,158 +366,58 @@ def test_config_with_delivery_block_parses_chunk_size(tmp_path: Path) -> None:
     assert config.delivery.chunk_size == 7
 
 
-def test_graphiti_semaphore_limit_defaults_to_the_library_default() -> None:
-    assert GraphitiConfig(enabled=False).semaphore_limit == 20
-
-
-def test_graphiti_semaphore_limit_rejects_zero() -> None:
-    with pytest.raises(ValidationError):
-        GraphitiConfig(enabled=False, semaphore_limit=0)
-
-
-def test_graphiti_semaphore_limit_rejects_values_above_the_bound() -> None:
-    with pytest.raises(ValidationError):
-        GraphitiConfig(enabled=False, semaphore_limit=101)
-
-
-def test_graphiti_semaphore_limit_accepts_the_bound() -> None:
-    assert GraphitiConfig(enabled=False, semaphore_limit=100).semaphore_limit == 100
-
-
-def test_config_with_graphiti_block_parses_semaphore_limit(tmp_path: Path) -> None:
-    config_path = tmp_path / "config.yaml"
-    write_config(
-        config_path,
-        f"{CONFIG}graphiti:\n  enabled: false\n  semaphore_limit: 7\n",
-    )
-
-    config = load_config(config_path)
-
-    assert config.graphiti.semaphore_limit == 7
-
-
-def test_graphiti_index_concurrency_limit_defaults_below_the_untuned_ceiling() -> None:
-    assert GraphitiConfig(enabled=False).index_concurrency_limit == 16
-
-
-def test_graphiti_index_concurrency_limit_rejects_zero() -> None:
-    with pytest.raises(ValidationError):
-        GraphitiConfig(enabled=False, index_concurrency_limit=0)
-
-
-def test_graphiti_index_concurrency_limit_rejects_the_untuned_ceiling() -> None:
-    """P-82 gate-4, Operator's ruling of 25 August 2026 as clarified on the
-    re-review: the bound is on the admissible range, not merely on the
-    default. No configurable value may reach the pinned image's untuned
-    ``MAX_QUEUED_QUERIES`` of 25, so the guarantee holds against an index
-    nobody has tuned rather than only out of the box."""
-    with pytest.raises(ValidationError):
-        GraphitiConfig(enabled=False, index_concurrency_limit=25)
-
-
-def test_graphiti_index_concurrency_limit_rejects_values_above_the_bound() -> None:
-    with pytest.raises(ValidationError):
-        GraphitiConfig(enabled=False, index_concurrency_limit=129)
-
-
-def test_graphiti_index_concurrency_limit_accepts_the_bound() -> None:
-    assert (
-        GraphitiConfig(
-            enabled=False, index_concurrency_limit=24
-        ).index_concurrency_limit
-        == 24
-    )
-
-
-def test_config_with_graphiti_block_parses_index_concurrency_limit(
-    tmp_path: Path,
-) -> None:
-    config_path = tmp_path / "config.yaml"
-    write_config(
-        config_path,
-        f"{CONFIG}graphiti:\n  enabled: false\n  index_concurrency_limit: 7\n",
-    )
-
-    config = load_config(config_path)
-
-    assert config.graphiti.index_concurrency_limit == 7
-
-
-def test_config_with_graphiti_block_parses_the_edge_batch_dials(
-    tmp_path: Path,
-) -> None:
-    # The model-level tests reach the fields through GraphitiConfig
-    # directly; this pins the loader path operators actually use, where
-    # a renamed or unwired field would be refused by extra="forbid"
-    # rather than silently ignored.
-    config_path = tmp_path / "config.yaml"
-    write_config(
-        config_path,
-        f"{CONFIG}graphiti:\n"
-        "  enabled: false\n"
-        "  edge_batch_size: 4\n"
-        "  edge_batch_linger_ms: 20\n"
-        "  edge_batch_max_facts: 33\n",
-    )
-
-    config = load_config(config_path)
-
-    assert config.graphiti.edge_batch_size == 4
-    assert config.graphiti.edge_batch_linger_ms == 20
-    assert config.graphiti.edge_batch_max_facts == 33
-
-
-def test_graphiti_edge_batch_defaults_are_the_measured_values() -> None:
-    config = GraphitiConfig(enabled=True)
-    assert config.edge_batch_size == 10
-    assert config.edge_batch_linger_ms == 75
-    assert config.edge_batch_max_facts == 80
-
-
 @pytest.mark.parametrize(
-    "field, value",
+    "block",
     [
-        ("edge_batch_size", 0),
-        ("edge_batch_size", 51),
-        ("edge_batch_linger_ms", -1),
-        ("edge_batch_linger_ms", 1001),
-        ("edge_batch_max_facts", 0),
-        ("edge_batch_max_facts", 501),
+        "graphiti:\n  enabled: true\n",
+        "graphiti:\n  enabled: false\n",
+        "graphiti:\n  enabled: false\n  semaphore_limit: 7\n",
+        "graphiti:\n",
+        "graphiti: null\n",
+        "graphiti: {}\n",
     ],
 )
-def test_graphiti_edge_batch_bounds_refuse(field: str, value: int) -> None:
+def test_a_graphiti_block_is_refused_at_load(tmp_path: Path, block: str) -> None:
+    """Cairn v3.0.0 removed Graphiti: any ``graphiti:`` block is
+    refused by its own code, named field and fixed hint, never ignored and
+    never a generic unknown field."""
+    with pytest.raises(ConfigError) as raised:
+        load_text(tmp_path, CONFIG + block)
+    assert (raised.value.code, raised.value.field) == ("graphiti_removed", "graphiti")
+    assert raised.value.hint == GRAPHITI_REMOVED_HINT
+    assert "v3.0.0" in str(raised.value) and "PostgreSQL" in str(raised.value)
+    assert_safe_exception_graph(raised.value)
+
+
+def test_a_graphiti_block_is_refused_before_any_other_field(tmp_path: Path) -> None:
+    text = CONFIG.replace("mode: test", "mode: nonsense") + (
+        "semantic:\n  enabled: true\ngraphiti:\n  enabled: true\n"
+    )
+    with pytest.raises(ConfigError) as raised:
+        load_text(tmp_path, text)
+    assert (raised.value.code, raised.value.field) == ("graphiti_removed", "graphiti")
+
+
+def test_a_graphiti_field_is_refused_for_a_model_built_in_code(tmp_path: Path) -> None:
     with pytest.raises(ValidationError) as raised:
-        cast(Any, GraphitiConfig)(enabled=True, **{field: value})
-    errors = raised.value.errors()
-    assert [error["type"] for error in errors] == [
-        "greater_than_equal" if value < 1 else "less_than_equal"
-    ]
-    assert [error["loc"] for error in errors] == [(field,)]
+        CairnConfig.model_validate(
+            {
+                "schema_version": "cairn.config/v1",
+                "instance_id": UUID("11111111-1111-4111-8111-111111111111"),
+                "mode": "test",
+                "http": HttpConfig(host="127.0.0.1", port=8000),
+                "paths": PathConfig(data=tmp_path, credentials=tmp_path),
+                "graphiti": {"enabled": False},
+            }
+        )
+    assert [error["type"] for error in raised.value.errors()] == ["graphiti_removed"]
 
 
-def test_graphiti_edge_batch_size_accepts_the_bounds() -> None:
-    assert GraphitiConfig(enabled=True, edge_batch_size=1).edge_batch_size == 1
-    assert GraphitiConfig(enabled=True, edge_batch_size=50).edge_batch_size == 50
-
-
-def test_graphiti_edge_batch_linger_ms_accepts_the_bounds() -> None:
-    assert (
-        GraphitiConfig(enabled=True, edge_batch_linger_ms=0).edge_batch_linger_ms == 0
-    )
-    assert (
-        GraphitiConfig(enabled=True, edge_batch_linger_ms=1000).edge_batch_linger_ms
-        == 1000
-    )
-
-
-def test_graphiti_edge_batch_max_facts_accepts_the_bounds() -> None:
-    assert (
-        GraphitiConfig(enabled=True, edge_batch_max_facts=1).edge_batch_max_facts == 1
-    )
-    assert (
-        GraphitiConfig(enabled=True, edge_batch_max_facts=500).edge_batch_max_facts
-        == 500
-    )
+def test_no_other_error_carries_a_hint(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load_text(tmp_path, CONFIG + "unknown_block: 1\n")
+    assert raised.value.code == "unknown_field"
+    assert raised.value.hint is None
 
 
 def test_mcp_instructions_realm_defaults_to_none() -> None:
@@ -542,7 +459,7 @@ def store_config(extra: str = "", /, **fields: object) -> str:
         for key, value in values.items()
         if value is not None
     ]
-    return CONFIG + "store:\n" + "\n".join(lines) + "\n" + extra
+    return STORELESS + "store:\n" + "\n".join(lines) + "\n" + extra
 
 
 def load_text(tmp_path: Path, contents: str) -> Any:
@@ -551,8 +468,29 @@ def load_text(tmp_path: Path, contents: str) -> Any:
     return load_config(config_path)
 
 
-def test_without_a_store_block_there_is_no_store(tmp_path: Path) -> None:
-    assert load_text(tmp_path, CONFIG).store is None
+@pytest.mark.parametrize("store", ["", "store: null\n", "store:\n"])
+def test_a_configuration_without_a_store_is_refused(tmp_path: Path, store: str) -> None:
+    sentinel = "storeless-config-sentinel"
+    with pytest.raises(ConfigError) as raised:
+        load_text(
+            tmp_path,
+            STORELESS.replace("/tmp/cairn-test/data", f"/tmp/{sentinel}") + store,
+        )
+    assert (raised.value.code, raised.value.field) == ("store_required", "store")
+    assert raised.value.hint == STORE_REQUIRED_HINT
+    assert str(raised.value) == (
+        f"configuration error: store_required (store): {STORE_REQUIRED_HINT}"
+    )
+    assert_safe_exception_graph(raised.value)
+    assert_cairn_traceback_omits(raised.value, sentinel)
+
+
+def test_a_removed_graphiti_block_is_named_before_a_missing_store(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load_text(tmp_path, STORELESS + "graphiti:\n  enabled: false\n")
+    assert raised.value.code == "graphiti_removed"
 
 
 def test_a_store_block_loads(tmp_path: Path) -> None:
@@ -744,44 +682,32 @@ def test_a_password_in_the_store_block_is_refused_without_its_value(
     "extra",
     [
         "graphiti:\n  enabled: true\n",
+        "graphiti:\n  enabled: false\n",
         "attic:\n  enabled: true\ngraphiti:\n  enabled: true\n",
-        "attic:\n  enabled: false\ngraphiti:\n  enabled: true\n",
+        "attic:\n  enabled: false\ngraphiti:\n  enabled: false\n",
     ],
 )
 def test_a_store_with_graphiti_is_refused_at_load(tmp_path: Path, extra: str) -> None:
-    """Step 2b: Graphiti is refused with ``store:``, whatever the Attic's
-    setting."""
+    """A ``graphiti:`` block is refused with ``store:`` as without it,
+    whatever the block or the Attic's setting."""
     with pytest.raises(ConfigError) as raised:
         load_text(tmp_path, store_config(extra))
-    assert (raised.value.code, raised.value.field) == (
-        "not_supported_on_postgres",
-        "graphiti.enabled",
-    )
+    assert (raised.value.code, raised.value.field) == ("graphiti_removed", "graphiti")
     assert_safe_exception_graph(raised.value)
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        "attic:\n  enabled: true\n",
-        "attic:\n  enabled: true\ngraphiti:\n  enabled: false\n",
-    ],
-)
-def test_a_store_with_the_attic_loads(tmp_path: Path, extra: str) -> None:
+def test_a_store_with_the_attic_loads(tmp_path: Path) -> None:
     """Step 2b since slice 5: the Attic is a table of the store's own
     database, so ``attic.enabled`` loads with ``store:``."""
-    config = load_text(tmp_path, store_config(extra))
+    config = load_text(tmp_path, store_config("attic:\n  enabled: true\n"))
     assert config.store is not None
-    assert config.attic.enabled and not config.graphiti.enabled
+    assert config.attic.enabled
 
 
-def test_a_store_with_both_off_loads(tmp_path: Path) -> None:
-    config = load_text(
-        tmp_path,
-        store_config("attic:\n  enabled: false\ngraphiti:\n  enabled: false\n"),
-    )
+def test_a_store_with_the_attic_off_loads(tmp_path: Path) -> None:
+    config = load_text(tmp_path, store_config("attic:\n  enabled: false\n"))
     assert config.store is not None
-    assert not config.attic.enabled and not config.graphiti.enabled
+    assert not config.attic.enabled
 
 
 @pytest.mark.parametrize("enabled", ["true", "false"])
@@ -1038,21 +964,31 @@ def test_a_provider_field_requires_an_explicit_base_url(tmp_path: Path) -> None:
     ("text", "code", "field"),
     [
         (
-            CONFIG + "semantic:\n  enabled: true\n",
-            "semantic_requires_store",
-            "semantic",
+            STORELESS + "semantic:\n  enabled: true\n",
+            "store_required",
+            "store",
         ),
         (
-            CONFIG + "semantic:\n  enabled: false\n",
-            "semantic_requires_store",
-            "semantic",
+            STORELESS + "semantic:\n  enabled: false\n",
+            "store_required",
+            "store",
         ),
-        (CONFIG + "semantic:\n", "semantic_requires_store", "semantic"),
-        (CONFIG + "semantic: null\n", "semantic_requires_store", "semantic"),
+        (STORELESS + "semantic:\n", "store_required", "store"),
+        (STORELESS + "semantic: null\n", "store_required", "store"),
+        (
+            STORELESS + "store: null\nsemantic:\n  enabled: true\n",
+            "store_required",
+            "store",
+        ),
+        (
+            STORELESS + "store: null\nsemantic: null\n",
+            "store_required",
+            "store",
+        ),
         (
             store_config("semantic:\n  enabled: true\ngraphiti:\n  enabled: true\n"),
-            "not_supported_on_postgres",
-            "graphiti.enabled",
+            "graphiti_removed",
+            "graphiti",
         ),
     ],
 )
@@ -1063,13 +999,6 @@ def test_semantic_without_a_store_and_graphiti_with_one_are_refused(
         load_text(tmp_path, text)
     assert (raised.value.code, raised.value.field) == (code, field)
     assert_safe_exception_graph(raised.value)
-
-
-def test_the_attic_and_graphiti_stay_allowed_without_a_store(tmp_path: Path) -> None:
-    config = load_text(
-        tmp_path, CONFIG + "attic:\n  enabled: true\ngraphiti:\n  enabled: true\n"
-    )
-    assert config.attic.enabled and config.graphiti.enabled
 
 
 def test_the_store_refusals_hold_for_a_model_built_in_code() -> None:

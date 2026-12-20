@@ -26,7 +26,6 @@ from test_memory_cli import profile
 from test_memory_cli_process import server
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import read_connection
 from cairn.client import MemoryClient
 from cairn.client.browse import BrowseController
 from cairn.client.browse_terminal import MemoryBrowseBackend
@@ -100,14 +99,14 @@ def status(c: BrowseController) -> str:
 
 
 def fact_row(instance: Any, fact_id: str) -> tuple[Any, ...]:
-    with read_connection(instance.data_path) as con:
+    with instance.write() as con:
         return tuple(
             con.execute("SELECT * FROM facts WHERE fact_id = ?", (fact_id,)).fetchone()
         )
 
 
 def fact_count(instance: Any) -> int:
-    with read_connection(instance.data_path) as con:
+    with instance.write() as con:
         return int(con.execute("SELECT count(*) FROM facts").fetchone()[0])
 
 
@@ -197,7 +196,7 @@ async def test_promoter_promotes_candidate_and_agent_is_not_offered(
 
         assert fact_count(instance) == count_before + 1
         assert fact_row(instance, source_id) == source_before
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             trust, derived_from, promoted_by, scope = con.execute(
                 "SELECT trust, derived_from, promoted_by, scope_segments FROM facts WHERE fact_id = ?",
                 (derived,),

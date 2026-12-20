@@ -4,7 +4,8 @@
       "version": 1,
       "name": "baseline",
       "resource": "0001_baseline.sql",
-      "sha256": "d3e5a037e48517d1da1cae8f2035894e8a93cc1d314c097895fcf0432e1191c5"
+      "sha256": "d3e5a037e48517d1da1cae8f2035894e8a93cc1d314c097895fcf0432e1191c5",
+      "definition_digest": "b0842806bd4d2cecefed4a06be7e5707b93ff803240d19a776a2cd2286a47831"
     }
   ],
   "roles": {
@@ -1011,6 +1012,7 @@
           },
           "cairn.fact_derived_descriptors": {
             "privileges": [
+              "INSERT",
               "SELECT"
             ]
           },
@@ -1159,13 +1161,22 @@
                 "created_at",
                 "payload"
               ]
+            },
+            "reasons": {
+              "INSERT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
+              "SELECT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
+              "UPDATE": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it"
             }
           },
           "cairn.projection_extraction_cache": {
             "privileges": [
               "INSERT",
               "SELECT"
-            ]
+            ],
+            "reasons": {
+              "INSERT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
+              "SELECT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it"
+            }
           },
           "cairn.projection_outbox": {
             "privileges": [

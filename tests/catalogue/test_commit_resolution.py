@@ -2,8 +2,8 @@
 
 A COMMIT whose answer never reaches the client, lost in each of the
 relay's four ways (``support.pg_relay``), on every commit path of the
-transaction layer: each gives the caller the signal
-``test_transactions.LOST_COMMITS`` records on SQLite. Then the fresh
+transaction layer: each gives the caller the signal pinned by
+``test_transactions.LOST_COMMITS``. Then the fresh
 idempotent commit's resolution under the gate: an owner that changed
 meanwhile, an append that is fenced or fails, the gate held for longer
 than an ordinary write waits and for longer than a resolution does, a
@@ -35,6 +35,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 from support import pg_catalogue
 from support.pg_relay import MODES, Mode, Relay
 from support.postgres import PostgresDatabase
@@ -78,8 +79,7 @@ _PROOF = (
 )
 # Held past an ordinary write's wait for the gate, under a resolution's.
 _PAST_ORDINARY_S = 2.0
-# What each way of losing a COMMIT is on SQLite: the commit took effect, or
-# it did not.
+# Whether the COMMIT took effect in each relay mode.
 LOST: dict[Mode, str] = {
     "closed": "before",
     "silent": "before",
@@ -259,7 +259,7 @@ class _Barrier:
     """A deferred constraint trigger on ``cairn.audit_events``: every
     commit that inserted an event, but for the resolution's own ERROR
     event, waits in it for an advisory lock that ``admin`` holds until
-    ``release()``. Its function waits with no lock timeout of its own."""
+    ``release()``. Its lock timeout defaults to disabled."""
 
     def __init__(
         self, database: PostgresDatabase, admin: psycopg.Connection[Any]
@@ -268,12 +268,12 @@ class _Barrier:
         self._admin = admin
         self.held = False
 
-    def install(self) -> None:
+    def install(self, *, lock_timeout_ms: int = 0) -> None:
         with psycopg.connect(self._database.conninfo().reveal()) as su:
             su.execute(
                 "CREATE FUNCTION public.barrier() RETURNS trigger "
                 "LANGUAGE plpgsql SET search_path = pg_catalog "
-                "SET lock_timeout = 0 AS $$ BEGIN "
+                f"SET lock_timeout = {lock_timeout_ms} AS $$ BEGIN "
                 "IF NEW.reason_code <> 'commit_ambiguous' THEN "
                 f"PERFORM pg_advisory_xact_lock{_BARRIER}; END IF; "
                 "RETURN NULL; END $$"
@@ -497,7 +497,7 @@ RESOLVING = frozenset({"fresh", "replay", "conflict"})
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("path", PATHS)
-def test_each_commit_path_gives_its_sqlite_signal_when_the_commit_is_lost(
+def test_each_commit_path_gives_its_signal_when_the_commit_is_lost(
     database: PostgresDatabase,
     make: Make,
     admin: psycopg.Connection[Any],
@@ -507,8 +507,8 @@ def test_each_commit_path_gives_its_sqlite_signal_when_the_commit_is_lost(
 ) -> None:
     """The fresh commit with its answer discarded, or cut while it ran, is
     proved; cut before it reached the server it is not, and its ERROR
-    event is appended with today's fields. Every other path never proves
-    anything: what SQLite gives, PostgreSQL gives."""
+    event is appended with today's fields. Paths that cannot prove a
+    commit return the pinned unknown-outcome signal."""
     store = (
         make(statement_timeout_ms=_RUNNING_STATEMENT_MS)
         if mode == "running"
@@ -630,6 +630,55 @@ def test_an_unresolved_commit_whose_append_fails_is_still_unknown(
     assert _reasons(database) == []
 
 
+def test_a_connection_lost_rolling_back_the_resolution_is_still_unknown(
+    database: PostgresDatabase,
+    transactions: CatalogueTransactions,
+    relay: Relay,
+) -> None:
+    _refuse_ambiguous(database, "statement")
+    relay.arm("closed")
+    relay.arm("closed", text="ROLLBACK")
+
+    reached = _fresh(transactions)
+
+    assert relay.fired == ["closed", "closed"]
+    assert signal(reached) == "commit_outcome_unknown"
+    assert _reasons(database) == []
+
+
+def test_a_postgres_lock_timeout_at_commit_is_typed_contention(
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    transactions: CatalogueTransactions,
+) -> None:
+    barrier = _Barrier(database, admin)
+    barrier.install(lock_timeout_ms=100)
+    try:
+        with pytest.raises(StoreContention) as caught:
+            _fresh(transactions)
+    finally:
+        barrier.release()
+
+    assert vars(caught.value)["sqlstate"] == "55P03"
+    assert _reasons(database) == []
+
+
+def test_a_postgres_lock_timeout_in_a_write_is_typed_contention(
+    admin: psycopg.Connection[Any],
+    make: Make,
+    database: PostgresDatabase,
+) -> None:
+    store = make(registry=_registry(database), lock_timeout_ms=100)
+    with admin.transaction():
+        admin.execute("LOCK TABLE cairn.realms IN ACCESS EXCLUSIVE MODE")
+        with store.write() as connection:
+            with pytest.raises(StoreContention) as caught:
+                connection.execute(INSERT_REALM, ("blocked", AT))
+
+    assert vars(caught.value)["sqlstate"] == "55P03"
+    assert admin.execute("SELECT realm_id FROM cairn.realms").fetchall() == [("local",)]
+
+
 def test_a_commit_is_proved_on_a_pool_of_one_with_the_gate_held_past_a_writes_wait(
     database: PostgresDatabase, make: Make, relay: Relay
 ) -> None:
@@ -670,6 +719,42 @@ def test_the_gate_held_past_a_resolutions_wait_is_contention(
 
     assert 3.0 <= waited < store._resolve_wait + 1.0
     assert _reasons(database) == []
+
+
+def test_a_running_commit_outliving_resolution_is_contention_then_replays(
+    admin: psycopg.Connection[Any],
+    database: PostgresDatabase,
+    relay: Relay,
+    transactions: CatalogueTransactions,
+) -> None:
+    barrier = _Barrier(database, admin)
+    barrier.install()
+    relay.arm("running")
+    try:
+        with pytest.raises(StoreContention):
+            _fresh(transactions)
+        assert relay.fired == ["running"]
+        assert barrier.waiting(), "the original COMMIT must still be running"
+        assert admin.execute("SELECT 1 FROM cairn.audit_events").fetchall() == []
+    finally:
+        barrier.release()
+
+    # Wait for the first transaction to release the gate before retrying.
+    assert _reasons(database) == [("allow", "realm_created")]
+
+    def unexpected_mutation(_transaction: object) -> str:
+        pytest.fail("retry performed the mutation again")
+
+    retried = _mutate(transactions, _realm_draft(), unexpected_mutation)
+    assert isinstance(retried, Replayed)
+    assert retried.value == "created"
+    assert admin.execute(
+        "SELECT idempotency_key, mutation_id FROM cairn.idempotency_records"
+    ).fetchall() == [(str(_KEY), str(retried.mutation_receipt.mutation_id))]
+    assert _reasons(database) == [
+        ("allow", "realm_created"),
+        ("allow", "idempotent_replay"),
+    ]
 
 
 def test_a_proof_query_that_times_out_leaves_the_outcome_unknown(
@@ -728,6 +813,32 @@ def test_a_connection_lost_while_the_resolution_is_admitted_is_unknown(
     reached = _fresh(transactions)
 
     assert relay.fired == ["closed", "closed"]
+    assert signal(reached) == "commit_outcome_unknown"
+    assert _reasons(database) == []
+
+
+def test_no_connection_available_to_the_resolution_is_unknown(
+    admin: psycopg.Connection[Any],
+    database: PostgresDatabase,
+    make: Make,
+    relay: Relay,
+) -> None:
+    store = make(max_connections=1, pool_timeout=1.0)
+    with store.read():
+        pass
+    # Keep the single pooled connection usable for the first write, but
+    # refuse any replacement after the relay cuts its COMMIT.
+    alter = sql.SQL("ALTER DATABASE {} CONNECTION LIMIT {}")
+    name = sql.Identifier(database.app.login().dbname)
+    admin.execute(alter.format(name, sql.Literal(0)))
+    try:
+        relay.arm("closed")
+        reached = _fresh(_transactions(store))
+    finally:
+        admin.execute(alter.format(name, sql.Literal(-1)))
+
+    assert relay.fired == ["closed"]
+    assert store._pool.get_stats()["requests_errors"] == 1
     assert signal(reached) == "commit_outcome_unknown"
     assert _reasons(database) == []
 

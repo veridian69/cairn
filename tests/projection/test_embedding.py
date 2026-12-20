@@ -32,7 +32,6 @@ from uuid import UUID
 import httpx2
 import openai._base_client as openai_base_client
 import pytest
-from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 from openai import AsyncOpenAI, OpenAI
 
 import cairn.projection.embedding as embedding_module
@@ -73,9 +72,8 @@ KEY = "sk-synthetic-canary-key-6d1f"
 CANARY = "provider-canary-93c1e"
 COMPONENT = 0.7109375  # exact in float32
 CAP = 4 * 1024 * 1024  # pinned here, not read from the implementation
-# Read at call time by the SDK, httpx2 or httpcore2. EMBEDDING_DIM is read by
-# graphiti-core at import, so the comparator also pins its dimension.
-AMBIENT_READS = ("SSL_CERT_FILE", "SSL_CERT_DIR", "EMBEDDING_DIM", "REQUEST_METHOD")
+# Read at call time by the SDK, httpx2 or httpcore2.
+AMBIENT_READS = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD")
 
 
 @pytest.fixture(autouse=True)
@@ -182,36 +180,55 @@ def _code(error: pytest.ExceptionInfo[EmbeddingError]) -> str:
 # The protocol, the batch call and the strict response check.
 
 
-def test_graphiti_parity_of_metadata_request_body_and_floats(
+class _ReferenceEmbedder:
+    """The plain SDK call the projection embedder must match: one
+    ``embeddings.create`` with the model and the texts, each vector cut to
+    its leading dimensions. It is what graphiti-core's ``OpenAIEmbedder``
+    did, kept here as the comparator after Graphiti's removal (v3.0.0)."""
+
+    def __init__(self, client: AsyncOpenAI) -> None:
+        self.client = client
+        self.config = SimpleNamespace(
+            embedding_model=EMBEDDING_MODEL, embedding_dim=1024
+        )
+
+    async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+        result = await self.client.embeddings.create(
+            input=input_data_list, model=self.config.embedding_model
+        )
+        dimension = self.config.embedding_dim
+        return [embedding.embedding[:dimension] for embedding in result.data]
+
+
+def test_reference_parity_of_metadata_request_body_and_floats(
     build: Callable[..., OpenAIEmbedding],
 ) -> None:
     texts = ["first text", "second\ntext"]
-    ours_stub, graphiti_stub = Stub(), Stub()
+    ours_stub, reference_stub = Stub(), Stub()
     ours = build(ours_stub)
-    graphiti = OpenAIEmbedder(
-        OpenAIEmbedderConfig(embedding_dim=1024),
+    reference = _ReferenceEmbedder(
         AsyncOpenAI(
             api_key=KEY,
             base_url=STUB_A,
             http_client=httpx2.AsyncClient(
-                transport=httpx2.MockTransport(graphiti_stub)
+                transport=httpx2.MockTransport(reference_stub)
             ),
         ),
     )
     # Typed without a cast on purpose: mypy checks both call sites.
     assert (
         FactRepresentation(ours.projection).metadata()
-        == FactRepresentation(graphiti).metadata()
+        == FactRepresentation(reference).metadata()
     )
 
-    async def graphiti_call() -> list[list[float]]:
+    async def reference_call() -> list[list[float]]:
         try:
-            return await graphiti.create_batch(texts)
+            return await reference.create_batch(texts)
         finally:
-            await graphiti.client.close()
+            await reference.client.close()
 
-    assert _project(ours, texts) == asyncio.run(graphiti_call())
-    assert ours_stub.requests[0].content == graphiti_stub.requests[0].content
+    assert _project(ours, texts) == asyncio.run(reference_call())
+    assert ours_stub.requests[0].content == reference_stub.requests[0].content
     assert json.loads(ours_stub.requests[0].content) == {
         "model": EMBEDDING_MODEL,
         "input": texts,

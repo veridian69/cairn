@@ -18,7 +18,6 @@ from test_arrival_briefing import memory_support as memory_support
 import cairn.client as client_api
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import read_connection
 from cairn.catalogue.transactions import Committed, Replayed
 from cairn.client import (
     DurableMemorySession,
@@ -193,7 +192,7 @@ async def test_post_ingest_authorisation_loss_stays_pending_with_real_stage(
                     )
                 else:
                     await session.resume(tid)
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             fact_ids = [row[0] for row in con.execute("SELECT fact_id FROM facts")]
             assert len(fact_ids) == 1
             assert (
@@ -298,7 +297,7 @@ async def test_pre_generation_denial_keeps_actual_operation_and_confirmed_stage(
             assert raised.value.last_confirmed_stage == stage
             assert raised.value.completed_turn is None
             assert calls == 0
-            with read_connection(instance.data_path) as con:
+            with instance.write() as con:
                 assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 0
 
 
@@ -361,7 +360,7 @@ async def test_terminal_cannot_replace_known_preparation_with_real_custody(
                 assert raised.value.state == "pending"
                 assert raised.value.completed_turn == turn
                 assert raised.value.last_confirmed_stage == "prepared"
-            with read_connection(instance.data_path) as con:
+            with instance.write() as con:
                 assert con.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
                 assert (
                     con.execute(

@@ -12,13 +12,9 @@ from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid5
 
 from cairn.catalogue.audit import AuditEvent, hash_audit_event
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
-from cairn.catalogue.sqlite_store import as_connection
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import StoreConnection, StoreError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 
 class SessionVerificationError(ValueError):
@@ -100,7 +96,7 @@ def verify_sessions(
 ) -> None:
     """Called after structural, audit-chain and general custody verification."""
     try:
-        _History(as_connection(connection), instance_id, events).verify()
+        _History(connection, instance_id, events).verify()
     except SessionVerificationError:
         raise
     except (

@@ -1,24 +1,13 @@
-"""The tamper fixture, proven before any test relies on it (plan slice 3,
-PR E, Step 2).
+"""Checks of PostgreSQL tamper modes and the CHECK restoration proof.
 
-**The modes,** on both backends: each performs its write; the same
-statement without the bypass is refused, and the block records by what; a
-block whose writes did not need its mode fails when it closes; and the
-verifier reports the failure the write was made for, not one of the
-schema.
-
-**The forged validated flag.** ``unchecked`` drops a CHECK, writes the row
-it refuses, adds the constraint back from the baseline's own text as ``NOT
-VALID`` and sets ``convalidated`` in ``pg_constraint`` directly. These
-tests show, for every CHECK of the baseline, that the definition digest is
-afterwards the pinned one and the verifier's state flags hold; and, for a
-violating row, that ``cairn_app`` reads it and the verifier's logical
-checks, not its engine checks, are what report it.
+The privileged modes must demonstrate a statement needed the bypass.
+The verifier should report the intended corruption after each write.
+The CHECK tests also prove catalogue definition and validation flags
+are restored while a violating row remains visible to the verifier.
 """
 
 from __future__ import annotations
 
-import sqlite3
 import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -44,7 +33,7 @@ NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
 ZEROS = bytes(32)
 
 # What a statement raises when a control of the database refuses it.
-REFUSED = (sqlite3.IntegrityError, psycopg.Error)
+REFUSED = psycopg.Error
 # The codes that say the schema itself is not the packaged one.
 SCHEMA_CODES = {"catalogue_schema_invalid", "postgres_integrity_failed"}
 
@@ -55,10 +44,7 @@ _DANGLING = (
 )
 _DROP_SCOPE = "DELETE FROM audit_scope_index WHERE chain_kind = 'realm'"
 _BAD_REALM = "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)"
-_DROP_INDEX = {
-    "sqlite": "DROP INDEX ix_audit_events_recorded_at",
-    "postgres": "DROP INDEX cairn.ix_audit_events_recorded_at",
-}
+_DROP_INDEX = "DROP INDEX cairn.ix_audit_events_recorded_at"
 
 
 def _pinned() -> str:
@@ -87,7 +73,6 @@ def test_ordinary_makes_a_legal_write_with_nothing_to_prove(
 ) -> None:
     _seeded(catalogue)
     with catalogue.tamper("main") as connection:
-        assert connection.backend == catalogue.backend
         assert connection.execute(_DROP_SCOPE).rowcount > 0
         assert connection.refusals == []
     assert _code(catalogue) == "scope_index_invalid"
@@ -101,8 +86,6 @@ def test_ordinary_makes_a_legal_write_with_nothing_to_prove(
 def test_ordinary_has_every_control_in_force(
     catalogue: Catalogue, statement: str, parameters: tuple[str, ...]
 ) -> None:
-    """SQLite's included: a raw connection there has foreign keys off
-    unless they are turned on."""
     _seeded(catalogue)
     with pytest.raises(REFUSED), catalogue.tamper("main") as connection:
         connection.execute(statement, parameters)
@@ -110,7 +93,7 @@ def test_ordinary_has_every_control_in_force(
 
 
 def test_a_block_that_raises_leaves_nothing(catalogue: Catalogue) -> None:
-    """A block is one transaction on both backends."""
+    """A block is one transaction."""
     _seeded(catalogue)
     with pytest.raises(RuntimeError), catalogue.tamper("main") as connection:
         connection.execute(_DROP_SCOPE)
@@ -133,10 +116,7 @@ def test_a_definition_changed_outside_schema_fails_the_block(
     """A refused write beside it is no excuse: ``data`` leaves every
     definition as it was."""
     _seeded(catalogue)
-    index = {
-        "sqlite": "CREATE INDEX ix_probe ON audit_events (action_code)",
-        "postgres": "CREATE INDEX ix_probe ON cairn.audit_events (action_code)",
-    }[catalogue.backend]
+    index = "CREATE INDEX ix_probe ON cairn.audit_events (action_code)"
     with (
         pytest.raises(tamper.WrongMode, match="changed the definition"),
         catalogue.tamper("main", "data") as connection,
@@ -175,28 +155,6 @@ def _dangling_operation() -> tuple[object, ...]:
     )
 
 
-@pytest.mark.sqlite_only
-def test_replacing_a_dangling_row_by_another_for_the_same_parent_is_a_refusal(
-    catalogue: Catalogue,
-) -> None:
-    """The missing parent is the same before and after,
-    the child row is another (on SQLite told apart by its ``rowid``)."""
-    _seeded(catalogue)
-    with catalogue.tamper("main", "data") as connection:
-        connection.execute(_DANGLING)
-        connection.execute(
-            "INSERT INTO audit_scope_index (chain_kind, chain_identity, sequence, "
-            "role, ordinal) VALUES ('realm', 'local', 88, 'requested', -1)"
-        )
-    with catalogue.tamper("main", "data") as connection:
-        connection.execute("DELETE FROM audit_scope_index WHERE role = 'source'")
-        connection.execute(
-            "INSERT INTO audit_scope_index (chain_kind, chain_identity, sequence, "
-            "role, ordinal) VALUES ('realm', 'local', 88, 'target', -1)"
-        )
-    assert connection.refusals[-1] == "foreign_key"
-
-
 def test_updating_a_column_outside_the_key_of_a_dangling_row_is_no_refusal(
     catalogue: Catalogue,
 ) -> None:
@@ -212,22 +170,6 @@ def test_updating_a_column_outside_the_key_of_a_dangling_row_is_no_refusal(
         connection.execute(
             "UPDATE audit_scope_index SET role = 'target' WHERE sequence = 88"
         )
-
-
-@pytest.mark.sqlite_only
-def test_a_key_that_is_not_utf8_does_not_stop_the_scan(catalogue: Catalogue) -> None:
-    """SQLite takes the octet 0xff in a text key, and
-    the scan of dangling references reads its octets, not its characters."""
-    _seeded(catalogue)
-    _principal(catalogue)
-    with catalogue.tamper("main", "data") as connection:
-        connection.execute(
-            "INSERT INTO memory_session_operations (mutation_id, principal_id, "
-            "operation, idempotency_key, command_digest, recorded_at) "
-            "VALUES (CAST(x'ff' AS TEXT) || 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 'session-open', ?, ?, ?)",
-            _dangling_operation()[1:],
-        )
-    assert connection.refusals[-1] == "foreign_key"
 
 
 def test_a_reference_deferred_to_the_commit_is_judged_when_the_block_closes(
@@ -291,7 +233,6 @@ def test_an_ordinary_block_is_refused_a_reference_deferred_to_its_commit(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_trial_leaves_a_sequence_where_it_was(catalogue: Catalogue) -> None:
     """A rollback leaves a sequence advanced; the trial sets it back, so
     the write takes the value it would have taken alone."""
@@ -320,7 +261,6 @@ def _position(catalogue: Catalogue) -> Any:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_rejected_block_leaves_a_sequence_where_it_was(catalogue: Catalogue) -> None:
     """A block that only draws from a sequence is in the wrong
     mode, and its draw must not outlive the rollback."""
@@ -332,7 +272,6 @@ def test_a_rejected_block_leaves_a_sequence_where_it_was(catalogue: Catalogue) -
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_schema_block_may_rename_a_sequence_and_go_on(catalogue: Catalogue) -> None:
     """The trial of the next statement finds the sequence by the name it has
     then; the rollback of a block that fails puts the
@@ -349,7 +288,6 @@ def test_a_schema_block_may_rename_a_sequence_and_go_on(catalogue: Catalogue) ->
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_sequence_with_a_quoted_name_is_set_back_by_its_oid(
     catalogue: Catalogue,
 ) -> None:
@@ -370,7 +308,6 @@ def test_a_sequence_with_a_quoted_name_is_set_back_by_its_oid(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_setting_back_a_sequence_that_no_longer_exists_is_skipped(
     catalogue: Catalogue,
 ) -> None:
@@ -391,30 +328,20 @@ def test_unchecked_takes_its_drop_with_a_write_that_fails(
     block, as a careless one might: the block commits, and the named CHECK
     is there and in force."""
     _seeded(catalogue)
-    # Each backend reports the first CHECK it evaluates: SQLite in the
-    # order of the definition, PostgreSQL in the order of the names.
-    named = {"sqlite": "ck_realms_realm_id", "postgres": "ck_realms_created_at"}[
-        catalogue.backend
-    ]
+    # PostgreSQL reports the first failing CHECK in name order.
+    named = "ck_realms_created_at"
     with catalogue.tamper(
         "main", "unchecked", table="realms", constraint=named
     ) as connection:
         with pytest.raises(REFUSED):
             connection.execute(_BAD_REALM, ("Bad_Realm", "no time at all"))
         assert connection.refusals == [f"check:{named}"]
-        connection.execute(
-            _BAD_REALM,
-            {
-                "sqlite": ("Worse_Realm", "2026-08-05T12:00:00.000000Z"),
-                "postgres": ("fine", "no time at all"),
-            }[catalogue.backend],
-        )
+        connection.execute(_BAD_REALM, ("fine", "no time at all"))
     assert _count(catalogue, "SELECT count(*) FROM realms") == 2
     with pytest.raises(REFUSED), catalogue.tamper("main") as connection:
         connection.execute(_BAD_REALM, ("Bad_Realm", "no time at all"))
-    if catalogue.backend == "postgres":
-        with tamper.connect(catalogue.database("main").conninfo()) as connection:
-            assert definition_digest(connection) == _pinned()
+    with tamper.connect(catalogue.database("main").conninfo()) as connection:
+        assert definition_digest(connection) == _pinned()
 
 
 def test_data_rewrites_an_immutable_row_and_leaves_the_definition(
@@ -440,7 +367,6 @@ def test_data_writes_a_dangling_reference_the_verifier_calls_by_its_name(
     with catalogue.tamper("main", "data") as connection:
         connection.execute(_DANGLING)
     # PostgreSQL's reference is immediate: the statement itself is refused.
-    # SQLite's is judged when the block closes.
     assert connection.refusals[-1] == "foreign_key"
     assert _code(catalogue) == "foreign_key_failed"
 
@@ -504,12 +430,11 @@ def test_unchecked_defeats_the_named_check_and_nothing_else(
         catalogue.tamper("main", "unchecked", **arguments) as connection,
     ):
         connection.execute(_BAD_REALM, ("fine", created))
-    if catalogue.backend == "postgres":
-        with tamper.connect(catalogue.database("main").conninfo()) as connection:
-            assert definition_digest(connection) == _pinned()
-            assert connection.execute(
-                "SELECT count(*) FROM pg_catalog.pg_constraint WHERE NOT convalidated"
-            ).fetchone() == (0,)
+    with tamper.connect(catalogue.database("main").conninfo()) as connection:
+        assert definition_digest(connection) == _pinned()
+        assert connection.execute(
+            "SELECT count(*) FROM pg_catalog.pg_constraint WHERE NOT convalidated"
+        ).fetchone() == (0,)
     # What the verifier reports is no failure of the schema.
     try:
         catalogue.verify("main", INSTANCE_ID)
@@ -523,12 +448,11 @@ def test_unchecked_names_a_check_of_the_baseline(catalogue: Catalogue) -> None:
         catalogue.tamper("main", "unchecked", table="realms")
     with pytest.raises(ValueError):
         catalogue.tamper("main", "data", table="realms", constraint="ck_x")
-    if catalogue.backend == "postgres":
-        with (
-            pytest.raises(KeyError),
-            catalogue.tamper("main", "unchecked", table="realms", constraint="ck_none"),
-        ):
-            pass
+    with (
+        pytest.raises(KeyError),
+        catalogue.tamper("main", "unchecked", table="realms", constraint="ck_none"),
+    ):
+        pass
 
 
 def test_schema_changes_the_definition_the_application_cannot(
@@ -536,15 +460,12 @@ def test_schema_changes_the_definition_the_application_cannot(
 ) -> None:
     _seeded(catalogue)
     with catalogue.tamper("main", "schema") as connection:
-        connection.execute(_DROP_INDEX[connection.backend])
-    assert connection.refusals == [
-        "definition_changed" if catalogue.backend == "sqlite" else "privilege"
-    ]
+        connection.execute(_DROP_INDEX)
+    assert connection.refusals == ["privilege"]
     assert _code(catalogue) == "catalogue_schema_invalid"
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_a_value_must_be_of_its_parameters_kind(catalogue: Catalogue) -> None:
     """The server would read a ``str`` sent for a ``bytea`` parameter as a
     ``bytea`` literal, and store other octets than the test wrote."""
@@ -707,7 +628,6 @@ def test_a_check_left_not_valid_without_the_forgery_is_postgres_integrity_failed
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("store_backend", ["postgres"])
 def test_no_failure_of_a_block_shows_a_password(catalogue: Catalogue) -> None:
     """The security review's cases, with every frame's locals as ``-l``
     prints them: a statement that fails in a ``data`` block, the fixture's

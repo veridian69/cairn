@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-import platform
 import shlex
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from cairn_install.bootstrap import bootstrap
-from cairn_install.core import Context, InstallError
+from cairn_install.bootstrap import bootstrap, grant_restored_admin
+from cairn_install.core import (
+    REMOVED_MODES,
+    REMOVED_STORES,
+    Context,
+    InstallError,
+    installation_realm,
+    recorded_store,
+    refuse_removed_record,
+    removed_mode_message,
+    removed_store_message,
+)
 from cairn_install.output import features_label
 from cairn_install.verification import ingest, ready, validate_ingest, verify_reads
 
@@ -20,6 +28,7 @@ STAGES = (
     ("garden_files", "Prepare Garden files and participant credentials"),
     ("garden_reconfigure", "Attach Garden to the running Cairn installation"),
     ("prepare", "Prepare runtime and configuration"),
+    ("store", "Provision the PostgreSQL store"),
     ("bootstrap", "Verify catalogue and retain administrator credential"),
     ("start", "Start Cairn"),
     ("verify", "Verify identity and exact saved data"),
@@ -28,7 +37,6 @@ STAGES = (
     ("garden_verify", "Verify Garden endpoint and participant bindings"),
     ("garden_restart", "Restart Garden and verify the same bindings"),
     ("restart", "Restart and verify the same saved data"),
-    ("stop", "Stop the disposable Cairn process and retain its data"),
     ("rollback", "Stop Cairn and preserve its data"),
     ("garden_rollback", "Stop Garden and preserve its data"),
     ("garden_revoke", "Revoke Garden participant credentials and grants"),
@@ -39,10 +47,6 @@ STAGES = (
     ("garden_restore_data", "Restore Garden data from the cold copy"),
     ("garden_snapshot", "Stop Garden and take a validated snapshot"),
     ("garden_archive", "Write and verify the Garden backup archive"),
-    ("server_account", "Create Garden service account"),
-    ("server_install", "Install Garden server files"),
-    ("server_hook", "Install Garden backup hook"),
-    ("garden_enable", "Enable Garden services"),
 )
 
 
@@ -57,15 +61,13 @@ class Adapter(Protocol):
     def stop(self) -> None: ...
     def restart(self) -> None: ...
     def close(self) -> None: ...
-    def wait_foreground(self) -> None: ...
     def rollback(self) -> None: ...
     def blitz(self) -> None: ...
     def lifecycle_argv(self, operation: str) -> list[str]: ...
 
 
-class EndpointAdapter(Protocol):
-    def open_endpoint(self) -> None: ...
-    def close_endpoint(self) -> None: ...
+class StoreAdapter(Protocol):
+    def provision_store(self) -> None: ...
 
 
 class GardenAdapter(Protocol):
@@ -80,8 +82,8 @@ class GardenAdapter(Protocol):
     def garden_stage(self, source: Path) -> dict[str, str]:
         """Build and check source for the recorded upgrade id; return its artefact.
 
-        Native returns {binary_sha256}, Docker {image, id}. The backend owns
-        the staged binary/image; the engine owns upgrade phases and receipts.
+        Docker returns {image, id}. The backend owns the staged image; the
+        engine owns upgrade phases and receipts.
         """
         ...
 
@@ -92,8 +94,7 @@ class GardenAdapter(Protocol):
     def garden_swap(self, artefact: dict[str, str]) -> None:
         """Select artefact, retaining the other release, using the upgrade journal.
 
-        Native finds the staged/previous binary by its recorded digest and
-        upgrade id; Docker selects the recorded image. Cairn stays unchanged.
+        Docker selects the recorded image. Cairn stays unchanged.
         """
         ...
 
@@ -131,12 +132,7 @@ class GardenAdapter(Protocol):
         ...
 
 
-def _garden_adapter(ctx: Context, adapter: Adapter) -> GardenAdapter:
-    if ctx.mode == "native":
-        from cairn_install.garden_native import GardenBackend
-
-        # garden_attach and garden_detach land with the native Garden backend.
-        return cast(GardenAdapter, GardenBackend(ctx))
+def _garden_adapter(adapter: Adapter) -> GardenAdapter:
     return cast(GardenAdapter, adapter)
 
 
@@ -165,12 +161,7 @@ def _verify_garden(ctx: Context, adapter: GardenAdapter) -> None:
 
     try:
         adapter.garden_open_endpoint()
-        # Kubernetes verifies through a port-forward bound to loopback; native
-        # and Docker listeners may accept only their configured address.
-        if ctx.mode == "kubernetes":
-            garden.verify(ctx, connect_host="127.0.0.1")
-        else:
-            garden.verify(ctx)
+        garden.verify(ctx)
     finally:
         adapter.garden_close_endpoint()
     garden.profiles(ctx)
@@ -183,23 +174,15 @@ def _restart_garden(ctx: Context, adapter: GardenAdapter) -> None:
     _verify_garden(ctx, adapter)
 
 
-def backend(ctx: Context, *, foreground: bool = False) -> Adapter:
-    if ctx.mode == "docker":
-        from cairn_install.docker import Backend
+def backend(ctx: Context) -> Adapter:
+    # open_context already refused a removed mode; never let one, or any
+    # other mode, fall through to the Docker backend below.
+    refuse_removed_record(ctx.state)
+    if ctx.mode != "docker":
+        raise InstallError(f"Unknown installation mode {ctx.mode!r}")
+    from cairn_install.docker import Backend
 
-        return Backend(ctx)
-    if ctx.mode == "kubernetes":
-        from cairn_install.kubernetes import Backend as KubernetesBackend
-
-        return KubernetesBackend(ctx)
-    if ctx.mode == "garden-server":
-        from cairn_install.garden_server_upgrade import ServerGarden
-
-        # Only garden-upgrade drives this adapter; other lifecycles refuse the mode.
-        return cast(Adapter, ServerGarden(ctx))
-    from cairn_install.native import Backend as NativeBackend
-
-    return NativeBackend(ctx, foreground=foreground)
+    return Backend(ctx)
 
 
 def _close_adapter(adapter: Adapter) -> None:
@@ -222,12 +205,58 @@ def stage(ctx: Context, key: str, action: Callable[[], object]) -> None:
     ctx.note(f"[OK] {title}")
 
 
+def _garden_server_status(ctx: Context) -> dict[str, Any]:
+    """A garden-server record made by Cairn 2.x, read from the record alone.
+
+    It names the admin token file but never reads it.
+    """
+    server = ctx.state.get("server")
+    cairn = server.get("cairn") if isinstance(server, dict) else None
+    garden = ctx.state.get("garden")
+    options = garden.get("options") if isinstance(garden, dict) else None
+    if (
+        not isinstance(server, dict)
+        or not isinstance(cairn, dict)
+        or not isinstance(garden, dict)
+        or not isinstance(options, dict)
+    ):
+        raise InstallError("Garden server record is invalid")
+    installed = server.get("installed")
+    remove = garden.get("remove")
+    return {
+        "name": ctx.name,
+        "mode": ctx.mode,
+        "status": ctx.state["status"],
+        "instance_id": cairn.get("instance_id"),
+        "features": "Garden server",
+        "endpoint": cairn.get("url"),
+        "steps": ctx.state["steps"],
+        "state": str(ctx.directory / "state.json"),
+        "log": str(ctx.directory / "commands.log"),
+        "credential_file": cairn.get("admin_token_file"),
+        "garden_endpoint": options.get("endpoint"),
+        "garden": {
+            "origin": "server",
+            "remove_phase": remove.get("phase") if isinstance(remove, dict) else None,
+            **upgrade_status(garden),
+        },
+        "server": {
+            "cairn": cairn,
+            "account": server.get("account"),
+            "installed": dict(installed) if isinstance(installed, dict) else {},
+            "backup_hook": server.get("backup_hook"),
+        },
+        "mode_removed": removed_mode_message(ctx.state),
+        "note": "Recorded result; status does not probe the host or installed files.",
+    }
+
+
 def status_install(ctx: Context) -> dict[str, Any]:
     if ctx.mode == "garden-server":
-        from . import garden_server
-
-        return garden_server.status(ctx)
+        return _garden_server_status(ctx)
     endpoint = f"http://127.0.0.1:{ctx.port}"
+    # A Kubernetes record made by Cairn 2.x stays readable: its endpoint is
+    # the recorded port-forward command, built from the record alone.
     if ctx.mode == "kubernetes":
         kubernetes = ctx.state.get("kubernetes")
         if not isinstance(kubernetes, dict):
@@ -268,6 +297,16 @@ def status_install(ctx: Context) -> dict[str, Any]:
         "credential_file": str(ctx.root / "credentials" / "admin.token"),
         "note": "Recorded result; status does not probe the live service.",
     }
+    if ctx.mode in REMOVED_MODES:
+        result["mode_removed"] = removed_mode_message(ctx.state)
+    if ctx.mode == "docker":
+        # A Docker record written before --store existed is a SQLite installation.
+        store = recorded_store(ctx.state)
+        if store not in ("sqlite", "postgres"):
+            raise InstallError("Recorded catalogue store is invalid")
+        result["store"] = store
+        if store in REMOVED_STORES:
+            result["store_removed"] = removed_store_message(ctx.state)
     if "garden" in ctx.state:
         garden = ctx.state["garden"]
         options = garden["options"]
@@ -279,6 +318,10 @@ def status_install(ctx: Context) -> dict[str, Any]:
             "verification": ctx.state["steps"].get("garden_verify", "not_checked"),
             "data_policy": "Restart and rollback preserve Garden data; blitz deletes it.",
         }
+        from .garden import recorded_cidrs_warning
+
+        if warning := recorded_cidrs_warning(ctx.state):
+            result["garden"]["warning"] = warning
         result["garden"].update(upgrade_status(garden))
         if isinstance(garden.get("backup"), dict):
             result["garden"]["backup_phase"] = garden["backup"]["phase"]
@@ -295,6 +338,20 @@ def status_install(ctx: Context) -> dict[str, Any]:
             result["garden"]["add_phase"] = garden["add"]["phase"]
         if "remove" in garden:
             result["garden"]["remove_phase"] = garden["remove"]["phase"]
+    restored = ctx.state.get("restored_from")
+    if isinstance(restored, dict):
+        result["restored_from"] = {
+            key: restored.get(key)
+            for key in (
+                "bundle",
+                "manifest_sha256",
+                "created_at",
+                "restore_run_id",
+                "admin_label",
+            )
+        }
+        if "realm" in restored:
+            result["restored_from"]["realm"] = installation_realm(ctx.state)
     pending = ctx.pending_replacements()
     if pending:
         result["pending_replacements"] = pending
@@ -337,31 +394,14 @@ def _days_left(expires_at: str) -> int:
     return (expiry - datetime.now(UTC)).days
 
 
-@contextmanager
-def _verification_endpoint(ctx: Context, adapter: Adapter) -> Iterator[None]:
-    if ctx.mode != "kubernetes":
-        yield
-        return
-    endpoint = cast(EndpointAdapter, adapter)
-    try:
-        endpoint.open_endpoint()
-        yield
-    finally:
-        endpoint.close_endpoint()
-
-
-def run_install(ctx: Context, *, keep_running: bool = False) -> dict[str, Any]:
+def run_install(ctx: Context) -> dict[str, Any]:
     if pending := _garden_pending(ctx):
         raise InstallError(pending)
-    if keep_running and ctx.mode != "disposable":
-        raise InstallError(
-            "--keep-running requires disposable mode", "invalid_arguments"
-        )
     if ctx.state["status"] == "blitzing":
         raise InstallError("This instance is being deleted; run blitz again to finish")
-    adapter = backend(ctx, foreground=True) if keep_running else backend(ctx)
+    adapter = backend(ctx)
     try:
-        return _run_install(ctx, adapter, keep_running=keep_running)
+        return _run_install(ctx, adapter)
     finally:
         try:
             _close_adapter(adapter)
@@ -374,22 +414,14 @@ def run_install(ctx: Context, *, keep_running: bool = False) -> dict[str, Any]:
             raise
 
 
-def _run_install(
-    ctx: Context, adapter: Adapter, *, keep_running: bool
-) -> dict[str, Any]:
-    garden_adapter = _garden_adapter(ctx, adapter) if "garden" in ctx.state else None
+def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
+    garden_adapter = _garden_adapter(adapter) if "garden" in ctx.state else None
     previously_verified = (
         ctx.state["status"] == "verified" or ctx.state.get("verified_recheck") is True
     )
     adding = garden_adapter is not None and _garden_add_incomplete(ctx.state["garden"])
     if adding and not previously_verified:
         raise InstallError("Garden add needs a verified installation; it cannot resume")
-    if previously_verified and ctx.mode == "disposable" and not keep_running:
-        adapter.validate_ownership()
-        ctx.note(
-            "This installation already passed its checks. Showing the retained result; no new data submitted."
-        )
-        return status_install(ctx)
     if previously_verified:
         ctx.state["verified_recheck"] = True
     ctx.state["status"] = "installing"
@@ -399,10 +431,6 @@ def _run_install(
         def preflight() -> None:
             adapter.validate_ownership()
             adapter.preflight()
-            if garden_adapter is not None and ctx.mode == "native":
-                from cairn_install.garden_native import GardenBackend
-
-                cast(GardenBackend, garden_adapter).preflight()
 
         stage(ctx, "preflight", preflight)
         if garden_adapter is not None:
@@ -423,15 +451,15 @@ def _run_install(
             stage(ctx, "start", adapter.start)
 
             def verify_saved() -> None:
-                with _verification_endpoint(ctx, adapter):
-                    token = ready(ctx)
-                    verify_reads(ctx, str(adapter.runtime_python), receipt)
-                    if garden_adapter is not None:
-                        garden.enrol(ctx, token)
+                token = ready(ctx)
+                verify_reads(ctx, str(adapter.runtime_python), receipt)
+                if garden_adapter is not None:
+                    garden.enrol(ctx, token)
 
             stage(ctx, "verify", verify_saved)
         else:
             stage(ctx, "prepare", adapter.prepare)
+            stage(ctx, "store", cast(StoreAdapter, adapter).provision_store)
 
             def establish() -> None:
                 adapter.validate_ownership()
@@ -445,12 +473,13 @@ def _run_install(
             stage(ctx, "start", adapter.start)
 
             def verify() -> None:
-                with _verification_endpoint(ctx, adapter):
-                    token = ready(ctx)
-                    receipt = ingest(ctx, token)
-                    verify_reads(ctx, str(adapter.runtime_python), receipt)
-                    if garden_adapter is not None:
-                        garden.enrol(ctx, token)
+                token = ready(ctx)
+                if "restored_from" in ctx.state:
+                    grant_restored_admin(ctx, token)
+                receipt = ingest(ctx, token)
+                verify_reads(ctx, str(adapter.runtime_python), receipt)
+                if garden_adapter is not None:
+                    garden.enrol(ctx, token)
 
             stage(ctx, "verify", verify)
 
@@ -469,23 +498,17 @@ def _run_install(
                 if garden_adapter is not None:
                     garden_adapter.garden_stop()
                 adapter.restart()
-                with _verification_endpoint(ctx, adapter):
-                    ready(ctx)
-                    verify_reads(
-                        ctx,
-                        str(adapter.runtime_python),
-                        ctx.state["receipts"]["ingest"],
-                    )
+                ready(ctx)
+                verify_reads(
+                    ctx,
+                    str(adapter.runtime_python),
+                    ctx.state["receipts"]["ingest"],
+                )
                 if garden_adapter is not None:
                     garden_adapter.garden_start()
                     _verify_garden(ctx, garden_adapter)
 
             stage(ctx, "restart", restart)
-            if ctx.mode == "disposable" and not keep_running:
-                stage(ctx, "stop", adapter.stop)
-                ctx.note(
-                    "Disposable test finished and its process is stopped. Its data and credentials are retained for inspection."
-                )
         if adding:
             ctx.state["garden"]["add"]["phase"] = "complete"
         ctx.state["status"] = "verified"
@@ -494,18 +517,8 @@ def _run_install(
         ctx.save()
         ctx.note(
             '"status": "verified" — authenticated identity, exact Attic bytes'
-            + (", semantic retrieval" if ctx.semantic else "")
-            + " and restart retention passed."
+            " and restart retention passed."
         )
-        if keep_running:
-            ctx.note(
-                "Cairn is ready at " + f"http://127.0.0.1:{ctx.port}. "
-                "Press Ctrl-C to stop; data and credentials will be retained."
-            )
-            try:
-                adapter.wait_foreground()
-            except KeyboardInterrupt:
-                ctx.note("Stopping the verified foreground instance; data retained.")
         return status_install(ctx)
     except (InstallError, KeyboardInterrupt) as error:
         if ctx.state["status"] == "verified":
@@ -531,10 +544,6 @@ def rollback_install(ctx: Context) -> dict[str, Any]:
     adapter = backend(ctx)
     try:
         adapter.validate_ownership()
-        if "garden" in ctx.state and ctx.mode == "native":
-            from cairn_install.garden_native import GardenBackend
-
-            stage(ctx, "garden_rollback", GardenBackend(ctx).rollback)
         stage(ctx, "rollback", adapter.rollback)
         _close_adapter(adapter)
         # An incomplete Garden add resumes from its retained verified proof.
@@ -572,8 +581,8 @@ def add_garden(ctx: Context, options: dict[str, Any]) -> dict[str, Any]:
         raise InstallError("Garden add needs a verified installation; run resume first")
     if "garden" in ctx.state:
         raise InstallError("Garden is already managed")
-    if ctx.mode not in {"native", "docker"}:
-        raise InstallError("Garden add supports native and docker installations")
+    if ctx.mode != "docker":
+        raise InstallError("Garden add supports docker installations")
     ctx.state["garden"] = {
         "options": options,
         "origin": "added",
@@ -624,8 +633,8 @@ def check_garden_remove(ctx: Context, *, delete_data: bool) -> None:
     recorded = ctx.state.get("garden")
     if not isinstance(recorded, dict):
         raise InstallError("Garden is not managed by this installation")
-    if ctx.mode not in {"native", "docker"}:
-        raise InstallError("Garden removal supports native and docker installations")
+    if ctx.mode != "docker":
+        raise InstallError("Garden removal supports docker installations")
     remove = recorded.get("remove")
     if remove is None:
         if _garden_add_incomplete(recorded):
@@ -669,7 +678,7 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
     ctx.save()
     adapter = backend(ctx)
     try:
-        garden_adapter = _garden_adapter(ctx, adapter)
+        garden_adapter = _garden_adapter(adapter)
         garden_adapter.garden_stop()
         stage(ctx, "start", adapter.start)
         token = ready(ctx)
@@ -697,9 +706,8 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
                 raise InstallError(
                     "Verified installation has no retained ingest receipt"
                 )
-            with _verification_endpoint(ctx, adapter):
-                ready(ctx)
-                verify_reads(ctx, str(adapter.runtime_python), receipt)
+            ready(ctx)
+            verify_reads(ctx, str(adapter.runtime_python), receipt)
 
         stage(ctx, "verify", verify_retained)
         _close_adapter(adapter)
@@ -739,20 +747,8 @@ def blitz_install(ctx: Context) -> dict[str, Any]:
     result = {"name": ctx.name, "instance_id": ctx.instance_id, "status": "deleted"}
     adapter = backend(ctx)
     try:
-        if ctx.state.get("blitz_phase") != "resources_removed" or (
-            ctx.mode == "native" and platform.system() == "Darwin"
-        ):
+        if ctx.state.get("blitz_phase") != "resources_removed":
             ctx.note("\n=== Remove owned services and storage permanently ===")
-            # Darwin re-establishes service absence and the data lease even on
-            # resumed storage deletion. Keep that lease through rmtree below.
-            if "garden" in ctx.state and ctx.mode == "native":
-                from cairn_install.garden_native import GardenBackend
-                from cairn_install.native import Backend as NativeBackend
-
-                garden_native = GardenBackend(ctx)
-                cast(NativeBackend, adapter).validate_blitz_inventory()
-                garden_native.validate_blitz_inventory()
-                garden_native.blitz()
             adapter.blitz()
             ctx.state["blitz_phase"] = "resources_removed"
             ctx.save()

@@ -14,12 +14,10 @@ record with these tests.
 """
 
 import hashlib
-import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
-import pytest
 from support.catalogue_fixture import Catalogue
 from test_memory import _memory, _recall, _seed
 from test_retrieval import (
@@ -41,7 +39,6 @@ from cairn.authority.memory import _json
 from cairn.authority.memory_codec import memory_value
 from cairn.authority.mutations import InvalidateFacts
 from cairn.authority.retrieval import RetrievalResult, RetrievedFact
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.catalogue.transactions import Committed
 
 _T_RECALL = _NOW + timedelta(hours=1)
@@ -156,23 +153,6 @@ def test_withdrawal_without_replacement_keeps_the_version_recoverable(
     assert isinstance(history, memory.MemoryHistory)
     assert _content_bytes(history.facts[0].fact) == _content_bytes(held)
     assert [(c.fact_id, c.superseded_by) for c in history.corrections] == [(fact, None)]
-
-
-@pytest.mark.sqlite_only
-def test_catalogue_refuses_to_rewrite_a_consumed_fact(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    _seed(tmp_path)
-    (fact,) = _ingest_facts(tmp_path, bodies=("deploy window is Tuesday 14:00",))
-    connection = sqlite3.connect(tmp_path / CATALOGUE_FILENAME)
-    try:
-        with pytest.raises(sqlite3.IntegrityError, match="immutable_fact"):
-            connection.execute(
-                "UPDATE facts SET body = ? WHERE fact_id = ?",
-                ("deploy window is Friday", str(fact)),
-            )
-    finally:
-        connection.close()
 
 
 def test_read_audit_names_disclosed_identities_but_no_packet(

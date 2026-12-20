@@ -65,5 +65,5 @@ integration: $(CACHE_DIR) build
 	test -x "$(GARDEN_CAIRN_PYTHON)"
 	GARDEN_CAIRN_PYTHON="$(GARDEN_CAIRN_PYTHON)" $(GO) test -count=1 -race -timeout 180s ./internal/garden -run '^(TestRealCairnGardenDelivery|TestRealCairnGardenTLSCompatibility)$$'
 	GARDEN_TEST_BINARY="$(CURDIR)/garden" $(GO) test -count=1 -race -timeout 60s ./internal/attention -run '^TestAttentionAdaptersEndToEndWithCentralGarden$$'
-	cd .. && GARDEN_TEST_BINARY="$(CURDIR)/garden" "$(GARDEN_CAIRN_PYTHON)" -m pytest tests/installer/test_garden_live.py -q -o addopts=''
+	cd .. && CAIRN_REQUIRE_POSTGRES=1 GARDEN_TEST_BINARY="$(CURDIR)/garden" "$(GARDEN_CAIRN_PYTHON)" -m pytest tests/installer/test_garden_live.py -q -o addopts='' -p support.postgres
 	GARDEN_TEST_BINARY="$(CURDIR)/garden" GARDEN_CAIRN_PYTHON="$(GARDEN_CAIRN_PYTHON)" "$(GARDEN_CAIRN_PYTHON)" -m unittest discover -s integration -p 'test_invite_e2e.py' -v

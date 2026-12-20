@@ -1,9 +1,7 @@
 import json
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -14,6 +12,8 @@ from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import store_for
 
 import cairn.runtime.composition as composition_module
 from cairn.authority.credentials import mint_token
@@ -25,12 +25,7 @@ from cairn.authority.mutations import (
     IngestAssertion,
     Supersede,
 )
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import MutationOutcome, _GuardedTransaction
 from cairn.runtime.composition import ContractState, build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
@@ -44,7 +39,7 @@ TS = canonical_timestamp(NOW)
 FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 # See tests/transports/v1/test_auth.py for the provenance of this literal.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
 
 IDEMPOTENCY_KEY = "3fa85f64-5717-4562-b3fc-2c963f66afa6"
 
@@ -75,6 +70,7 @@ def make_config(data_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=store_for(data, INSTANCE_ID, NOW),
     )
 
 
@@ -88,11 +84,9 @@ def seed(config: CairnConfig) -> str:
     """Migrates and seeds a realm, principal, live credential and an ingest
     grant covering the test scope — the ``test_mutations.py`` recipe —
     returning the bearer token."""
-    migrate_catalogue(config, lambda: NOW)
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
     data_path = config.paths.data
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, TS),
@@ -132,7 +126,6 @@ def seed(config: CairnConfig) -> str:
                 TS,
             ),
         )
-        connection.commit()
     return minted.text
 
 
@@ -164,18 +157,16 @@ async def post_ingest(
 
 
 def realm_events(data_path: Path) -> list[dict[str, object]]:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events "
-            "WHERE chain_kind = 'realm' ORDER BY sequence"
-        ).fetchall()
+    rows = catalogue_rows.rows(
+        data_path,
+        "SELECT canonical_event FROM audit_events "
+        "WHERE chain_kind = 'realm' ORDER BY sequence",
+    )
     return [json.loads(row[0]) for row in rows]
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_committed_ingest_returns_the_full_envelope(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     token = seed(config)
@@ -203,6 +194,7 @@ async def test_a_committed_ingest_returns_the_full_envelope(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_replay_returns_the_original_receipt_marked_replayed(
     tmp_path: Path,
 ) -> None:
@@ -233,6 +225,7 @@ async def test_a_replay_returns_the_original_receipt_marked_replayed(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_ungranted_principal_is_denied_authorisation(
     tmp_path: Path,
 ) -> None:
@@ -253,6 +246,7 @@ async def test_an_ungranted_principal_is_denied_authorisation(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_wire_admission_failures_hold_through_the_real_application(
     tmp_path: Path,
 ) -> None:
@@ -328,6 +322,7 @@ async def test_wire_admission_failures_hold_through_the_real_application(
         ),
     ],
 )
+@pytest.mark.postgres
 async def test_translation_refusals_name_the_field(
     tmp_path: Path,
     mutation: dict[str, object],
@@ -352,6 +347,7 @@ async def test_translation_refusals_name_the_field(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_scope_is_rejected_through_the_real_stack(
     tmp_path: Path,
 ) -> None:
@@ -364,15 +360,18 @@ async def test_a_secret_bearing_scope_is_rejected_through_the_real_stack(
         "segments": [{"kind": "repository", "identifier": AWS_EXAMPLE_KEY}],
     }
 
-    async with LifespanManager(application):
-        response = await post_ingest(application, body=body, headers=headers_for(token))
+    with catalogue_scan.recording(config.paths.data) as sent:
+        async with LifespanManager(application):
+            response = await post_ingest(
+                application, body=body, headers=headers_for(token)
+            )
 
     assert response.status_code == 400
     failure = response.json()["failure"]
     assert failure["code"] == "secret_rejected"
     assert failure["detail"]["field_path"] == "scope.segments[0].identifier"
-    catalogue_bytes = (config.paths.data / CATALOGUE_FILENAME).read_bytes()
-    assert AWS_EXAMPLE_KEY.encode() not in catalogue_bytes
+    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY) == []
+    assert sent.find(AWS_EXAMPLE_KEY) == []
 
 
 class _CountingAuthority(CairnAuthority):
@@ -420,6 +419,7 @@ class _CountingAuthority(CairnAuthority):
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_parallel_mutations_serialise_on_the_writer_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -462,6 +462,7 @@ async def test_parallel_mutations_serialise_on_the_writer_gate(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_readiness_consults_the_contract_seam(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

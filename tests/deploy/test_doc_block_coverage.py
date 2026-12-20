@@ -29,32 +29,36 @@ GUIDES = (
     "docs/install.md",
     "docs/clients.md",
     "docs/operations/guided-installation.md",
-    "docs/operations/kubernetes-gateway.md",
     "docs/operations/managed-garden.md",
     "docs/operations/deployment.md",
-    "deploy/falkordb/README.md",
 )
 
 EXAMPLE = "example command with a placeholder name; the rehearsal runs the same subcommand for every configuration"
-SITE_VALUES = "site-value assignments the rehearsal supplies as installer flags"
-MANUAL = "manual site-manifest procedure outside the guided installer; renders are gated by make render"
 HOST_PROVISIONING = "distribution-specific host provisioning; the reference host is provisioned separately"
+NO_SEMANTIC_PROVIDER = (
+    "requires semantic retrieval. The default rehearsal checks exact evidence reads "
+    "without a semantic provider"
+)
 
 # Blocks other tests execute: (guide, heading, index) -> test module.
-EXECUTED_ELSEWHERE = {
-    ("docs/operations/kubernetes-gateway.md", "Remove the shared gateway safely", 4): (
-        "tests/deploy/test_gateway_removal_docs.py"
-    ),
-}
+EXECUTED_ELSEWHERE: dict[tuple[str, str, int], str] = {}
 
 # Blocks deliberately not executed, each with the reason.
 EXCUSED = {
+    **{
+        ("docs/clients.md", section, 1): NO_SEMANTIC_PROVIDER
+        for section in (
+            "Bounded ingest and retrieval verification",
+            "Ingest",
+            "Retrieve and trust filters",
+        )
+    },
     **{
         ("docs/operations/managed-garden.md", section, index): EXAMPLE
         for section, index in (
             ("Add Garden to an existing installation", 1),
             ("Upgrade Garden", 1),
-            ("Upgrade a garden-server installation", 1),
+            ("Upgrade Garden", 2),
             ("Back up Garden", 1),
             ("Remove Garden only", 1),
         )
@@ -63,22 +67,22 @@ EXCUSED = {
     ("docs/install.md", "Quick install with the guided installer", 2): EXAMPLE,
     (
         "docs/install.md",
+        "Keep the PostgreSQL database",
+        1,
+    ): "in-place upgrade with site-specific Compose options and an owner password file",
+    (
+        "docs/install.md",
         "Obtain a trusted checkout",
         1,
     ): "clones the public repository; the rehearsal runs inside the checkout",
     ("docs/install.md", "Get missing prerequisites", 1): HOST_PROVISIONING,
     ("docs/install.md", "Get missing prerequisites", 2): HOST_PROVISIONING,
     ("docs/install.md", "Get missing prerequisites", 3): HOST_PROVISIONING,
-    ("docs/install.md", "Get missing prerequisites", 4): HOST_PROVISIONING,
-    (
-        "docs/install.md",
-        "Connect locally for verification",
-        1,
-    ): "foreground port-forward; the rehearsal runs the port-forward command the installer prints",
+    ("docs/install.md", "Full developer validation", 1): HOST_PROVISIONING,
     (
         "docs/install.md",
         "Full developer validation",
-        1,
+        2,
     ): "runs make check itself; the repository gate executes it",
     (
         "docs/operations/guided-installation.md",
@@ -86,37 +90,27 @@ EXCUSED = {
         1,
     ): "interactive wizard; non-interactive forms are exercised",
     ("docs/operations/guided-installation.md", "Run without prompts", 1): EXAMPLE,
-    ("docs/operations/guided-installation.md", "Run without prompts", 2): EXAMPLE,
     (
         "docs/operations/guided-installation.md",
         "Run without prompts",
-        3,
-    ): "packaged cairn-install form; the rehearsal uses the source launcher",
-    (
-        "docs/operations/guided-installation.md",
-        "Install to an existing Kubernetes namespace",
-        1,
-    ): "registry-image example; the reference host has no registry, the rehearsal uses the staged image path",
-    ("docs/operations/guided-installation.md", "Output and diagnostics", 1): EXAMPLE,
-    (
-        "docs/operations/guided-installation.md",
-        "Supply the OpenAI key without exposing it",
-        1,
-    ): "opens a local editor; the rehearsal passes a protected key file",
-    (
-        "docs/operations/guided-installation.md",
-        "Supply the OpenAI key without exposing it",
         2,
-    ): "opens a local editor; the rehearsal passes a protected key file",
+    ): "packaged cairn-install form; the rehearsal uses the source launcher",
+    ("docs/operations/guided-installation.md", "Output and diagnostics", 1): EXAMPLE,
     ("docs/operations/guided-installation.md", "Inspect and resume", 1): EXAMPLE,
     ("docs/operations/guided-installation.md", "Inspect and resume", 2): EXAMPLE,
+    ("docs/operations/guided-installation.md", "Inspect and resume", 3): EXAMPLE,
+    ("docs/operations/guided-installation.md", "Preserving rollback", 1): EXAMPLE,
+    ("docs/operations/guided-installation.md", "Restore from a backup", 1): EXAMPLE,
     (
         "docs/operations/guided-installation.md",
-        "Inspect and resume",
-        3,
-    ): "example port-forward; the rehearsal runs the command the installer prints",
-    ("docs/operations/guided-installation.md", "Inspect and resume", 4): EXAMPLE,
-    ("docs/operations/guided-installation.md", "Preserving rollback", 1): EXAMPLE,
+        "Check a bundle",
+        1,
+    ): "recovery check on a real bundle; rehearsed by hand",
+    (
+        "docs/operations/guided-installation.md",
+        "The owner checks for a guided installation",
+        1,
+    ): "needs a restore stopped part-way; rehearsed by hand",
     (
         "docs/operations/guided-installation.md",
         "Permanently remove a named installation",
@@ -137,46 +131,10 @@ EXCUSED = {
         "Configure HTTPS and participants",
         2,
     ): EXAMPLE,
-    ("docs/operations/managed-garden.md", "Native and Docker", 1): EXAMPLE,
-    (
-        "docs/operations/managed-garden.md",
-        "Complete the configuration and install",
-        2,
-    ): SITE_VALUES,
-    (
-        "docs/operations/managed-garden.md",
-        "Complete the configuration and install",
-        3,
-    ): "registry-published Garden image; the reference host has no registry",
-    (
-        "docs/operations/managed-garden.md",
-        "Complete the configuration and install",
-        4,
-    ): EXAMPLE,
+    ("docs/operations/managed-garden.md", "Docker installation", 1): EXAMPLE,
     ("docs/operations/managed-garden.md", "Recovery and removal", 1): EXAMPLE,
     ("docs/operations/managed-garden.md", "Recovery", 1): EXAMPLE,
     ("docs/operations/managed-garden.md", "Recovery", 2): EXAMPLE,
-    (
-        "docs/operations/deployment.md",
-        "Customise instance labels without changing external destinations",
-        1,
-    ): MANUAL,
-    (
-        "docs/operations/deployment.md",
-        "Customise instance labels without changing external destinations",
-        2,
-    ): MANUAL,
-    ("docs/operations/deployment.md", "Namespace and render preparation", 3): MANUAL,
-    (
-        "deploy/falkordb/README.md",
-        "Install with the prepared nodes",
-        1,
-    ): "a flag fragment, not a command; the rehearsal passes the receipt flag",
-    (
-        "deploy/falkordb/README.md",
-        "Build and retain the runtime",
-        2,
-    ): "needs Trivy, which the rehearsal host is not required to carry; the scan is run by hand on each build and recorded in provenance.json",
 }
 
 

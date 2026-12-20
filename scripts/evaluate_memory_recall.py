@@ -2,8 +2,9 @@
 
 Run: uv run --locked python scripts/evaluate_memory_recall.py
 
-Creates and removes a temporary catalogue and synthetic credentials. No server,
-productive configuration, provider, semantic stub or network transport is used.
+Requires local Docker and the pinned PostgreSQL image from deploy/images.lock.
+It uses disposable PostgreSQL and synthetic credentials. The HTTP requests run
+in process and the evaluation makes no provider calls.
 JSON goes to stdout. Exit zero means the evaluation ran, NOT that quality passed;
 inspect quality_expectations_met and failed_expectations. Unexpected API/catalogue
 failures exit nonzero. Timings describe this local run only. Both baseline and
@@ -26,11 +27,10 @@ import platform
 import re
 import secrets
 import subprocess
-from collections.abc import Sequence, Set
-from contextlib import AsyncExitStack
+from collections.abc import Callable, Sequence, Set
+from contextlib import AbstractContextManager, AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
@@ -39,10 +39,9 @@ from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
 from cairn.bootstrap.procedures import bootstrap_realm
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.verification import verify_catalogue
 from cairn.runtime.composition import build_application
-from cairn.runtime.config import AtticConfig, CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import AtticConfig, CairnConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 START = datetime(2026, 1, 1, 12, tzinfo=UTC)
@@ -124,25 +123,14 @@ def source_metadata(digest: str) -> dict[str, Any]:
     }
 
 
-async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
+async def evaluate_mode(config: CairnConfig, *, relevant_only: bool) -> dict[str, Any]:
     """Evaluate one mode on a fresh catalogue, retaining raw measured outcomes."""
     started = perf_counter()
     before = source_metadata(source_digest())
     clock = Clock()
-    data, credentials = root / "data", root / "credentials"
-    data.mkdir(parents=True)
-    credentials.mkdir()
-    config = CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=uuid4(),
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data, credentials=credentials),
-        attic=AtticConfig(enabled=False),
+    config = config.model_copy(
+        update={"attic": AtticConfig(enabled=False), "semantic": None}
     )
-    if config.graphiti.enabled:
-        raise RuntimeError("This evaluation requires the semantic index to be disabled")
-    migrate_catalogue(config, clock)
     bootstrap = bootstrap_realm(
         config,
         realm_id=str(SCOPE["realm"]),
@@ -518,11 +506,15 @@ async def evaluate_mode(root: Path, *, relevant_only: bool) -> dict[str, Any]:
     }
 
 
-async def evaluate(root: Path) -> dict[str, Any]:
-    """Compare modes without letting one catalogue's writes affect the other."""
+async def evaluate(
+    provision: Callable[[], AbstractContextManager[CairnConfig]],
+) -> dict[str, Any]:
+    """Compare modes using a fresh provisioned catalogue for each."""
     started = perf_counter()
-    baseline = await evaluate_mode(root / "baseline", relevant_only=False)
-    filtered = await evaluate_mode(root / "relevant-only", relevant_only=True)
+    with provision() as config:
+        baseline = await evaluate_mode(config, relevant_only=False)
+    with provision() as config:
+        filtered = await evaluate_mode(config, relevant_only=True)
     if baseline["source_snapshot"] != filtered["source_snapshot"]:
         raise RuntimeError("Evaluation source or environment changed between modes")
     if (
@@ -561,8 +553,9 @@ async def evaluate(root: Path) -> dict[str, Any]:
 
 
 def main() -> None:
-    with TemporaryDirectory(prefix="cairn-recall-evaluation-") as temporary:
-        report = asyncio.run(evaluate(Path(temporary)))
+    from demo_postgres import disposable_postgres
+
+    report = asyncio.run(evaluate(disposable_postgres))
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
 

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from cairn.authority.custody import IngestedProvenance, PromotedProvenance
 from cairn.authority.memory_types import MemoryFact, MemoryHistory, RecallOmitted
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 
 
 def memory_value(value: object) -> object:

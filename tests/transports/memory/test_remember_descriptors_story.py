@@ -1,10 +1,4 @@
-"""remember with descriptors over both memory transports, on the SQLite
-store the transport harness serves (``memory_support``): a plain remember
-is unchanged and carries no advice; a bad descriptor shape is refused
-before standing; well-formed descriptors are refused with
-``not_supported_on_sqlite`` and nothing is saved. The PostgreSQL side,
-storage, advice and history, is ``tests/authority/test_remember_descriptors.py``.
-"""
+"""Descriptor validation and advice on both memory transports."""
 
 from pathlib import Path
 from typing import Any
@@ -27,58 +21,57 @@ def _facts(body: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _last_event(instance: Instance) -> tuple[object, ...]:
+    """The last audit event written: by the writing transaction (requests
+    here are served one at a time, so transaction ids follow commit order),
+    then by the row's place in the append-only table."""
+    row = instance.rows(
+        "SELECT chain_kind, action_code, reason_code FROM audit_events "
+        "ORDER BY xmin::text::bigint DESC, ctid DESC LIMIT 1"
+    )[0]
+    return tuple(row)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("transport", ["rest", "mcp"])
-async def test_descriptors_on_sqlite(tmp_path: Path, transport: str) -> None:
+async def test_empty_descriptor_lists_are_plain_and_a_bad_shape_precedes_standing(
+    tmp_path: Path, transport: str
+) -> None:
     instance = Instance(tmp_path)
-    _, token = instance.add_actor(operations=["ingest", "retrieve"], label="spike")
+    _, token = instance.add_actor(operations=["ingest", "retrieve"], label="writer")
     _, stranger = instance.add_actor(operations=[], label="stranger")
     async with serve(instance) as http:
         api = Api(http, token, transport)
         plain = await api.remember("The quartz oven runs at 450 degrees.")
-        assert plain["outcome"] == "committed"
-        assert set(plain["result"]) == {"assertion_id", "fact_ids", "evidence_id"}
-
-        well_formed = _facts(
-            "The kiln is in hall B.",
-            subject="the kiln's location",
-            questions=["Where is the kiln?"],
-            identifiers=["hall B"],
-        )
-        refused = await api.call("remember", well_formed, key=str(uuid4()))
-        assert refused["failure"]["code"] == "invalid_request"
-        assert "detail" not in refused["failure"]
-
-        # Empty lists mean none: an ordinary remember.
         empty = await api.call(
             "remember",
             _facts("The kiln is in hall B.", questions=[], identifiers=[]),
             key=str(uuid4()),
         )
-        assert empty["outcome"] == "committed"
-        assert "advice" not in empty["result"]
+        for remembered in (plain, empty):
+            assert remembered["outcome"] == "committed"
+            result = remembered["result"]
+            assert set(result) == {"assertion_id", "fact_ids", "evidence_id", "advice"}
+            assert result["advice"] == [
+                {"fact_id": result["fact_ids"][0], "codes": ["descriptors_absent"]}
+            ]
 
-        # A bad shape is refused before standing, so a caller without any
-        # grant gets the same public refusal.
         for caller in (api, Api(http, stranger, transport)):
             bad = await caller.call(
                 "remember", _facts("Body.", subject=""), key=str(uuid4())
             )
             assert bad["failure"]["code"] == "invalid_request"
+            assert _last_event(instance) == (
+                "instance",
+                "ingest",
+                "invalid_descriptors",
+            )
 
         recalled = await api.call("recall", {"scope": SCOPE, "query": "kiln"})
         assert [hit["body"] for hit in recalled["hits"]] == ["The kiln is in hall B."]
 
-
-def _last_event(path: Path) -> tuple[object, ...]:
-    from cairn.catalogue.sqlite import _open_write_connection
-
-    with _open_write_connection(path, create=False) as connection:
-        row = connection.execute(
-            "SELECT chain_kind, action_code, reason_code FROM audit_events "
-            "ORDER BY recorded_at DESC, rowid DESC LIMIT 1"
-        ).fetchone()
-    return tuple(row)
+    assert instance.rows("SELECT count(*) FROM fact_descriptors") == [(0,)]
+    assert instance.rows("SELECT count(*) FROM facts") == [(2,)]
 
 
 @pytest.mark.anyio
@@ -98,7 +91,7 @@ async def test_a_descriptor_of_the_wrong_type_takes_the_shape_path(
                 "remember", _facts("Body.", **wrong), key=str(uuid4())
             )
             assert refused["failure"]["code"] == "invalid_request"
-            assert _last_event(instance.data_path) == (
+            assert _last_event(instance) == (
                 "instance",
                 "ingest",
                 "invalid_descriptors",
@@ -109,7 +102,7 @@ async def test_a_descriptor_of_the_wrong_type_takes_the_shape_path(
             key=str(uuid4()),
         )
         assert both["failure"]["code"] == "invalid_request"
-        assert _last_event(instance.data_path) == (
+        assert _last_event(instance) == (
             "instance",
             "invalidate",
             "invalid_supersedes",

@@ -70,7 +70,7 @@ RUN apt-get update --error-on=any \
         perl-modules-5.40 \
         libgdbm-compat4t64 \
     && rm -rf /var/lib/apt/lists/*
-ARG VERSION=v2.0.6
+ARG VERSION=v3.0.1
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/veridian69/cairn" \
       org.opencontainers.image.documentation="https://github.com/veridian69/cairn" \

@@ -1,10 +1,11 @@
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from cairn_install import workflow
-from cairn_install.core import InstallError, open_context
+from cairn_install.core import InstallError, open_context, open_read_context
 
 
 def test_shared_spine_stages_have_operator_facing_titles() -> None:
@@ -15,12 +16,15 @@ def test_shared_spine_stages_have_operator_facing_titles() -> None:
         "garden_restore_data": "Restore Garden data from the cold copy",
         "garden_snapshot": "Stop Garden and take a validated snapshot",
         "garden_archive": "Write and verify the Garden backup archive",
-        "server_account": "Create Garden service account",
-        "server_install": "Install Garden server files",
-        "server_hook": "Install Garden backup hook",
-        "garden_enable": "Enable Garden services",
     }
     assert {key: dict(workflow.STAGES)[key] for key in expected} == expected
+    # garden-server's own stages went with the mode in v3.0.0.
+    assert not {
+        "server_account",
+        "server_install",
+        "server_hook",
+        "garden_enable",
+    } & set(dict(workflow.STAGES))
 
 
 @pytest.mark.parametrize("pending", ["upgrade", "backup"])
@@ -37,6 +41,7 @@ def test_pending_garden_operations_refuse_workflow_side_effects(
         create={
             "source": str(tmp_path),
             "mode": "docker",
+            "store": "postgres",
             "port": 8000,
             "semantic": False,
             "garden": {pending: {"phase": "recorded"}},
@@ -73,6 +78,7 @@ def test_garden_pending_only_refuses_incomplete_operations(
         create={
             "source": str(tmp_path),
             "mode": "docker",
+            "store": "postgres",
             "port": 8000,
             "semantic": False,
             "garden": {operation: {"phase": phase}},
@@ -94,7 +100,7 @@ def test_every_managed_garden_stage_has_an_operator_facing_title() -> None:
     assert titles["garden_start"] == "Start Garden"
     assert titles["garden_verify"] == "Verify Garden endpoint and participant bindings"
     assert titles["garden_rollback"] == "Stop Garden and preserve its data"
-    assert titles["stop"] == "Stop the disposable Cairn process and retain its data"
+    assert "stop" not in titles
     assert titles["rollback"] == "Stop Cairn and preserve its data"
 
 
@@ -106,7 +112,8 @@ def test_unknown_stage_cannot_leak_its_internal_name(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "native",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -134,6 +141,9 @@ class Adapter:
     def prepare(self) -> None:
         self.calls.append("prepare")
 
+    def provision_store(self) -> None:
+        self.calls.append("provision_store")
+
     def is_running(self) -> bool:
         return False
 
@@ -153,21 +163,7 @@ class Adapter:
         return [operation]
 
 
-class KubernetesAdapter(Adapter):
-    def open_endpoint(self) -> None:
-        self.calls.append("open_endpoint")
-
-    def close_endpoint(self) -> None:
-        self.calls.append("close_endpoint")
-
-
-class PartiallyOpenedKubernetesAdapter(KubernetesAdapter):
-    def open_endpoint(self) -> None:
-        self.calls.append("partially_opened_endpoint")
-        raise InstallError("endpoint readiness failed")
-
-
-class ManagedGardenAdapter(KubernetesAdapter):
+class ManagedGardenAdapter(Adapter):
     def garden_prepare(self) -> None:
         self.calls.append("garden_prepare")
 
@@ -219,10 +215,10 @@ def test_managed_garden_enrols_before_attach_and_rechecks_after_restart(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "kubernetes",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
-            "kubernetes": {"context": "test", "namespace": "demo"},
             "garden": {"options": {"endpoint": "https://garden.example:8443/mcp"}},
         },
     ) as ctx:
@@ -241,40 +237,8 @@ def test_managed_garden_enrols_before_attach_and_rechecks_after_restart(
                 calls.index("garden_verify") < calls.index("restart") < len(calls) - 1
             )
             assert calls[-1] == "profiles"
-        assert (
-            calls.index("enrol")
-            < calls.index("close_endpoint")
-            < calls.index("garden_prepare")
-        )
+        assert calls.index("enrol") < calls.index("garden_prepare")
         assert calls.count("enrol") == 1
-
-
-def test_kubernetes_status_prints_a_context_bound_port_forward_command(
-    tmp_path: Path,
-) -> None:
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": "kubernetes",
-            "port": 19000,
-            "semantic": False,
-            "kubernetes": {
-                "context": "reference",
-                "namespace": "demo",
-                "storage_class": "cairn-rwop",
-                "image": "registry.example/cairn@sha256:" + "a" * 64,
-                "image_policy": "Always",
-                "preloaded_image": False,
-            },
-        },
-    ) as ctx:
-        result = workflow.status_install(ctx)
-
-    assert result["endpoint"] == (
-        "kubectl --context reference --namespace demo port-forward service/cairn 19000:8000"
-    )
 
 
 def test_failed_verification_retains_stage_and_does_not_claim_success(
@@ -294,7 +258,8 @@ def test_failed_verification_retains_stage_and_does_not_claim_success(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -325,7 +290,8 @@ def test_failed_rollback_records_failure_instead_of_retaining_verified_status(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "native",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -342,7 +308,7 @@ def test_failed_rollback_records_failure_instead_of_retaining_verified_status(
         assert ctx.state["last_error"] == "rollback failed [redacted]"
 
 
-def test_restart_only_reads_same_receipt_and_disposable_stops(
+def test_restart_only_reads_same_receipt_and_leaves_cairn_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[str] = []
@@ -365,7 +331,8 @@ def test_restart_only_reads_same_receipt_and_disposable_stops(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -374,187 +341,8 @@ def test_restart_only_reads_same_receipt_and_disposable_stops(
         assert ctx.state["status"] == "verified"
         assert calls.count("ingest") == 1
         assert seen == [{"proof": "same"}, {"proof": "same"}]
-        assert calls[-1] == "stop"
-
-
-def test_kubernetes_closes_endpoint_after_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(workflow, "backend", lambda ctx: KubernetesAdapter(calls))
-    monkeypatch.setattr(workflow, "bootstrap", lambda *args: None)
-    monkeypatch.setattr(workflow, "ready", lambda *args: "token")
-
-    def ingest(ctx: Any, token: str) -> dict[str, str]:
-        ctx.state["receipts"]["ingest"] = {"proof": "same"}
-        return {"proof": "same"}
-
-    monkeypatch.setattr(workflow, "ingest", ingest)
-    monkeypatch.setattr(workflow, "verify_reads", lambda *args: None)
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": "kubernetes",
-            "port": 19000,
-            "semantic": False,
-            "kubernetes": {"context": "reference", "namespace": "demo"},
-        },
-    ) as ctx:
-        workflow.run_install(ctx)
-
-    assert calls.count("open_endpoint") == 2
-    assert calls.count("close_endpoint") == 2
-    assert calls == [
-        "ownership",
-        "preflight",
-        "prepare",
-        "ownership",
-        "start",
-        "open_endpoint",
-        "close_endpoint",
-        "restart",
-        "open_endpoint",
-        "close_endpoint",
-    ]
-
-
-def test_kubernetes_closes_endpoint_when_verification_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(workflow, "backend", lambda ctx: KubernetesAdapter(calls))
-    monkeypatch.setattr(workflow, "bootstrap", lambda *args: None)
-    monkeypatch.setattr(workflow, "ready", lambda *args: "token")
-    monkeypatch.setattr(workflow, "ingest", lambda *args: {"proof": "same"})
-    monkeypatch.setattr(
-        workflow,
-        "verify_reads",
-        lambda *args: (_ for _ in ()).throw(InstallError("verification failed")),
-    )
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": "kubernetes",
-            "port": 19000,
-            "semantic": False,
-            "kubernetes": {"context": "reference", "namespace": "demo"},
-        },
-    ) as ctx:
-        with pytest.raises(InstallError, match="verification failed"):
-            workflow.run_install(ctx)
-
-    assert calls.count("open_endpoint") == 1
-    assert calls.count("close_endpoint") == 1
-    assert calls.index("open_endpoint") < calls.index("close_endpoint")
-
-
-def test_kubernetes_closes_a_partially_opened_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(
-        workflow, "backend", lambda ctx: PartiallyOpenedKubernetesAdapter(calls)
-    )
-    monkeypatch.setattr(workflow, "bootstrap", lambda *args: None)
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": "kubernetes",
-            "port": 19000,
-            "semantic": False,
-            "kubernetes": {"context": "reference", "namespace": "demo"},
-        },
-    ) as ctx:
-        with pytest.raises(InstallError, match="endpoint readiness failed"):
-            workflow.run_install(ctx)
-
-    assert calls[-2:] == ["partially_opened_endpoint", "close_endpoint"]
-
-
-@pytest.mark.parametrize("hold_error", [KeyboardInterrupt, InstallError])
-def test_foreground_hold_preserves_verified_on_interrupt_and_always_closes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold_error: type[BaseException]
-) -> None:
-    calls: list[str] = []
-    adapter = Adapter(calls)
-    monkeypatch.setattr(workflow, "backend", lambda ctx, **kwargs: adapter)
-    monkeypatch.setattr(workflow, "bootstrap", lambda *args: None)
-    monkeypatch.setattr(workflow, "ready", lambda *args: "token")
-    monkeypatch.setattr(workflow, "verify_reads", lambda *args: None)
-
-    def ingest(ctx: Any, token: str) -> dict[str, str]:
-        ctx.state["receipts"]["ingest"] = {"proof": "same"}
-        return {"proof": "same"}
-
-    monkeypatch.setattr(workflow, "ingest", ingest)
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": "disposable",
-            "port": 19000,
-            "semantic": False,
-        },
-    ) as ctx:
-
-        def hold() -> None:
-            assert ctx.state["status"] == "verified"
-            assert "stop" not in calls
-            raise hold_error("hold ended")
-
-        monkeypatch.setattr(adapter, "wait_foreground", hold, raising=False)
-        monkeypatch.setattr(
-            adapter, "close", lambda: calls.append("close"), raising=False
-        )
-        if hold_error is InstallError:
-            with pytest.raises(InstallError, match="hold ended"):
-                workflow.run_install(ctx, keep_running=True)
-            assert ctx.state["status"] == "failed"
-            assert ctx.state["verified_recheck"] is True
-            monkeypatch.setattr(workflow, "validate_ingest", lambda receipt: None)
-            monkeypatch.setattr(
-                workflow,
-                "bootstrap",
-                lambda *args: pytest.fail("no repeated bootstrap"),
-            )
-            monkeypatch.setattr(
-                workflow, "ingest", lambda *args: pytest.fail("no repeated ingest")
-            )
-
-            def interrupt() -> None:
-                raise KeyboardInterrupt
-
-            monkeypatch.setattr(adapter, "wait_foreground", interrupt)
-            assert workflow.run_install(ctx, keep_running=True)["status"] == "verified"
-        else:
-            assert workflow.run_install(ctx, keep_running=True)["status"] == "verified"
-        assert calls[-1] == "close"
-
-
-@pytest.mark.parametrize("mode", ["native", "docker"])
-def test_keep_running_rejects_persistent_modes_before_backend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    monkeypatch.setattr(workflow, "backend", lambda *a, **kw: pytest.fail("no backend"))
-    with open_context(
-        tmp_path / "state",
-        "demo",
-        create={
-            "source": str(tmp_path),
-            "mode": mode,
-            "port": 19000,
-            "semantic": False,
-        },
-    ) as ctx:
-        with pytest.raises(InstallError, match="disposable"):
-            workflow.run_install(ctx, keep_running=True)
+        assert calls[-1] == "restart"
+        assert "stop" not in calls
 
 
 def test_failed_foreground_cleanup_is_recorded_before_context_unlock(
@@ -572,7 +360,8 @@ def test_failed_foreground_cleanup_is_recorded_before_context_unlock(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "disposable",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -593,7 +382,8 @@ def test_status_and_summary_report_managed_garden_as_a_feature(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": "native",
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
             "garden": {"options": {"endpoint": "https://garden.example.test/mcp"}},
@@ -605,24 +395,71 @@ def test_status_and_summary_report_managed_garden_as_a_feature(
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected"), [("kubernetes", "127.0.0.1"), ("docker", None)]
+    ("recorded", "expected"),
+    [
+        ({"store": "postgres"}, "postgres"),
+        ({"store": "sqlite"}, "sqlite"),
+        # A Docker record from before --store existed is a SQLite installation.
+        ({}, "sqlite"),
+    ],
 )
-def test_garden_verification_dials_loopback_only_for_kubernetes_forward(
-    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str | None
+def test_status_names_the_catalogue_store_of_a_docker_installation(
+    tmp_path: Path, recorded: dict[str, str], expected: str
+) -> None:
+    with open_context(
+        tmp_path / "state",
+        "demo",
+        create={
+            "source": str(tmp_path),
+            "mode": "docker",
+            "store": "postgres",
+            "port": 19000,
+            "semantic": False,
+        },
+    ) as ctx:
+        path = ctx.directory / "state.json"
+    # This installer no longer writes a SQLite record; Cairn 2.x did.
+    state = json.loads(path.read_text())
+    del state["store"]
+    path.write_text(json.dumps({**state, **recorded}))
+    with open_read_context(tmp_path / "state", "demo") as ctx:
+        result = workflow.status_install(ctx)
+
+    assert result.get("store") == expected
+    # A SQLite record is still read, with the reason it can no longer change.
+    assert ("store_removed" in result) is (expected == "sqlite")
+
+
+def test_status_refuses_a_malformed_recorded_store(tmp_path: Path) -> None:
+    with open_context(
+        tmp_path / "state",
+        "demo",
+        create={
+            "source": str(tmp_path),
+            "mode": "docker",
+            "port": 19000,
+            "semantic": False,
+            "store": {"x": "y"},
+        },
+    ) as ctx:
+        with pytest.raises(InstallError, match="catalogue store is invalid"):
+            workflow.status_install(ctx)
+
+
+def test_garden_verification_dials_the_configured_address(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
 
     from cairn_install import garden
 
-    calls: list[str | None] = []
+    calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(
-        garden,
-        "verify",
-        lambda ctx, connect_host=None, connect_port=None: calls.append(connect_host),
+        garden, "verify", lambda *args, **kwargs: calls.append(args[1:] + tuple(kwargs))
     )
     monkeypatch.setattr(garden, "profiles", lambda ctx: None)
     adapter = SimpleNamespace(
         garden_open_endpoint=lambda: None, garden_close_endpoint=lambda: None
     )
-    workflow._verify_garden(SimpleNamespace(mode=mode), adapter)  # type: ignore[arg-type]
-    assert calls == [expected]
+    workflow._verify_garden(SimpleNamespace(mode="docker"), adapter)  # type: ignore[arg-type]
+    assert calls == [()]

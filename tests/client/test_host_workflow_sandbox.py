@@ -126,10 +126,16 @@ def test_actual_allowed_read_immutable_paths_and_private_scratch(
 
 
 @pytest.mark.host_isolation
-def test_nested_cli_excludes_oauth_server_state_and_host_runtime(
+def test_jails_exclude_instance_data_and_postgres_password(
     sandbox: Any, stage: Path, tmp_path: Path
 ) -> None:
-    (tmp_path / "server-state").write_text("dummy-server")
+    instance = tmp_path / "instance"
+    instance.mkdir()
+    state = instance / "server-state"
+    state.write_text("dummy-server")
+    password_file = tmp_path / "postgres-password"
+    password_file.write_text("dummy-postgres-password")
+    outside = (str(instance), str(state), str(password_file))
     shutil.copyfile(sandbox.__file__, stage / "host-runtime/sandbox.py")
     entry(
         stage / "cli-runtime/entry",
@@ -138,8 +144,8 @@ def test_nested_cli_excludes_oauth_server_state_and_host_runtime(
         from pathlib import Path
         assert Path('/cli/profile.json').read_text() == 'dummy-profile'
         assert Path('/cli/credential').read_text() == 'dummy-scoped-credential'
-        for path in ['/host', '/runtime/host', '/work', {str(tmp_path / "server-state")!r},
-                     '/proc/1/root/host/config/oauth.json']:
+        for path in {outside!r} + ('/host', '/runtime/host', '/work',
+                                   '/proc/1/root/host/config/oauth.json'):
             assert not Path(path).exists(), 'outer_authority_visible'
         for path in ['/cli/profile.json', '/runtime/cli/entry']:
             try:
@@ -155,8 +161,11 @@ def test_nested_cli_excludes_oauth_server_state_and_host_runtime(
     )
     entry(
         stage / "host-runtime/entry",
-        """
+        f"""
         import sys
+        from pathlib import Path
+        for path in {outside!r}:
+            assert not Path(path).exists(), 'server_state_visible'
         sys.path.insert(0, '/runtime/host')
         from sandbox import run_cli
         result = run_cli(('--help',))

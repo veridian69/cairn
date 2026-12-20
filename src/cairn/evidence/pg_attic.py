@@ -62,7 +62,11 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import _QUERY_MAX_BYTES, AtticStorageError, _stored_identity
+from cairn.evidence.attic_common import (
+    _QUERY_MAX_BYTES,
+    AtticStorageError,
+    _stored_identity,
+)
 from cairn.evidence.fts_fold import fold
 from cairn.runtime.logging import LogEvent, SafeLogger
 
@@ -226,8 +230,8 @@ class PostgresAttic:
         3). The query is folded as the indexed text is and bound to
         ``websearch_to_tsquery('simple', ?)``, which raises no syntax
         error: text with no lexemes matches nothing, and a NULL vector
-        never matches. SQLite's checks and codes are kept, except that
-        ``invalid_query`` is only a query that cannot be encoded as UTF-8.
+        never matches. A query that cannot be encoded as UTF-8 is
+        ``invalid_query``.
         A seam failure is ``attic_search_failed``; a stored identity that
         is not a UUID is ``attic_corrupt``. Retrieval treats any of them as
         an Attic search that failed and keeps the index's candidates."""
@@ -463,12 +467,12 @@ def _vector_agrees(store: CatalogueStore, payload_id: int, text: str) -> bool:
             if getattr(error, "sqlstate", None) == "54000":
                 return False
             raise
-    # The store reads a boolean as 1 or 0, as SQLite gives it.
+    # The store exposes a boolean as 1 or 0.
     return len(rows) == 1 and rows[0][0] == 1
 
 
 def _check_search(query: object, limit: object) -> None:
-    """The search's argument checks, SQLite's codes: ``query_too_large``
+    """The search's argument checks: ``query_too_large``
     for a query that is not a ``str`` or whose UTF-8 is over the bound,
     ``invalid_query`` for one with no UTF-8 encoding, ``invalid_limit``."""
     if type(query) is not str:

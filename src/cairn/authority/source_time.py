@@ -19,7 +19,7 @@ from cairn.authority.memory_types import MAX_HISTORY_RECORDS
 from cairn.authority.mutations import _stored_scope
 from cairn.authority.retrieval import RetrievedFact, _load_candidates
 from cairn.catalogue.audit import Classification, Scope
-from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.timestamps import parse_timestamp
 
 _CHUNK = 500
 

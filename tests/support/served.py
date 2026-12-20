@@ -1,5 +1,4 @@
-"""A server composed on the catalogue fixture's database (plan slice 4,
-PR D, Step 6b).
+"""A server composed on the catalogue fixture's database.
 
 A test that serves builds its application from a configuration with a
 ``store:`` block, so the server owns the PostgreSQL database itself: its
@@ -17,7 +16,7 @@ are needed around that, and they are here:
   ``Served`` handle in the place of the composition's ``ServingStore`` and
   record it with the catalogue.
 * ``configured(catalogue, name, instance_id)``: the configuration that
-  names a catalogue of the fixture on its backend, and ``owning``,
+  names a fixture catalogue, and ``owning``,
   ``bootstrap`` and ``recover``, which run an offline owner of it (a
   verification by configuration, the bootstrap procedures) between two
   hand-overs.
@@ -45,15 +44,13 @@ PostgreSQL store for the test, not which statements ran. The server's store
 is a plain ``PostgresStore``, so the fixture's check of ``bytea`` results
 does not apply to it. The mark is a context variable: a test that entered
 ``driving(handle)`` and never called the server would still need a block
-entered under it to pass. This guards against an accidental fall back to SQLite
-and against drift, not against a test written to defeat it.
-
-On SQLite nothing here changes anything: the handle is the composition's
-own class and nothing is counted or required.
+entered under it to pass. The admission check detects a composed server that the test never uses.
 """
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -112,7 +109,7 @@ def driving(handle: Served | None) -> Iterator[None]:
     """Store blocks ``handle`` enters in this context, and in whatever is
     started from it, are the test's. The mark names the one application: a
     block another application enters in the same context is not counted
-    for it. With no handle, on SQLite, nothing is marked."""
+    for it. With no handle, nothing is marked."""
     if handle is None:
         yield
         return
@@ -123,22 +120,127 @@ def driving(handle: Served | None) -> Iterator[None]:
         _DRIVING.reset(token)
 
 
-def store_block(database: PostgresDatabase, directory: Path) -> StoreConfig:
-    """The ``store:`` block for the application role of ``database``. The
-    password file is written under ``directory``, which is the test's."""
+Identity = tuple[int, int]
+
+
+def identity(status: os.stat_result) -> Identity:
+    """What names one file whatever its path: device and inode."""
+    return status.st_dev, status.st_ino
+
+
+def unlink_if_same(
+    name: str | Path, same: Identity, *, dir_fd: int | None = None
+) -> None:
+    """Remove the entry ``name`` (relative to ``dir_fd`` when given) only if
+    it is still the file ``same`` names; an entry that is gone, or that is
+    another file now, is left alone."""
+    try:
+        found = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if identity(found) == same:
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def create_private(
+    name: str | Path,
+    data: bytes,
+    *,
+    dir_fd: int | None = None,
+    created: Callable[[Identity, int], None] | None = None,
+) -> Identity:
+    """``data`` in a new file ``name`` (relative to ``dir_fd`` when given),
+    0600 from the moment it exists: created exclusively
+    (``FileExistsError`` for anything already there), never through a
+    symbolic link, its mode given in the open call and set exactly. Its
+    identity is handed to ``created`` as soon as the file exists, before
+    anything is written, so that a caller can remove it whatever fails
+    next, with a descriptor of it that the caller closes once it has: while
+    that is open the inode cannot be reused, so a file that replaces this
+    one cannot have its identity. Without ``created`` a failed write
+    removes the file here."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    same: Identity | None = None
+    try:
+        same = identity(os.fstat(descriptor))
+        if created is not None:
+            created(same, os.dup(descriptor))
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view) :]
+    except BaseException:
+        os.close(descriptor)
+        if created is None and same is not None:
+            unlink_if_same(name, same, dir_fd=dir_fd)
+        raise
+    os.close(descriptor)
+    assert same is not None
+    return same
+
+
+def _already_this(path: Path, data: bytes) -> bool:
+    """For a suite caller that builds the same block twice: whether ``path``
+    is already a regular file of this user's, open to nobody else, holding
+    ``data``. Opened without blocking (a FIFO does not hang it) and never
+    through a link; checked on the descriptor; at most ``len(data) + 1``
+    bytes read."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        status = os.fstat(descriptor)
+        if not (
+            stat.S_ISREG(status.st_mode)
+            and status.st_uid == os.geteuid()
+            and status.st_mode & 0o077 == 0
+        ):
+            return False
+        found = b""
+        while len(found) <= len(data):
+            chunk = os.read(descriptor, len(data) + 1 - len(found))
+            if not chunk:
+                break
+            found += chunk
+        return found == data
+    finally:
+        os.close(descriptor)
+
+
+def store_config(database: PostgresDatabase, password_file: Path) -> StoreConfig:
+    """The ``store:`` block for the application role of ``database``, its
+    password in ``password_file``, which this does not write."""
     login = database.app
-    directory.mkdir(parents=True, exist_ok=True)
-    password = directory / PASSWORD_FILENAME
-    password.write_text(login.password + "\n", encoding="utf-8")
-    password.chmod(0o600)
     return StoreConfig(
         host=login.host,
         port=login.port,
         database=login.dbname,
         user=login.user,
-        password_file=password,
+        password_file=password_file,
         sslmode="disable",
     )
+
+
+def store_block(database: PostgresDatabase, directory: Path) -> StoreConfig:
+    """The ``store:`` block for the application role of ``database``, for a
+    test. The password file is written under ``directory``, which is the
+    test's, by ``create_private``; one already there is used only if it is
+    exactly this one (``_already_this``), for a test that builds the same
+    block twice. ``support.disposable``'s command does not come here."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise FileExistsError(f"refusing a symbolic link for {directory}")
+    password = directory / PASSWORD_FILENAME
+    data = (database.app.password + "\n").encode()
+    try:
+        create_private(password, data)
+    except FileExistsError:
+        if not _already_this(password, data):
+            raise FileExistsError(f"refusing to overwrite {password}") from None
+    return store_config(database, password)
 
 
 @contextmanager
@@ -224,11 +326,7 @@ def lease_free(database: PostgresDatabase, *, timeout: float = LEASE_WAIT_S) -> 
 def configured(
     catalogue: Catalogue, name: str, instance_id: UUID, *, attic: bool = False
 ) -> CairnConfig:
-    """The configuration that names the fixture's catalogue ``name``, with
-    no index, and the Attic when ``attic``: on PostgreSQL a ``store:`` block
-    for its database, where the Attic is a table of it, on SQLite its data
-    directory. The credentials directory is beside the catalogue's path and
-    holds the password file."""
+    """Configure a test server with a fixture database and optional Attic."""
     path = catalogue.path(name)
     credentials = path.parent / f"{path.name}-credentials"
     credentials.mkdir(exist_ok=True)
@@ -239,26 +337,16 @@ def configured(
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=path, credentials=credentials),
         attic=AtticConfig(enabled=attic),
-        store=(
-            store_block(catalogue.database(name), credentials)
-            if catalogue.backend == "postgres"
-            else None
-        ),
+        store=store_block(catalogue.database(name), credentials),
     )
 
 
 @contextmanager
 def nothing_opened_under(directory: Path) -> Iterator[None]:
-    """For a server composed from a ``store:`` configuration: no SQLite
-    database is opened under ``directory`` (its ``paths.data``) and no file
-    or directory there is opened at all, while the block runs, in any
-    thread (``SqliteRefused`` with ``opens``). Each attempt fails where it
-    is made and is kept, so that one the server swallowed fails the block
-    when it ends. A guard against an accidental fall back to files, as the
-    fixture's own is, not against a server built to evade it."""
-    from support.catalogue_fixture import SqliteRefused
+    """Prove an application did not open any file under its data directory."""
+    from support.catalogue_fixture import FileOpenRefused
 
-    with SqliteRefused([directory], opens=[directory]) as guard:
+    with FileOpenRefused(directory) as guard:
         yield
     if guard.refused:
         raise AssertionError(f"refused under {directory}: {guard.refused}")
@@ -308,10 +396,7 @@ def owning[T](
 def bootstrap(
     catalogue: Catalogue, name: str, instance_id: UUID, **arguments: Any
 ) -> BootstrapResult:
-    """``bootstrap_realm`` on the fixture's catalogue ``name``, on its
-    backend: the one way a test of ``tests/catalogue`` bootstraps, since
-    the procedure by a configuration of the test's own is SQLite's
-    (``test_backend_split``, the ``composed`` reason)."""
+    """Bootstrap the fixture's catalogue under its own PostgreSQL lease."""
     return owning(
         catalogue,
         name,
@@ -356,8 +441,8 @@ class Served(ServingStore):
     # Set by ``composed`` for the one construction it wraps.
     expected: tuple[str, int, str]
 
-    def __init__(self, dialect: Any) -> None:
-        super().__init__(dialect)
+    def __init__(self) -> None:
+        super().__init__()
         self.bound = False
         self.entries = 0
         self.driven = 0
@@ -395,22 +480,16 @@ class Served(ServingStore):
 
 def composed[T](
     catalogue: Catalogue, name: str, build: Callable[[], T]
-) -> tuple[T, Served | None]:
-    """``build()``, which composes one application for the catalogue
-    ``name``, and its handle. On PostgreSQL the composition's handle is a
-    ``Served`` for the length of that call, recorded with the catalogue for
-    its run-time check; ``build`` must construct exactly one. On SQLite
-    ``build()`` and no handle."""
-    if catalogue.backend != "postgres":
-        return build(), None
+) -> tuple[T, Served]:
+    """Build one application and record its store handle with the fixture."""
     login = catalogue.database(name).app
     built: list[Served] = []
 
     class Handle(Served):
         expected = (login.host, login.port, login.dbname)
 
-        def __init__(self, dialect: Any) -> None:
-            super().__init__(dialect)
+        def __init__(self) -> None:
+            super().__init__()
             built.append(self)
 
     patch = pytest.MonkeyPatch()

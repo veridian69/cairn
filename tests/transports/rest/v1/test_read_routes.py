@@ -17,11 +17,12 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows
+from support.memory_catalogue import store_for
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.transports.mcp.manifest import packaged_manifest_bytes
@@ -60,6 +61,7 @@ def make_config(data_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=store_for(data, INSTANCE_ID, NOW),
     )
 
 
@@ -71,10 +73,8 @@ def seed(
 ) -> str:
     """Seeds the realm, one principal and one grant carrying exactly the
     given operations at the given segments, returning the bearer token."""
-    migrate_catalogue(config, lambda: NOW)
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, TS),
@@ -116,7 +116,6 @@ def seed(
                 TS,
             ),
         )
-        connection.commit()
     return minted.text
 
 
@@ -176,6 +175,7 @@ async def ingest(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_audit_read_pages_and_appends_its_own_event(
     tmp_path: Path,
 ) -> None:
@@ -228,6 +228,7 @@ async def test_the_audit_read_pages_and_appends_its_own_event(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_audit_read_is_confined_to_the_grant_prefix(
     tmp_path: Path,
 ) -> None:
@@ -272,6 +273,7 @@ async def test_the_audit_read_is_confined_to_the_grant_prefix(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_audit_read_without_the_operation_is_denied(tmp_path: Path) -> None:
     """`AUTH-07` for ``audit-read``: a valid credential whose grant lacks
     the operation is denied coarsely."""
@@ -290,6 +292,7 @@ async def test_audit_read_without_the_operation_is_denied(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_idempotency_key_on_either_read_route_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -322,6 +325,7 @@ async def test_an_idempotency_key_on_either_read_route_is_refused(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unauthenticated_audit_read_is_denied(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     seed(config, operations=["audit-read"], segments=[REPO])
@@ -342,6 +346,7 @@ async def test_an_unauthenticated_audit_read_is_denied(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_scope_prefix_is_screened(tmp_path: Path) -> None:
     """The boundary screen covers ``scope_prefix`` through the real stack
     — the amended I-74 obligation for this adapter's read path."""
@@ -349,7 +354,7 @@ async def test_a_secret_bearing_scope_prefix_is_screened(tmp_path: Path) -> None
     token = seed(config, operations=["audit-read"], segments=[REPO])
     application = build_application(config)
     # See tests/transports/v1/test_auth.py for this literal's provenance.
-    hostile = {"kind": "repository", "identifier": "AKIAIOSFODNN7EXAMPLE"}
+    hostile = {"kind": "repository", "identifier": "AKIATTD4UVLFC705B0VV"}
 
     async with LifespanManager(application):
         async with AsyncClient(
@@ -364,6 +369,7 @@ async def test_a_secret_bearing_scope_prefix_is_screened(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_limit_bounds_are_refused_by_the_application(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     token = seed(config, operations=["audit-read"], segments=[REPO])
@@ -382,6 +388,7 @@ async def test_limit_bounds_are_refused_by_the_application(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_instance_route_reports_the_contract_identity(
     tmp_path: Path,
 ) -> None:

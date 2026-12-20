@@ -12,11 +12,7 @@ from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.authority.credentials import mint_token
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client import ConnectionStatus, MemoryClient
 from cairn.transports.memory.contracts import (
     MANIFEST_NAME,
@@ -102,10 +98,12 @@ async def test_diagnostics_authenticate_identity_and_exact_scope_permissions(
             "diagnose", {**body, "scope": {"realm": "acme", "segments": []}}
         )
         assert not any(root["permissions"].values())
-    with read_connection(instance.data_path) as con:
-        rows = con.execute(
-            "SELECT outcome, json_extract(canonical_event, '$.principal_id') FROM audit_events WHERE action_code = 'memory-diagnose'"
-        ).fetchall()
+    rows = [
+        (outcome, json.loads(event)["principal_id"])
+        for outcome, event in instance.rows(
+            "SELECT outcome, canonical_event FROM audit_events WHERE action_code = 'memory-diagnose'"
+        )
+    ]
     assert len(rows) == 4
     assert all(row == ("allow", str(principal)) for row in rows)
 
@@ -131,7 +129,7 @@ async def test_expired_grants_do_not_invalidate_authentication_or_reveal_realms(
         assert {k: v for k, v in expired.items() if k != "scope"} == {
             k: v for k, v in unknown.items() if k != "scope"
         }
-    with read_connection(instance.data_path) as con:
+    with instance.write() as con:
         assert (
             con.execute(
                 "SELECT 1 FROM realms WHERE realm_id = 'unknown-realm'"
@@ -155,7 +153,7 @@ async def test_diagnostics_reject_bad_and_expired_credentials_without_identity(
     credential = uuid4()
     minted = mint_token(credential, lambda count: bytes(range(count)))
     token = minted.text
-    with _open_write_connection(instance.data_path, create=False) as con:
+    with instance.write() as con:
         con.execute(
             "INSERT INTO credentials (credential_id, principal_id, verifier, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
             (
@@ -166,7 +164,6 @@ async def test_diagnostics_reject_bad_and_expired_credentials_without_identity(
                 canonical_timestamp(instance.clock() + timedelta(seconds=1)),
             ),
         )
-        con.commit()
     async with serve(instance) as http:
         api = Api(http, token, transport)
         request = {"scope": SCOPE, "classification": "internal"}
@@ -193,7 +190,7 @@ async def test_diagnostics_reject_bad_and_expired_credentials_without_identity(
             assert result["failure"]["code"] == "authentication_failed"
             assert str(principal) not in str(result)
             assert presented not in str(result)
-    with read_connection(instance.data_path) as con:
+    with instance.write() as con:
         assert (
             con.execute(
                 "SELECT COUNT(*) FROM audit_events WHERE outcome = 'deny'"
@@ -219,14 +216,14 @@ async def test_diagnostics_refuse_model_authority_claims_and_secret_addressing(
                 "scope": {
                     "realm": "acme",
                     "segments": [
-                        {"kind": "repository", "identifier": "AKIAIOSFODNN7EXAMPLE"}
+                        {"kind": "repository", "identifier": "AKIATTD4UVLFC705B0VV"}
                     ],
                 }
             },
         ):
             result = await api.call("diagnose", {**request, **extra})
             assert result["failure"]["code"] in {"invalid_request", "secret_rejected"}
-            assert "AKIAIOSFODNN7EXAMPLE" not in str(result)
+            assert "AKIATTD4UVLFC705B0VV" not in str(result)
 
 
 @pytest.mark.anyio
@@ -268,7 +265,7 @@ async def test_diagnostics_no_grants_is_successful_authentication(
     instance = Instance(tmp_path)
     principal, credential = uuid4(), uuid4()
     minted = mint_token(credential, lambda count: bytes(range(count)))
-    with _open_write_connection(instance.data_path, create=False) as con:
+    with instance.write() as con:
         ts = canonical_timestamp(instance.clock())
         con.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) VALUES (?, 'human', 'unprivileged', ?)",
@@ -278,7 +275,6 @@ async def test_diagnostics_no_grants_is_successful_authentication(
             "INSERT INTO credentials (credential_id, principal_id, verifier, created_at) VALUES (?, ?, ?, ?)",
             (str(credential), str(principal), minted.verifier, ts),
         )
-        con.commit()
     async with serve(instance) as http:
         result = await Api(http, minted.text, transport).call(
             "diagnose", {"scope": SCOPE, "classification": "internal"}
@@ -296,12 +292,11 @@ async def test_write_permission_uses_selected_grant_and_refreshes_after_revocati
     instance = Instance(tmp_path)
     principal, token = instance.add_actor()
     restrictive = "00000000-0000-4000-8000-000000000000"
-    with _open_write_connection(instance.data_path, create=False) as con:
+    with instance.write() as con:
         con.execute(
             "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, operations, read_clearance, write_classifications, expires_at, created_at) SELECT ?, principal_id, realm_id, scope_segments, operations, 'public', '[\"public\"]', expires_at, created_at FROM grants WHERE principal_id = ?",
             (restrictive, str(principal)),
         )
-        con.commit()
     async with serve(instance) as http:
         api = Api(http, token, transport)
         request = {"scope": SCOPE, "classification": "internal"}
@@ -315,22 +310,20 @@ async def test_write_permission_uses_selected_grant_and_refreshes_after_revocati
         assert (await api.remember("An ordinary fact."))["failure"][
             "code"
         ] == "authorisation_denied"
-        with _open_write_connection(instance.data_path, create=False) as con:
+        with instance.write() as con:
             con.execute(
                 "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) VALUES (?, ?, 'test_revocation')",
                 (restrictive, canonical_timestamp(instance.clock())),
             )
-            con.commit()
         assert all((await api.call("diagnose", request))["permissions"].values())
         assert (await api.remember("An ordinary fact."))["outcome"] == "committed"
         # A positive grant summary is not a promise that screening will pass.
-        assert (await api.remember("AKIAIOSFODNN7EXAMPLE"))["failure"][
+        assert (await api.remember("AKIATTD4UVLFC705B0VV"))["failure"][
             "code"
         ] == "secret_rejected"
-        with _open_write_connection(instance.data_path, create=False) as con:
+        with instance.write() as con:
             con.execute(
                 "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id = ? AND grant_id != ?",
                 (canonical_timestamp(instance.clock()), str(principal), restrictive),
             )
-            con.commit()
         assert not any((await api.call("diagnose", request))["permissions"].values())

@@ -5,7 +5,7 @@ Domain outcomes are always returned as one of these values, never raised:
 ``store`` succeeds or reports a same-identity byte mismatch; ``fetch``
 returns the payload, its absence, or a digest mismatch; ``search`` returns
 candidate identities only. Adapter infrastructure failures raise instead —
-see ``cairn.evidence.attic.AtticStorageError`` for the real implementation.
+see ``cairn.evidence.attic_common.AtticStorageError`` for the real implementation.
 """
 
 from dataclasses import dataclass
@@ -86,8 +86,7 @@ class SearchRepairing(Protocol):
 @runtime_checkable
 class SearchPaging(Protocol):
     """An Attic whose search continues after a position, so that retrieval
-    can cap its candidates after eligibility rather than before:
-    PostgreSQL's (PR 5.4b; SQLite's is not, a known limit). ``search_bound`` is the
+    can cap the number of eligible candidates. ``search_bound`` is the
     highest payload id that has a search row now, 0 when there is none: a
     ceiling for one scan, not a snapshot of what is below it;
     ``search_after`` returns at most ``limit`` pairs of payload id and

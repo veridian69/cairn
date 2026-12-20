@@ -1,8 +1,11 @@
 """Attributed shared memory with current-authority history and immutable opinions.
 
 Recall, recall pages and suggest rank through cairn.authority.recall_pipeline
-(``fused/v1``): identifier, body-word and, when a semantic source answers,
-body-vector lists fused by reciprocal rank, ties newest then UUID. ``_score`` (content-token
+(``fused/v2`` when the staged PostgreSQL source answered, else
+``fused/v1``): identifier, body-word and, when a semantic source answers,
+body-vector lists, fused by a convex
+combination of normalised scores (v2) or by reciprocal rank (v1), ties newest
+then UUID. ``_score`` (content-token
 overlap, a 0.5 semantic bonus, recency in (0, 0.25]) now only fills the
 relevance score of facts that ``history`` discloses. A graded request pins a
 catalogue read view before grants and body checks; it does not promise
@@ -31,7 +34,7 @@ from enum import Enum
 from typing import cast
 from uuid import UUID
 
-from cairn.authority import lexical, recall_pipeline, semantic_ranking
+from cairn.authority import descriptor_cache, lexical, recall_pipeline, semantic_ranking
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
 from cairn.authority.custody import (
     CustodyValueError,
@@ -99,17 +102,14 @@ from cairn.catalogue.audit import (
     Scope,
     TrustClass,
 )
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreConnection,
     StoreError,
     Utf8Text,
 )
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
@@ -335,7 +335,6 @@ def _history_pairs(
         f"SELECT d.left_fact_id, d.right_fact_id FROM memory_disagreements d JOIN facts a ON a.fact_id = d.left_fact_id JOIN facts b ON b.fact_id = d.right_fact_id "
         f"WHERE (d.left_fact_id = ? OR d.right_fact_id = ?) AND {visible('d')} AND {visible('a')} AND {visible('b')} "
         # The second column is NULL for an invalidation with no successor.
-        # NULLS FIRST states what SQLite does unasked.
         "ORDER BY 1, 2 NULLS FIRST LIMIT ?",
         (
             str(identity),
@@ -356,9 +355,7 @@ def _history_pairs(
 def _fact_descriptors(
     connection: StoreConnection, fact_id: UUID
 ) -> MemoryDescriptors | None:
-    """A fact's descriptors with their author (PostgreSQL only: the SQLite
-    backend refuses descriptors and has no table for them). A direct
-    statement, so that the registry can declare its site."""
+    """A fact's descriptors with their author."""
     rows = connection.execute(
         "SELECT d.descriptor, d.recorded_at, a.principal_id FROM fact_descriptors d "
         "JOIN facts f ON f.fact_id = d.fact_id "
@@ -378,6 +375,77 @@ def _fact_descriptors(
         tuple(cast(list[str], document.get("identifiers", []))),
         parse_timestamp(cast(str, recorded_at)),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchKeys:
+    """What ranking reads of one fact's descriptors, author and derived
+    together: subjects and questions as one text, and identifiers. Search
+    keys, never disclosed."""
+
+    text: str
+    identifiers: tuple[str, ...]
+
+
+def _search_keys(
+    connection: StoreConnection, allowed: frozenset[UUID], namespace: str
+) -> dict[UUID, _SearchKeys]:
+    """The descriptors of the facts in ``allowed`` and of no other fact
+    (PostgreSQL only), read in the disclosure read after admission and the
+    trust filter: the only fact identities either statement binds are the
+    allowed set's, in chunks of the shared loader's size: every author row
+    (``fact_descriptors``) and every derived row of any recipe
+    (``fact_derived_descriptors``), treated alike. A descriptor that does
+    not parse as stored is skipped (the verifier reports it). Parsing goes
+    through ``descriptor_cache`` under ``namespace`` (the realm), which
+    returns exactly what parsing returns. A source whose subject and
+    questions equal an earlier source's adds identifiers only."""
+    if type(allowed) is not frozenset:
+        raise TypeError("allowed must be a frozenset")
+    ordered = sorted(allowed, key=lambda identity: identity.int)
+    found: dict[UUID, list[tuple[str, bytes]]] = {}
+    # Author first, then derived by recipe: a fixed order for the text.
+    for start in range(0, len(ordered), _SELECT_CHUNK):
+        chunk = [str(identity) for identity in ordered[start : start + _SELECT_CHUNK]]
+        placeholders = ",".join("?" * len(chunk))
+        for fact_id, raw in connection.execute(
+            f"SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            found.setdefault(UUID(cast(str, fact_id)), []).append(
+                ("", bytes(cast(bytes, raw)))
+            )
+        for fact_id, recipe, raw in connection.execute(
+            f"SELECT fact_id, recipe, descriptor FROM fact_derived_descriptors WHERE fact_id IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            found.setdefault(UUID(cast(str, fact_id)), []).append(
+                (cast(str, recipe), bytes(cast(bytes, raw)))
+            )
+    keys: dict[UUID, _SearchKeys] = {}
+    for identity, described in found.items():
+        if identity not in allowed:
+            continue
+        lines: list[str] = []
+        named: dict[str, None] = {}
+        # A source whose subject and questions repeat an earlier source's
+        # (a derived copy of the author's, say) adds no text: the same
+        # words are not counted twice.
+        texts: set[tuple[str | None, tuple[str, ...]]] = set()
+        for _source, raw in sorted(described, key=lambda pair: pair[0]):
+            parsed = descriptor_cache.parsed(raw, namespace)
+            if parsed is None:
+                continue
+            subject, questions, identifiers = parsed
+            if (subject, questions) not in texts:
+                texts.add((subject, questions))
+                if subject is not None:
+                    lines.append(subject)
+                lines.extend(questions)
+            named.update(dict.fromkeys(identifiers))
+        if lines or named:
+            keys[identity] = _SearchKeys("\n".join(lines), tuple(named))
+    return keys
 
 
 def _superseded(
@@ -457,7 +525,7 @@ def _flag_context(
 ) -> list[MemoryFact]:
     """Exact visibility-filtered existential checks, returning no relationship
     bodies. Discovery is bounded separately; duplicates cannot enlarge Python
-    materialisation here. SQLite may still scan matching index entries."""
+    materialisation here."""
     ancestry = tuple(
         canonical_segments_json(scope.segments[:n])
         for n in range(len(scope.segments) + 1)
@@ -775,10 +843,8 @@ class CairnMemory:
         scope: Scope,
         ceiling: int,
         now: datetime,
-    ) -> _PreparedProvenance | None:
+    ) -> _PreparedProvenance:
         """Prepare attribution within the caller's disclosure snapshot."""
-        if self._store.dialect != "postgres":
-            return None
         origins: dict[UUID, tuple[FactProvenance | None, str | None]] = {}
         prepared: _PreparedProvenance = {}
         for fact in facts:
@@ -1088,11 +1154,13 @@ class CairnMemory:
         intent: str | None = None,
         fold: bool = True,
         predecessors: bool = False,
+        connection: StoreConnection,
     ) -> _Candidates:
         """Admitted, trust-filtered candidates and their fused ranking, in
         the disclosure read: the catalogue scan and the index's answer are
         joined against this one snapshot, and every list is computed over
-        the allowed set only."""
+        the allowed set only. ``connection`` is the disclosure read's own,
+        on which PostgreSQL reads the allowed set's descriptors."""
         # Query every ancestral partition, never a recency-limited prefix.
         # Only identities are materialised here; the shared loader chunks SQL.
         segments = tuple(
@@ -1144,7 +1212,11 @@ class CairnMemory:
             try:
                 partitions = _ancestry_partitions(scope)
                 advice = semantic_ranking.validate(
-                    source.admitted_evidence(semantic.scored, frozenset(allowed)),
+                    source.admitted_evidence(
+                        semantic.scored,
+                        frozenset(allowed),
+                        {i: admitted[i].recorded_at for i in allowed},
+                    ),
                     query,
                     partitions,
                     recipe=self._embedding_recipe,
@@ -1158,21 +1230,21 @@ class CairnMemory:
             else:
                 semantic_ids = set(advice.candidate_ids)
         grades: dict[UUID, float] = {}
+        # Only the staged PostgreSQL source supplies pooled grades.
+        pooled: dict[UUID, float] | None = {} if staged else None
         if advice is not None:
-            # PostgreSQL only: a grade whose fingerprint does not match its
-            # fact loses its grade and its semantic membership, and the rest
-            # of the answer stands (slice 6, design note 2b, decision 6).
-            # SQLite with Graphiti discards the whole answer, as before.
-            discard: set[UUID] | None = (
-                set() if self._store.dialect == "postgres" else None
-            )
+            # A mismatched fingerprint costs its fact its grade and semantic
+            # membership. The remaining validated candidates still count.
+            discard: set[UUID] = set()
             try:
+                readable = {identity: admitted[identity] for identity in allowed}
                 grades = semantic_ranking.reconcile(
-                    advice,
-                    {identity: admitted[identity] for identity in allowed},
-                    discard,
-                    recipe=self._embedding_recipe,
+                    advice, readable, discard, recipe=self._embedding_recipe
                 )
+                if pooled is not None:
+                    pooled = semantic_ranking.reconcile_pooled(
+                        advice, readable, discard, recipe=self._embedding_recipe
+                    )
             except Exception:
                 # Reconciliation failed for the envelope as a whole.
                 on_invalid()
@@ -1181,22 +1253,31 @@ class CairnMemory:
                 semantic_degraded = True
                 allowed.intersection_update(catalogue_ids)
             else:
-                if discard is not None:
-                    # PostgreSQL supplies pooled hits in order, then any
-                    # grade-only IDs. Valid grades always confer membership.
-                    semantic_ids = set(grades)
-                    counts: Counter[Scope] = Counter()
-                    for identity in advice.candidate_ids:
-                        if identity not in allowed or identity in discard:
-                            continue
-                        partition = admitted[identity].scope
-                        if counts[partition] < _SEMANTIC_LIMIT:
-                            semantic_ids.add(identity)
-                            counts[partition] += 1
+                # PostgreSQL supplies pooled hits in order, then any
+                # grade-only IDs. Valid grades always confer membership.
+                semantic_ids = set(grades)
+                counts: Counter[Scope] = Counter()
+                for identity in advice.candidate_ids:
+                    if identity not in allowed or identity in discard:
+                        continue
+                    partition = admitted[identity].scope
+                    if counts[partition] < _SEMANTIC_LIMIT:
+                        semantic_ids.add(identity)
+                        counts[partition] += 1
+                # Only members' pooled grades order (fused/v2).
+                if pooled is not None:
+                    pooled = {
+                        i: g
+                        for i, g in pooled.items()
+                        if i in semantic_ids and i not in discard
+                    }
         vectors: recall_pipeline.VectorEvidence | None = None
         if advice is not None:
             vectors = recall_pipeline.VectorEvidence(
-                grades, frozenset(semantic_ids), bounded_membership=staged
+                grades,
+                frozenset(semantic_ids),
+                bounded_membership=staged,
+                pooled=pooled,
             )
         elif (
             self._semantic_evidence is None
@@ -1207,9 +1288,30 @@ class CairnMemory:
             vectors = recall_pipeline.VectorEvidence(
                 {}, frozenset(semantic_ids), graded=False
             )
+        # Descriptors take part on the fused/v2 path alone,
+        # and are read only then: here, after admission, the trust filter
+        # and any narrowing above, for the allowed set alone, in this same
+        # read, so that what ranking receives is exactly what the caller may
+        # read. On every other path no descriptor is read.
+        keys = (
+            _search_keys(connection, frozenset(allowed), scope.realm)
+            if recall_pipeline.fused_v2(vectors)
+            else {}
+        )
         facts = [admitted[identity] for identity in allowed]
+        # Descriptors are search keys: their identifiers join the
+        # identifier keys, their subjects and questions the words document.
+        # Subjects are not passed for the subject cap.
+        undescribed = _SearchKeys("", ())
         candidates = [
-            recall_pipeline.Candidate(f.fact_id, f.body, f.recorded_at, None)
+            recall_pipeline.Candidate(
+                f.fact_id,
+                f.body,
+                f.recorded_at,
+                None,
+                identifiers=keys.get(f.fact_id, undescribed).identifiers,
+                descriptor_text=keys.get(f.fact_id, undescribed).text,
+            )
             for f in facts
         ]
         known: dict[tuple[UUID, ...], dict[UUID, UUID]] = {}
@@ -1428,6 +1530,7 @@ class CairnMemory:
                     intent=command.intent,
                     fold=_fold,
                     predecessors=_predecessors,
+                    connection=connection,
                 )
                 # A predecessor is disclosed like any hit: built, budgeted
                 # and audited from the same snapshot.
@@ -1829,7 +1932,7 @@ class CairnMemory:
                 kept_descriptors: list[MemoryDescriptors] = []
                 # Public history only: suggest's internal reads discard
                 # descriptors, so they must not spend its budget.
-                if _descriptors and self._store.dialect == "postgres":
+                if _descriptors:
                     for fact in chosen:
                         described = _fact_descriptors(connection, fact.fact.fact_id)
                         if described is None:

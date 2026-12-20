@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Compare a runtime's pinned versions with upstream releases.
 
-Two runtimes are checked. In the self-built FalkorDB runtime the image scan
-sees only Ubuntu packages: Redis and the FalkorDB module are compiled from
-source and carry no package metadata, so falling behind on them never fails a
-scan. The PostgreSQL runtime is pinned by image digest, so it never moves to a
+The PostgreSQL runtime is pinned by image digest, so it never moves to a
 newer PostgreSQL or pgvector patch by itself. Read-only, no credentials: it
 uses `gh api` when present, otherwise unauthenticated GitHub API calls.
 
-FalkorDB runtime pins come from `deploy/falkordb/build.sh`, or with
-`--container` from the OCI labels of a running runtime container. With
-`--postgres-container` they come from a running PostgreSQL container:
-PostgreSQL from its `PG_VERSION` and `PG_MAJOR` environment entries, pgvector
-from the extension's control file, copied out with `docker cp` so that nothing
-runs inside the container. `--status` also writes the result as JSON for a
+`--postgres-container` names a running PostgreSQL container: PostgreSQL comes
+from its `PG_VERSION` and `PG_MAJOR` environment entries, pgvector from the
+extension's control file, copied out with `docker cp` so that nothing runs
+inside the container. `--status` also writes the result as JSON for a
 scheduler to pick up.
 
 Exit 0 when every pin is the newest patch on its line, 1 when any is
@@ -23,7 +18,6 @@ behind-patch, 2 when the check itself could not run.
 from __future__ import annotations
 
 import argparse
-import base64
 import io
 import json
 import re
@@ -36,10 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-BUILD_SCRIPT = REPOSITORY_ROOT / "deploy/falkordb/build.sh"
 STABLE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
-HASHED = re.compile(r"^hash redis-(\d+\.\d+\.\d+)\.tar\.gz ", re.MULTILINE)
 # PostgreSQL release tags since version 10: REL_<major>_<minor>.
 POSTGRES_TAG = re.compile(r"^REL_(\d+)_(\d+)$")
 CONTROL_VERSION = re.compile(r"^default_version\s*=\s*'([^']+)'\s*$", re.MULTILINE)
@@ -77,36 +68,6 @@ def fetch(path: str, fixtures: Path | None) -> Any:
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
-
-
-def pins(build_script: Path) -> dict[str, str]:
-    text = build_script.read_text()
-    found = dict(
-        re.findall(r"^(falkor_commit|redis_version)=(\S+)$", text, re.MULTILINE)
-    )
-    if set(found) != {"falkor_commit", "redis_version"}:
-        raise CurrencyError(f"{build_script}: Redis or FalkorDB pin missing")
-    return found
-
-
-def container_pins(name: str) -> dict[str, str]:
-    result = subprocess.run(
-        ["docker", "inspect", "--format", "{{json .Config.Labels}}", name],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if result.returncode:
-        raise CurrencyError(f"docker inspect {name} failed")
-    labels = json.loads(result.stdout) or {}
-    version = re.fullmatch(
-        r"redis-(\d+\.\d+\.\d+)_falkordb-\S+",
-        labels.get("org.opencontainers.image.version", ""),
-    )
-    commit = labels.get("org.opencontainers.image.revision", "")
-    if not version or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise CurrencyError(f"{name}: image labels carry no Redis and FalkorDB pins")
-    return {"falkor_commit": commit, "redis_version": version[1]}
 
 
 def postgres_pins(name: str) -> dict[str, str]:
@@ -177,16 +138,6 @@ def text(version: Version, prefix: str) -> str:
     return prefix + ".".join(map(str, version))
 
 
-def stable_releases(repo: str, fixtures: Path | None) -> dict[Version, str]:
-    releases = fetch(f"repos/{repo}/releases?per_page=100", fixtures)
-    found = {}
-    for release in releases:
-        version = parse(release["tag_name"])
-        if version and not release["draft"] and not release["prerelease"]:
-            found[version] = release.get("body") or ""
-    return found
-
-
 def report(
     component: str,
     pinned: Version,
@@ -223,58 +174,6 @@ def report(
     return f"{label}: " + "; ".join([status, *details]), newest > pinned
 
 
-def redis(version: str, fixtures: Path | None) -> tuple[str, bool]:
-    pinned = parse(version)
-    if pinned is None:
-        raise CurrencyError(f"redis_version {version!r} is not major.minor.patch")
-    releases = stable_releases("redis/redis", fixtures)
-    readme = fetch("repos/redis/redis-hashes/contents/README", fixtures)
-    hashed = {
-        parse(v) for v in HASHED.findall(base64.b64decode(readme["content"]).decode())
-    }
-    # A release counts once its tarball hash is published, as build.sh needs it.
-    available = {v for v in releases if v in hashed}
-    notes = []
-    unhashed = sorted(v for v in releases if v not in hashed and v[:2] == pinned[:2])
-    if unhashed:
-        notes.append(
-            "not yet in redis-hashes: " + ", ".join(text(v, "") for v in unhashed)
-        )
-    # Hashed or not: a security release must be reported as soon as it exists.
-    security = sorted(
-        v
-        for v in releases
-        if v[:2] == pinned[:2]
-        and v > pinned
-        and re.search(r"\bSECURITY\b", releases[v])
-    )
-    if security:
-        notes.append("SECURITY in " + ", ".join(text(v, "") for v in security))
-    return report("redis", pinned, available, "", notes)
-
-
-def falkordb(commit: str, fixtures: Path | None) -> tuple[str, bool]:
-    refs = fetch("repos/FalkorDB/FalkorDB/git/matching-refs/tags/v", fixtures)
-    tagged = []
-    for ref in refs:
-        version = parse(ref["ref"].removeprefix("refs/tags/"))
-        target = ref["object"]
-        if version is None:
-            continue
-        if target["type"] == "tag":
-            target = fetch(
-                f"repos/FalkorDB/FalkorDB/git/tags/{target['sha']}", fixtures
-            )["object"]
-        if target["sha"] == commit:
-            tagged.append(version)
-    if len(tagged) != 1:
-        raise CurrencyError(
-            f"falkor_commit {commit[:12]} is not exactly one release tag"
-        )
-    available = set(stable_releases("FalkorDB/FalkorDB", fixtures))
-    return report("falkordb", tagged[0], available, "v", [f"commit {commit[:12]}"])
-
-
 def postgresql(version: str, fixtures: Path | None) -> tuple[str, bool]:
     pinned = tuple(int(part) for part in version.split("."))
     refs = fetch("repos/postgres/postgres/git/matching-refs/tags/REL_", fixtures)
@@ -297,13 +196,9 @@ def pgvector(version: str, fixtures: Path | None) -> tuple[str, bool]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--build-script", type=Path, default=BUILD_SCRIPT)
-    source.add_argument(
-        "--container", help="read FalkorDB runtime pins from this container's labels"
-    )
-    source.add_argument(
+    parser.add_argument(
         "--postgres-container",
+        required=True,
         help="read PostgreSQL and pgvector versions from this running container",
     )
     parser.add_argument(
@@ -314,21 +209,11 @@ def main(argv: list[str] | None = None) -> int:
     lines: list[str] = []
     error = ""
     try:
-        if args.postgres_container:
-            found = postgres_pins(args.postgres_container)
-            results = [
-                postgresql(found["postgres_version"], args.fixtures),
-                pgvector(found["pgvector_version"], args.fixtures),
-            ]
-        else:
-            if args.container:
-                pinned = container_pins(args.container)
-            else:
-                pinned = pins(args.build_script)
-            results = [
-                redis(pinned["redis_version"], args.fixtures),
-                falkordb(pinned["falkor_commit"], args.fixtures),
-            ]
+        found = postgres_pins(args.postgres_container)
+        results = [
+            postgresql(found["postgres_version"], args.fixtures),
+            pgvector(found["pgvector_version"], args.fixtures),
+        ]
         lines = [line for line, _ in results]
         code = 1 if any(behind for _, behind in results) else 0
     except Exception as exc:

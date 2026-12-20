@@ -39,12 +39,9 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustTransition,
 )
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import StoreConnection
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     FailureCode,
     FailureDetail,
@@ -344,20 +341,7 @@ def _stored_grant_segments(scope_segments: str) -> tuple[ScopeSegment, ...]:
 
 
 def _stored_grant_uuid(value: str) -> UUID:
-    """The single reader of a grant UUID column (``grant_id``, ``principal_id``,
-    ``issued_by``).
-
-    ``ck_grants_grant_id`` (and its siblings on the other two columns) bound
-    ``length = 36`` plus a GLOB character class — but ``?`` matches *any*
-    character and the negative class ``NOT GLOB '*[^0-9a-f-]*'`` permits
-    ``-`` anywhere, so the GLOB constrains shape only, not that the dashes
-    sit in the canonical positions. ``'0000000--0000-4000-8000-000000000000'``
-    passes every CHECK and is 36 characters of only hex digits and dashes,
-    but ``UUID(value)`` raises a raw, uncoded ``ValueError`` on it — the same
-    failure mode as every other unguarded column in this function, on a
-    column previously judged total by assuming the GLOB was total rather
-    than checking it against SQLite.
-    """
+    """Parse a stored grant identity. The schema checks its text shape."""
     try:
         return UUID(value)
     except ValueError as error:
@@ -365,19 +349,7 @@ def _stored_grant_uuid(value: str) -> UUID:
 
 
 def _stored_credential_uuid(value: str) -> UUID:
-    """The single reader of ``credentials.principal_id``.
-
-    Weaker than the grant columns ``_stored_grant_uuid`` guards, not stronger:
-    that column carries no CHECK of its own (migration 0002), only a foreign
-    key to ``principals.principal_id``, whose CHECK is the same shape-only
-    GLOB proved non-total above. So the same
-    ``'0000000--0000-4000-8000-000000000000'`` survives every constraint and
-    raises a raw, uncoded ``ValueError`` here.
-
-    Its own code rather than ``grant_uuid_malformed``: the defect is on a
-    credential row, and an audit reason naming a grant would misdirect the
-    operator who has to go and find it.
-    """
+    """Parse the identity on a credential row and report a credential-specific code."""
     try:
         return UUID(value)
     except ValueError as error:
@@ -420,13 +392,7 @@ def _stored_grant_timestamp(value: str) -> datetime:
     """The single reader of a stored grant timestamp (``expires_at`` or
     ``created_at``).
 
-    ``ck_grants_expires_at`` and ``ck_grants_created_at`` pin the *shape* —
-    27 characters matching the canonical GLOB — but nothing checks that the
-    instant exists, so ``2026-13-45T99:99:99.000000Z`` is a row SQLite
-    accepts. ``parse_timestamp`` answers that with ``CatalogueStorageError``,
-    which is neither a ``CustodyValueError`` nor an ``AuditValueError`` and so
-    would escape every command's typed-denial handling entirely. Converting
-    here reuses the storage layer's own code as the audit reason rather than
+    Reuse the storage layer's own code as the audit reason rather than
     inventing vocabulary, mirroring
     ``cairn.authority.mutations._stored_timestamp``.
     """

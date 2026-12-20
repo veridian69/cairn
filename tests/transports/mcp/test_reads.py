@@ -14,10 +14,9 @@ without mypy refusing a second module of that name.
 
 import hashlib
 import json
-import sqlite3
 import threading
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import count
@@ -29,16 +28,12 @@ import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from support.store import catalogue_store
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import composed_at, store_for
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.projection.delivery import deliver_projection_outbox
 from cairn.projection.memory import MemoryIndex
@@ -64,9 +59,9 @@ SCOPE: dict[str, object] = {"realm": REALM, "segments": [REPO]}
 MCP_HEADERS = {"Content-Type": "application/json", "Accept": "application/json"}
 
 # See tests/transports/v1/test_auth.py for this literal's provenance: a
-# published example key, so the corpus carries no real credential.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
-AWS_RULE = "cairn.secret/v1/upstream/AWSKeyDetector"
+# fabricated corpus positive, never a real credential.
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
+AWS_RULE = "cairn.secret/v2/provider-token"
 
 KEY_ONE = "aaaaaaaa-1111-4111-8111-111111111111"
 
@@ -89,8 +84,8 @@ def make_config(tmp_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=credentials_path),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
-    migrate_catalogue(config, lambda: NOW)
     return config
 
 
@@ -104,8 +99,7 @@ def granted_credential(
     """One principal with one grant over ``acme/repo:cairn`` carrying
     exactly the named operations, and credentials against it on demand."""
     timestamp = canonical_timestamp(NOW)
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)",
             (REALM, timestamp),
@@ -140,14 +134,12 @@ def granted_credential(
                 timestamp,
             ),
         )
-        connection.commit()
     ordinals = count(1)
 
     def issue() -> str:
         credential_id = UUID(f"{next(ordinals):08x}-6666-4666-8666-666666666666")
         minted = mint_token(credential_id, lambda size: bytes(range(size)))
-        with _open_write_connection(data_path, create=False) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with catalogue_rows.write(data_path) as connection:
             connection.execute(
                 "INSERT INTO credentials "
                 "(credential_id, principal_id, verifier, created_at, expires_at) "
@@ -160,7 +152,6 @@ def granted_credential(
                     expires_at,
                 ),
             )
-            connection.commit()
         return f"Bearer {minted.text}"
 
     return issue
@@ -248,19 +239,17 @@ def audit_arguments(
 
 
 def events(data_path: Path, chain_kind: str) -> list[dict[str, Any]]:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        found = connection.execute(
-            "SELECT canonical_event FROM audit_events "
-            "WHERE chain_kind = ? ORDER BY sequence",
-            (chain_kind,),
-        ).fetchall()
+    found = catalogue_rows.rows(
+        data_path,
+        "SELECT canonical_event FROM audit_events "
+        "WHERE chain_kind = ? ORDER BY sequence",
+        (chain_kind,),
+    )
     return [json.loads(row[0]) for row in found]
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_audit_read_returns_the_bare_body_and_appends_its_own_event(
     tmp_path: Path,
 ) -> None:
@@ -289,6 +278,7 @@ async def test_the_audit_read_returns_the_bare_body_and_appends_its_own_event(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_fact_round_trips_through_the_retrieve_tool(tmp_path: Path) -> None:
     """P-44 through the second transport: the tool reaches the pipeline
     ``test_retrieve_route.py`` proves and answers with the same bare
@@ -298,16 +288,20 @@ async def test_a_fact_round_trips_through_the_retrieve_tool(tmp_path: Path) -> N
     token = issue()
     index = MemoryIndex()
 
-    async with running(build_application(config, index_adapter=index)) as client:
+    application, handle = composed_at(
+        config.paths.data, lambda: build_application(config, index_adapter=index)
+    )
+    async with running(application) as client:
         ingested = await call(
             client, token, "ingest", ingest_arguments(KEY_ONE, "the build is green")
         )
         fact_id = structured(ingested)["result"]["fact_ids"][0]
         # Stand in for the delivery loop, deterministically: this test is
-        # about the tool, and the loop has its own lifecycle tests.
+        # about the tool, and the loop has its own lifecycle tests. Through
+        # the server's own store handle, under its lease.
         deliver_projection_outbox(
             CatalogueTransactions(
-                catalogue_store(config.paths.data),
+                handle,
                 writer_gate=threading.Lock(),
                 clock=lambda: NOW,
                 uuid_factory=uuid4,
@@ -315,6 +309,20 @@ async def test_a_fact_round_trips_through_the_retrieve_tool(tmp_path: Path) -> N
             index,
             clock=lambda: NOW,
         )
+        # The index itself finds the fact by the test's query in the
+        # partition of SCOPE, spelled here: on PostgreSQL retrieval also
+        # matches catalogue words when the index has nothing.
+        partition = (
+            REALM
+            + "\n"
+            + json.dumps(
+                [{"id": REPO["identifier"], "kind": REPO["kind"]}],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        assert set(index._facts) == {UUID(fact_id)}
+        assert index.search("build", 1000, (partition,)) == (UUID(fact_id),)
         result = await call(
             client,
             token,
@@ -334,6 +342,7 @@ async def test_a_fact_round_trips_through_the_retrieve_tool(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_the_instance_tool_reports_what_the_instance_route_reports(
     tmp_path: Path,
 ) -> None:
@@ -367,6 +376,7 @@ async def test_the_instance_tool_reports_what_the_instance_route_reports(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_argument_to_the_instance_tool_is_unknown_field(
     tmp_path: Path,
 ) -> None:
@@ -386,6 +396,7 @@ async def test_an_argument_to_the_instance_tool_is_unknown_field(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -402,16 +413,17 @@ async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
     token = issue()
     hostile = {"kind": "repo", "identifier": AWS_EXAMPLE_KEY}
 
-    async with running(build_application(config)) as client:
-        result = await call(
-            client, token, "read-audit-events", audit_arguments([hostile])
-        )
-        metrics = await client.get("/metrics")
+    with catalogue_scan.recording(config.paths.data) as sent:
+        async with running(build_application(config)) as client:
+            result = await call(
+                client, token, "read-audit-events", audit_arguments([hostile])
+            )
+            metrics = await client.get("/metrics")
 
     failure = failure_of(result)
     assert failure["code"] == "secret_rejected"
     assert failure["detail"] == {
-        "policy": "cairn.secret/v1",
+        "policy": "cairn.secret/v2",
         "rule": AWS_RULE,
         "field_path": "scope_prefix[0].identifier",
     }
@@ -420,7 +432,7 @@ async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
     assert events(config.paths.data, "realm") == []
     (denial,) = events(config.paths.data, "instance")
     assert denial["action_code"] == "audit-read"
-    assert denial["reason_code"] == "secret_upstream_awskeydetector"
+    assert denial["reason_code"] == "secret_provider_token"
     assert denial["requested_scope"] is None
     assert denial["source_scope"] is None
     assert denial["target_scope"] is None
@@ -429,8 +441,8 @@ async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
         hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
     )
     captured = capsys.readouterr()
-    catalogue = (config.paths.data / CATALOGUE_FILENAME).read_bytes()
-    assert AWS_EXAMPLE_KEY.encode() not in catalogue
+    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY) == []
+    assert sent.find(AWS_EXAMPLE_KEY) == []
     assert AWS_EXAMPLE_KEY not in json.dumps(result)
     assert AWS_EXAMPLE_KEY not in captured.out
     assert AWS_EXAMPLE_KEY not in captured.err
@@ -439,6 +451,7 @@ async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_scope_on_retrieve_is_screened_too(
     tmp_path: Path,
 ) -> None:
@@ -464,40 +477,42 @@ async def test_a_secret_bearing_scope_on_retrieve_is_screened_too(
     failure = failure_of(result)
     assert failure["code"] == "secret_rejected"
     assert failure["detail"] == {
-        "policy": "cairn.secret/v1",
+        "policy": "cairn.secret/v2",
         "rule": AWS_RULE,
         "field_path": "scope.segments[0].identifier",
     }
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_exact_evidence_round_trip_rest_mcp_and_restart(tmp_path: Path) -> None:
-    from cairn.evidence.attic import SqliteAttic
     from cairn.evidence.delivery import deliver_evidence_outbox
-    from cairn.runtime.config import AtticConfig, GraphitiConfig
+    from cairn.evidence.pg_attic import PostgresAttic
+    from cairn.runtime.config import AtticConfig
 
     config = make_config(tmp_path).model_copy(
-        update={
-            "attic": AtticConfig(enabled=True),
-            "graphiti": GraphitiConfig(enabled=False),
-        }
+        update={"attic": AtticConfig(enabled=True)}
     )
     token = granted_credential(config.paths.data, operations=["ingest", "retrieve"])()
     payload = "Synthetic source\nGrüezi, Zürich — café.\n"
     args = ingest_arguments(KEY_ONE, "synthetic evidence assertion")
     args["evidence_payload"] = payload
-    async with running(build_application(config)) as client:
+    application, handle = composed_at(
+        config.paths.data, lambda: build_application(config)
+    )
+    async with running(application) as client:
         ingested = structured(await call(client, token, "ingest", args))
         evidence_id = ingested["result"]["evidence_id"]
-        deliver_evidence_outbox(
-            CatalogueTransactions(
-                catalogue_store(config.paths.data),
-                writer_gate=threading.Lock(),
-                clock=lambda: NOW,
-                uuid_factory=uuid4,
-            ),
-            SqliteAttic(config.paths.data),
+        # Through the server's own store handle, under its lease, into the
+        # Attic table (``PostgresAttic``), as ``memory_support`` delivers.
+        transactions = CatalogueTransactions(
+            handle,
+            writer_gate=threading.Lock(),
             clock=lambda: NOW,
+            uuid_factory=uuid4,
+        )
+        deliver_evidence_outbox(
+            transactions, PostgresAttic(transactions), clock=lambda: NOW
         )
         arguments = {"scope": SCOPE, "evidence_id": evidence_id}
         expected = {
@@ -541,7 +556,11 @@ async def test_exact_evidence_round_trip_rest_mcp_and_restart(tmp_path: Path) ->
         assert unknown.status_code == 400
         unauthenticated = await client.post("/v1/read-evidence", content="{")
         assert unauthenticated.status_code == 401
-    async with running(build_application(config)) as client:
+    # The restart: a new server, once the first has let go of the lease.
+    restarted_application, _ = composed_at(
+        config.paths.data, lambda: build_application(config)
+    )
+    async with running(restarted_application) as client:
         assert (
             structured(await call(client, token, "read-evidence", arguments))
             == expected
@@ -553,6 +572,7 @@ async def test_exact_evidence_round_trip_rest_mcp_and_restart(tmp_path: Path) ->
     "code,status,retry",
     [("evidence_pending", 503, "after-delay"), ("evidence_corrupt", 500, "never")],
 )
+@pytest.mark.postgres
 async def test_exact_evidence_failures_keep_rest_mcp_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, status: int, retry: str
 ) -> None:
@@ -595,6 +615,7 @@ async def test_exact_evidence_failures_keep_rest_mcp_parity(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.postgres
 async def test_exact_evidence_refuses_expired_or_revoked_credentials(
     tmp_path: Path, revoked: bool
 ) -> None:
@@ -605,13 +626,12 @@ async def test_exact_evidence_refuses_expired_or_revoked_credentials(
         expires_at=None if revoked else canonical_timestamp(NOW),
     )()
     if revoked:
-        with _open_write_connection(config.paths.data, create=False) as connection:
+        with catalogue_rows.write(config.paths.data) as connection:
             connection.execute(
                 "INSERT INTO credential_revocations (credential_id, revoked_at, revoked_by, reason_code) "
                 "SELECT credential_id, ?, principal_id, 'test' FROM credentials",
                 (canonical_timestamp(NOW),),
             )
-            connection.commit()
     async with running(build_application(config)) as client:
         response = await client.post(
             "/v1/read-evidence", content="{", headers={"Authorization": token}

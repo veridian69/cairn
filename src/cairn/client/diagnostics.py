@@ -7,7 +7,7 @@ from uuid import UUID
 import httpx
 
 from cairn.catalogue.audit import Classification, Scope
-from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.timestamps import parse_timestamp
 from cairn.catalogue.transactions import FailureCode, RetryClass
 from cairn.client.errors import FailureMetadata
 from cairn.client.types import (

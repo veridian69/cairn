@@ -1,8 +1,7 @@
-"""Session operations exercise real SQLite custody boundaries, never model calls."""
+"""Session operations exercise real PostgreSQL custody boundaries, never model calls."""
 
 import importlib
 import json
-import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +24,6 @@ from cairn.authority.mutations import CairnAuthority, validate_ingest_payload
 from cairn.authority.session_codec import future_ingest
 from cairn.authority.sessions import CairnSessions
 from cairn.catalogue.audit import Classification, Scope
-from cairn.catalogue.sqlite import _open_write_connection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -107,7 +105,7 @@ def _revoking(
 
 
 def _one_write(catalogue: Catalogue) -> list[int]:
-    return [1 if catalogue.backend == "postgres" else 0]
+    return [(1)]
 
 
 @pytest.fixture
@@ -239,9 +237,13 @@ def test_preparation_rejects_invalid_or_secret_output_without_storage(
     if case == "envelope":
         response, observations = "\x01" * 16000, ()
     if case == "secret_response":
-        response = "-----BEGIN RSA PRIVATE KEY-----"
+        response = "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
     if case == "secret_body":
-        observations = (api.DurableObservation("-----BEGIN RSA PRIVATE KEY-----"),)
+        observations = (
+            api.DurableObservation(
+                "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+            ),
+        )
     if case == "times":
         observations = (
             api.DurableObservation("one", observed_at=f._NOW),
@@ -601,15 +603,15 @@ def test_secret_abandonment_has_no_raw_audit_or_storage(
     catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     service, sid, tid, _ = _start(tmp_path, api)
-    secret = "-----BEGIN RSA PRIVATE KEY-----"
+    material = "MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+    secret = f"-----BEGIN RSA PRIVATE KEY----- {material}"
     denied = _call(service, "abandon", api.AbandonTurn(f._SCOPE, sid, tid, secret))
     assert isinstance(denied, Rejected) and denied.failure.code == "secret_rejected"
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_abandonments") == [
         (0,)
     ]
-    assert secret not in repr(
-        f._rows(tmp_path, "SELECT canonical_event FROM audit_events")
-    )
+    audit = repr(f._rows(tmp_path, "SELECT canonical_event FROM audit_events"))
+    assert secret not in audit and material not in audit
 
 
 def test_instance_binding_is_rechecked_and_unknown_owner_stays_opaque(
@@ -668,7 +670,7 @@ def test_operation_records_are_immutable_and_bind_real_audit_receipts(
     catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:
     """The receipt links, on both backends. The records' immutability
-    triggers are SQLite's in the test below; on PostgreSQL cairn_app holds
+    the catalogue trigger suite checks immutability. The serving role holds
     neither DELETE nor UPDATE on these tables, so the privilege refuses
     first, the triggers are tests/catalogue/test_pg_triggers.py's, and the
     foreign keys are the server's own, never switched off."""
@@ -683,29 +685,6 @@ def test_operation_records_are_immutable_and_bind_real_audit_receipts(
         assert isinstance(event, bytes)
         assert json.loads(event)["mutation_id"] == mid
         assert event_id is not None
-
-
-@pytest.mark.sqlite_only
-def test_session_records_refuse_delete_and_update_by_sqlite_trigger(
-    catalogue: Catalogue, tmp_path: Path, api: ModuleType
-) -> None:
-    _prepared(tmp_path, api)
-    with _open_write_connection(tmp_path, create=False) as connection:
-        for table in (
-            "memory_sessions",
-            "memory_session_operations",
-            "memory_session_turns",
-            "memory_session_preparations",
-        ):
-            for sql in (
-                f"DELETE FROM {table}",
-                f"UPDATE {table} SET mutation_id = mutation_id",
-            ):
-                with pytest.raises(
-                    sqlite3.IntegrityError, match="immutable_session_record"
-                ):
-                    connection.execute(sql)
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_visit_replay_and_clock_rollback_never_advance_automatically(

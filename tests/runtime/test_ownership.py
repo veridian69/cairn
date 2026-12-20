@@ -30,18 +30,16 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from support.postgres import PostgresDatabase
 
 from cairn.catalogue import pg_lease, postgres_store
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import PgLogin, initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
-from cairn.catalogue.sqlite_store import SqliteStore
 from cairn.catalogue.store import StoreError
 from cairn.catalogue.verification import _rebuild_scope_index, verify_catalogue
 from cairn.operations import pg_tools
 from cairn.runtime import ownership
 from cairn.runtime.config import CairnConfig, ConfigError, HttpConfig, PathConfig
 from cairn.runtime.config import StoreConfig as Store
-from cairn.runtime.lease import DataDirectoryLease, LeaseError
+from cairn.runtime.lease import LeaseError
 from cairn.runtime.ownership import (
     ABSENT_CLIENT_CERTIFICATE,
     ABSENT_CLIENT_KEY,
@@ -113,7 +111,7 @@ LOGIN_KEYWORDS = frozenset(
 )
 
 
-def _config(tmp_path: Path, store: Store | None = None) -> CairnConfig:
+def _config(tmp_path: Path, store: Store) -> CairnConfig:
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
     return CairnConfig(
@@ -372,16 +370,9 @@ def test_pgservice_refuses_the_start_named_not_valued(
     assert error.__context__ is None and error.__cause__ is None
 
 
-def test_without_a_store_pgservice_is_not_consulted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PGSERVICE", "hostile")
-    assert open_owner(_config(tmp_path)).login is None
-
-
 @pytest.mark.parametrize(
     "unrelated",
-    ["PG_CAIRN_SERVICE_HOST", "PGVECTOR_PORT", "PGFOO_BAR", "PGSERVICEFILE", "PGHOST"],
+    ["PG_EXAMPLE_HOST", "PG_EXAMPLE_PORT", "PGFOO_BAR", "PGSERVICEFILE", "PGHOST"],
 )
 def test_other_pg_variables_do_not_refuse_a_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unrelated: str
@@ -1224,8 +1215,6 @@ def standins(monkeypatch: pytest.MonkeyPatch) -> _Events:
             recorded.events.append("release")
 
     class Store:
-        dialect = "postgres"
-
         def __init__(
             self,
             login: PgLogin,
@@ -1414,84 +1403,18 @@ def test_a_startup_refusal_keeps_its_closed_code(
     assert standins.events == ["acquire", "release"]
 
 
-# --- SQLite: today's objects, order and codes -------------------------------------
-
-
-def test_sqlite_ownership_is_the_data_directory_lease_and_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def resolve(*arguments: Any, **options: Any) -> Any:
-        raise AssertionError("resolved")
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
+def test_open_owner_carries_the_configured_login(tmp_path: Path) -> None:
+    config = _config(tmp_path, _store(tmp_path))
     owner = open_owner(config)
-    owned = owner.acquire()
-    assert isinstance(owned.store, SqliteStore)
-    assert owned.store.data_path == config.paths.data
-    assert owned.dialect == "sqlite"
-    owned.check()
-    rival = DataDirectoryLease(config.paths.data, INSTANCE)
-    with pytest.raises(LeaseError) as caught:
-        rival.acquire()
-    assert caught.value.code == "already_locked"
-    with pytest.raises(LeaseError) as second:
-        open_owner(config).acquire()
-    assert second.value.code == "already_locked"
-    assert owned.store.describe().instance_id == str(INSTANCE)
-    owner.release()
-    rival.acquire()
-    rival.release()
-
-
-def test_sqlite_lease_codes_are_unchanged(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    config.paths.data.rmdir()
-    with pytest.raises(LeaseError) as caught:
-        open_owner(config).acquire()
-    assert caught.value.code == "data_unavailable"
-    assert str(caught.value) == "ownership lease error: data_unavailable"
-
-
-def test_the_order_on_sqlite_is_lease_then_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events: list[str] = []
-
-    class Lease(DataDirectoryLease):
-        def acquire(self) -> None:
-            events.append("lease")
-            super().acquire()
-
-        def release(self) -> None:
-            events.append("release")
-            super().release()
-
-    class Store(SqliteStore):
-        def __init__(self, data_path: Path) -> None:
-            events.append("store")
-            super().__init__(data_path)
-
-    monkeypatch.setattr(ownership, "DataDirectoryLease", Lease)
-    monkeypatch.setattr(ownership, "SqliteStore", Store)
-    owner = open_owner(_config(tmp_path))
-    owner.acquire()
-    owner.release()
-    assert events == ["lease", "store", "release"]
-
-
-def test_an_owner_is_built_for_its_backend(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        Owner(_config(tmp_path, _store(tmp_path)))
+    assert isinstance(owner, Owner)
+    assert owner.login.host == config.store.host
+    assert owner.login.dbname == config.store.database
 
 
 # --- The server's handle -----------------------------------------------------------
 
 
 class _FakeStore:
-    dialect = "sqlite"
-
     def __init__(self) -> None:
         self.opened: list[str] = []
 
@@ -1523,8 +1446,8 @@ def _enter(block: AbstractContextManager[Any]) -> Any:
 
 
 def test_an_unbound_handle_admits_nothing() -> None:
-    handle = ServingStore("sqlite")
-    assert handle.dialect == "sqlite" and not handle.used
+    handle = ServingStore()
+    assert not handle.used
     with pytest.raises(StoreError, match=NOT_OPEN):
         handle.describe()
     for open_block in (handle.read, handle.write, handle.resolve):
@@ -1534,7 +1457,7 @@ def test_an_unbound_handle_admits_nothing() -> None:
 
 def test_a_bound_handle_reaches_the_store() -> None:
     store = _FakeStore()
-    handle = ServingStore("sqlite")
+    handle = ServingStore()
     handle.bind(store)  # type: ignore[arg-type]
     assert handle.describe() == "identity"  # type: ignore[comparison-overlap]
     assert [_enter(b()) for b in (handle.read, handle.write, handle.resolve)] == [
@@ -1549,7 +1472,7 @@ def test_admission_is_at_entry() -> None:
     """A block obtained before ``close()`` and entered after it is refused,
     and the store's own block is never opened; one entered before goes on."""
     store = _FakeStore()
-    handle = ServingStore("sqlite")
+    handle = ServingStore()
     handle.bind(store)  # type: ignore[arg-type]
     early = handle.write()
     late_read, late_resolve = handle.read(), handle.resolve()
@@ -1565,7 +1488,7 @@ def test_admission_is_at_entry() -> None:
 
 
 def test_a_handle_is_bound_once_and_close_is_final() -> None:
-    handle = ServingStore("sqlite")
+    handle = ServingStore()
     handle.bind(_FakeStore())  # type: ignore[arg-type]
     assert handle.used
     with pytest.raises(LeaseError) as caught:
@@ -1573,20 +1496,29 @@ def test_a_handle_is_bound_once_and_close_is_final() -> None:
     assert caught.value.code == "data_unavailable"
     handle.close()
     handle.close()
-    closed = ServingStore("sqlite")
+    closed = ServingStore()
     closed.close()
     assert closed.used
     with pytest.raises(LeaseError):
         closed.bind(_FakeStore())  # type: ignore[arg-type]
 
 
-def test_a_handle_takes_a_store_of_its_dialect() -> None:
-    with pytest.raises(ValueError):
-        ServingStore("postgres").bind(_FakeStore())  # type: ignore[arg-type]
+def test_rebinding_a_handle_cannot_redirect_store_calls() -> None:
+    store = _FakeStore()
+    rival = _FakeStore()
+    handle = ServingStore()
+    handle.bind(store)  # type: ignore[arg-type]
+
+    with pytest.raises(LeaseError):
+        handle.bind(rival)  # type: ignore[arg-type]
+    blocks = (handle.read(), handle.write(), handle.resolve())
+    assert [_enter(block) for block in blocks] == ["read", "write", "resolve"]
+    assert store.opened == ["read", "write", "resolve"]
+    assert rival.opened == []
 
 
 def test_a_block_of_the_handle_is_entered_once() -> None:
-    handle = ServingStore("sqlite")
+    handle = ServingStore()
     handle.bind(_FakeStore())  # type: ignore[arg-type]
     block = handle.read()
     _enter(block)
@@ -1594,19 +1526,23 @@ def test_a_block_of_the_handle_is_entered_once() -> None:
         _enter(block)
 
 
-def test_a_handle_on_a_real_sqlite_store(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    handle = ServingStore("sqlite")
-    handle.bind(SqliteStore(config.paths.data))
-    assert handle.describe().instance_id == str(INSTANCE)
-    with handle.read() as connection:
-        row = connection.execute(
-            "SELECT instance_id FROM catalogue_metadata"
-        ).fetchone()
-    assert row[0] == str(INSTANCE)
-    with handle.write() as connection:
-        connection.rollback()
+@pytest.mark.postgres
+def test_a_handle_on_a_real_postgres_store(pg_config: CairnConfig) -> None:
+    owner = open_owner(pg_config)
+    owned = owner.acquire()
+    try:
+        handle = ServingStore()
+        handle.bind(owned.store)
+        assert handle.describe().instance_id == str(INSTANCE)
+        with handle.read() as connection:
+            row = connection.execute(
+                "SELECT instance_id FROM catalogue_metadata"
+            ).fetchone()
+        assert row is not None and row[0] == str(INSTANCE)
+        with handle.write() as connection:
+            connection.rollback()
+    finally:
+        owner.release()
 
 
 # --- PostgreSQL, on the server ------------------------------------------------------
@@ -1699,10 +1635,9 @@ def test_hostile_libpq_variables_change_nothing_the_login_decides(
 ) -> None:
     """Each variable set against the configured server: another address
     and port, TLS required (this server has none), session settings, a
-    client encoding, and a service file naming yet another endpoint (not
-    read: without PGSERVICE no service is). The owner still acquires, publishes and serves on the configured
-    server, as the configured role, with the configured session; and the
-    unrelated variables a Kubernetes service link creates refuse nothing."""
+    client encoding, and an unused service file. The owner still acquires,
+    publishes and serves on the configured server with the configured role
+    and session. Unrelated ambient variables also leave startup unaffected."""
     services = tmp_path / "pg_service.conf"
     services.write_text(
         "[hostile]\nhostaddr=192.0.2.1\nport=1\nsslmode=require\n"
@@ -1716,8 +1651,8 @@ def test_hostile_libpq_variables_change_nothing_the_login_decides(
         "PGOPTIONS": "-c work_mem=7777kB -c search_path=hostile",
         "PGCLIENTENCODING": "LATIN1",
         "PGSERVICEFILE": str(services),
-        "PG_CAIRN_SERVICE_HOST": "192.0.2.2",
-        "PGVECTOR_PORT": "tcp://192.0.2.3:5432",
+        "PG_EXAMPLE_HOST": "192.0.2.2",
+        "PG_EXAMPLE_PORT": "tcp://192.0.2.3:5432",
     }.items():
         monkeypatch.setenv(name, value)
     before, _ = _gate(admin)
@@ -1946,24 +1881,6 @@ def test_no_command_publishes_to_another_instances_database(
     assert _gate(admin)[0] == before[0] + 1
 
 
-def test_the_sqlite_runner_and_restore_refuse_a_postgres_config(
-    tmp_path: Path,
-) -> None:
-    """Behind the CLI's own refusal: called directly, neither reads the
-    bundle nor touches paths.data."""
-    from cairn.catalogue.migration import MigrationError
-    from cairn.operations.restore import RestoreError, restore_bundle
-
-    config = _config(tmp_path, _store(tmp_path))
-    with pytest.raises(MigrationError) as migration:
-        migrate_catalogue(config, lambda: NOW)
-    assert migration.value.code == "not_supported_on_postgres"
-    with pytest.raises(RestoreError) as restore:
-        restore_bundle(config, tmp_path / "absent-bundle")
-    assert restore.value.code == "not_supported_on_postgres"
-    assert os.listdir(config.paths.data) == []
-
-
 # --- An interrupt anywhere in acquisition (review round 1, G3) ---------------------
 
 
@@ -2005,20 +1922,6 @@ def test_an_interrupt_after_the_store_is_built_closes_its_pool_and_lease(
     assert closed[:2] == ["pool", "lease"]
     assert _app_sessions(admin, database.app.user) == 0
     _free(database)
-
-
-def test_an_interrupt_after_the_sqlite_store_is_built_releases_the_lease(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    monkeypatch.setattr(ownership, "Owned", _InterruptedOwned)
-    owner = open_owner(config)
-    with pytest.raises(KeyboardInterrupt):
-        owner.acquire()
-    rival = DataDirectoryLease(config.paths.data, INSTANCE)
-    rival.acquire()
-    rival.release()
 
 
 @pytest.mark.postgres
@@ -2072,37 +1975,6 @@ def _interrupted_once(
     return calls
 
 
-def _sqlite_free(config: CairnConfig) -> None:
-    rival = DataDirectoryLease(config.paths.data, INSTANCE)
-    rival.acquire()
-    rival.release()
-
-
-@pytest.mark.parametrize("path", ["release", "unwind"])
-def test_an_interrupted_sqlite_lease_release_leaves_it_for_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
-) -> None:
-    """release: the owner's release() interrupted at the lease's entry;
-    unwind: an interrupted acquisition whose unwinding is interrupted
-    there too. Either way the lease stays registered and a later release()
-    ends it."""
-    config = _config(tmp_path)
-    migrate_catalogue(config, lambda: NOW)
-    owner = open_owner(config)
-    if path == "unwind":
-        monkeypatch.setattr(ownership, "Owned", _InterruptedOwned)
-    else:
-        owner.acquire()
-    calls = _interrupted_once(monkeypatch, DataDirectoryLease, "release")
-    with pytest.raises(KeyboardInterrupt):
-        owner.acquire() if path == "unwind" else owner.release()
-    with pytest.raises(LeaseError):
-        DataDirectoryLease(config.paths.data, INSTANCE).acquire()
-    owner.release()
-    assert calls == ["release", "release"]
-    _sqlite_free(config)
-
-
 @pytest.mark.postgres
 @pytest.mark.parametrize(
     ("path", "target"),
@@ -2133,11 +2005,20 @@ def test_an_interrupt_at_the_entry_of_each_end_leaves_it_for_release(
     cls: type = (
         postgres_store.PostgresStore if target == "store" else pg_lease.PostgresLease
     )
+    release = PostgresLease.release
     calls = _interrupted_once(
         monkeypatch, cls, "close" if target == "store" else "release"
     )
     with pytest.raises(KeyboardInterrupt):
         owner.acquire() if path == "unwind" else owner.release()
+    if target == "lease":
+        rival = PostgresLease(database.app.login(), run_id=uuid4())
+        try:
+            with pytest.raises(LeaseError) as caught:
+                rival.acquire()
+            assert caught.value.code == "already_locked"
+        finally:
+            release(rival)
     owner.release()
     assert len(calls) == 2
     assert _app_sessions(admin, database.app.user) == 0

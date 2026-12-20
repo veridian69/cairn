@@ -18,7 +18,7 @@ from cairn.authority.retrieval import (
     _covering_retrieve_grants,
     _load_candidates,
 )
-from cairn.catalogue.sqlite import CatalogueStorageError
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.transactions import FailureCode, MutationRejection, Rejected
 
 if TYPE_CHECKING:
@@ -191,9 +191,7 @@ def suggest(
                 return recalled
             work_bytes += recalled.budget_consumed
             exhausted |= recalled.budget_exhausted
-            degraded |= recalled.semantic_degraded or (
-                memory._store.dialect == "sqlite" and memory._index is None
-            )
+            degraded |= recalled.semantic_degraded
             policy = recalled.policy
             recalled_facts = {hit.fact.fact_id: hit for hit in recalled.hits}
             for disagreement in recalled.disagreements:

@@ -10,7 +10,7 @@ from uuid import RFC_4122, UUID
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.mutations import IngestAssertion, _ingest_digest
 from cairn.catalogue.audit import Classification, Scope
-from cairn.catalogue.sqlite import parse_timestamp
+from cairn.catalogue.timestamps import parse_timestamp
 from cairn.client.errors import FailureMetadata, MemoryOperationFailure
 from cairn.client.session_types import SessionOperationResult, SessionSnapshot
 from cairn.client.types import DurableObservation, FrozenJSONObject, freeze_object

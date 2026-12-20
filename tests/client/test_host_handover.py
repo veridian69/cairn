@@ -6,13 +6,17 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 import pytest
+from support.script_catalogue import script_catalogue as script_catalogue
 
 from cairn.client import ModelTurn, RecalledMemory, TurnInput
 from cairn.client.types import freeze_object
+from cairn.runtime.config import CairnConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -108,15 +112,19 @@ async def test_cli_gets_only_selected_provider_auth_and_clean_environment(
     assert auth.read_text() == '{"synthetic_provider_login": true}'
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
-async def test_lost_remember_response_never_reinvokes_model(tmp_path: Path) -> None:
+async def test_lost_remember_response_never_reinvokes_model(
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+) -> None:
     calls: list[str] = []
 
     async def fixture(provider: str, task: str, context: TurnInput) -> ModelTurn:
         calls.append(provider)
         return await host.fixture_ask(provider, task, context)
 
-    report = await host.handover(tmp_path, fixture)
+    with script_catalogue() as config:
+        report = await host.handover(config, fixture)
     assert calls == ["codex", "claude", "codex"]
     assert [row["status"] for row in report["receipts"]] == ["committed", "replayed"]
     assert report["catalogue_verification"]["fact_count"] == 2
@@ -130,11 +138,14 @@ async def test_lost_remember_response_never_reinvokes_model(tmp_path: Path) -> N
     assert [row["summary_fact_count"] for row in arrivals] == [0, 1, 2]
 
 
+@pytest.mark.postgres
 @pytest.mark.anyio
 @pytest.mark.parametrize("direction", ["forward", "reverse"])
 @pytest.mark.parametrize("quoted", ["neither", "body", "author"])
 async def test_failed_content_proof_reports_missing_parts_without_response_text(
-    tmp_path: Path, direction: str, quoted: str
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
+    direction: str,
+    quoted: str,
 ) -> None:
     report: dict[str, Any] = {}
     calls = 0
@@ -162,7 +173,8 @@ async def test_failed_content_proof_reports_missing_parts_without_response_text(
     with pytest.raises(
         host.HostFailure, match=f"^{direction}_handover_not_demonstrated$"
     ):
-        await host.handover(tmp_path, incomplete, report)
+        with script_catalogue() as config:
+            await host.handover(config, incomplete, report)
     assert calls == failure_at
     assert report["handover_proofs"][-1] == {
         "direction": direction,
@@ -310,6 +322,7 @@ def test_timeout_reaps_orphan_group_without_signalling_unrelated_process(
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("provider", ["codex", "claude"])
 @pytest.mark.parametrize(
     "malformed",
@@ -330,6 +343,7 @@ def test_malformed_host_output_preserves_prior_receipts_and_invocation_counts(
     capsys: pytest.CaptureFixture[str],
     provider: str,
     malformed: bytes | BaseException,
+    script_catalogue: Callable[[], AbstractContextManager[CairnConfig]],
 ) -> None:
     auth = tmp_path / "synthetic-provider-auth.json"
     auth.write_text('{"synthetic_provider_login":true}')
@@ -380,6 +394,7 @@ def test_malformed_host_output_preserves_prior_receipts_and_invocation_counts(
         return output, b""
 
     monkeypatch.setattr(host, "capture", fake_capture)
+    monkeypatch.setattr(host, "provision", script_catalogue)
     monkeypatch.setattr(sys, "argv", ["host_handover.py", "run"])
     if isinstance(malformed, asyncio.CancelledError):
         with pytest.raises(asyncio.CancelledError):

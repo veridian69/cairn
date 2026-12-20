@@ -3,24 +3,15 @@
 1 to 3). Never imported by ``src/``.
 
 Generation is pytest-driven, because the pinned server and its template
-exist only inside the test plugin. Two steps:
+exist only inside the test plugin. ``generate-pg LOG_DIR OUTPUT`` consumes
+native PostgreSQL shapes from the statement and miss logs and reports
+proposed removals before writing.
 
-1. capture: run the SQLite suite with ``CAIRN_SQL_SHAPE_LOG=<dir>`` (and,
-   before any registry exists, ``--sql-shapes-bootstrap``); the plugin in
-   ``support.sql_shapes`` writes every text it saw and its producer site;
-2. generate: ``uv run --locked python tests/support/pg_statements.py
-   generate <dir>``, which runs the generator test in
-   ``tests/catalogue/test_pg_statement_registry.py`` with
-   ``--sql-shapes-generate=<dir>``. It resolves every shape Cairn produced
-   on a clone of the template, applies the policy, and writes
-   ``src/cairn/catalogue/pg/statements.json``. Beside the captured shapes
-   it registers every member of every dynamic family, enumerated from the
-   code in ``support.pg_families``. ``check <dir>`` lists the registered
-   shapes no captured test issued: one that is a family member is reported
-   as registered by enumeration, and that list must equal the test's own
-   expectation; any other fails.
+The generator registers captured statements, every member of every dynamic
+family in ``support.pg_families``, and explicit declarations from source.
+The check compares the capture and declarations with the packaged registry.
 
-The freshness test, in the same test module, regenerates every entry's
+The freshness test regenerates every entry's
 resolution and the ``effects`` section from the file's own shapes and
 requires equality with the file.
 
@@ -57,6 +48,7 @@ inventoried.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -64,11 +56,11 @@ import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from cairn.catalogue.pg_migration import EXTENSION_STATE, sound_extension
 from cairn.catalogue.pg_statements import FORMAT as REGISTRY_FORMAT
-from cairn.catalogue.pg_statements import postgres_octet_length, postgres_octets
 from cairn.catalogue.sql_scan import (
     Shape,
     SqlScanError,
@@ -86,8 +78,66 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 REGISTRY_PATH = SRC / "cairn" / "catalogue" / "pg" / "statements.json"
-GENERATE_OPTION = "--sql-shapes-generate"
-CHECK_OPTION = "--sql-shapes-check"
+CHECK_OPTION = "--sql-shapes-check-pg"
+
+_SRC_CAIRN = str(SRC / "cairn") + os.sep
+_TESTS = str(ROOT / "tests") + os.sep
+UNATTRIBUTED = "<unattributed>"
+
+
+class Classifier:
+    """Decides a statement's producer from the stack. Built from the
+    tool's lists, so the static tests and this agree."""
+
+    def __init__(
+        self,
+        forwarders: frozenset[tuple[str, str]],
+        adapters: frozenset[str],
+    ) -> None:
+        self._forwarders = forwarders
+        self._adapters = frozenset(str(SRC / path) for path in adapters)
+        self._skip = frozenset(str(SRC / path) for path in SEAM_MODULES)
+        self._cache: dict[tuple[object, int], str | None] = {}
+
+    def producer(self, frame: FrameType | None) -> str | None:
+        """``src/cairn/...py:line`` of the producer, None when the
+        statement is a test's own or an adapter's, or ``UNATTRIBUTED``."""
+        while frame is not None:
+            code = frame.f_code
+            filename = code.co_filename
+            if filename in self._skip:
+                frame = frame.f_back
+                continue
+            key = (code, frame.f_lineno)
+            try:
+                return self._cache[key]
+            except KeyError:
+                pass
+            if filename.startswith(_SRC_CAIRN):
+                relative = Path(filename).relative_to(ROOT).as_posix()
+                if (relative, code.co_qualname) in self._forwarders:
+                    frame = frame.f_back
+                    continue
+                site = (
+                    None
+                    if filename in self._adapters
+                    else f"{relative}:{frame.f_lineno}"
+                )
+            elif filename.startswith(_TESTS):
+                site = None
+            else:
+                # The standard library, site-packages, generated code:
+                # transparent.
+                frame = frame.f_back
+                continue
+            self._cache[key] = site
+            return site
+        return UNATTRIBUTED
+
+
+def default_classifier() -> Classifier:
+    return Classifier(FORWARDERS, ADAPTER_MODULES)
+
 
 # --- The static lists -------------------------------------------------------
 
@@ -95,7 +145,6 @@ CHECK_OPTION = "--sql-shapes-check"
 # opens or adapts connections itself; nothing above the seam does.
 ADAPTER_MODULES = frozenset(
     {
-        "cairn/catalogue/migration.py",
         "cairn/catalogue/pg_definition.py",
         "cairn/catalogue/pg_lease.py",
         "cairn/catalogue/pg_migration.py",
@@ -104,26 +153,14 @@ ADAPTER_MODULES = frozenset(
         "cairn/catalogue/pg_startup.py",
         "cairn/catalogue/postgres_store.py",
         "cairn/catalogue/postgres_verifier.py",
-        "cairn/catalogue/sqlite.py",
-        "cairn/catalogue/sqlite_store.py",
-        "cairn/catalogue/sqlite_verifier.py",
-        "cairn/evidence/attic.py",
-        "cairn/legacy_sqlite/custody.py",
-        "cairn/legacy_sqlite/schema13.py",
-        "cairn/operations/backup.py",
-        "cairn/operations/move.py",
-        "cairn/operations/move_load.py",
         "cairn/operations/pg_backup.py",
         "cairn/operations/pg_restore.py",
         "cairn/operations/pg_tools.py",
-        "cairn/operations/restore.py",
     }
 )
 DRIVERS = frozenset({"sqlite3", "psycopg", "psycopg_pool"})
-# The seam's own modules: a call inside them is not above the seam.
-SEAM_MODULES = frozenset(
-    {"cairn/catalogue/store.py", "cairn/catalogue/sqlite_store.py"}
-)
+# A seam call inside its own module is not above the seam.
+SEAM_MODULES = frozenset({"cairn/catalogue/store.py"})
 SEAM_METHODS = frozenset({"execute", "executemany"})
 
 # Functions that pass their own parameter on as the SQL argument of a seam
@@ -134,7 +171,6 @@ SEAM_METHODS = frozenset({"execute", "executemany"})
 FORWARDERS = frozenset(
     {
         ("src/cairn/authority/gate.py", "fetch_from.<locals>.fetch"),
-        ("src/cairn/catalogue/extraction_cache.py", "ExtractionCacheStore._write"),
         ("src/cairn/catalogue/transactions.py", "_GuardedTransaction.execute"),
         ("src/cairn/catalogue/transactions.py", "_GuardedTransaction.query"),
     }
@@ -149,14 +185,10 @@ NOT_SEAM_CALLS: dict[tuple[str, str], str] = {
     ),
 }
 
-# Sites whose statements run only on PostgreSQL, so that no SQLite capture
-# can issue them (design note 1b), each named as ``site_name`` writes it,
-# with why. ``generate`` registers the literal written at each one under the
-# same policy as a captured statement (``postgres_only``); the execution
-# inventory proves that each ran.
+# Explicit producer declarations. The generator resolves their shapes
+# under the same policy as captured SQL. The inventory proves they ran.
 POSTGRES_ONLY_SITES: dict[str, str] = {
-    # Recall v2 descriptors (slice S2): the SQLite backend refuses them and
-    # has no table for them.
+    # Recall descriptors.
     "src/cairn/authority/mutations.py::_insert_descriptor#1": (
         "a new fact's descriptors, written in its ingest transaction"
     ),
@@ -175,8 +207,35 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/catalogue/verification.py::_descriptor_range#2": (
         "the descriptor bytes of a range between two keys"
     ),
+    "src/cairn/catalogue/verification.py::_derived_page#1": (
+        "the derived descriptors' first metadata page, keys and lengths only"
+    ),
+    "src/cairn/catalogue/verification.py::_derived_page#2": (
+        "a later metadata page of the derived descriptors, after the last key"
+    ),
     "src/cairn/catalogue/verification.py::_verify_derived_descriptors#1": (
-        "the verifier's check that no derived descriptor exists yet"
+        "one derived descriptor's bytes, by key, once its length has passed"
+    ),
+    # The offline derivation pass (recall v3, stage 5), which runs on a
+    # dedicated store. Its INSERT is the one write of
+    # fact_derived_descriptors (test_derive_descriptors_registry).
+    "src/cairn/operations/derive_descriptors.py::_select#1": (
+        "the realm's facts with no author or recipe descriptor, not invalidated"
+    ),
+    "src/cairn/operations/derive_descriptors.py::_body#1": (
+        "one selected fact's body, read just before it is sent"
+    ),
+    "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#1": (
+        "whether the fact gained an author descriptor since selection"
+    ),
+    "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#2": (
+        "whether the fact gained a descriptor of the recipe since selection"
+    ),
+    "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#3": (
+        "whether the fact was invalidated since selection"
+    ),
+    "src/cairn/operations/derive_descriptors.py::_write.<locals>.work#4": (
+        "the derived descriptor row, after its audit event"
     ),
     "src/cairn/evidence/pg_attic.py::record_digest#1": (
         "the record a payload must match, read in the caller's transaction"
@@ -211,9 +270,7 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/evidence/delivery.py::_record_retry.<locals>.work#1": (
         "the one retry record after a known abort, in a transaction of its own"
     ),
-    # The custody verifier's paged reads and checks 3 to 5 (slice 5, design
-    # note 2): SQLite's verifier keeps its one outbox statement and has no
-    # Attic table to read.
+    # The custody verifier's paged reads.
     "src/cairn/catalogue/verification.py::_outbox_page#1": (
         "the evidence outbox's first metadata page, keys and lengths only"
     ),
@@ -247,8 +304,7 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/catalogue/verification.py::_verify_custody_held#1": (
         "check 5, an exact-custody record with neither copy"
     ),
-    # The search repair after custody (slice 5, design note 5): SQLite's
-    # Attic indexes in its own file and has no search table here.
+    # Search repair after custody.
     "src/cairn/evidence/pg_attic.py::PostgresAttic._candidates#1": (
         "R1a, the first page of payloads with no search row"
     ),
@@ -278,8 +334,7 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/evidence/pg_attic.py::PostgresAttic._index.<locals>.work#3": (
         "P, the vector of the folded text"
     ),
-    # The Attic's search (slice 5, design note 4): SQLite's is FTS5 in its
-    # own file.
+    # The Attic's search.
     "src/cairn/evidence/pg_attic.py::PostgresAttic.search#1": (
         "Q, the evidence identities whose search row matches the folded query"
     ),
@@ -290,8 +345,7 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/evidence/pg_attic.py::PostgresAttic.search_bound#1": (
         "QB, the highest payload id with a search row, the paged scan's bound"
     ),
-    # The semantic index (slice 6, PR 6.3; design note 1, decisions 10 to
-    # 12): SQLite's semantic index is Graphiti's, outside the catalogue.
+    # The semantic index.
     "src/cairn/projection/pg_index.py::PostgresIndex.check_space#1": (
         "M1, whether any indexed fact belongs to a different embedding space"
     ),
@@ -395,6 +449,12 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     ),
     "src/cairn/projection/pg_index.py::PostgresIndex._graded#2": (
         "S3, graded recall: pooled hits and their catalogue bodies"
+    ),
+    "src/cairn/authority/memory.py::_search_keys#1": (
+        "the allowed set's author descriptors, by its fact ids alone"
+    ),
+    "src/cairn/authority/memory.py::_search_keys#2": (
+        "the allowed set's derived descriptors, by its fact ids alone"
     ),
 }
 
@@ -1356,14 +1416,6 @@ NODE_RULES: dict[str, dict[str, tuple[Any, ...]]] = {
         "aggtransno": _must(-1),
         "location": _LOCATION,
     },
-    "ROWCOMPAREEXPR": {
-        "rctype": _ignored("which comparison; the operators decide"),
-        "opnos": _reads("the operator of each column pair"),
-        "opfamilies": _reads("the B-tree family of each column pair"),
-        "inputcollids": _reads("the input collation of each column pair"),
-        "largs": _walked(),
-        "rargs": _walked(),
-    },
     "SUBLINK": {
         "subLinkType": _reads("EXISTS, ANY or a scalar sub-select"),
         "subLinkId": _must(0),
@@ -1378,21 +1430,6 @@ NODE_RULES: dict[str, dict[str, tuple[Any, ...]]] = {
         "sortop": _reads("the ordering operator, dispatched through its families"),
         "nulls_first": _ignored("where NULL sorts"),
         "hashable": _ignored("whether the key can be hashed; eqop's families decide"),
-    },
-    "ONCONFLICTEXPR": {
-        "action": _must(1, 2),
-        "arbiterElems": _walked(),
-        "arbiterWhere": _must(None),
-        "constraint": _must(0),
-        "onConflictSet": _walked(),
-        "onConflictWhere": _walked(),
-        "exclRelIndex": _reads("the excluded entry"),
-        "exclRelTlist": _walked(),
-    },
-    "INFERENCEELEM": {
-        "expr": _walked(),
-        "infercollid": _must(0),
-        "inferopclass": _must(0),
     },
     "COALESCEEXPR": {
         "coalescetype": _reads("the result type"),
@@ -1631,7 +1668,7 @@ SUPPORT_ROUTINES: dict[str, str] = {
         "B-tree sort support of text_pattern_ops"
     ),
     "pg_catalog.bttextcmp(text,text)": (
-        "B-tree ordering of text_ops: text operators, sort keys, row comparisons and indexes"
+        "B-tree ordering of text_ops: text operators, sort keys and indexes"
     ),
     "pg_catalog.bttextsortsupport(internal)": (
         "B-tree sort support of text_ops: a real Sort over a text key"
@@ -1771,14 +1808,9 @@ ASSIGNMENT_EXCEPTIONS.update(
     {
         json.dumps([text], ensure_ascii=False): _INCREMENT
         for text in (
-            *(
-                f"UPDATE {table} SET attempts = attempts + 1, last_attempt_at = ?, "
-                "last_failure_code = ? WHERE work_id = ? AND attempts = ? "
-                "RETURNING work_id"
-                for table in ("evidence_outbox", "projection_outbox")
-            ),
-            # Delivery on PostgreSQL's retry record, under the full
-            # predicate (design note 1, decision 13): the same increment.
+            "UPDATE projection_outbox SET attempts = attempts + 1, "
+            "last_attempt_at = ?, last_failure_code = ? "
+            "WHERE work_id = ? AND attempts = ? RETURNING work_id",
             "UPDATE evidence_outbox SET attempts = attempts + 1, "
             "last_attempt_at = ?, last_failure_code = ? WHERE work_id = ? "
             "AND evidence_id = ? AND attempts = ? RETURNING work_id",
@@ -3346,29 +3378,6 @@ class Walker:
         ):
             self.collation(node.get("inputcollid"), node.kind)
 
-    def _rowcompareexpr(self, node: Node) -> None:
-        self._search_operands(node, "largs", "rargs")
-        opnos, families, collations = (
-            node.get("opnos"),
-            node.get("opfamilies"),
-            node.get("inputcollids"),
-        )
-        count = len(node.get("largs") or [])
-        if not all(
-            isinstance(x, Ids) and len(x.values) == count
-            for x in (opnos, families, collations)
-        ):
-            raise PolicyRefusal("row_comparison", "lists of different lengths")
-        for opno, family, collation in zip(
-            opnos.values, families.values, collations.values, strict=True
-        ):
-            self.operator(opno, None, "row comparison")
-            _, left, right, _ = self.catalogue.operator(opno)
-            for proc in self.catalogue.family_procedures(family, left, right):
-                self.support(proc, "row comparison ordering")
-            if TEXT_TYPE in (left, right):
-                self.collation(collation, node.kind)
-
     def _coalesceexpr(self, node: Node) -> None:
         self.type_(node.get("coalescetype"), "COALESCE result")
 
@@ -3426,9 +3435,7 @@ _COLLATION_FIELDS = {
     "FUNCEXPR": "funccollid",
     "AGGREF": "aggcollid",
 }
-_BOOLEAN_KINDS = frozenset(
-    {"BOOLEXPR", "SCALARARRAYOPEXPR", "SUBLINK", "NULLTEST", "ROWCOMPAREEXPR"}
-)
+_BOOLEAN_KINDS = frozenset({"BOOLEXPR", "SCALARARRAYOPEXPR", "SUBLINK", "NULLTEST"})
 
 
 def _result_type(expr: Any) -> int:
@@ -3471,35 +3478,8 @@ def shape_key(shape: Shape) -> str:
     return json.dumps(list(shape.segments), ensure_ascii=False)
 
 
-def postgres_text(sqlite_text: str) -> str:
-    """The text the PostgreSQL store's dialect helpers give where the SQLite
-    store's gave ``sqlite_text``: each ``octets`` and ``octet_length``
-    expression the SQLite helpers write, in code, rewritten by the
-    PostgreSQL ones."""
-    from cairn.catalogue import sqlite_store
-
-    probe = object.__new__(sqlite_store._Connection)
-    column = r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)"
-    rewrites = []
-    for sqlite_helper, postgres_helper in (
-        (probe.octet_length, postgres_octet_length),
-        (probe.octets, postgres_octets),
-    ):
-        prefix, suffix = sqlite_helper("\x00").split("\x00")
-        rewrites.append(
-            (
-                re.compile(re.escape(prefix) + column + re.escape(suffix)),
-                postgres_helper,
-            )
-        )
-    out = []
-    for piece in pieces(sqlite_text):
-        text = piece.text
-        if piece.kind == "code":
-            for pattern, helper in rewrites:
-                text = pattern.sub(lambda m, h=helper: h(m[1]), text)  # type: ignore[misc]
-        out.append(text)
-    return "".join(out)
+# Refuse the retired octet expression even in a static declaration.
+_BLOB_CAST = re.compile(r"\bCAST\s*\([^()]+\s+AS\s+BLOB\s*\)", re.IGNORECASE)
 
 
 # The settings the scanner assumes, pinned for the resolver's transaction
@@ -4263,13 +4243,6 @@ def effects(
 # --- Generation ----------------------------------------------------------------
 
 
-def read_logs(directory: Path) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = []
-    for path in sorted(Path(directory).glob("shapes-*.json")):
-        entries.extend(json.loads(path.read_text(encoding="utf-8")))
-    return entries
-
-
 class CaptureError(ValueError):
     """A shape-log directory that cannot ground a generation or a check."""
 
@@ -4281,9 +4254,10 @@ def capture_entries(directory: Path) -> list[dict[str, Any]]:
     directory = Path(directory)
     if not directory.is_dir():
         raise CaptureError(f"{directory} is not a directory")
-    if not any(directory.glob("shapes-*.json")):
-        raise CaptureError(f"{directory} holds no shapes-*.json log")
-    entries = read_logs(directory)
+    log = directory / PG_SHAPES_FILE
+    if not log.is_file():
+        raise CaptureError(f"{directory} holds no {PG_SHAPES_FILE} log")
+    entries: list[dict[str, Any]] = json.loads(log.read_text(encoding="utf-8"))
     if not any(entry.get("producer") is not None for entry in entries):
         raise CaptureError(f"{directory} records no statement a producer issued")
     return entries
@@ -4292,7 +4266,7 @@ def capture_entries(directory: Path) -> list[dict[str, Any]]:
 def captured(
     entries: list[dict[str, Any]], sites: Sites | None = None
 ) -> dict[Shape, set[str]]:
-    """Each SQLite shape Cairn produced, with its producer sites, each
+    """Each shape Cairn produced, with its producer sites, each
     recorded line resolved to its site. A line that holds no site call
     raises ``SiteUnresolved`` naming every such line."""
     sites = Sites() if sites is None else sites
@@ -4306,14 +4280,14 @@ def captured(
         except SiteUnresolved as error:
             unresolved.add(str(error))
             continue
-        found.setdefault(normalise(entry["sql"])[0], set()).add(site)
+        found.setdefault(Shape(tuple(entry["shape"])), set()).add(site)
     if unresolved:
         raise SiteUnresolved("; ".join(sorted(unresolved)))
     return found
 
 
 def enumerated() -> dict[Shape, set[str]]:
-    """Each SQLite shape of a member of a dynamic family, with its producer
+    """Each shape of a member of a dynamic family, with its producer
     sites (``support.pg_families``)."""
     from support.pg_families import members
 
@@ -4352,14 +4326,46 @@ def listed_path(site: str) -> str:
     return path
 
 
+def _listed_text(node: ast.expr | None) -> str | None:
+    """A declared site's statement text: one string literal, or an f-string
+    whose only interpolations are ``{placeholders}`` inside ``IN (...)``,
+    each read as one ``?``. ``normalise`` folds a list of ``?`` into one
+    shape, so the shape is the one every list length the site builds gives
+    (the families test still requires the site to be listed with
+    ``_SLOTS`` in ``support.pg_families.EXEMPT``). Anything else is None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    parts: list[str] = []
+    for value in node.values:
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            parts.append(value.value)
+        elif (
+            isinstance(value, ast.FormattedValue)
+            and isinstance(value.value, ast.Name)
+            and value.value.id == "placeholders"
+            and value.conversion == -1
+            and value.format_spec is None
+            and parts
+            and parts[-1].endswith("IN (")
+        ):
+            parts.append("?")
+            parts.append("")
+        else:
+            return None
+    # An f-string with no interpolation is not a literal: refused.
+    return "".join(parts) if "?" in parts else None
+
+
 def listed_statement(site: str, tree: ast.Module) -> Shape:
     """The shape of the one statement written at the declared ``site`` of
     ``tree``. Refused, never interpreted: anything but exactly one method
     call of that site name, in a function defined once, whose first
     positional argument is one string literal, in a module with no shared
     line (``refuse_crowded``, as for a recorded statement), resolving back
-    to the site, and unchanged by the dialect translation ``build_document``
-    applies."""
+    to the site, and free of the retired octet expression.
+    """
 
     def refuse(rule: str) -> ListedSiteRefused:
         return ListedSiteRefused(f"{site}: {rule}")
@@ -4395,20 +4401,21 @@ def listed_statement(site: str, tree: ast.Module) -> Shape:
     ):
         raise refuse("arguments unpacked")
     first = call.args[0] if call.args else None
-    if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+    text = _listed_text(first)
+    if text is None:
         raise refuse("the first positional argument is not one string literal")
     line = reported_line(call)
     try:
         resolved = site_at(path, tree, line)
-        shape = normalise(first.value)[0]
+        shape = normalise(text)[0]
     except (SiteUnresolved, SqlScanError) as error:
         raise refuse(type(error).__name__) from None
     if resolved != site:
         raise refuse(f"its line resolves to {resolved}")
-    # The store looks up the literal as written; the generator would
-    # resolve its translation instead.
-    if postgres_shape(shape) != shape:
-        raise refuse("the dialect translation changes it")
+    if any(
+        _BLOB_CAST.search(piece.text) for piece in pieces(text) if piece.kind == "code"
+    ):
+        raise refuse("CAST AS BLOB is not a PostgreSQL octet expression")
     return shape
 
 
@@ -4436,29 +4443,22 @@ def generation_shapes(
     sites: Sites | None = None,
     listed: dict[Shape, set[str]] | None = None,
 ) -> dict[Shape, set[str]]:
-    """What ``generate`` registers: the captured shapes, every member of
-    every dynamic family, so that a family is whole whichever tests ran,
-    and every declared PostgreSQL-only statement. A declared site the
-    capture attributes a statement to runs on SQLite and is refused, as is
-    a declared shape that another input key translates to: the loader
-    refuses two entries with one PostgreSQL key."""
+    """Collect native shapes from the capture, dynamic families and declarations.
+
+    A captured call at a declared site must match its static SQL.
+    """
     shapes = captured(entries, sites)
     listed = postgres_only() if listed is None else listed
-    by_site = {site: shape for shape, found in shapes.items() for site in found}
-    for declared in listed.values():
-        for site in sorted(declared & set(by_site)):
-            text = json.dumps(list(by_site[site].segments))
-            raise ListedSiteRefused(f"{site}: the capture attributes {text} to it")
-    for shape, found in (enumerated() if members is None else members).items():
-        shapes.setdefault(shape, set()).update(found)
-    for shape, declared in listed.items():
-        for other in shapes:
-            if other != shape and postgres_shape(other) == shape:
-                text = json.dumps(list(other.segments))
+    declarations = {site: shape for shape, found in listed.items() for site in found}
+    for shape, found in shapes.items():
+        for site in sorted(found & declarations.keys()):
+            if shape != declarations[site]:
                 raise ListedSiteRefused(
-                    f"{sorted(declared)[0]}: {text} translates to the same shape"
+                    f"{site}: the capture attributes {shape_key(shape)} to it"
                 )
-        shapes.setdefault(shape, set()).update(declared)
+    for source in (enumerated() if members is None else members, listed):
+        for shape, found in source.items():
+            shapes.setdefault(shape, set()).update(found)
     return shapes
 
 
@@ -4481,7 +4481,9 @@ def issued(entries: list[dict[str, Any]]) -> set[Shape]:
     """The shapes a producer issued: SQL only a test issued does not
     exercise an entry."""
     return {
-        normalise(entry["sql"])[0] for entry in entries if entry["producer"] is not None
+        Shape(tuple(entry["shape"]))
+        for entry in entries
+        if entry["producer"] is not None
     }
 
 
@@ -4553,30 +4555,24 @@ def logged_site(frames: list[list[Any]], sites: Sites | None = None) -> str | No
     return None
 
 
-def postgres_shape(shape: Shape) -> Shape:
-    return Shape(tuple(postgres_text(segment) for segment in shape.segments))
-
-
 def build_document(
     connection: Any,
     shapes: dict[Shape, set[str]],
     policy: Policy | None = None,
 ) -> tuple[dict[str, Any], dict[Shape, PolicyRefusal]]:
-    """The registry for ``shapes`` (SQLite shape: sites), and the shapes the
-    policy refused. Runs in one transaction, rolled back."""
+    """Resolve native PostgreSQL shapes and return the registry and refusals.
+    Runs in one transaction, rolled back.
+    """
     refused: dict[Shape, PolicyRefusal] = {}
     statements: list[dict[str, Any]] = []
     try:
         resolver = Resolver(connection, policy)
-        for sqlite_shape, sites in shapes.items():
-            shape = postgres_shape(sqlite_shape)
+        for shape, sites in shapes.items():
             try:
                 entry = resolver.resolve(shape)
             except PolicyRefusal as refusal:
-                refused[sqlite_shape] = refusal
+                refused[shape] = refusal
                 continue
-            if shape != sqlite_shape:
-                entry["sqlite_text"] = list(sqlite_shape.segments)
             entry["sites"] = sorted(sites)
             statements.append(entry)
         writes: dict[str, set[str]] = {}
@@ -4602,8 +4598,8 @@ def build_document(
 def extended_registry(
     connection: Any, texts: Iterable[str], site: str
 ) -> StatementRegistry:
-    """The packaged registry with ``texts``, each resolved here under the
-    same policy, for a test that sends its own statements through a
+    """The packaged registry with native PostgreSQL ``texts``, each resolved
+    here under the same policy, for a test that sends its own statements through a
     PostgreSQL store (addendum point 8). A text the policy refuses raises
     ``PolicyRefusal``; one already registered is refused as a duplicate.
     ``connection`` is the bootstrap superuser's, on a clone of the template;
@@ -4629,12 +4625,157 @@ def dump(document: dict[str, Any]) -> str:
 
 
 def registered_shapes(document: dict[str, Any]) -> dict[Shape, set[str]]:
-    """The file's own shapes, as SQLite shapes with their sites, which is
-    what ``build_document`` takes: freshness regenerates from these."""
+    """The file's shapes and producer sites, used by the freshness test."""
     return {
-        Shape(tuple(e.get("sqlite_text") or e["text"])): set(e["sites"])
-        for e in document["statements"]
+        Shape(tuple(entry["text"])): set(entry["sites"])
+        for entry in document["statements"]
     }
+
+
+# --- Capture from the PostgreSQL suite ----------------------------------------
+#
+# The PostgreSQL store's statement log (``read_statement_log``) records each
+# registered statement a test run executed, its shape and the frames above
+# the store; ``CAPTURE_MISSES_ENV`` adds, on the test side, each statement the
+# store refused as unregistered (``support.catalogue_fixture``), so that a new
+# statement is captured by the run that first fails on it. ``pg_capture``
+# turns both into native shapes, which the generator combines with dynamic
+# families and static declarations.
+#
+CAPTURE_MISSES_ENV = "CAIRN_TEST_PG_CAPTURE_MISSES"
+PG_GENERATE_OPTION = "--sql-shapes-generate-pg"
+OUTPUT_OPTION = "--sql-shapes-output"
+REPORT_OPTION = "--sql-shapes-removals-report"
+PG_SHAPES_FILE = "shapes-postgres.json"
+
+
+def logged_producer(frames: list[list[Any]]) -> str | None:
+    """``logged_site``'s producer as ``path:line``, which ``captured``
+    resolves to its site; None for an adapter's or a test's own SQL."""
+    for path, line, qualname in frames:
+        if (path, qualname) in FORWARDERS:
+            continue
+        if path.removeprefix("src/") in ADAPTER_MODULES:
+            return None
+        return f"{path}:{line}"
+    return None
+
+
+def read_misses(directory: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for path in sorted(Path(directory).glob("pg-misses-*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            records.append(json.loads(line))
+    return records
+
+
+def pg_capture(log: Path, capture: Path) -> int:
+    """Writes the capture of the PostgreSQL run whose statement log (and
+    misses) are under ``log`` into ``capture``; returns how many records it
+    read. Refused when the log holds nothing a producer issued."""
+    records = [
+        record
+        for path in sorted({p.parent for p in Path(log).rglob("pg-*.jsonl")})
+        for record in read_statement_log(path) + read_misses(path)
+    ]
+    entries = [
+        {
+            "method": record["method"],
+            "shape": record["shape"],
+            "producer": logged_producer(record["frames"]),
+        }
+        for record in records
+    ]
+    if not any(entry["producer"] is not None for entry in entries):
+        raise CaptureError(f"{log} records no statement a producer issued")
+    unique = {json.dumps(entry, sort_keys=True) for entry in entries}
+    Path(capture).mkdir(parents=True, exist_ok=True)
+    (Path(capture) / PG_SHAPES_FILE).write_text(
+        json.dumps([json.loads(text) for text in sorted(unique)], indent=1) + "\n",
+        encoding="utf-8",
+    )
+    return len(records)
+
+
+def generate_postgres(connection: Any, capture: Path) -> dict[str, Any]:
+    """The registry the PostgreSQL capture in ``capture`` gives; refused
+    shapes fail."""
+    entries = capture_entries(capture)
+    document, refused = build_document(connection, generation_shapes(entries))
+    if refused:
+        raise AssertionError(
+            {
+                json.dumps(list(s.segments)): f"{r.rule}: {r.detail}"
+                for s, r in refused.items()
+            }
+        )
+    return document
+
+
+ACCEPT_REMOVALS_FLAG = "--accept-removals"
+ACCEPT_REMOVALS_OPTION = "--sql-shapes-accept-removals"
+
+
+class RemovalsRefused(AssertionError):
+    """A generated registry would remove shapes or producer sites from the
+    packaged one, and the removals were not accepted."""
+
+
+def removals(packaged: dict[str, Any], generated: dict[str, Any]) -> dict[str, Any]:
+    """What ``generated`` removes from ``packaged``: each shape it no longer
+    holds, with its sites, and each site a kept shape loses, by shape id
+    (``shape_key``'s SHA-256, 12 hex digits, as ``pg_inventory`` names
+    shapes). A capture that missed tests shows here, not silently."""
+
+    def by_key(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return {
+            hashlib.sha256(shape_key(Shape(tuple(entry["text"]))).encode()).hexdigest()[
+                :12
+            ]: entry
+            for entry in document["statements"]
+        }
+
+    old, new = by_key(packaged), by_key(generated)
+    return {
+        "shapes": {
+            key: sorted(old[key]["sites"]) for key in sorted(set(old) - set(new))
+        },
+        "sites": {
+            key: sorted(set(old[key]["sites"]) - set(new[key]["sites"]))
+            for key in sorted(set(old) & set(new))
+            if set(old[key]["sites"]) - set(new[key]["sites"])
+        },
+    }
+
+
+def removals_text(found: dict[str, Any]) -> str:
+    return (
+        f"generate-pg removes {len(found['shapes'])} shapes and sites of "
+        f"{len(found['sites'])} kept shapes from the packaged registry:\n"
+        + json.dumps(found, indent=1)
+    )
+
+
+def checked_removals(
+    packaged: dict[str, Any],
+    generated: dict[str, Any],
+    accept: bool,
+    report: Path | None = None,
+) -> dict[str, Any]:
+    """``removals``, written to ``report`` when given (accepted or not): a
+    file in a temporary directory ``main_postgres`` made and hands over by
+    ``REPORT_OPTION``, so that it can show the report after pytest's
+    capture; refused unless ``accept``."""
+    found = removals(packaged, generated)
+    if report is not None:
+        Path(report).write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
+    if found["shapes"] or found["sites"]:
+        if not accept:
+            raise RemovalsRefused(
+                f"removals not accepted: rerun with {ACCEPT_REMOVALS_FLAG} "
+                "once each is meant"
+            )
+    return found
 
 
 # --- Command line -----------------------------------------------------------
@@ -4642,23 +4783,38 @@ def registered_shapes(document: dict[str, Any]) -> dict[Shape, set[str]]:
 
 def add_generator_options(group: pytest.OptionGroup) -> None:
     group.addoption(
-        GENERATE_OPTION,
-        metavar="DIR",
-        default=None,
-        help="regenerate statements.json from the shape logs in DIR",
-    )
-    group.addoption(
         CHECK_OPTION,
         metavar="DIR",
         default=None,
         help="list registered shapes no test in the shape logs in DIR issued",
     )
+    group.addoption(
+        PG_GENERATE_OPTION,
+        metavar="DIR",
+        default=None,
+        help="generate a registry from the PostgreSQL capture in DIR (pg_capture)",
+    )
+    group.addoption(
+        ACCEPT_REMOVALS_OPTION,
+        action="store_true",
+        default=False,
+        help="let the PostgreSQL generation remove packaged shapes or sites",
+    )
+    group.addoption(
+        REPORT_OPTION,
+        metavar="FILE",
+        default=None,
+        help="where the PostgreSQL generation hands its removals report back",
+    )
+    group.addoption(
+        OUTPUT_OPTION,
+        metavar="FILE",
+        default=None,
+        help="where the PostgreSQL generation writes its registry",
+    )
 
 
 _GENERATOR_TEST = "tests/catalogue/test_pg_statement_generate.py::test_generate"
-_CHECK_TEST = (
-    "tests/catalogue/test_pg_statement_registry.py::test_every_entry_was_issued"
-)
 
 
 class _Outcome:
@@ -4673,38 +4829,81 @@ class _Outcome:
 
 
 def main(argv: list[str]) -> int:
-    """Runs the generator or the check test, and returns zero only when it
-    ran and passed: a skipped or deselected test (no Docker, no image) is a
-    failure here, never a silent success. A capture directory that cannot
-    ground the run is refused before anything runs or is written. Before
-    any registry exists the run bootstraps (``--sql-shapes-bootstrap``);
-    the generator's module reads no artefact at import."""
-    if len(argv) != 2 or argv[0] not in ("generate", "check"):
-        print("usage: pg_statements.py generate|check SHAPE_LOG_DIR", file=sys.stderr)
-        return 2
+    """Run the generator on a PostgreSQL statement log."""
+    if argv[:1] == ["generate-pg"] and (
+        len(argv) == 3 or len(argv) == 4 and argv[3] == ACCEPT_REMOVALS_FLAG
+    ):
+        return main_postgres(
+            Path(argv[1]).resolve(), Path(argv[2]).resolve(), accept=len(argv) == 4
+        )
+    print(
+        f"usage: generate-pg LOG_DIR OUTPUT [{ACCEPT_REMOVALS_FLAG}]", file=sys.stderr
+    )
+    return 2
+
+
+def main_postgres(log: Path, output: Path, *, accept: bool = False) -> int:
+    """``generate-pg LOG_DIR OUTPUT [--accept-removals]``: the registry from
+    a PostgreSQL run, written to ``OUTPUT``, never to the packaged file
+    unless named. Every shape and producer site it would remove from the
+    packaged registry is reported, and nothing is written unless
+    ``--accept-removals`` is given: a capture that missed tests cannot pass
+    for a smaller registry silently. LOG_DIR
+    is the ``CAIRN_TEST_PG_STATEMENT_LOG`` (and ``CAIRN_TEST_PG_CAPTURE_MISSES``)
+    directory of a run such as::
+
+        CAIRN_TEST_PG_STATEMENT_LOG=LOG_DIR CAIRN_TEST_PG_CAPTURE_MISSES=1 \\
+            CAIRN_REQUIRE_POSTGRES=1 uv run --locked pytest -n 5 -q --no-cov \\
+            -m postgres tests
+    """
+    import tempfile
+
     import pytest
 
-    command, given = argv
-    # Resolved once, before it is validated and before the working
-    # directory changes, so that both uses read the same directory.
-    directory = str(Path(given).resolve())
-    try:
-        capture_entries(Path(directory))
-    except CaptureError as error:
-        print(f"refused: {error}", file=sys.stderr)
-        return 2
-    option = GENERATE_OPTION if command == "generate" else CHECK_OPTION
-    test = _GENERATOR_TEST if command == "generate" else _CHECK_TEST
-    arguments = ["--no-cov", "-q", f"{option}={directory}", test]
-    if not REGISTRY_PATH.exists():
-        from support.sql_shapes import BOOTSTRAP_OPTION
-
-        arguments.insert(0, BOOTSTRAP_OPTION)
-    os.chdir(ROOT)
-    outcome = _Outcome()
-    status = int(pytest.main(arguments, plugins=[outcome]))
-    if status == 0 and test not in outcome.passed:
-        print(f"{test} did not run and pass (skipped or deselected)", file=sys.stderr)
+    # Everything this command makes beside the registry it writes is in one
+    # temporary directory, removed afterwards: it claims and deletes no file
+    # next to OUTPUT.
+    with tempfile.TemporaryDirectory() as work:
+        capture = Path(work) / "capture"
+        report = Path(work) / "removals.json"
+        try:
+            pg_capture(log, capture)
+        except CaptureError as error:
+            print(f"refused: {error}", file=sys.stderr)
+            return 2
+        os.chdir(ROOT)
+        outcome = _Outcome()
+        status = int(
+            pytest.main(
+                [
+                    "--no-cov",
+                    "-q",
+                    "-p",
+                    "no:randomly",
+                    f"{PG_GENERATE_OPTION}={capture}",
+                    f"{OUTPUT_OPTION}={output}",
+                    f"{REPORT_OPTION}={report}",
+                    *([ACCEPT_REMOVALS_OPTION] if accept else []),
+                    _GENERATOR_TEST,
+                ],
+                plugins=[outcome],
+            )
+        )
+        # Shown here, outside pytest's capture, whether the removals were
+        # accepted (the run passed) or refused (it failed).
+        if report.is_file():
+            found = json.loads(report.read_text(encoding="utf-8"))
+            if found["shapes"] or found["sites"]:
+                print(removals_text(found))
+                print(
+                    "removals accepted"
+                    if accept
+                    else f"removals refused: rerun with {ACCEPT_REMOVALS_FLAG}"
+                )
+            else:
+                print("generate-pg removes nothing from the packaged registry")
+    if status == 0 and _GENERATOR_TEST not in outcome.passed:
+        print(f"{_GENERATOR_TEST} did not run and pass", file=sys.stderr)
         return 1
     return status
 

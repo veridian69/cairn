@@ -16,9 +16,10 @@ def _recorded_installation(state_root: Path, name: str = "demo") -> None:
         name,
         create={
             "source": str(state_root / "source-that-may-be-gone"),
-            "mode": "native",
+            "mode": "docker",
+            "store": "postgres",
             "port": 8123,
-            "semantic": True,
+            "semantic": False,
         },
     ):
         pass

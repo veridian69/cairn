@@ -8,17 +8,11 @@ from cairn_install import workflow
 from cairn_install.core import InstallError, open_context
 
 
-@pytest.mark.parametrize(
-    "mode,keep_running",
-    [("native", False), ("docker", False), ("disposable", False), ("disposable", True)],
-)
 @pytest.mark.parametrize("failure", [False, True])
 def test_verified_resume_checks_live_persistent_service_without_new_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
     failure: bool,
-    keep_running: bool,
 ) -> None:
     calls: list[str] = []
     receipt = {
@@ -42,10 +36,6 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
         def close(self) -> None:
             pass
 
-        def wait_foreground(self) -> None:
-            calls.append("hold")
-            raise KeyboardInterrupt
-
         def preflight(self) -> None:
             calls.append("preflight")
 
@@ -54,7 +44,7 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
             self.running = True
 
     backend = Backend()
-    monkeypatch.setattr(workflow, "backend", lambda ctx, **kwargs: backend)
+    monkeypatch.setattr(workflow, "backend", lambda ctx: backend)
 
     def ready(ctx: Any) -> str:
         assert backend.running
@@ -78,7 +68,8 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
         "demo",
         create={
             "source": str(tmp_path),
-            "mode": mode,
+            "mode": "docker",
+            "store": "postgres",
             "port": 19000,
             "semantic": False,
         },
@@ -86,30 +77,21 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
         ctx.state["status"] = "verified"
         ctx.state["receipts"]["ingest"] = receipt
         ctx.save()
-        if failure and (mode != "disposable" or keep_running):
+        if failure:
             with pytest.raises(InstallError, match="wrong identity"):
-                workflow.run_install(ctx, keep_running=keep_running)
+                workflow.run_install(ctx)
             assert ctx.state["status"] == "failed"
         else:
-            assert (
-                workflow.run_install(ctx, keep_running=keep_running)["status"]
-                == "verified"
-            )
-        if mode == "disposable" and not keep_running:
-            assert calls == ["ownership"]
-        else:
-            assert "start" in calls
-            assert "identity" in calls
-            assert ("reads" in calls) != failure
+            assert workflow.run_install(ctx)["status"] == "verified"
+        assert "start" in calls
+        assert "identity" in calls
+        assert ("reads" in calls) != failure
         assert ctx.state["receipts"]["ingest"] == receipt
 
-    if failure and (mode != "disposable" or keep_running):
+    if failure:
         failure = False
         backend.running = False
         with open_context(tmp_path / "state", "demo") as resumed:
-            assert (
-                workflow.run_install(resumed, keep_running=keep_running)["status"]
-                == "verified"
-            )
+            assert workflow.run_install(resumed)["status"] == "verified"
             assert resumed.state["receipts"]["ingest"] == receipt
             assert "reads" in calls

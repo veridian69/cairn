@@ -1,9 +1,7 @@
 """Initial recall-page selection and page assembly over real catalogues."""
 
-import sqlite3
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
 from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -94,8 +92,7 @@ from cairn.catalogue.audit import (
     TrustClass,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite import read_connection
-from cairn.catalogue.store import CatalogueStore, StoreError
+from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -285,22 +282,20 @@ def test_byte_cut_precedes_malformed_promotion_after_the_first_misfit(
 def _unreadable_fact(
     catalogue: Catalogue, path: Path, monkeypatch: pytest.MonkeyPatch, identity: UUID
 ) -> list[tuple[Fetch, tuple[UUID, ...]]]:
-    """Corrupt the PostgreSQL body, or inject its decoding error on SQLite."""
-    if catalogue.backend == "postgres":
-        name = catalogue.name_of(path)
-        assert name is not None
-        with catalogue.tamper(name, "data") as connection:
-            connection.execute(
-                "UPDATE facts SET body = ? WHERE fact_id = ?", (b"\xff", str(identity))
-            )
+    """Corrupt a stored body and record candidate loads."""
+    name = catalogue.name_of(path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "UPDATE facts SET body = ? WHERE fact_id = ?", (b"\xff", str(identity))
+        )
     loads: list[tuple[Fetch, tuple[UUID, ...]]] = []
 
     def unreadable(
         fetch: Fetch, fact_ids: tuple[UUID, ...]
     ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID]]:
         loads.append((fetch, fact_ids))
-        if catalogue.backend == "sqlite" and identity in fact_ids:
-            raise StoreError("store_value_unreadable")
+
         return _load_candidates(fetch, fact_ids)
 
     monkeypatch.setattr(memory, "_load_candidates", unreadable)
@@ -353,7 +348,7 @@ def test_byte_cut_precedes_unreadable_promotion_parent(
     snapshot, position = located
     assert snapshot.fact_ids[position] == oversized
     parent_reads = [ids for _, ids in loads if parent in ids]
-    assert parent_reads == ([(parent,)] if catalogue.backend == "postgres" else [])
+    assert parent_reads == ([(parent,)])
     _, event = _events(tmp_path, cid)
     assert event.draft == base_event.draft
     assert event.draft.outcome is Outcome.ALLOW
@@ -558,11 +553,7 @@ def test_published_snapshot_freezes_scores_and_source_projection(
 def test_recall_page_opens_an_admission_and_a_disclosure_read(
     catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R9 as amended (PostgreSQL slice 6, design note 3, decision 11): two
-    ``read()`` scopes of the store, admission then disclosure, on both
-    backends and with no semantic source, and on PostgreSQL two read
-    admissions sent, each beginning with the store's explicit BEGIN.
-    SQLite's own connections and BEGINs are the test below's."""
+    """The page starts two explicit reads, even with semantics disabled."""
     _seed(tmp_path)
     _ingest_facts(tmp_path, bodies=("snapshot view",))
     service = _pages(tmp_path)
@@ -576,13 +567,7 @@ def test_recall_page_opens_an_admission_and_a_disclosure_read(
         return original_read(self, *args, **kwargs)
 
     monkeypatch.setattr(store, "read", counted)
-    postgres = catalogue.backend == "postgres"
-    # SQLite's record is its trace, the test below's.
-    recorder = (
-        catalogue_scan.recording(tmp_path)
-        if postgres
-        else nullcontext(catalogue_scan.Sent())
-    )
+    recorder = catalogue_scan.recording(tmp_path)
     with recorder as sent:
         result = service.recall_page(
             _agent_actor(),
@@ -591,45 +576,12 @@ def test_recall_page_opens_an_admission_and_a_disclosure_read(
         )
     assert isinstance(result, RecallPageResult)
     assert reads == [1, 1]
-    if postgres:
-        begun = [
-            text
-            for text, _ in sent.statements
-            if text.startswith(postgres_store._BEGIN_READ)
-        ]
-        assert len(begun) == 2
-
-
-@pytest.mark.sqlite_only
-def test_recall_page_opens_two_sqlite_connections_with_one_begin_each(
-    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import cairn.catalogue.sqlite_store as sqlite_store
-
-    _seed(tmp_path)
-    _ingest_facts(tmp_path, bodies=("snapshot view",))
-    statements: list[list[str]] = []
-    opened: list[sqlite3.Connection] = []
-
-    @contextmanager
-    def tracked(path: Path) -> Iterator[sqlite3.Connection]:
-        with read_connection(path) as connection:
-            opened.append(connection)
-            statements.append([])
-            connection.set_trace_callback(statements[-1].append)
-            yield connection
-
-    # The store opens each read connection and issues its one BEGIN itself.
-    monkeypatch.setattr(sqlite_store, "read_connection", tracked)
-    service = _pages(tmp_path)
-    assert service._memory._semantic_evidence is None
-    result = service.recall_page(
-        _agent_actor(), RecallPage(_SCOPE, "snapshot"), correlation_id=_CORRELATION_ID
-    )
-    assert isinstance(result, RecallPageResult)
-    assert len(opened) == len(statements) == 2
-    for trace in statements:
-        assert trace[0] == "BEGIN" and trace.count("BEGIN") == 1
+    begun = [
+        text
+        for text, _ in sent.statements
+        if text.startswith(postgres_store._BEGIN_READ)
+    ]
+    assert len(begun) == 2
 
 
 @pytest.mark.parametrize("kind", ["distinct", "tie"])
@@ -683,10 +635,7 @@ def test_graded_relevance_matches_legacy_order_and_frozen_scores(
 def test_semantic_failure_keeps_marked_lexical_fallback_without_retry(
     catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    """An admitted grade whose body fingerprint does not match is a whole
-    failure on SQLite only; PostgreSQL drops that one grade (slice 6,
-    design note 2b, decision 6; test_semantic_ranking.py's
-    test_one_stale_grade_beside_a_good_one_by_backend)."""
+    """An embedding or packet failure falls back to words. A stale fingerprint drops one grade."""
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
     document = packet(api, old, recent)
@@ -739,7 +688,7 @@ def test_semantic_failure_keeps_marked_lexical_fallback_without_retry(
     assert isinstance(result, RecallPageResult)
     assert isinstance(baseline, RecallPageResult)
     assert source.calls == 1 and legacy.attempts == 0
-    if failure == "eligible-body" and catalogue.backend == "postgres":
+    if failure == "eligible-body":
         assert not result.semantic_degraded
         assert [
             (h.memory.fact.fact_id, h.memory.relevance_score) for h in result.hits
@@ -843,9 +792,7 @@ def test_pages_traverse_snapshot_without_loss_or_duplication(
     assert seen == expected and not page.facts_remaining
     sizes = [min(3, len(expected) - index) for index in range(0, len(expected), 3)]
     # recall-page does not fold, so ranking reads no writers.
-    assert list(map(len, _attribution_reads(sent))) == (
-        sizes if catalogue.backend == "postgres" else [1] * len(expected)
-    )
+    assert list(map(len, _attribution_reads(sent))) == (sizes)
 
 
 def test_replayed_cursor_returns_same_page_and_interned_token(
@@ -1126,10 +1073,7 @@ def test_too_small_continuation_precedes_unreadable_lookahead(
     first_read, *lookahead_reads = loads
     fetch, chunk = first_read
     assert len(chunk) == 128 and chunk[0] == remaining
-    if catalogue.backend == "postgres":
-        assert lookahead_reads == [(fetch, (unreadable,)), first_read]
-    else:
-        assert lookahead_reads == []
+    assert lookahead_reads == [(fetch, (unreadable,)), first_read]
     _, event = _events(tmp_path, cid)
     assert event.draft == base_event.draft
     assert event.draft.outcome is Outcome.DENY

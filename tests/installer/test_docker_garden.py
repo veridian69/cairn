@@ -21,6 +21,7 @@ from cairn_install.core import Context, InstallError, open_context
 from cairn_install.docker import Backend
 from cairn_install.docker_assets import render_compose
 
+from .pg_support import POSTGRES_IMAGE, is_store_command, pulled_image, store_secrets
 from .test_docker import OWNER_LABELS, FakeContext
 from .test_docker_blitz_backends import OWNER, DockerContext
 
@@ -50,6 +51,7 @@ def test_compose_garden_uses_only_network_namespace_and_own_storage(
 ) -> None:
     document = yaml.safe_load(
         render_compose(
+            postgres_image=POSTGRES_IMAGE,
             image="cairn:owned",
             garden_image="garden:owned",
             garden_port=18443,
@@ -57,7 +59,6 @@ def test_compose_garden_uses_only_network_namespace_and_own_storage(
             root=tmp_path,
             instance_id=OWNER["io.cairn.install.instance"],
             run_id=OWNER["io.cairn.install.run"],
-            semantic=False,
         )
     )
     services = document["services"]
@@ -278,6 +279,7 @@ def test_actual_compose_accepts_garden_and_excludes_it_by_default(
     compose = tmp_path / "compose.yaml"
     compose.write_text(
         render_compose(
+            postgres_image=POSTGRES_IMAGE,
             image="cairn:owned",
             garden_image="garden:owned",
             garden_port=18443,
@@ -285,7 +287,6 @@ def test_actual_compose_accepts_garden_and_excludes_it_by_default(
             root=tmp_path,
             instance_id="test-instance",
             run_id="test-run",
-            semantic=False,
         )
     )
     command = ["docker", "compose", "-f", str(compose), "-p", "garden-test"]
@@ -296,7 +297,7 @@ def test_actual_compose_accepts_garden_and_excludes_it_by_default(
         check=True,
         timeout=10,
     )
-    assert default.stdout.splitlines() == ["cairn"]
+    assert sorted(default.stdout.splitlines()) == ["cairn", "postgres"]
     all_services = subprocess.run(
         [*command, "--profile", "garden", "config", "--format", "json"],
         capture_output=True,
@@ -309,35 +310,24 @@ def test_actual_compose_accepts_garden_and_excludes_it_by_default(
     assert document["services"]["garden-secret-init"]["network_mode"] == "none"
 
 
-# Digests of the renders produced by main 63030582 for these exact inputs,
-# re-pinned once for the deliberate switch to `restart: always` (so
-# that a host hard reset recovers). Regenerate only from main; a mismatch means an existing
-# install would change. host.json keeps main's digest; the test applies the
-# one authorised change, /memory/v1 to /memory/v2 in cairn_url, explicitly.
+# The digest of host.json as main 63030582 rendered it for these exact
+# inputs. Regenerate only from main; a mismatch means an existing install
+# would change. The test applies the one authorised change, /memory/v1 to
+# /memory/v2 in cairn_url, explicitly. (main's Compose digests were of a
+# SQLite installation's render, which this installer no longer produces;
+# test_docker_postgres.py pins the PostgreSQL render.)
 MAIN_LEGACY_DIGESTS = {
-    "plain compose": "174514654159cc8feab1e30146d40163e112f699540266cce6c2106c164bb8a7",
-    "garden compose": "1bc576cc47308703d7cbd3bee06e084474fc9ad0a660bf2d0407078bab9266dc",
     "garden host.json": "f959748c05dbb8959b22de29bd771416a991eab7d051a350fbcd0481cc8a4c33",
 }
 
 
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_legacy_renders_are_byte_identical_to_main(
+def test_legacy_garden_host_json_is_byte_identical_to_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(garden, "gateway_config", lambda ctx, **kw: {"fixed": kw})
-    plain = FakeContext(tmp_path)
-    Backend(cast(Context, plain)).prepare()
-    assert _digest(plain.root / "compose.yaml") == MAIN_LEGACY_DIGESTS["plain compose"]
-
-    (tmp_path / "garden").mkdir()
-    ctx = garden_context(tmp_path / "garden")
+    ctx = garden_context(tmp_path)
     backend = Backend(cast(Context, ctx))
     backend.prepare()
-    assert _digest(ctx.root / "compose.yaml") == MAIN_LEGACY_DIGESTS["garden compose"]
     backend.garden_prepare()
     rendered = (ctx.root / "garden" / "host.json").read_bytes()
     v1, v2 = b"/memory/v1/diagnose", b"/memory/v2/diagnose"
@@ -362,6 +352,7 @@ def test_garden_publish_address_uses_compose_port_syntax(
 ) -> None:
     document = yaml.safe_load(
         render_compose(
+            postgres_image=POSTGRES_IMAGE,
             image="cairn:owned",
             garden_image="garden:owned",
             garden_port=18443,
@@ -370,7 +361,6 @@ def test_garden_publish_address_uses_compose_port_syntax(
             root=tmp_path,
             instance_id=OWNER["io.cairn.install.instance"],
             run_id=OWNER["io.cairn.install.run"],
-            semantic=False,
         )
     )
     assert set(document["services"]["cairn"]["ports"]) == {
@@ -441,7 +431,8 @@ class DockerSim:
     """
 
     def __init__(self) -> None:
-        self.images: dict[str, dict[str, Any]] = {}
+        # The pulled PostgreSQL image is present, as after a preflight.
+        self.images: dict[str, dict[str, Any]] = pulled_image()
         self.containers: dict[str, dict[str, Any]] = {}
         self.volumes: dict[str, dict[str, str]] = {}
         self.log: list[list[str]] = []
@@ -482,6 +473,8 @@ class DockerSim:
     def _run(self, command: list[str]) -> str:
         if command[:2] == ["docker", "compose"]:
             return self._compose(command)
+        if is_store_command(command, "secrets"):
+            return store_secrets(command)
         if command[1:3] == ["network", "ls"]:
             return ""
         if command[1:3] == ["image", "ls"]:
@@ -739,7 +732,10 @@ def _state_root(root: Path) -> Path:
 
 def _bind(ctx: Context, sim: DockerSim) -> Backend:
     ctx.command = sim.command  # type: ignore[method-assign]
-    return Backend(ctx)
+    backend = Backend(ctx)
+    # What a preflight records; these tests start from prepare.
+    backend._docker.setdefault("postgres_image", POSTGRES_IMAGE)  # noqa: SLF001
+    return backend
 
 
 def _open(root: Path, *, create: bool = False) -> Any:
@@ -747,6 +743,7 @@ def _open(root: Path, *, create: bool = False) -> Any:
     if create:
         options = {
             "mode": "docker",
+            "store": "postgres",
             "port": PLAIN_PORT,
             "semantic": False,
             "source": str(root / "source"),
@@ -793,11 +790,10 @@ def _expected_garden_compose(
         root=ctx.root,
         instance_id=ctx.instance_id,
         run_id=ctx.run_id,
-        semantic=False,
         garden_image=backend.garden_image,
         garden_port=GARDEN_PORT,
         garden_listen=listen,
-        falkordb_local=False,
+        postgres_image=POSTGRES_IMAGE,
     )
 
 
@@ -808,8 +804,7 @@ def _expected_plain_compose(ctx: Context, backend: Backend) -> str:
         root=ctx.root,
         instance_id=ctx.instance_id,
         run_id=ctx.run_id,
-        semantic=False,
-        falkordb_local=False,
+        postgres_image=POSTGRES_IMAGE,
     )
 
 
@@ -850,7 +845,7 @@ def _assert_attached(
         assert ctx.state["garden"]["attach"]["phase"] == "recreated"
         assert ctx.pending_replacements() == {}
     assert sim.builds.count(backend.garden_image) == builds
-    assert sim.running_services() == {"cairn"}
+    assert sim.running_services() == {"cairn", "postgres"}
 
 
 def stat_mode(path: Path) -> int:
@@ -1046,8 +1041,8 @@ def _assert_detached(
         assert (retained == {"volume": f"{backend.project}_garden-data"}) == (
             not delete_data
         )
-    assert {c["service"] for c in sim.containers.values()} == {"cairn"}
-    assert sim.running_services() == {"cairn"}
+    assert {c["service"] for c in sim.containers.values()} == {"cairn", "postgres"}
+    assert sim.running_services() == {"cairn", "postgres"}
     assert sim.garden_image_ids(backend.garden_image) == []
     assert f"{backend.project}_garden-tls" not in sim.volumes
     assert (f"{backend.project}_garden-data" in sim.volumes) is not delete_data
@@ -1167,7 +1162,10 @@ def test_detach_of_garden_installed_with_cairn_renders_the_plain_layout(
         assert (ctx.root / "compose.yaml").read_text() == _expected_plain_compose(
             ctx, backend
         )
-    assert {c["service"] for c in daemon.sim.containers.values()} == {"cairn"}
+    assert {c["service"] for c in daemon.sim.containers.values()} == {
+        "cairn",
+        "postgres",
+    }
     assert f"{backend.project}_garden-data" in daemon.sim.volumes
 
 
@@ -1201,7 +1199,7 @@ def test_stopped_cairn_stays_stopped_through_attach_and_detach(
     assert any(c["service"] == "cairn" for c in daemon.sim.containers.values())
     with _open(tmp_path) as ctx:
         _bind(ctx, daemon.sim).start()
-    assert daemon.sim.running_services() == {"cairn"}
+    assert daemon.sim.running_services() == {"cairn", "postgres"}
 
     with _open(tmp_path) as ctx:
         backend = _bind(ctx, daemon.sim)
@@ -1417,7 +1415,7 @@ class GardenHookSim(DockerSim):
     def command(self, argv: Sequence[str], **kwargs: Any) -> str:
         command = list(argv)
         self.calls.append((command, kwargs))
-        if command[:2] == ["docker", "run"]:
+        if command[:2] == ["docker", "run"] and not is_store_command(command):
             self.log.append(command)
             if command[-1] == "--version":
                 return self.version
@@ -2009,6 +2007,8 @@ def test_garden_snapshot_export_and_delete_use_expected_commands(
         assert snapshot_id == SNAPSHOT_ID
         command = next(c for c in hook_daemon.sim.log if "snapshot" in c)
         assert command[len(backend._compose) :] == [
+            "--profile",
+            "store-init",
             "--profile",
             "garden",
             "run",

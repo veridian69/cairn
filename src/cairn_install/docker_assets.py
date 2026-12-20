@@ -5,11 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-FALKORDB_IMAGE = (
-    "cairn.local/falkordb-runtime@sha256:"
-    "0000000000000000000000000000000000000000000000000000000000000000"
-)
-
 _SECRET_INIT = """\
 import os
 import stat
@@ -43,25 +38,6 @@ def publish(target, expected, uid):
         os.unlink(temporary)
 
 
-def install(source, target, uid):
-    value = Path(source).read_bytes()
-    if not value.strip() or b"\\x00" in value or b"\\n" in value.rstrip(b"\\r\\n"):
-        raise SystemExit("credential source must contain exactly one line")
-    publish(target, value.rstrip(b"\\r\\n") + b"\\n", uid)
-
-
-def main():
-    install("/source/falkordb-password", "/target/cairn/falkordb-password", 65532)
-    install("/source/openai-api-key", "/target/cairn/openai-api-key", 65532)
-    password = Path("/source/falkordb-password").read_bytes().rstrip(b"\\r\\n")
-    config = Path("/target/falkordb/cairn.conf")
-    expected_config = b"requirepass " + password + b"\\n"
-    publish(config, expected_config, 10001)
-    os.chown("/target/falkordb-data", 10001, 0)
-
-
-if __name__ == "__main__":
-    main()
 """
 
 
@@ -87,10 +63,22 @@ def _labels(instance_id: str, run_id: str, indent: str) -> str:
     )
 
 
-def render_config(instance_id: str, *, semantic: bool) -> str:
-    graphiti = "  enabled: false"
-    if semantic:
-        graphiti = "  enabled: true\n  host: falkordb\n  port: 6379"
+# The catalogue on the project's `postgres` service, verified against the
+# server certificate's DNS:postgres with the installation's private CA. Both
+# files come from the `store-secrets` volume, which only Cairn mounts.
+_STORE_CONFIG = """\
+store:
+  host: postgres
+  port: 5432
+  database: cairn
+  user: cairn_app
+  password_file: /var/run/secrets/cairn-store/cairn_app
+  sslmode: verify-full
+  sslrootcert: /var/run/secrets/cairn-store/ca.crt
+"""
+
+
+def render_config(instance_id: str) -> str:
     return f"""\
 schema_version: cairn.config/v1
 instance_id: {instance_id}
@@ -103,11 +91,209 @@ paths:
   credentials: /var/run/secrets/cairn
 attic:
   enabled: true
-graphiti:
-{graphiti}
-delivery:
+{_STORE_CONFIG}delivery:
   interval_seconds: 5
 """
+
+
+def render_pg_hba() -> str:
+    """The PostgreSQL service's client authentication, bind-mounted read-only
+    and named by `hba_file`, so the copy initdb writes is never read."""
+    return """\
+# SCRAM-SHA-256 only. The local socket serves the image's own first-run
+# initialisation; every TCP connection must be TLS: there is no `host` line.
+#
+# TYPE   DATABASE  USER  ADDRESS  METHOD
+local    all       all            scram-sha-256
+hostssl  all       all   all      scram-sha-256
+"""
+
+
+def _postgres_assets(
+    *, image: str, postgres_image: str, root: Path, instance_id: str, run_id: str
+) -> tuple[str, str, str, str, str]:
+    """Cairn's extra mount and gate, the services, volumes and secrets."""
+    secrets = root / "postgres/secrets"
+    cairn_mount = """
+      - type: volume
+        source: store-secrets
+        target: /var/run/secrets/cairn-store
+        read_only: true"""
+    cairn_depends = """
+    depends_on:
+      postgres:
+        condition: service_healthy"""
+    # Reuse only the atomic publisher: the CA certificate and the application
+    # role's password, nothing else, in a root-owned directory Cairn traverses.
+    code = (
+        _SECRET_INIT
+        + """
+names = ("ca.crt", "cairn_app")
+# A run killed inside publish() leaves its own temporary file, which would
+# otherwise refuse every later run. Only this container writes here.
+for stale in os.listdir("/target"):
+    if stale.startswith(".install-") and stat.S_ISREG(os.lstat("/target/" + stale).st_mode):
+        os.unlink("/target/" + stale)
+if set(os.listdir("/target")) - set(names):
+    raise SystemExit("refusing a store-secrets volume holding other files")
+for name in names:
+    value = Path("/source/" + name).read_bytes()
+    if not value or len(value) > 1048576:
+        raise SystemExit("invalid store secret source")
+    publish("/target/" + name, value, 65532)
+os.chown("/target", 0, 0)
+os.chmod("/target", 0o755)
+"""
+    )
+    init_code = "\n".join(f"        {line}" for line in code.splitlines())
+    services = f"""\
+  postgres:
+    image: {_quoted(postgres_image)}
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: >-
+        --auth-host=scram-sha-256 --auth-local=scram-sha-256
+        --encoding=UTF8 --locale=C
+    secrets:
+      - postgres_password
+    command:
+      - sh
+      - -euc
+      - >-
+        test "$$(stat -f -c %T /run/postgresql-tls)" = tmpfs;
+        install -d -o postgres -g postgres -m 0700 /run/postgresql-tls;
+        install -o postgres -g postgres -m 0600
+        /run/store-tls/server.key /run/postgresql-tls/server.key;
+        install -o postgres -g postgres -m 0644
+        /run/store-tls/server.crt /run/postgresql-tls/server.crt;
+        exec docker-entrypoint.sh postgres
+        -c ssl=on
+        -c ssl_cert_file=/run/postgresql-tls/server.crt
+        -c ssl_key_file=/run/postgresql-tls/server.key
+        -c ssl_min_protocol_version=TLSv1.2
+        -c hba_file=/etc/postgresql/pg_hba.conf
+        -c fsync=on
+        -c synchronous_commit=on
+        -c full_page_writes=on
+        -c password_encryption=scram-sha-256
+        -c shared_preload_libraries=
+        -c session_preload_libraries=
+        -c local_preload_libraries=
+        -c log_destination=stderr
+        -c log_error_verbosity=terse
+        -c log_min_messages=warning
+        -c log_min_error_statement=panic
+        -c log_statement=none
+        -c log_parameter_max_length=0
+        -c log_parameter_max_length_on_error=0
+        -c log_min_duration_statement=-1
+        -c log_min_duration_sample=-1
+        -c log_statement_sample_rate=0
+        -c log_transaction_sample_rate=0
+        -c debug_print_parse=off
+        -c debug_print_rewritten=off
+        -c debug_print_plan=off
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/postgresql-tls:rw,noexec,nosuid,nodev,size=1m,mode=0700
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=1m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - type: volume
+        source: pgdata
+        target: /var/lib/postgresql/data
+      - type: bind
+        source: {_source(secrets / "server.key", root)}
+        target: /run/store-tls/server.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: {_source(secrets / "server.crt", root)}
+        target: /run/store-tls/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: {_source(root / "postgres/pg_hba.conf", root)}
+        target: /etc/postgresql/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - pg_isready
+        - --host=127.0.0.1
+        - --port=5432
+        - --username=postgres
+        - --dbname=postgres
+      start_period: 60s
+      start_interval: 1s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    stop_grace_period: 60s
+    restart: always
+    labels:
+{_labels(instance_id, run_id, "      ")}
+  store-secret-init:
+    profiles: [store-init]
+    image: {_quoted(image)}
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [python, -c]
+    command:
+      - |-
+{init_code}
+    volumes:
+      - type: bind
+        source: {_source(secrets / "ca.crt", root)}
+        target: /source/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: {_source(secrets / "cairn_app", root)}
+        target: /source/cairn_app
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: store-secrets
+        target: /target
+    restart: "no"
+    labels:
+{_labels(instance_id, run_id, "      ")}
+"""
+    volumes = f"""\
+  pgdata:
+    labels:
+{_labels(instance_id, run_id, "      ")}
+  store-secrets:
+    labels:
+{_labels(instance_id, run_id, "      ")}
+"""
+    top_secrets = f"""
+secrets:
+  postgres_password:
+    file: {_source(secrets / "postgres", root)}
+"""
+    return cairn_mount, cairn_depends, services, volumes, top_secrets
 
 
 def render_compose(
@@ -117,15 +303,22 @@ def render_compose(
     root: Path,
     instance_id: str,
     run_id: str,
-    semantic: bool,
-    provider_key_file: Path | None = None,
-    falkordb_password_file: Path | None = None,
-    falkordb_image: str = FALKORDB_IMAGE,
-    falkordb_local: bool = False,
     garden_image: str | None = None,
     garden_port: int = 8443,
     garden_listen: str = "0.0.0.0",
+    postgres_image: str,
 ) -> str:
+    if not postgres_image:
+        raise ValueError("a PostgreSQL store needs postgres_image")
+    store_mount, store_depends, store_services, store_volumes, store_secrets = (
+        _postgres_assets(
+            image=image,
+            postgres_image=postgres_image,
+            root=root,
+            instance_id=instance_id,
+            run_id=run_id,
+        )
+    )
     credentials_mount = f"""\
       - type: bind
         source: {_source(root / "credentials", root)}
@@ -133,124 +326,6 @@ def render_compose(
         read_only: true
         bind:
           create_host_path: false"""
-    depends = ""
-    semantic_services = ""
-    semantic_volumes = ""
-    if semantic:
-        if provider_key_file is None or falkordb_password_file is None:
-            raise ValueError("semantic Compose needs both protected source files")
-        credentials_mount = """\
-      - type: volume
-        source: cairn-credentials
-        target: /var/run/secrets/cairn
-        read_only: true"""
-        depends = """\
-    depends_on:
-      secret-init:
-        condition: service_completed_successfully
-      falkordb:
-        condition: service_healthy
-"""
-        init_code = "\n".join(f"        {line}" for line in _SECRET_INIT.splitlines())
-        semantic_services = f"""
-  secret-init:
-    image: {_quoted(image)}
-    user: "0:0"
-    read_only: true
-    cap_drop:
-      - ALL
-    cap_add:
-      - CHOWN
-      - DAC_OVERRIDE
-      - FOWNER
-    network_mode: none
-    security_opt:
-      - no-new-privileges:true
-    entrypoint:
-      - python
-      - -c
-    command:
-      - |-
-{init_code}
-    volumes:
-      - type: bind
-        source: {_source(provider_key_file, root)}
-        target: /source/openai-api-key
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: {_source(falkordb_password_file, root)}
-        target: /source/falkordb-password
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: volume
-        source: cairn-credentials
-        target: /target/cairn
-      - type: volume
-        source: falkordb-config
-        target: /target/falkordb
-      - type: volume
-        source: falkordb-data
-        target: /target/falkordb-data
-    labels:
-{_labels(instance_id, run_id, "      ")}
-    restart: "no"
-
-  falkordb:
-    image: {_quoted(falkordb_image)}
-{("    pull_policy: never" + chr(10)) if falkordb_local else ""}\
-    depends_on:
-      secret-init:
-        condition: service_completed_successfully
-    user: "10001:0"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      REDIS_ARGS: /etc/falkordb/cairn.conf
-      BROWSER: "0"
-      TLS: "0"
-      FALKORDB_ARGS: "MAX_QUEUED_QUERIES 200 TIMEOUT 5000 RESULTSET_SIZE 10000"
-    volumes:
-      - type: volume
-        source: falkordb-config
-        target: /etc/falkordb
-        read_only: true
-      - type: volume
-        source: falkordb-data
-        target: /var/lib/falkordb/data
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - >-
-          {{ sed -n 's/^requirepass /AUTH /p' /etc/falkordb/cairn.conf; echo PING; }}
-          | redis-cli -h 127.0.0.1 -p 6379 | grep -q '^PONG$$'
-      start_period: 60s
-      start_interval: 2s
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    stop_grace_period: 30s
-    restart: always
-    labels:
-{_labels(instance_id, run_id, "      ")}
-"""
-        semantic_volumes = f"""
-  cairn-credentials:
-    labels:
-{_labels(instance_id, run_id, "      ")}
-  falkordb-config:
-    labels:
-{_labels(instance_id, run_id, "      ")}
-  falkordb-data:
-    labels:
-{_labels(instance_id, run_id, "      ")}
-"""
-
     garden_services = ""
     garden_volumes = ""
     garden_publish = ""
@@ -260,7 +335,7 @@ def render_compose(
         garden_publish = f"\n      - {_quoted(f'{host}:{garden_port}:9443')}"
         # Reuse only the atomic publisher; TLS PEM deliberately permits newlines.
         code = (
-            _SECRET_INIT.split("def install(")[0]
+            _SECRET_INIT
             + """
 for name in ("server.crt", "server.key"):
     value = Path("/source/" + name).read_bytes()
@@ -369,8 +444,8 @@ services:
 {credentials_mount}
       - type: volume
         source: cairn-data
-        target: /var/lib/cairn
-{depends}    healthcheck:
+        target: /var/lib/cairn{store_mount}{store_depends}
+    healthcheck:
       test:
         - CMD
         - python
@@ -385,16 +460,16 @@ services:
     restart: always
     labels:
 {_labels(instance_id, run_id, "      ")}
-{semantic_services}
-{garden_services}
+
+{store_services}{garden_services}
 volumes:
   cairn-data:
     labels:
 {_labels(instance_id, run_id, "      ")}
-{semantic_volumes}
-{garden_volumes}
+
+{store_volumes}{garden_volumes}
 networks:
   default:
     labels:
 {_labels(instance_id, run_id, "      ")}
-"""
+{store_secrets}"""

@@ -60,7 +60,7 @@ _SAFE_ERROR_FIELDS = frozenset(
         "paths.credentials",
         "attic",
         "attic.enabled",
-        "graphiti.enabled",
+        "graphiti",
         "semantic",
         "semantic.enabled",
         "semantic.question_vectors",
@@ -74,6 +74,11 @@ _SAFE_ERROR_FIELDS = frozenset(
         "store.password_file",
         "store.sslmode",
         "store.sslrootcert",
+        "descriptor_provider",
+        "descriptor_provider.base_url",
+        "descriptor_provider.model",
+        "descriptor_provider.credential_file",
+        "descriptor_provider.tls_ca_file",
     }
 ) | frozenset(f"semantic.{field}" for field in _SEMANTIC_PROVIDER_FIELDS)
 _ABSOLUTE_PATH_FIELDS = frozenset(
@@ -87,8 +92,8 @@ _BLOCK_REFUSALS = frozenset(
         "store_tls_required",
         "store_sslrootcert_required",
         "store_value_invalid",
-        "not_supported_on_postgres",
-        "semantic_requires_store",
+        "graphiti_removed",
+        "store_required",
         "semantic_endpoint_invalid",
         "semantic_provider_requires_base_url",
         "semantic_provider_field_required",
@@ -101,11 +106,41 @@ _BLOCK_REFUSALS = frozenset(
         "semantic_dimension_incompatible",
         "semantic_batch_limit_incompatible",
         "semantic_input_limit_incompatible",
+        "descriptor_provider_endpoint_invalid",
+        "descriptor_provider_http_requires_loopback",
+        "descriptor_provider_identifier_invalid",
+        "descriptor_provider_file_invalid",
+        "descriptor_provider_http_forbids_credentials",
+        "descriptor_provider_http_forbids_ca",
     }
 )
 
 
-# The one environment variable a start with ``store:`` set refuses
+# Cairn v3.0.0 removed Graphiti and FalkorDB (Operator's ruling of 16 December
+# 2026, with no compatibility period). A configuration that
+# still has a ``graphiti:`` block is refused at load, whatever the block
+# says, rather than read as if the index it asked for were there.
+GRAPHITI_REMOVED_HINT = (
+    "Graphiti was removed in Cairn v3.0.0. Semantic search is served from "
+    "PostgreSQL: configure store: and semantic:, and remove the graphiti: block."
+)
+
+# Cairn v3.0.0 runs on PostgreSQL only (Operator, 17 December 2026). A
+# configuration without a ``store:`` block, which Cairn 2.x read as SQLite
+# under ``paths.data``, is refused at load, by every command.
+STORE_REQUIRED_HINT = (
+    "Cairn v3.0.0 runs on PostgreSQL only: configure store:. Install with the "
+    "guided installer (docs/operations/guided-installation.md); move a SQLite "
+    "installation with cairn store-move on Cairn v2.0.x "
+    "(docs/install.md#deprecated-sqlite-graphiti-and-falkordb)."
+)
+_CONFIG_HINTS = {
+    "graphiti_removed": GRAPHITI_REMOVED_HINT,
+    "store_required": STORE_REQUIRED_HINT,
+}
+
+
+# The one environment variable a start refuses
 # (``store_environment_override``; Operator, 28 November 2026): it makes libpq
 # read a service file, which can supply keywords that have no neutral value
 # to pin, a SCRAM key pair taking precedence over the configured password
@@ -120,11 +155,15 @@ class ConfigError(Exception):
         self.code = code
         self.field = field if field in _SAFE_ERROR_FIELDS else None
         self.variable = variable if variable == REFUSED_ENVIRONMENT else None
+        # Fixed text this module owns, keyed by the closed code.
+        self.hint = _CONFIG_HINTS.get(code)
         detail = f"configuration error: {code}"
         if self.field is not None:
             detail = f"{detail} ({self.field})"
         if self.variable is not None:
             detail = f"{detail} ({self.variable})"
+        if self.hint is not None:
+            detail = f"{detail}: {self.hint}"
         super().__init__(detail)
 
 
@@ -163,65 +202,6 @@ class PathConfig(BaseModel):
 class AtticConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     enabled: bool
-
-
-class GraphitiConfig(BaseModel):
-    """P-39: the retrieval-index block, disabled by default. Connection
-    location only — this file carries no secret.
-
-    I-92 amends where the secrets do come from: FalkorDB credentials and
-    the model/embedding provider key are convention-named files under
-    ``paths.credentials``, read by composition, and the provider key is
-    exported into the process environment there because graphiti-core
-    reads it from nowhere else. The claim this comment used to make —
-    that they come from the environment — lost to I-19, which permits
-    files from Secrets and forbids secret environment variables in the
-    manifest."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    enabled: bool
-    host: str = "127.0.0.1"
-    port: int = 6379
-    # P-82, Operator's ruling of 25 August 2026: the configured form of
-    # graphiti-core's SEMAPHORE_LIMIT throughput dial — in-flight LLM
-    # calls for the whole delivery process — so configuration stays the
-    # single authoritative layer (I-19) instead of an environment
-    # variable beside it. Default matches the library's own. Bounded at
-    # 100 so a typo cannot point three-digit concurrency at a provider
-    # tier; raising it is an explicit operator choice made against that
-    # tier's rate limits.
-    semaphore_limit: int = Field(default=20, ge=1, le=100)
-    # P-82, Operator's gate-4 ruling of 25 August 2026: the ceiling on in-flight
-    # index queries for the whole delivery process, enforced at the driver
-    # so graphiti-core's per-call gathers cannot multiply past it. Both
-    # ends of the range sit below the pinned image's untuned
-    # MAX_QUEUED_QUERIES of 25, so the bound holds against an index nobody
-    # has configured whatever an operator writes here — the ruling binds
-    # the admissible range, not merely the default (Operator's clarification of
-    # 25 August 2026, on the gate-4 re-review). The deployment
-    # configuration raises the server ceiling to 200, but no evidence yet
-    # says the delivery path benefits from spending that headroom: gate
-    # 5's chunk-size sweep is the event that may justify raising this cap,
-    # with measurements behind it.
-    index_concurrency_limit: int = Field(default=16, ge=1, le=24)
-    # P-87, measured 27 August 2026: resolve_edge calls coalesce into
-    # combined provider calls. Size and linger are the values every
-    # P-89 run measured; max_facts flushes early so one burst cannot
-    # build an oversized prompt for a nano model. A size of 1 disables
-    # batching entirely. The combined call's model path is medium by
-    # constant, not configuration: batch-on-small measurably degraded
-    # dedup accuracy (11/15 vs 13/15) and a dial would invite it back.
-    # That accuracy choice carries a per-call cost. Every batch of two
-    # or more moves edge dedup off the small model (gpt-5.6-luna) onto
-    # the medium model (set in projection/models.py), and batching
-    # ships ON by default: fewer calls, each dearer. Deliberate, and
-    # not free.
-    # The ranges below are admissibility bounds, not measured values —
-    # evidence stops at size 10 and 80 facts, so a tuner reaching for
-    # 50 or 500 is past where anything was actually measured.
-    edge_batch_size: int = Field(default=10, ge=1, le=50)
-    edge_batch_linger_ms: int = Field(default=75, ge=0, le=1000)
-    edge_batch_max_facts: int = Field(default=80, ge=1, le=500)
 
 
 class SemanticConfig(BaseModel):
@@ -345,35 +325,78 @@ def _semantic_refusal(code: str, field: str | None) -> PydanticCustomError:
     return PydanticCustomError(code, code, {"field": f"semantic.{field}"})
 
 
-class DeliveryConfig(BaseModel):
-    """P-41: the background delivery loop's cadence.
+class DescriptorProviderConfig(BaseModel):
+    """The text-generation endpoint the offline derivation pass uses
+    (``cairn derive-descriptors``): an OpenAI-compatible base URL whose
+    ``/chat/completions`` the pass calls, the model and the files, under
+    the ``semantic:`` block's rules. Validated wherever a configuration
+    file is loaded into ``CairnConfig``, so every command that loads one
+    refuses an invalid block; ``cairn store secrets`` and ``cairn store
+    bootstrap`` load none and do not. Only the pass uses it."""
 
-    Five seconds by default — brisk enough that the I-83 ``index_pending``
-    window stays short in practice, slow enough that an idle instance is
-    not polling its own catalogue continuously. Bounded 1–3600 so neither
-    a busy-loop nor an hour-long stall can be configured by accident. P-82:
-    chunk_size is also bounded at 500 to prevent a single library call from
-    becoming unaccountably large.
-    """
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    base_url: str
+    model: str
+    credential_file: str | None = None
+    tls_ca_file: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        try:
+            canonical = _canonical_embedding_url(value)
+        except PydanticCustomError as error:
+            raise _provider_refusal(
+                "descriptor_provider_http_requires_loopback", "base_url"
+            ) from error
+        if canonical is None or canonical.lower().endswith("/chat/completions"):
+            raise _provider_refusal("descriptor_provider_endpoint_invalid", "base_url")
+        return canonical
+
+    @field_validator("model")
+    @classmethod
+    def validate_model(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,255}", value):
+            raise _provider_refusal("descriptor_provider_identifier_invalid", "model")
+        return value
+
+    @field_validator("credential_file", "tls_ca_file")
+    @classmethod
+    def validate_basename(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and (
+            not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}", value)
+            or value == OPENAI_API_KEY_FILE
+        ):
+            raise _provider_refusal("descriptor_provider_file_invalid", info.field_name)
+        return value
+
+    @model_validator(mode="after")
+    def validate_plain_http(self) -> "DescriptorProviderConfig":
+        if self.base_url.startswith("http://"):
+            if self.credential_file is not None:
+                raise _provider_refusal(
+                    "descriptor_provider_http_forbids_credentials", "credential_file"
+                )
+            if self.tls_ca_file is not None:
+                raise _provider_refusal(
+                    "descriptor_provider_http_forbids_ca", "tls_ca_file"
+                )
+        return self
+
+
+def _provider_refusal(code: str, field: str | None) -> PydanticCustomError:
+    return PydanticCustomError(code, code, {"field": f"descriptor_provider.{field}"})
+
+
+class DeliveryConfig(BaseModel):
+    """The background delivery loop's polling interval and batch limits."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     interval_seconds: int = Field(default=5, ge=1, le=3600)
-    # P-82: facts per bulk projection call. 1 — the default — keeps the
-    # per-fact path byte-for-byte; above 1, delivery and rebuild group
-    # facts by partition into sequential chunks projected through
-    # ``project_many``. Bounded at 500 so one library call cannot become
-    # unaccountably large. Outbox delivery has its own, separate ceiling:
-    # ``deliver_projection_outbox``'s ``limit`` (default 100) bounds rows
-    # fetched per pass, so the effective chunk there is ``min(chunk_size,
-    # limit)`` regardless of this bound; ``rebuild_index`` has no such
-    # ceiling and honours ``chunk_size`` in full.
-    #
-    # 500 stays the permitted maximum so existing configurations
-    # load, but 200 is the recommended value. The library holds every edge
-    # and entity of a chunk, with its embedding, for the whole call, so peak
-    # memory grows with the chunk: measured at about 31 graph edges per
-    # fact, the process peaked about 370 MiB above its resting size at 200
-    # and about 860 MiB above it at 500. Throughput gains little beyond 100.
+    # The default uses per-fact projection. Larger values batch facts into
+    # calls to ``project_many``. The loop fetches up to 100 rows per pass or
+    # the configured chunk size if it is larger. The maximum size of 500
+    # bounds projection calls and preserves compatibility with existing config.
     chunk_size: int = Field(default=1, ge=1, le=500)
     # I-99: the most facts the startup repair re-projects without an
     # operator. Above it the pass enqueues nothing and logs
@@ -491,9 +514,8 @@ def validate_store_tls(host: str, sslmode: str, sslrootcert: Path | str | None) 
 
 
 class StoreConfig(BaseModel):
-    """The PostgreSQL catalogue (plan slice 4, PR D, Step 1), absent by
-    default: with no ``store:`` block the catalogue is SQLite's under
-    ``paths.data`` and nothing here is read.
+    """The PostgreSQL catalogue. ``load_config``
+    refuses a configuration without it (``store_required``).
 
     ``host`` is one TCP endpoint, an IP literal or a DNS name; a list, a
     socket directory or anything else is ``store_host_invalid``. Only an
@@ -575,37 +597,34 @@ class CairnConfig(BaseModel):
     http: HttpConfig
     paths: PathConfig
     attic: AtticConfig = Field(default=AtticConfig(enabled=False))
-    graphiti: GraphitiConfig = Field(default=GraphitiConfig(enabled=False))
     delivery: DeliveryConfig = Field(default=DeliveryConfig())
     mcp: McpConfig = Field(default=McpConfig())
-    store: StoreConfig | None = None
-    # Left out of a dump when absent, so that a dumped configuration loads
-    # again: an explicit ``semantic: null`` counts as the section present.
+    store: StoreConfig
     semantic: SemanticConfig | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    descriptor_provider: DescriptorProviderConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
-    @model_validator(mode="after")
-    def validate_store_custody(self) -> "CairnConfig":
-        """Step 2b: with ``store:`` set, Graphiti is refused at load, before
-        its adapter is built or its service touched. The Attic is allowed:
-        with ``store:`` its payloads are a table of the same database
-        (``PostgresAttic``, slice 5), so evidence custody is not split
-        across stores. ``semantic:`` keeps its vectors in that database, so
-        it is refused without ``store:``."""
-        if self.store is not None and self.graphiti.enabled:
-            raise PydanticCustomError(
-                "not_supported_on_postgres",
-                "not supported with a PostgreSQL store",
-                {"field": "graphiti.enabled"},
-            )
-        if self.store is None and "semantic" in self.model_fields_set:
-            raise PydanticCustomError(
-                "semantic_requires_store",
-                "semantic search requires a PostgreSQL store",
-                {"field": "semantic"},
-            )
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def validate_required_blocks(cls, data: object) -> object:
+        """Report retired and missing blocks before validating field values."""
+        if isinstance(data, Mapping):
+            if "graphiti" in data:
+                raise PydanticCustomError(
+                    "graphiti_removed",
+                    "Graphiti was removed in Cairn v3.0.0",
+                    {"field": "graphiti"},
+                )
+            if data.get("store") is None:
+                raise PydanticCustomError(
+                    "store_required",
+                    "a PostgreSQL store is required",
+                    {"field": "store"},
+                )
+        return data
 
     @property
     def semantic_enabled(self) -> bool:
@@ -651,6 +670,8 @@ def resolve_config_path(cli_path: Path | None, environ: Mapping[str, str]) -> Pa
 
 
 def load_config(path: Path) -> CairnConfig:
+    """The configuration at ``path``. Without ``store:`` it is refused
+    (``store_required``)."""
     result = _load_config_result(path)
     del path
     if isinstance(result, CairnConfig):

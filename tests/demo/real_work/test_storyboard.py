@@ -1,7 +1,5 @@
 import json
-import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from scripts.real_work_demo import storyboard as sb  # noqa: E402
+from scripts.real_work_demo import verify
 
 LOG_LINE = "TypeError: type datetime.datetime doesn't define __round__ method"
 
@@ -65,19 +64,26 @@ def _run_dir(tmp_path: Path, panels: dict[str, Any], summaries: dict[str, Any]) 
         "aggregated_output": LOG_LINE}}) + "\n")  # fmt: skip
     (out / "excerpts.json").write_text(json.dumps(panels))
     (out / "summaries.json").write_text(json.dumps(summaries))
-    db = out / "snapshot" / "cairn"
-    db.mkdir(parents=True)
-    with closing(sqlite3.connect(db / "catalogue.sqlite3")) as con:
-        con.executescript(
-            "CREATE TABLE facts (fact_id, trust, assertion_id, derived_from, promoted_by);"
-            "CREATE TABLE assertions (assertion_id, principal_id);"
-            "CREATE TABLE memory_disagreements (relationship_id, left_fact_id, right_fact_id, principal_id);"
-            "INSERT INTO assertions VALUES ('a1','p-val'),('a2','p-spike');"
-            "INSERT INTO facts VALUES ('f1','failed-approach','a1',NULL,NULL),"
-            "('c1','candidate','a2',NULL,NULL),('v1','validated',NULL,'c1','p-ver');"
-            "INSERT INTO memory_disagreements VALUES ('d1','c1','f1','p-val');"
-        )
-        con.commit()
+
+    def fact(
+        fact_id: str,
+        trust: str,
+        author: str | None,
+        derived: str | None,
+        promoter: str | None,
+    ) -> dict[str, object]:
+        return {"fact_id": fact_id, "trust": trust, "principal_id": author,
+                "derived_from": derived, "promoted_by": promoter,
+                "evidence_id": None, "body": ""}  # fmt: skip
+
+    verify.write_snapshot(out / verify.SNAPSHOT, {
+        "facts": [fact("f1", "failed-approach", "p-val", None, None),
+                  fact("c1", "candidate", "p-spike", None, None),
+                  fact("v1", "validated", None, "c1", "p-ver")],
+        "evidence_by_fact": {}, "evidence_ids": [], "resolutions": [], "audit": [],
+        "disagreements": [{"relationship_id": "d1", "left_fact_id": "c1",
+                           "right_fact_id": "f1", "principal_id": "p-val"}],
+    })  # fmt: skip
     return out
 
 

@@ -307,7 +307,6 @@ _LABEL_LOOKUP = "SELECT 1 FROM principals WHERE label = "
 
 
 def _assert_never_stored(
-    catalogue: Catalogue,
     data_path: Path,
     sent: catalogue_scan.Sent,
     secret: bytes,
@@ -315,8 +314,7 @@ def _assert_never_stored(
     looked_up: bool = False,
 ) -> None:
     """The secret is in no committed row of any table and in nothing the
-    store sent while the command ran (``support.catalogue_scan``); on
-    SQLite it is also in no byte of the catalogue file or its journals.
+    store sent while the command ran (``support.catalogue_scan``).
 
     With ``looked_up``, the one statement that may carry it is the label
     lookup ``gate.label_exists``, a read the command makes before it
@@ -330,8 +328,6 @@ def _assert_never_stored(
         assert all(text.startswith(_LABEL_LOOKUP) for text in carrying), carrying
     else:
         assert sent.find(secret) == []
-    if catalogue.backend == "sqlite":
-        assert secret not in catalogue_scan.sqlite_file_bytes(data_path)
 
 
 def _audit_rows(data_path: Path) -> list[tuple[object, ...]]:
@@ -947,7 +943,7 @@ def test_plaintext_secret_never_touches_stored_bytes(
 
     assert secret_component not in result_bytes
     assert stored_verifier == hashlib.sha256(secret_component).digest()
-    _assert_never_stored(catalogue, tmp_path, sent, secret_component)
+    _assert_never_stored(tmp_path, sent, secret_component)
 
 
 def test_replayed_issue_credential_returns_plaintext_unavailable(
@@ -1931,11 +1927,9 @@ def _canonical_event_documents(tmp_path: Path) -> list[dict[str, object]]:
 def _read_connection_then(
     catalogue: Catalogue, data_path: Path, side_effect: Callable[[], None]
 ) -> Iterator[list[int]]:
-    """Patches the store's ``read`` (where every catalogue read opens, on
-    either backend) so the given side effect runs immediately after the
-    first read transaction to close, the outer gate's, closes: a
-    concurrent writer acting in the window between the outer (unlocked)
-    authorisation read and the write-locked transaction that follows it.
+    """Run the side effect immediately after the first store read closes.
+    This puts a concurrent write between the outer authorisation read
+    and the write transaction that follows it.
     The writer goes through the store (``_store_write``).
 
     Yields what each firing cost in admissions of the fixture's stores,
@@ -1963,11 +1957,10 @@ def _read_connection_then(
         yield fires
 
 
-def _raced_once(catalogue: Catalogue, fires: list[int]) -> None:
+def _raced_once(fires: list[int]) -> None:
     """The hook fired exactly once, and its write was one transaction the
-    store admitted: on PostgreSQL the fixture counts every admission of
-    its stores, so exactly one more; on SQLite it counts none."""
-    assert fires == [1 if catalogue.backend == "postgres" else 0]
+    store admitted."""
+    assert fires == [1]
 
 
 def test_grant_revoked_between_precheck_and_transaction_fails_closed(
@@ -2003,7 +1996,7 @@ def test_grant_revoked_between_precheck_and_transaction_fails_closed(
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
@@ -2052,7 +2045,7 @@ def test_issue_credential_grant_revoked_between_precheck_and_transaction_fails_c
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
@@ -2097,7 +2090,7 @@ def test_issue_credential_cross_realm_grant_created_mid_flight_fails_closed(
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "cross_realm_principal")]
@@ -2131,7 +2124,7 @@ def test_revoke_credential_grant_revoked_between_precheck_and_transaction_fails_
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
@@ -2167,7 +2160,7 @@ def test_create_grant_grant_revoked_between_precheck_and_transaction_fails_close
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
@@ -2208,7 +2201,7 @@ def test_revoke_grant_grant_revoked_between_precheck_and_transaction_fails_close
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.AUTHORISATION_DENIED
     assert _audit_rows(tmp_path) == [("deny", "authorising_grant_changed")]
@@ -2261,7 +2254,7 @@ def test_create_grant_finds_nothing_precheck_denies_even_if_state_now_allows(
             correlation_id=_CORRELATION_ID,
         )
 
-    _raced_once(catalogue, fires)
+    _raced_once(fires)
     assert seen == [[("deny", "principal_not_found")]]
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.NOT_FOUND
@@ -2718,7 +2711,7 @@ def test_issue_credential_pre_epoch_expiry_is_invalid_request_not_a_crash(
     # Before the fix, a year < 1000 expiry reached _ts()'s unpadded strftime
     # (e.g. "500-01-01T...Z", 26 chars) and then the schema's fixed-width
     # ck_credentials_expires_at CHECK, escaping as a raw, unaudited
-    # sqlite3.IntegrityError instead of a typed, audited denial.
+    # database error instead of a typed, audited denial.
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     _insert_principal(tmp_path, _TARGET_ID, label="target")
@@ -2858,14 +2851,14 @@ def test_revoke_grant_unprivileged_actor_denial_does_not_disclose_grant_existenc
 #
 # Labels and reason codes have narrow grammars, and I-74 declines to trust
 # them for it: a 63-character lowercase name has room for a lowercase
-# hexadecimal token. Both literals below were run through the real
-# ``SecretScreen`` before being written here, and both are valid under
+# provider token. Both literals below are fabricated, were run through the
+# real ``SecretScreen`` before being written here, and both are valid under
 # ``_LABEL_PATTERN`` and ``_REASON_CODE_PATTERN`` respectively — a value that
 # failed shape validation would be refused as ``invalid_request`` first and
 # would prove nothing about the screen.
-_SECRET_LABEL = "password-a3f8b2c9d4e6f1a7b3c8d2e9f4a6b1c7"
-_SECRET_REASON_CODE = "password_a3f8b2c9d4e6f1a7b3c8d2e9f4a6b1c7"
-_ENTROPY_RULE = f"{POLICY_VERSION}/contextual-entropy"
+_SECRET_LABEL = "sk-a3f8b2c9d4e6f1a7b3c8d2e9f4a6b1c7"
+_SECRET_REASON_CODE = "npm_a3f8b2c9d4e6f1a7b3c8d2e9f4a6b1c7d2e9"
+_PROVIDER_RULE = f"{POLICY_VERSION}/provider-token"
 
 
 def _admin_rows(data_path: Path) -> dict[str, object]:
@@ -2898,9 +2891,9 @@ def test_create_principal_rejects_a_secret_in_the_label(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
     assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_ENTROPY_RULE, field_path="label"
+        policy=POLICY_VERSION, rule=_PROVIDER_RULE, field_path="label"
     )
-    assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
+    assert _audit_rows(tmp_path) == [("deny", "secret_provider_token")]
 
 
 def test_a_secret_rejected_principal_is_never_written(
@@ -2924,9 +2917,7 @@ def test_a_secret_rejected_principal_is_never_written(
         )
 
     assert _admin_rows(tmp_path) == before
-    _assert_never_stored(
-        catalogue, tmp_path, sent, _SECRET_LABEL.encode(), looked_up=True
-    )
+    _assert_never_stored(tmp_path, sent, _SECRET_LABEL.encode(), looked_up=True)
 
 
 def test_revoke_credential_rejects_a_secret_in_the_reason_code(
@@ -2954,10 +2945,10 @@ def test_revoke_credential_rejects_a_secret_in_the_reason_code(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
     assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_ENTROPY_RULE, field_path="reason_code"
+        policy=POLICY_VERSION, rule=_PROVIDER_RULE, field_path="reason_code"
     )
-    assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
-    _assert_never_stored(catalogue, tmp_path, sent, _SECRET_REASON_CODE.encode())
+    assert _audit_rows(tmp_path) == [("deny", "secret_provider_token")]
+    _assert_never_stored(tmp_path, sent, _SECRET_REASON_CODE.encode())
 
 
 def test_revoke_grant_rejects_a_secret_in_the_reason_code(
@@ -2992,10 +2983,10 @@ def test_revoke_grant_rejects_a_secret_in_the_reason_code(
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.SECRET_REJECTED
     assert outcome.failure.detail == FailureDetail(
-        policy=POLICY_VERSION, rule=_ENTROPY_RULE, field_path="reason_code"
+        policy=POLICY_VERSION, rule=_PROVIDER_RULE, field_path="reason_code"
     )
-    assert _audit_rows(tmp_path) == [("deny", "secret_contextual_entropy")]
-    _assert_never_stored(catalogue, tmp_path, sent, _SECRET_REASON_CODE.encode())
+    assert _audit_rows(tmp_path) == [("deny", "secret_provider_token")]
+    _assert_never_stored(tmp_path, sent, _SECRET_REASON_CODE.encode())
 
 
 def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
@@ -3019,7 +3010,7 @@ def test_a_secret_denial_event_names_the_rule_but_never_the_field_path(
     )
 
     event = _canonical_event_documents(tmp_path)[-1]
-    assert event["reason_code"] == "secret_contextual_entropy"
+    assert event["reason_code"] == "secret_provider_token"
     assert "label" not in json.dumps(event)
 
 

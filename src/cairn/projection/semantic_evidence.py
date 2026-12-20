@@ -7,7 +7,9 @@ No provider, index driver or authority implementation is imported here.
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -54,6 +56,9 @@ class SemanticEvidence:
     search_policy: str
     candidate_ids: tuple[UUID, ...]
     partitions: tuple[PartitionGrades, ...]
+    # PostgreSQL recall only: the pooled whole-body grade of each bound
+    # pooled hit among ``candidate_ids``, which orders the vector side.
+    pooled: tuple[FactGrade, ...] = ()
 
 
 class SemanticEvidenceSource(Protocol):
@@ -68,8 +73,7 @@ class StagedEvidenceSource(Protocol):
     read's own snapshot: the query is embedded with no read
     open, scored on the disclosure read's connection, and cut to
     ``GRADE_LIMIT`` over the facts that read admitted. Each step raises
-    ``SemanticEvidenceError`` on any failure. Graphiti is not one yet
-    and keeps ``search_with_evidence``."""
+    ``SemanticEvidenceError`` on any failure."""
 
     def prepare_evidence(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -78,7 +82,10 @@ class StagedEvidenceSource(Protocol):
     def scored_evidence(self, connection: object, prepared: object) -> object: ...
 
     def admitted_evidence(
-        self, scored: object, admitted: frozenset[UUID]
+        self,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None = None,
     ) -> SemanticEvidence: ...
 
 

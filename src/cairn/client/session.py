@@ -9,7 +9,7 @@ from datetime import datetime
 from uuid import UUID
 
 from cairn.authority.retrieval import MAX_QUERY_BYTES
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.briefing import ArrivalBriefing, build_arrival_briefing
 from cairn.client.errors import (
     FailureMetadata,

@@ -8,6 +8,9 @@ database.
 
 ## Run safely
 
+`self-test` and `run` use disposable PostgreSQL.
+These commands require local Docker and the pinned PostgreSQL image in `deploy/images.lock`.
+
 ```sh
 uv run --locked python scripts/host_handover.py --help
 uv run --locked python scripts/host_handover.py preflight

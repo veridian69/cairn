@@ -1,98 +1,20 @@
-"""One catalogue object for the both-backend test files (plan slice 3, PR D,
-Task D2).
+"""A scoped PostgreSQL catalogue fixture.
 
-A test that asks for ``catalogue`` runs twice, once per value of
-``store_backend``: ``sqlite`` and ``postgres``, the latter marked
-``postgres``. A test that does not ask for it gets SQLite, as before, so no
-other package changes. Catalogues are named by the test; every name maps to
-a data path, ``path(name)``, which on SQLite holds the catalogue file and on
-PostgreSQL is an empty directory standing for the database. From the moment
-a catalogue is created or copied, ``support.store.catalogue_store(path)``
-returns the fixture's store for it, whether or not ``store(name)`` was
-called first, and still does after a copy closed the source's store.
+Each named catalogue is a database cloned from the test server's template.
+Its data path identifies the database for row helpers and stays registered
+across store reopen and copy. Fixture stores use an application login,
+the database's lease, and the packaged statement registry.
 
-* ``create(name, instance_id, now)``: on SQLite ``migrate_catalogue``; on
-  PostgreSQL a clone of the template and ``initialise_instance`` as
-  ``cairn_owner``.
-* ``store(name)``: the ``CatalogueStore``; on PostgreSQL a ``CheckedStore``,
-  a ``PostgresStore`` connected as ``cairn_app`` whose every transaction
-  enforces the read rule below, closed at teardown.
-* ``copy(source, name)``: a copy of a populated catalogue; on SQLite by the
-  backup API, on PostgreSQL ``CREATE DATABASE ... TEMPLATE source`` with the
-  source's store closed first and the database privileges applied to the
-  copy through the provisioning function every clone gets.
-* ``verify(name, instance_id)``: ``verify_catalogue(config)`` on SQLite, so
-  that entry point stays under test, ``verify_store`` on PostgreSQL.
-* ``rebuild_scope_index(name, instance_id)``: the config entry point on
-  SQLite, ``rebuild_scope_index_store`` on PostgreSQL, there on a store of
-  its own with the write idle allowance of an offline command
-  (``REBUILD_WRITE_IDLE_MS``).
-* ``config(name, instance_id)``: the ``CairnConfig`` whose data path is
-  ``path(name)``; on PostgreSQL it reaches nothing but the path.
-* ``database(name)``: PostgreSQL only, the clone's logins, for tampering
-  (PR E).
-* ``extend(texts, site)``: a test's own statements, which every PostgreSQL
-  store built afterwards accepts besides the packaged registry, each
-  resolved by the tool under the same policy (``extended_registry``); a
-  no-op on SQLite, whose authoriser is the boundary there.
-* ``broken(name)``: a store whose catalogue cannot be reached: on SQLite
-  one for a data path that holds no catalogue; on PostgreSQL one built for
-  a fresh clone that is then dropped, with a one-second pool wait, so that
-  every transaction it opens fails.
-* ``timed(name, statement_timeout_ms=, lock_timeout_ms=)``: PostgreSQL
-  only, another store for the catalogue with those two timeouts, for a
-  test that needs one of them to end a statement first.
+Every result column read through a fixture store is checked. Bytes require
+provenance from a BLOB column (a bytea column outside the manifest's
+UTF-8 text columns) or a matching cairn.octets select item.
 
-**Tests that stay on SQLite.** Inside a both-backend file a test that asks
-for ``catalogue`` but carries one of the markers of ``STAYS_ON_SQLITE``
-(``tamper``, ``sqlite_only``) keeps its SQLite case only: its
-PostgreSQL case is deselected at collection, so ``--collect-only`` shows it
-once. ``tests/catalogue/test_backend_split.py`` checks which tests carry a
-marker, by what they do, and the collected counts.
+The authority, administration, conformance and selected evidence tests
+also check fixture admissions or, when serving, admissions by the served
+application on the test's behalf. The inventory marks tests that expect
+no admissions or use no real store.
 
-**The read rule, per column.** While the backend is ``postgres`` a ``bytes``
-value read through ``store(name)``, the verifier's and the rebuild's reads
-included, fails the test unless its column is one of the BLOB columns by
-provenance (a ``bytea`` column of ``cairn`` that is not one of the
-manifest's ``utf8_bytes_columns``, which the store decodes) or its
-select-list item is a ``cairn.octets(...)`` call, which is what
-``StoreConnection.octets`` writes. One such column does not excuse another
-in the same row: an item's result column is worked out from the result's
-width when a ``*`` precedes it (``octets_columns``), and where that cannot
-be done no column is admitted.
-
-**The run-time check** (slice 4, PR C, "The gate against a silent SQLite
-fallback"). In a PostgreSQL case of ``CHECKED_PACKAGES`` the fixture
-(a) counts the admissions of every store it handed out, the opening lookup
-of a store excepted, and fails the test at teardown if there were none,
-unless ``INVENTORY`` marks the test ``sends-nothing``, and also if it does
-and there were some; and (b) refuses, for the length of the test, the
-construction of any ``SqliteStore``, the opening of a SQLite database that
-is a file named as the catalogue or any file under the session's
-temporary directories, and any opening of a file named as the catalogue
-(``SqliteRefused``). (b) is judged at the operation, by an audit hook, not
-at a name a caller may have bound before, and by the exact type of the
-name it is given, never by calling the caller's object: a database named
-by anything but exactly ``str``, ``bytes`` or a pathlib path is refused,
-and so is any ``file:`` URI, whatever its query says; only ``""`` and
-``":memory:"`` name no file. It guards against a test falling back to
-SQLite by accident, not against one built to evade it; what it does not
-cover is listed at ``SqliteRefused``. Nothing the fixture does itself
-is an admission: ``create`` and ``create_at`` initialise as
-``cairn_owner``, the leases are sessions of their own, ``tamper`` and
-``support.catalogue_rows`` are a session beside the store.
-
-A test of ``CHECKED_PACKAGES`` that ``INVENTORY`` marks ``store-free``
-runs under (b) too, from the set-up of its function-scoped fixtures to
-their teardown (``_store_free_refused``): it asks for no catalogue, and
-this holds that it touches none. Fixtures of a wider scope than function
-are set up outside it and are not covered.
-
-**The statement log.** With ``CAIRN_TEST_PG_STATEMENT_LOG`` set to a
-directory, every PostgreSQL store the fixture builds passes
-``statement_log=`` a fresh directory private to this test session (mode
-0700) made inside it; unset or empty, no log. Only this test fixture reads
-the variable; ``src`` never does.
+CAIRN_TEST_PG_STATEMENT_LOG enables a session-private statement capture.
 """
 
 from __future__ import annotations
@@ -100,7 +22,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -108,22 +29,19 @@ from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import cache
+from functools import cache, wraps
+from inspect import unwrap
 from pathlib import Path, PosixPath, WindowsPath
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
-import _pytest.python as _pytest_python
 import psycopg
 import pytest
-from _pytest.fixtures import FixtureManager
+from _pytest.nodes import Node
 
 from cairn.catalogue import postgres_store
-from cairn.catalogue.migration import migrate_catalogue
 from cairn.catalogue.pg_migration import initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
-from cairn.catalogue.sqlite_store import SqliteStore
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreConnection,
@@ -134,24 +52,18 @@ from cairn.catalogue.store import (
 )
 from cairn.catalogue.verification import (
     VerificationReport,
-    _rebuild_scope_index,
     rebuild_scope_index_store,
-    verify_catalogue,
     verify_store,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
+from cairn.runtime.config import CairnConfig
 from support import catalogue_rows, pg_catalogue, tamper
 from support import store as store_factory
 
 STATEMENT_LOG_ENV = "CAIRN_TEST_PG_STATEMENT_LOG"
+CAPTURE_MISSES_ENV = "CAIRN_TEST_PG_CAPTURE_MISSES"
 COLLECTED_ENV = "CAIRN_TEST_COLLECTED"
-STAYS_ON_SQLITE = ("tamper", "sqlite_only")
 ROOT = Path(__file__).resolve().parents[2]
-# The packages whose PostgreSQL cases the run-time check governs, and the
-# inventory of their every test, which ``tests/catalogue/test_backend_split``
-# holds to what is collected. An entry ending in ``.py`` is one module: of
-# tests/evidence, the two converted in slice 5 (PR 5.1c); its other modules
-# run on one backend each.
+# Modules whose store use is checked against the fixture inventory.
 CHECKED_PACKAGES = (
     "tests/authority",
     "tests/administration",
@@ -162,13 +74,12 @@ CHECKED_PACKAGES = (
 INVENTORY = Path(__file__).with_name("backend_inventory.txt")
 SENDS_NOTHING = "sends-nothing"
 STORE_FREE = "store-free"
-# The marks that keep a case from running, recorded per case: a ``both``
+# The marks that keep a case from running, recorded per case: a ``postgres``
 # or ``sends-nothing`` case that never runs is never checked at run time.
 SKIPPING = ("skip", "skipif", "xfail")
 # What the fixture's scope-index rebuild, an offline command, may leave its
 # write transaction idle between two statements: ten minutes.
 REBUILD_WRITE_IDLE_MS = 600_000
-Backend = Literal["sqlite", "postgres"]
 
 # Extended registries, per process, by the texts and the site that asked.
 _EXTENDED: dict[tuple[tuple[str, ...], str], Any] = {}
@@ -337,8 +248,8 @@ class _CheckedConnection:
 # The wrapper's execute is compiled under the store module's own file name,
 # so the store's statement log, which records the frames above the store
 # under src/cairn up to the first frame outside it, skips this frame as the
-# store's and still names the producer in src (sql_shapes does the same for
-# the SQLite store). Written in source, it would end that walk here, and
+# store's and still names the producer in src. Written in source, it would
+# end that walk here, and
 # every statement read through the fixture would be logged with no site.
 _FORWARD = """
 def execute(self, sql, parameters=(), /):
@@ -427,24 +338,13 @@ def blob_columns(superuser_conninfo: str) -> frozenset[tuple[int, int]]:
 # --- The catalogue object -----------------------------------------------------------
 
 
-def _config(data_path: Path, instance_id: UUID) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=instance_id,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
-
-
 @dataclass
 class Catalogue:
-    backend: Backend
     root: Path
+    server: Any
     statement_log: Path | None = None
-    server: Any = None
     _databases: dict[str, Any] = field(default_factory=dict)
-    _stores: dict[str, CatalogueStore] = field(default_factory=dict)
+    _stores: dict[str, CheckedStore] = field(default_factory=dict)
     _blobs: dict[str, frozenset[tuple[int, int]]] = field(default_factory=dict)
     _broken: list[CheckedStore] = field(default_factory=list)
     # The stores ``timed`` built, closed with the catalogue.
@@ -466,8 +366,6 @@ class Catalogue:
         return sum(store.admissions for store in self._built)
 
     def extend(self, texts: Sequence[str], site: str) -> None:
-        if self.backend != "postgres":
-            return
         key = (tuple(texts), site)
         found = _EXTENDED.get(key)
         if found is None:
@@ -491,14 +389,16 @@ class Catalogue:
         """The name of the catalogue at ``path``, if it is one of these."""
         resolved = Path(path).resolve()
         for name, adopted in self._adopted.items():
-            if adopted == resolved:
+            if adopted == resolved and name in self._databases:
                 return name
-        if resolved.parent == self.root.resolve() and resolved.exists():
+        if resolved.parent == self.root.resolve() and resolved.name in self._databases:
             return resolved.name
         return None
 
     def config(self, name: str, instance_id: UUID) -> CairnConfig:
-        return _config(self.path(name), instance_id)
+        from support.served import configured
+
+        return configured(self, name, instance_id)
 
     def _require_new(self, name: str) -> Path:
         path = self.path(name)
@@ -508,7 +408,8 @@ class Catalogue:
         return path
 
     def create(self, name: str, instance_id: UUID, now: datetime) -> None:
-        self._initialise(name, self._require_new(name), instance_id, now)
+        self._require_new(name)
+        self._initialise(name, instance_id, now)
 
     def create_at(self, path: Path, instance_id: UUID, now: datetime) -> str:
         """A catalogue at a data path the test chose inside its own
@@ -522,62 +423,48 @@ class Catalogue:
         ) or resolved.is_relative_to(self.root.resolve()):
             raise ValueError(f"{path} is not in the test's own directory")
         name = str(resolved)
-        if name in self._adopted or (resolved / CATALOGUE_FILENAME).exists():
+        if name in self._adopted:
             raise ValueError(f"catalogue {name!r} exists")
         resolved.mkdir(parents=True, exist_ok=True)
         self._adopted[name] = resolved
-        self._initialise(name, resolved, instance_id, now)
+        self._initialise(name, instance_id, now)
         return name
 
-    def _initialise(
-        self, name: str, path: Path, instance_id: UUID, now: datetime
-    ) -> None:
-        if self.backend == "sqlite":
-            migrate_catalogue(_config(path, instance_id), lambda: now)
-            self._register(name)
-            return
+    def _initialise(self, name: str, instance_id: UUID, now: datetime) -> None:
         database = self.server.database(self.server.create_database())
         self._databases[name] = database
         initialise_instance(database.owner.login(), instance_id, now)
         self._register(name)
 
     def database(self, name: str) -> Any:
-        if self.backend != "postgres":
-            raise TypeError("database() is PostgreSQL's")
         return self._databases[name]
 
-    def store(self, name: str) -> CatalogueStore:
+    def store(self, name: str) -> CheckedStore:
         found = self._stores.get(name)
         if found is not None:
             return found
         if not self.path(name).exists():
             raise KeyError(name)
-        built: CatalogueStore
-        if self.backend == "sqlite":
-            built = SqliteStore(self.path(name))
-        else:
-            database = self._databases[name]
-            built = CheckedStore(
-                database.app.login(),
-                self._blob_columns(name),
-                lease=self._leases.lease(database.app.login()),
-                registry=self._registry,
-                statement_log=self.statement_log,
-            )
-            self._built.append(built)
+        database = self._databases[name]
+        built = CheckedStore(
+            database.app.login(),
+            self._blob_columns(name),
+            lease=self._leases.lease(database.app.login()),
+            registry=self._registry,
+            statement_log=self.statement_log,
+        )
+        self._built.append(built)
         self._stores[name] = built
         return built
 
     def timed(
         self, name: str, *, statement_timeout_ms: int, lock_timeout_ms: int
-    ) -> CatalogueStore:
+    ) -> CheckedStore:
         """PostgreSQL only: another store for ``name``, built as ``store``
         builds one but with the statement and lock timeouts given, for a
         test that needs one of them to end a statement first (the custody
         verifier's timeout mapping, slice 5); closed at teardown. The
         product's timeouts are the store's defaults."""
-        if self.backend != "postgres":
-            raise TypeError("timed() is PostgreSQL's")
         database = self._databases[name]
         built = CheckedStore(
             database.app.login(),
@@ -606,9 +493,7 @@ class Catalogue:
         store_factory.register(self.path(name), lambda: self.store(name))
 
     def broken(self, name: str) -> CatalogueStore:
-        path = self._require_new(name)
-        if self.backend == "sqlite":
-            return SqliteStore(path / "nowhere")
+        self._require_new(name)
         database = self.server.database(self.server.create_database())
         built = CheckedStore(
             database.app.login(),
@@ -628,7 +513,7 @@ class Catalogue:
         """Close the catalogue's store. Its path stays registered: the next
         ``catalogue_store(path)`` or ``store(name)`` builds a new one."""
         found = self._stores.pop(name, None)
-        if isinstance(found, CheckedStore):
+        if found is not None:
             found.close()
         database = self._databases.get(name)
         if database is not None:
@@ -647,7 +532,7 @@ class Catalogue:
         a verification by configuration, and after one has finished: close
         the fixture's own store, if one is open, and on PostgreSQL wait
         until nobody holds the database's lease (``served.lease_free``).
-        A no-op on SQLite but for the close."""
+        """
         self._close(name)
         database = self._databases.get(name)
         if database is not None:
@@ -658,8 +543,6 @@ class Catalogue:
     def served(self, name: str, handle: Any) -> None:
         """Record the handle of an application composed on ``name``
         (``support.served.composed``), for the run-time check."""
-        if self.backend != "postgres":
-            raise TypeError("served() is PostgreSQL's")
         if name not in self._databases:
             raise KeyError(name)
         self._served.append((name, handle))
@@ -675,7 +558,7 @@ class Catalogue:
         return [(name, handle.driven > 0) for name, handle in self._served]
 
     def release(self, name: str) -> None:
-        """Close the catalogue's store and, on PostgreSQL, drop its
+        """Close the catalogue's store and drop its
         database, for a test that makes many catalogues."""
         self._close(name)
         store_factory.unregister(self.path(name))
@@ -686,18 +569,7 @@ class Catalogue:
     def copy(self, source: str, name: str) -> None:
         if not self.path(source).exists():
             raise KeyError(source)
-        path = self._require_new(name)
-        if self.backend == "sqlite":
-            source_connection = sqlite3.connect(self.path(source) / CATALOGUE_FILENAME)
-            target_connection = sqlite3.connect(path / CATALOGUE_FILENAME)
-            try:
-                source_connection.backup(target_connection)
-            finally:
-                target_connection.close()
-                source_connection.close()
-            os.chmod(path / CATALOGUE_FILENAME, 0o660)
-            self._register(name)
-            return
+        self._require_new(name)
         self._close(source)
         copied = self.server.copy_database(self._databases[source].dbname)
         self._databases[name] = self.server.database(copied)
@@ -705,23 +577,13 @@ class Catalogue:
 
     @property
     def schema_version(self) -> int:
-        """What a verification report names: SQLite's thirteenth migration,
-        PostgreSQL's one baseline."""
-        return 13 if self.backend == "sqlite" else 1
-
-    def _postgres_store(self, name: str) -> CheckedStore:
-        found = self.store(name)
-        assert isinstance(found, CheckedStore)
-        return found
+        """The packaged PostgreSQL baseline version."""
+        return 1
 
     def verify(self, name: str, instance_id: UUID) -> VerificationReport:
-        if self.backend == "sqlite":
-            return verify_catalogue(self.config(name, instance_id))
-        return verify_store(self._postgres_store(name), instance_id)
+        return verify_store(self.store(name), instance_id)
 
     def rebuild_scope_index(self, name: str, instance_id: UUID) -> VerificationReport:
-        if self.backend == "sqlite":
-            return _rebuild_scope_index(self.config(name, instance_id))
         # The rebuild re-verifies the whole catalogue inside its write
         # transaction, so it runs as an offline command does: on a store of
         # its own, with a write idle allowance.
@@ -756,12 +618,6 @@ class Catalogue:
             raise ValueError("table and constraint are unchecked's, and both")
         if not self.path(name).exists():
             raise KeyError(name)
-        if self.backend == "sqlite":
-            return tamper.tamper_sqlite(
-                self.path(name) / CATALOGUE_FILENAME,
-                mode,
-                constraint=constraint,
-            )
         return tamper.tamper_postgres(
             self._databases[name], mode, table=table, constraint=constraint
         )
@@ -778,101 +634,19 @@ class Catalogue:
             timed.close()
         self._timed.clear()
         self._leases.close()
-        if self.server is not None:
-            for database in self._databases.values():
-                self.server.drop_database(database.dbname)
+        for database in self._databases.values():
+            self.server.drop_database(database.dbname)
         self._databases.clear()
 
 
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
-    """A test marked to stay on SQLite keeps its SQLite case only."""
-    kept: list[pytest.Item] = []
-    dropped: list[pytest.Item] = []
-    for item in items:
-        callspec = getattr(item, "callspec", None)
-        stays = any(item.get_closest_marker(name) for name in STAYS_ON_SQLITE)
-        if (
-            stays
-            and callspec is not None
-            and callspec.params.get("store_backend") == "postgres"
-        ):
-            dropped.append(item)
-        else:
-            kept.append(item)
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
-        items[:] = kept
-
-
-def _jointly_parametrised(item: pytest.Item) -> bool:
-    """Whether a ``parametrize`` mark of the case names ``store_backend``
-    together with another argument. Such a mark lists its own pairs of
-    backend and value, so the cases are no product and counting them per
-    backend proves nothing."""
-    for mark in item.iter_markers("parametrize"):
-        names = mark.args[0] if mark.args else mark.kwargs.get("argnames", ())
-        if isinstance(names, str):
-            names = [name.strip() for name in names.split(",") if name.strip()]
-        if "store_backend" in names and len(names) > 1:
-            return True
-    return False
-
-
-def _generators(item: pytest.Item) -> list[str]:
-    """Every source that can parametrise the case without leaving a mark,
-    as pytest holds them: the implementations of ``pytest_generate_tests``
-    in its plugin registry, conftest files included, other than its own
-    two; and the attribute of that name pytest calls on the case's module
-    and class, whatever function is bound to it."""
-    found = [
-        f"plugin {implementation.plugin_name}"
-        for implementation in (
-            item.config.pluginmanager.hook.pytest_generate_tests.get_hookimpls()
-        )
-        if implementation.plugin is not _pytest_python
-        and type(implementation.plugin) is not FixtureManager
-    ]
-    for owner in (getattr(item, "module", None), getattr(item, "cls", None)):
-        if (
-            owner is not None
-            and getattr(owner, "pytest_generate_tests", None) is not None
-        ):
-            found.append(f"{owner.__name__}.pytest_generate_tests")
-    return found
-
-
 def _collection_record(item: pytest.Item) -> dict[str, Any]:
-    callspec = getattr(item, "callspec", None)
-    params = {} if callspec is None else callspec.params
     return {
-        "joint": _jointly_parametrised(item),
-        "generators": _generators(item),
         "node": item.nodeid,
         "module": item.path.name,
         "function": getattr(item, "originalname", None) or item.name,
-        "backend": params.get("store_backend"),
         "postgres_mark": item.get_closest_marker("postgres") is not None,
         "catalogue": "catalogue" in getattr(item, "fixturenames", ()),
-        "stays": sorted(
-            name for name in STAYS_ON_SQLITE if item.get_closest_marker(name)
-        ),
-        # Whatever their condition: a mark that may keep the case from
-        # running is refused where the case must run.
         "skips": sorted(name for name in SKIPPING if item.get_closest_marker(name)),
-        # The identity of each other parameter's value: the backend cases
-        # of one combination hold the same objects. Two combinations can
-        # hold the same objects too (two ``None`` values, say), so these
-        # are counted, never taken for a key that names one case. pytest's
-        # own indices number the whole product, backend included, and its
-        # ids are labels. Counting is sound only for a product, which is
-        # why ``joint`` and ``generators`` are recorded and refused.
-        "others": sorted(
-            [name, id(value)]
-            for name, value in params.items()
-            if name != "store_backend"
-        ),
     }
 
 
@@ -885,16 +659,7 @@ def pytest_deselected(items: Sequence[pytest.Item]) -> None:
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
-    """With ``COLLECTED_ENV`` naming a file, write what was collected and
-    what was deselected, by any hook or option, as pytest holds it, one
-    record per case: the value of its ``store_backend`` parameter, not its
-    id; whether it carries the ``postgres`` mark that ``-m postgres``
-    selects by; whether it asks for ``catalogue``; its stays-on-SQLite
-    marks; its ``skip``, ``skipif`` and ``xfail`` marks; and which objects
-    its other parameters hold. pytest generates
-    the whole product of a test's parameters, so a combination can be
-    missing on one backend only by being deselected, and then it is in the
-    second list. ``tests/catalogue/test_backend_split.py`` reads it."""
+    """Record selected and deselected cases for the inventory gate."""
     target = os.environ.get(COLLECTED_ENV)
     if not target:
         return
@@ -917,6 +682,86 @@ def statement_log_directory() -> Path | None:
         return None
     Path(parent).mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="session-", dir=parent))
+
+
+def record_miss(directory: Path, sql: str, frame: Any) -> None:
+    """Appends one refused statement to ``pg-misses-<pid>.jsonl`` in
+    ``directory`` (made, mode 0700, if absent), opened as the store opens
+    its own statement log: append-only, never through a symbolic link, mode
+    0600. The record is the statement's shape, its method and the frames
+    above the store (``postgres_store._frames``); the shape holds the SQL
+    text verbatim between its placeholders, string literals and comments
+    included. A statement the scanner cannot read is not recorded."""
+    from cairn.catalogue.sql_scan import SqlScanError, normalise
+
+    try:
+        shape = list(normalise(sql)[0].segments)
+    except SqlScanError:
+        return
+    record = {"method": "miss", "shape": shape, "frames": postgres_store._frames(frame)}
+    line = (json.dumps(record, sort_keys=True) + "\n").encode()
+    Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(
+        Path(directory) / f"pg-misses-{os.getpid()}.jsonl",
+        postgres_store._LOG_FLAGS,
+        0o600,
+    )
+    try:
+        if os.write(descriptor, line) != len(line):
+            raise OSError("a short write to the miss log")
+    finally:
+        os.close(descriptor)
+
+
+def install_miss_capture(directory: Path) -> pytest.MonkeyPatch:
+    """Wraps the registry's ``bind_many`` so that a statement refused as
+    unregistered is recorded (``record_miss``) before the refusal goes on.
+    The refusal is always the one raised: a capture that fails is noted on
+    it, never raised instead of it. Undo with the returned patch."""
+    from cairn.catalogue import pg_statements
+
+    bind_many = unwrap(pg_statements.StatementRegistry.bind_many)
+
+    @wraps(bind_many)
+    def recorded(self: Any, sql: str, rows: Any) -> Any:
+        try:
+            return bind_many(self, sql, rows)
+        except pg_statements.StatementRefused as refused:
+            if refused.code == "statement_not_registered":
+                # Above the registry's own frames (``bind`` calls this).
+                frame = sys._getframe(1)
+                while frame is not None and frame.f_code.co_filename == (
+                    pg_statements.__file__
+                ):
+                    frame = frame.f_back  # type: ignore[assignment]
+                try:
+                    record_miss(directory, sql, frame)
+                except Exception as error:  # noqa: BLE001 - the refusal goes on
+                    refused.add_note(f"the miss capture failed: {error!r}")
+            raise
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(pg_statements.StatementRegistry, "bind_many", recorded)
+    return patch
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _capture_misses(_statement_log_parent: Path | None) -> Iterator[None]:
+    """Capture refused statements in the requested directory, or the session
+    log directory when CAIRN_TEST_PG_CAPTURE_MISSES=1. The refusal still raises.
+    """
+    directory = os.environ.get(CAPTURE_MISSES_ENV) or None
+    if directory is None:
+        yield
+        return
+    path = _statement_log_parent if directory == "1" else Path(directory)
+    if path is None:
+        raise pytest.UsageError(f"{CAPTURE_MISSES_ENV}=1 requires {STATEMENT_LOG_ENV}")
+    patch = install_miss_capture(path)
+    try:
+        yield
+    finally:
+        patch.undo()
 
 
 @pytest.fixture(scope="session")
@@ -952,30 +797,6 @@ def _owner_statement_log(
         construct(self, *arguments, statement_log=statement_log, **options)
 
     monkeypatch.setattr(PostgresStore, "__init__", logged)
-
-
-@pytest.fixture(
-    params=[
-        pytest.param("sqlite", id="sqlite"),
-        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
-    ]
-)
-def store_backend(request: pytest.FixtureRequest) -> Backend:
-    backend: Backend = request.param
-    return backend
-
-
-def agreed_backend(backend: str, marked: bool) -> None:
-    """Fail unless a case's backend value and its ``postgres`` mark agree.
-    ``-m postgres`` and ``CAIRN_REQUIRE_POSTGRES`` select by the mark; only
-    here, and in the collection record, is the value it stands for. A
-    case's id plays no part: it is a label, and may hold any word."""
-    if marked != (backend == "postgres"):
-        pytest.fail(
-            f"a catalogue on {backend} for a case "
-            f"{'with' if marked else 'without'} the postgres mark",
-            pytrace=False,
-        )
 
 
 # --- The run-time check ---------------------------------------------------------
@@ -1057,15 +878,12 @@ def _as_text(name: object) -> str | None:
 
 # The guards entered and not yet left, in any thread of this process. Each
 # xdist worker is a process of its own, with its own hook and guards.
-_GUARDS: list[SqliteRefused] = []
+_GUARDS: list[FileOpenRefused] = []
 _GUARDS_LOCK = threading.Lock()
 _HOOKED = False
 _IN_HOOK = threading.local()
-# ``os.open`` as the process had it when this module was imported, and how
-# many entered guards judge ordinary opens (``opens``): while any does,
-# ``os.open`` is ``_resolving_open``, and the original again once none does.
+# Save the original used outside an entered file guard.
 _OS_OPEN = os.open
-_SCOPED = 0
 # The real target of the descriptor-relative ``os.open`` in flight in this
 # thread, as ``(name as given, resolved path)``, for its ``open`` event.
 _RESOLVED = threading.local()
@@ -1099,198 +917,55 @@ def _resolving_open(
 
 
 def _audit(event: str, args: tuple[Any, ...]) -> None:
-    """The one audit hook of the process, installed with the first guard
-    and never removed, as no audit hook can be. It does nothing while no
-    guard is entered.
-
-    Measured on this Python (3.14): ``sqlite3.connect``, a ``connect``
-    bound by ``from sqlite3 import connect``, ``sqlite3.dbapi2.connect``
-    and ``sqlite3.Connection(...)`` each raise the event ``sqlite3.connect``
-    once, before the database is opened, in the thread that opens it, with
-    the database argument exactly as given: a path's ``str``, ``bytes`` as
-    bytes, a ``PathLike`` as the object itself and a ``file:`` URI as its
-    text, ``uri`` passed by keyword or by position alike. What the hook
-    raises propagates out of the call and nothing is opened. ``os.open``
-    and ``open`` raise ``open`` with the path as given, a bare name when a
-    ``dir_fd`` is used, which is why a catalogue file is told by its name.
-
-    The database argument of ``sqlite3.connect`` is classified by its
-    exact type (``_as_text``), and no method of the caller's object is
-    called, so an object that would answer differently to the hook and to
-    SQLite is never asked. Of the text: exactly ``""`` or ``":memory:"``
-    is allowed; text beginning with ``file:`` in any letter case is
-    refused whatever follows, a pathlib path's text included, since the
-    event does not say whether ``uri`` was set and a URI is not parsed
-    here; any other text is a file name, refused if a guard covers it
-    (``SqliteRefused.guards``). An argument of any other type, another
-    ``os.PathLike`` or a subclass of ``str``, ``bytes`` or a path, is
-    refused under a diagnostic that names only its type's name.
-
-    The name of an ``open`` is classified the same way. Only text is
-    judged: a name of any other type (a descriptor, another
-    ``os.PathLike``, a subclass) is let through unjudged, as a descriptor
-    always was, so that no caller's ``__fspath__`` runs here and no open
-    that is not of a catalogue file changes. ``Path.open`` raises the event with the path's
-    text, an exact ``str`` (measured on Python 3.14), and is judged."""
-    if not _GUARDS or event not in ("sqlite3.connect", "open"):
+    if not _GUARDS or event != "open" or getattr(_IN_HOOK, "active", False):
         return
-    if getattr(_IN_HOOK, "active", False):
+    text = _as_text(args[0])
+    if text is None:
         return
     _IN_HOOK.active = True
     try:
-        guards = list(_GUARDS)
-        name = args[0]
-        text = _as_text(name)
-        if event == "sqlite3.connect":
-            if text is None:
-                what = (
-                    f"sqlite3.connect() of a {type(name).__name__}, which is "
-                    "not exactly str, bytes or a pathlib path"
-                )
-                refusing = guards
-            elif text in ("", ":memory:"):
-                return
-            elif text[:5].lower() == "file:":
-                what = f"sqlite3.connect({name!r}), a file: URI"
-                refusing = guards
-            else:
-                what = f"sqlite3.connect({name!r})"
-                refusing = [g for g in guards if g.guards(Path(text))]
-        else:
-            if text is None:
-                return
-            if Path(text).name == CATALOGUE_FILENAME:
-                what = f"open({text!r}), a file named as the catalogue"
-                refusing = guards
-            else:
-                found = getattr(_RESOLVED, "found", None)
-                target = found[1] if found is not None and found[0] == text else text
-                what = f"open({target!r}), under a directory no file may be opened in"
-                refusing = [g for g in guards if g.opens_under(Path(target))]
+        found = getattr(_RESOLVED, "found", None)
+        target = found[1] if found is not None and found[0] == text else text
+        refusing = [guard for guard in _GUARDS if guard.opens_under(Path(target))]
         for guard in refusing:
-            guard.refused.append(what)
+            guard.refused.append(target)
     finally:
         _IN_HOOK.active = False
     if refusing:
-        _fail(what)
-
-
-def _fail(what: str) -> None:
-    pytest.fail(f"refused: {what}; this test may not reach SQLite", pytrace=False)
-
-
-class SqliteRefused:
-    """(b): while entered, in any thread, no ``SqliteStore`` is built, no
-    SQLite database is opened that is a file named as the catalogue or a
-    file under ``directories``, and no file named as the catalogue is
-    opened at all, which also stops ``_prepare_catalogue_path`` before its
-    ``os.open``. Each attempt fails where it is made, in the thread that
-    makes it, and is kept in ``refused``, so that one a caller swallowed
-    still fails the test at teardown.
-
-    The opens are judged by ``_audit``, at the operation: no binding of
-    ``connect`` escapes it. For ``_prepare_catalogue_path`` the ``open``
-    event of a file named as the catalogue is used rather than a patch of
-    the function, for the same reason: it holds for any caller, however it
-    reached the function, and for any other opener of such a file. The
-    event names a bare file when a directory descriptor is used, so the
-    name alone decides. ``SqliteStore`` is refused at its constructor,
-    whatever its arguments.
-
-    What a guarded ``sqlite3.connect`` may name: ``""`` or ``":memory:"``,
-    or a file name no guard covers, given as exactly ``str``, ``bytes``, a
-    ``PosixPath`` or a ``WindowsPath``. Every ``file:`` URI is refused,
-    ``file::memory:?cache=shared`` and ``mode=memory`` included, and so is
-    any argument of another type, without calling it (``_audit``).
-
-    With ``opens``, a test that composes a server for a ``store:``
-    configuration also has every ordinary ``open`` of one of those
-    directories, or of anything under them, refused, so that a file the
-    server creates, uses and unlinks there fails the test though the
-    directory is empty afterwards. Judged: the ``open`` audit event, which
-    ``open``, ``io.open``, ``Path.open`` and ``os.open`` raise; for an
-    ``os.open`` relative to a ``dir_fd`` (directly, or as an ``opener``
-    calls it), the real target read from the descriptor, because the event
-    names only the relative name. That needs ``/proc/self/fd``; where the
-    descriptor cannot be read, and for a plain relative ``open``, the name
-    is judged against the working directory. Not judged: ``mkdir``,
-    ``rename``, ``unlink``, ``scandir`` and the like, an ``os.open`` bound
-    by name before the guard was entered, and an ``openat`` reached by any
-    other route (``ctypes``, an extension module). While a guard with
-    ``opens`` is entered, ``os.open`` is ``_resolving_open``; the last such
-    guard to leave restores the original, unless something else has
-    rebound ``os.open`` meanwhile, which is then left as it is.
-
-    It guards against a test reaching SQLite by accident, not against one
-    built to evade it. Stated limits, not defended: it covers this
-    process's ``sqlite3.connect``, the ``SqliteStore`` constructor and a
-    Python ``open`` of a file named as the catalogue whose name is of one
-    of the four types above. It does not cover ``ATTACH``, ``VACUUM
-    INTO``, a hard link under another name, a child process, a connection
-    opened before the guard was entered (by a fixture set up earlier, say),
-    an extension module that opens SQLite itself, or an ``open`` given a
-    descriptor or a name of another type. A store-free test is covered
-    from the set-up of its function-scoped fixtures only: a fixture of a
-    wider scope is set up outside the guard."""
-
-    def __init__(
-        self, directories: Sequence[Path], *, opens: Sequence[Path] = ()
-    ) -> None:
-        self._directories = [Path(d).resolve() for d in directories]
-        self._opens = [Path(d).resolve() for d in opens]
-        self.refused: list[str] = []
-        self._patch = pytest.MonkeyPatch()
-
-    def opens_under(self, file: Path) -> bool:
-        """Whether any ``open`` of ``file`` is refused: it is one of
-        ``opens`` or under one. ``file`` is the real target of a
-        descriptor-relative ``os.open`` (``_resolving_open``); a relative
-        name with no such resolution, a plain ``open("name")``, is judged
-        against the working directory, which is then its real base."""
-        resolved = file.resolve()
-        return any(resolved.is_relative_to(d) for d in self._opens)
-
-    def guards(self, file: Path) -> bool:
-        """Whether opening ``file`` as a SQLite database is refused."""
-        resolved = file.resolve()
-        return resolved.name == CATALOGUE_FILENAME or any(
-            resolved.is_relative_to(d) for d in self._directories
+        pytest.fail(
+            f"refused: open({target!r}) under a guarded directory", pytrace=False
         )
 
-    def __enter__(self) -> SqliteRefused:
-        build = SqliteStore.__init__
 
-        def refusing_store(store: Any, *args: Any, **kwargs: Any) -> None:
-            shown = ", ".join(
-                [repr(a) for a in args] + [f"{k}={v!r}" for k, v in kwargs.items()]
-            )
-            what = f"SqliteStore({shown})"
-            self.refused.append(what)
-            _fail(what)
-            build(store, *args, **kwargs)
+class FileOpenRefused:
+    """Refuse Python file opens under a directory, including descriptor-relative
+    paths passed through os.open. Record attempts even if the caller swallows
+    the refusal. System calls outside Python's open audit event are uncovered.
+    """
 
-        global _HOOKED, _SCOPED
+    def __init__(self, directory: Path) -> None:
+        self._directory = directory.resolve()
+        self.refused: list[str] = []
+
+    def opens_under(self, file: Path) -> bool:
+        return file.resolve().is_relative_to(self._directory)
+
+    def __enter__(self) -> FileOpenRefused:
+        global _HOOKED
         with _GUARDS_LOCK:
             if not _HOOKED:
                 sys.addaudithook(_audit)
                 _HOOKED = True
             _GUARDS.append(self)
-            if self._opens:
-                _SCOPED += 1
-                if _SCOPED == 1:
-                    os.open = _resolving_open
-        self._patch.setattr(SqliteStore, "__init__", refusing_store)
+            if len(_GUARDS) == 1:
+                os.open = _resolving_open
         return self
 
     def __exit__(self, *exc: object) -> None:
-        global _SCOPED
-        self._patch.undo()
         with _GUARDS_LOCK:
             _GUARDS.remove(self)
-            if self._opens:
-                _SCOPED -= 1
-                if _SCOPED == 0 and os.open is _resolving_open:
-                    os.open = _OS_OPEN
+            if not _GUARDS and os.open is _resolving_open:
+                os.open = _OS_OPEN
 
 
 def admission_problem(
@@ -1333,48 +1008,37 @@ def admission_problem(
     return None
 
 
+def require_postgres_mark(item: Node) -> None:
+    if item.get_closest_marker("postgres") is None:
+        pytest.fail(
+            "the catalogue fixture requires a postgres-marked case", pytrace=False
+        )
+
+
 @pytest.fixture
 def catalogue(
-    store_backend: Backend,
     tmp_path: Path,
-    tmp_path_factory: pytest.TempPathFactory,
     pytestconfig: pytest.Config,
     request: pytest.FixtureRequest,
     _statement_log_parent: Path | None,
 ) -> Iterator[Catalogue]:
-    agreed_backend(
-        store_backend, request.node.get_closest_marker("postgres") is not None
-    )
+    from support.postgres import server_for
+
+    require_postgres_mark(request.node)
     root = tmp_path / "catalogues"
     root.mkdir()
-    if store_backend == "sqlite":
-        built = Catalogue("sqlite", root)
-    else:
-        from support.postgres import server_for
-
-        built = Catalogue(
-            "postgres",
-            root,
-            statement_log=_statement_log_parent,
-            server=server_for(pytestconfig, "catalogue"),
-        )
-    refusal: SqliteRefused | None = None
-    if store_backend == "postgres" and checked(request.node.path):
-        refusal = SqliteRefused([tmp_path_factory.getbasetemp()])
-        refusal.__enter__()
+    built = Catalogue(
+        root,
+        server=server_for(pytestconfig, "catalogue"),
+        statement_log=_statement_log_parent,
+    )
     catalogue_rows.enter(built)
     try:
         yield built
     finally:
         catalogue_rows.leave(built)
-        try:
-            built.close()
-        finally:
-            if refusal is not None:
-                refusal.__exit__()
-    if refusal is not None:
-        if refusal.refused:
-            pytest.fail(f"refused: {refusal.refused}", pytrace=False)
+        built.close()
+    if checked(request.node.path):
         problem = admission_problem(
             identity(request.node.nodeid), built.admissions, built.applications
         )
@@ -1384,20 +1048,26 @@ def catalogue(
 
 @pytest.fixture(autouse=True)
 def _store_free_refused(request: pytest.FixtureRequest) -> Iterator[None]:
-    """(b) for a test of ``CHECKED_PACKAGES`` that ``INVENTORY`` marks
-    ``store-free``: autouse, so set up before the test's other
-    function-scoped fixtures and torn down after them."""
-    if not checked(request.node.path) or (
-        identity(request.node.nodeid) not in _store_free()
-    ):
+    """Do not acquire a real PostgreSQL store in a checked store-free case."""
+    name = identity(request.node.nodeid)
+    if not checked(request.node.path) or name not in _store_free():
         yield
         return
-    factory: pytest.TempPathFactory = request.getfixturevalue("tmp_path_factory")
-    refusal = SqliteRefused([factory.getbasetemp()])
-    with refusal:
+
+    from support import postgres
+
+    refused: list[str] = []
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        message = f"{name}: store use is refused by the {STORE_FREE} inventory entry"
+        refused.append(message)
+        pytest.fail(message, pytrace=False)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(PostgresStore, "__init__", refuse)
+        patch.setattr(postgres, "server_for", refuse)
+        patch.setattr(psycopg, "connect", refuse)
+        patch.setattr(psycopg.Connection, "connect", refuse)
         yield
-    if refusal.refused:
-        pytest.fail(
-            f"refused: {refusal.refused}; the inventory marks this test {STORE_FREE}",
-            pytrace=False,
-        )
+    if refused:
+        pytest.fail(refused[0], pytrace=False)

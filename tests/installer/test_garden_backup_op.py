@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from cairn_install import cli, garden, garden_backup, garden_upgrade, native, workflow
+from cairn_install import cli, garden, garden_backup, garden_upgrade, workflow
 from cairn_install.core import Context, InstallError, open_context
 
 
@@ -111,7 +111,7 @@ class Env:
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        mode: str = "native",
+        mode: str = "docker",
         name: str = "demo",
     ) -> None:
         self.state_root = tmp_path / "state"
@@ -122,11 +122,8 @@ class Env:
         self.phase_fault: tuple[str, type[BaseException]] | None = None
         self.original_save = Context.save
         self.source.mkdir()
-        self.unit = tmp_path / "units"
-        self.unit.mkdir(mode=0o700)
-        monkeypatch.setattr(native, "_unit_directory", lambda: self.unit)
         monkeypatch.setattr(workflow, "backend", lambda ctx: self.world)
-        monkeypatch.setattr(workflow, "_garden_adapter", lambda ctx, adapter: adapter)
+        monkeypatch.setattr(workflow, "_garden_adapter", lambda adapter: adapter)
         monkeypatch.setattr(garden, "verify", self.verify)
         monkeypatch.setattr(Context, "save", lambda ctx: self.save(ctx))
         with open_context(
@@ -135,6 +132,7 @@ class Env:
             create={
                 "source": str(self.source),
                 "mode": mode,
+                "store": "postgres",
                 "port": 19000,
                 "semantic": False,
             },
@@ -147,7 +145,6 @@ class Env:
                 ctx.root / "garden/tls/server.key": "fixture key",
                 ctx.root / "garden/tls/ca.crt": "fixture ca",
                 ctx.root / "compose.yaml": "services: {}\n",
-                self.unit / f"cairn-install-{name}-garden.service": "[Service]\n",
             }.items():
                 ctx.write_file(path, content)
             ctx.save()
@@ -193,14 +190,19 @@ class Env:
             ctx.save()
 
 
-@pytest.mark.parametrize("mode", ["native", "docker"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
 def test_archive_is_accepted_and_tampering_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
+    explicit: bool,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    env = Env(tmp_path, monkeypatch, mode)
+    env = Env(tmp_path, monkeypatch)
+    options = {
+        "kubernetes_service_type": "LoadBalancer" if explicit else "ClusterIP",
+        "allowed_cidrs": ["192.0.2.0/24"] if explicit else [],
+    }
+    env.update(lambda state: state["garden"].update(options=options))
     result = env.run()
     archive = Path(result["archive"])
     tools = garden_backup._archive_tools()
@@ -218,9 +220,10 @@ def test_archive_is_accepted_and_tampering_rejected(
     with tarfile.open(archive) as tar:
         names = tar.getnames()
         assert "tls/ca.crt" in names
-        assert ("compose.yaml" in names) == (mode == "docker")
-        assert ("unit/cairn-install-demo-garden.service" in names) == (mode == "native")
+        assert "compose.yaml" in names
+        assert not any(name.startswith("unit/") for name in names)
     state = env.state()
+    assert state["garden"]["options"] == options
     assert state["garden"]["backup"]["phase"] == "complete"
     assert len(state["garden"]["backups"]) == 1
     assert env.world.created == len(env.world.deleted) == 1
@@ -460,13 +463,17 @@ def test_garden_installed_with_cairn_backs_up_after_proof(
     assert "source" not in env.state()["garden"]
 
 
+@pytest.mark.parametrize("mode", ["kubernetes", "garden-server"])
 def test_unsupported_modes_refuse_without_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    env = Env(tmp_path, monkeypatch, "kubernetes")
+    env = Env(tmp_path, monkeypatch)
+    # Only Cairn 2.x could record a Kubernetes or garden-server installation.
+    env.update(lambda state: state.update(mode=mode))
     before = env.state()
-    with pytest.raises(InstallError, match="later release"):
+    with pytest.raises(InstallError) as refused:
         env.run()
+    assert refused.value.code == "mode_removed"
     assert env.state() == before
     assert not env.world.calls
 
@@ -754,7 +761,7 @@ def test_unowned_deployment_refused_before_stop(
     env = Env(tmp_path, monkeypatch)
 
     def forget(state: dict[str, Any]) -> None:
-        path = str(env.unit / "cairn-install-demo-garden.service")
+        path = str(env.state_root / "demo/instance/compose.yaml")
         state["owned_files"].pop(path, None)
         state.get("file_intents", {}).pop(path, None)
 

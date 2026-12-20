@@ -1,23 +1,21 @@
 import hashlib
 import itertools
 import json
-import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
+from support import catalogue_scan
 from support.catalogue_fixture import Catalogue
 
-from cairn.catalogue import sqlite_store
 from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
@@ -30,7 +28,6 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreCommitUnknown,
@@ -39,7 +36,6 @@ from cairn.catalogue.store import (
 )
 from cairn.catalogue.transactions import (
     AuditReceipt,
-    CatalogueContention,
     CatalogueTransactionError,
     CatalogueTransactions,
     CommitAmbiguity,
@@ -54,7 +50,6 @@ from cairn.catalogue.transactions import (
     StableFailure,
     _MutationTransaction,
 )
-from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
@@ -83,16 +78,6 @@ TEST_SHAPES = (
     "SELECT sequence FROM audit_events WHERE chain_kind = 'instance' ORDER BY sequence",
     "SELECT outcome, reason_code, canonical_event FROM audit_events ORDER BY chain_kind, sequence",
 )
-
-
-def _config(data_path: Path) -> CairnConfig:
-    return CairnConfig(
-        schema_version="cairn.config/v1",
-        instance_id=INSTANCE_ID,
-        mode="test",
-        http=HttpConfig(host="127.0.0.1", port=8000),
-        paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
-    )
 
 
 def _draft(reason_code: str) -> AuditDraft:
@@ -628,25 +613,6 @@ def test_replay_detects_corrupt_stored_result_after_restart(
     assert caught.value.code == "idempotency_record_corrupt"
 
 
-@pytest.mark.sqlite_only
-def test_audit_event_guard_rejects_update_and_delete(catalogue: Catalogue) -> None:
-    _create(catalogue)
-    store = CatalogueTransactions(
-        catalogue.store("c"),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW + timedelta(seconds=1),
-        uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
-    )
-    store.append_audit(_draft("guard_check"))
-    with closing(
-        sqlite3.connect(catalogue.path("c") / CATALOGUE_FILENAME)
-    ) as connection:
-        with pytest.raises(sqlite3.IntegrityError):
-            connection.execute("UPDATE audit_events SET reason_code = 'changed'")
-        with pytest.raises(sqlite3.IntegrityError):
-            connection.execute("DELETE FROM audit_events")
-
-
 def test_matching_idempotency_state_resolves_ambiguous_commit(
     catalogue: Catalogue,
 ) -> None:
@@ -762,7 +728,6 @@ class _Losing:
 
     def __init__(self, inner: CatalogueStore) -> None:
         self._inner = inner
-        self.dialect = inner.dialect
         self.lost: str | None = None
         # Runs once the commit is lost, before the store says so.
         self.on_lost: Callable[[], None] | None = None
@@ -1137,80 +1102,9 @@ def test_a_resolution_is_one_transaction(catalogue: Catalogue) -> None:
             connection.begin()
 
 
-@pytest.mark.sqlite_only
-def test_a_catalogue_the_resolution_cannot_open_leaves_the_outcome_unknown(
-    catalogue: Catalogue,
-) -> None:
-    """The catalogue file goes between the lost commit and the
-    resolution: the store's failure to open it is the seam's, and the
-    caller is told the outcome is unknown, not the opener's error."""
-    store, transactions = _losing(catalogue)
-    path = catalogue.path("c") / CATALOGUE_FILENAME
-    away = path.with_name("away.sqlite3")
-
-    def take_away() -> None:
-        path.rename(away)
-
-    store.lost, store.on_lost = "before", take_away
-    try:
-        reached = _reached(
-            lambda: _mutate(transactions, _realm_draft(), lambda _t: "created")
-        )
-    finally:
-        away.rename(path)
-
-    assert signal(reached) == "commit_outcome_unknown"
-    assert stored_events(catalogue.store("c")) == []
-
-
-@pytest.mark.sqlite_only
-def test_a_driver_error_ending_the_resolution_leaves_the_outcome_unknown(
-    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The resolution's append fails (its chain's head has gone), and the
-    rollback that ends its transaction then fails in the driver: the
-    caller is told the outcome is unknown, not the driver's error."""
-    store, transactions = _losing(catalogue)
-    real = sqlite_store._Guard.store_control
-    armed: list[bool] = []
-
-    @contextmanager
-    def failing(self: Any) -> Iterator[None]:
-        # Once armed, the first transaction control issued while a
-        # transaction is open: the rollback ending the resolution's.
-        ending = bool(armed) and self._raw.in_transaction
-        with real(self):
-            yield
-        if ending:
-            armed.clear()
-            raise sqlite3.OperationalError("disk I/O error")
-
-    def lose_the_head() -> None:
-        with catalogue.tamper("c", "data") as connection:
-            connection.execute("DELETE FROM audit_heads WHERE chain_kind = 'realm'")
-        armed.append(True)
-
-    monkeypatch.setattr(sqlite_store._Guard, "store_control", failing)
-    store.lost, store.on_lost = "before", lose_the_head
-
-    reached = _reached(lambda: _mutate(transactions, _realm_draft(), lambda _t: "c"))
-
-    assert signal(reached) == "commit_outcome_unknown"
-    assert not armed, "the rollback ending the resolution did not fail"
-
-
 _HOSTILE_REALM = "'; DROP TABLE audit_events; --‮EVIL"
 
 
-def _catalogue_bytes(data_path: Path) -> bytes:
-    return b"".join(
-        path.read_bytes()
-        for path in sorted(data_path.iterdir())
-        if path.is_file() and path.name.startswith(CATALOGUE_FILENAME)
-    )
-
-
-@pytest.mark.sqlite_only
 def test_unbindable_request_records_only_a_fingerprint_in_the_instance_chain(
     catalogue: Catalogue,
 ) -> None:
@@ -1232,24 +1126,27 @@ def test_unbindable_request_records_only_a_fingerprint_in_the_instance_chain(
 
     assert receipt.chain_kind is ChainKind.INSTANCE
     assert receipt.chain_identity == str(INSTANCE_ID)
-    connection = sqlite3.connect(catalogue.path("c") / CATALOGUE_FILENAME)
-    canonical = connection.execute(
-        "SELECT canonical_event FROM audit_events"
-    ).fetchone()[0]
+    ((outcome, reason, canonical),) = stored_events(catalogue.store("c"))
+    assert (outcome, reason) == ("deny", "unknown_realm")
     stored = parse_canonical_audit_bytes(canonical)
     assert stored.draft.safe_request_fingerprint == fingerprint
     assert stored.draft.source_scope is None
     assert stored.draft.requested_scope is None
     assert stored.draft.target_scope is None
-    assert connection.execute("SELECT count(*) FROM realms").fetchone() == (0,)
-    assert connection.execute(
-        "SELECT count(*) FROM audit_heads WHERE chain_kind = 'realm'"
-    ).fetchone() == (0,)
-    assert connection.execute("SELECT count(*) FROM audit_scope_index").fetchone() == (
-        0,
-    )
-    connection.close()
-    assert _HOSTILE_REALM.encode() not in _catalogue_bytes(catalogue.path("c"))
+    with catalogue.store("c").read() as connection:
+        assert connection.execute("SELECT count(*) FROM realms").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT chain_kind, chain_identity, last_sequence FROM audit_heads"
+        ).fetchall() == [("instance", str(INSTANCE_ID), 1)]
+        assert (
+            connection.execute(
+                "SELECT sequence, role, ordinal, segment_kind, segment_id "
+                "FROM audit_scope_index ORDER BY sequence, role, ordinal"
+            ).fetchall()
+            == []
+        )
+    path = catalogue.path("c")
+    assert catalogue_scan.scan(path).find(_HOSTILE_REALM) == []
 
 
 def test_hostile_realm_text_cannot_enter_instance_identity_or_scope() -> None:
@@ -1545,8 +1442,7 @@ def test_mutation_rejection_rolls_back_and_records_durable_denial(
 
     assert isinstance(retried, Rejected)
     assert calls == 2, "a retried attempt with the same key must re-evaluate"
-    # A read transaction holds its snapshot on both backends, so the second
-    # look is a second transaction.
+    # Open a new snapshot to see the committed retry.
     with catalogue.store("c").read() as connection:
         assert connection.execute("SELECT count(*) FROM audit_events").fetchone() == (
             2,
@@ -1701,99 +1597,6 @@ def test_execute_compound_ambiguous_commit_fails_closed(catalogue: Catalogue) ->
     assert caught.value.code == "commit_outcome_unknown"
 
 
-def _captured_busy_error(data_path: Path) -> sqlite3.OperationalError:
-    """A genuine ``SQLITE_BUSY``, contended out of SQLite itself.
-
-    A Python-constructed ``OperationalError`` carries no
-    ``sqlite_errorcode`` at all, so nothing synthetic can exercise the
-    primary-result-code test the mapping makes.
-    """
-    holder = sqlite3.connect(
-        data_path / CATALOGUE_FILENAME,
-        timeout=0,
-        isolation_level=None,
-    )
-    contender = sqlite3.connect(
-        data_path / CATALOGUE_FILENAME,
-        timeout=0,
-        isolation_level=None,
-    )
-    try:
-        holder.execute("BEGIN IMMEDIATE")
-        try:
-            contender.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as error:
-            return error
-        raise AssertionError("the contended BEGIN IMMEDIATE did not report busy")
-    finally:
-        holder.close()
-        contender.close()
-
-
-@pytest.mark.sqlite_only
-def test_a_busy_commit_or_statement_is_typed_contention(catalogue: Catalogue) -> None:
-    """I-49 promises the busy timeout becomes a typed retryable failure,
-    not that ``BEGIN IMMEDIATE`` does. A checkpointer or a second process
-    can make a statement, the commit or the rollback time out; mapped
-    only at the ``BEGIN``, those surfaced raw and the REST middleware
-    rendered them as the 500 the decision exists to eliminate."""
-    _create(catalogue)
-    _add_realm_head(catalogue, "local")
-    busy = _captured_busy_error(catalogue.path("c"))
-
-    def busy_commit(connection: StoreWriteConnection) -> None:
-        raise busy
-
-    committing = CatalogueTransactions(
-        catalogue.store("c"),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW + timedelta(seconds=1),
-        uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
-        commit=busy_commit,
-    )
-    realm_draft = replace(
-        _draft("realm_created"),
-        chain_kind=ChainKind.REALM,
-        chain_identity="local",
-    )
-
-    with pytest.raises(CatalogueContention):
-        _mutate(committing, realm_draft, lambda _transaction: "created")
-
-    store = CatalogueTransactions(
-        catalogue.store("c"),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW + timedelta(seconds=1),
-        uuid_factory=lambda: UUID("44444444-4444-4444-8444-444444444444"),
-    )
-
-    def busy_statement(transaction: CompoundTransaction) -> None:
-        raise busy
-
-    with pytest.raises(CatalogueContention):
-        store.execute_compound(busy_statement)
-
-
-@pytest.mark.sqlite_only
-def test_a_non_contention_operational_error_stays_raw(catalogue: Catalogue) -> None:
-    """The other half of the mapping: only the busy and locked primary
-    codes are contention. Anything else is a defect, and labelling it
-    retryable would mislead every caller."""
-    _create(catalogue)
-    store = CatalogueTransactions(
-        catalogue.store("c"),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW,
-        uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
-    )
-
-    def malformed(transaction: CompoundTransaction) -> None:
-        transaction.execute("SELECT * FROM a_table_that_does_not_exist")
-
-    with pytest.raises(sqlite3.OperationalError):
-        store.execute_compound(malformed)
-
-
 def test_writer_gate_serialises_compound_and_idempotent_mutations(
     catalogue: Catalogue,
 ) -> None:
@@ -1868,47 +1671,3 @@ def test_execute_compound_maps_the_seams_unknown_commit(catalogue: Catalogue) ->
 
     assert caught.value.code == "commit_outcome_unknown"
     assert CommitAmbiguity is StoreCommitUnknown
-
-
-@pytest.mark.sqlite_only
-def test_contention_while_recording_an_ambiguous_commit_stays_contention(
-    catalogue: Catalogue,
-) -> None:
-    """Lost acknowledgement, no matching receipt, and another process holds
-    the write lock past the busy timeout while the error event is being
-    appended. The caller is told to retry after a delay, as before the
-    seam: a retry with the same key replays or performs the mutation."""
-    _create(catalogue)
-    _add_realm_head(catalogue, "local")
-    blocker = sqlite3.connect(
-        catalogue.path("c") / CATALOGUE_FILENAME, timeout=5.0, isolation_level=None
-    )
-    try:
-
-        def lose_and_be_blocked(connection: StoreWriteConnection) -> None:
-            connection.rollback()
-            blocker.execute("BEGIN IMMEDIATE")
-            raise CommitAmbiguity
-
-        identities = iter(
-            UUID(f"{i:08x}-0000-4000-8000-000000000000") for i in range(1, 50)
-        )
-        transactions = CatalogueTransactions(
-            catalogue.store("c"),
-            writer_gate=threading.Lock(),
-            clock=lambda: NOW + timedelta(seconds=1),
-            uuid_factory=lambda: next(identities),
-            commit=lose_and_be_blocked,
-        )
-        draft = replace(
-            _draft("realm_created"), chain_kind=ChainKind.REALM, chain_identity="local"
-        )
-        with pytest.raises(CatalogueContention):
-            _mutate(transactions, draft, lambda _transaction: "created")
-    finally:
-        blocker.rollback()
-        blocker.close()
-    with catalogue.store("c").read() as reader:
-        assert reader.execute(
-            "SELECT count(*) FROM audit_events WHERE chain_kind = 'realm'"
-        ).fetchone() == (0,)

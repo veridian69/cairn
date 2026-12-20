@@ -1,8 +1,7 @@
-# The catalogue on PostgreSQL: an OVERLAY of compose.yaml, as
-# compose.graphiti.yaml is. One project is one Cairn instance: its `cairn`
-# service and a `postgres` service on the project's private network, the
-# catalogue reached as `postgres:5432` over TLS with a private CA and
-# verify-full against the service name.
+# The catalogue on PostgreSQL: an OVERLAY of compose.yaml. One project is
+# one Cairn instance: its `cairn` service and a `postgres` service on the
+# project's private network, the catalogue reached as `postgres:5432` over
+# TLS with a private CA and verify-full against the service name.
 #
 # Every command names the Docker host, both env files, the project and both
 # files explicitly, so that none can select another project by default, and

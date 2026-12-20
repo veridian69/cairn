@@ -1,7 +1,4 @@
-"""Evidence reconciliation (I-69) on both backends (slice 5, PR 5.1c): the
-fixture's catalogue, with SQLite's Attic file beside it or ``PostgresAttic``
-in it, and a scripted Attic for external custody. Reconciliation asks the
-Attic only to fetch, so every expectation is the same on both."""
+"""Evidence reconciliation against a PostgreSQL catalogue and Attic."""
 
 import hashlib
 import json
@@ -25,7 +22,6 @@ from cairn.evidence.adapter import (
     PayloadCorrupt,
     PayloadStored,
 )
-from cairn.evidence.attic import SqliteAttic
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.evidence.reconciliation import (
     DisclosedEvidence,
@@ -109,7 +105,7 @@ class _RaisingFetchAttic:
     """Delegates to the backend's real Attic except for one designated
     identity, whose ``fetch`` raises — modelling an Attic infrastructure
     failure (P-14: adapter infrastructure failures raise) reachable through
-    the real ``SqliteAttic`` when its file is missing or corrupt, and
+    the real Attic when its store is unreachable or corrupt, and
     through ``PostgresAttic`` as ``attic_fetch_failed``."""
 
     def __init__(self, real: AtticAdapter, *, raising: frozenset[UUID]) -> None:
@@ -218,18 +214,14 @@ def _canonical_ts(value: datetime) -> str:
 
 
 def _real_attic(catalogue: Catalogue, data_path: Path) -> Any:
-    """The backend's own Attic: a file of its own beside a SQLite catalogue,
-    the catalogue's own table on PostgreSQL."""
-    if catalogue.backend == "postgres":
-        return PostgresAttic(
-            CatalogueTransactions(
-                catalogue_store(data_path),
-                writer_gate=threading.Lock(),
-                clock=lambda: _NOW,
-                uuid_factory=lambda: _INSTANCE_ID,
-            )
+    return PostgresAttic(
+        CatalogueTransactions(
+            catalogue_store(data_path),
+            writer_gate=threading.Lock(),
+            clock=lambda: _NOW,
+            uuid_factory=lambda: _INSTANCE_ID,
         )
-    return SqliteAttic(data_path)
+    )
 
 
 def _seed_catalogue(

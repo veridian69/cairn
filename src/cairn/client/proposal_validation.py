@@ -8,7 +8,7 @@ from uuid import UUID
 
 from cairn.authority.custody import validate_reason
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment, TrustClass
-from cairn.catalogue.sqlite import canonical_timestamp, parse_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.client.proposal_types import (
     FactsPromoted,
     ProposalDecision,

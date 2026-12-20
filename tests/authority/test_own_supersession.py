@@ -62,7 +62,7 @@ def _racing(
 
 
 def _one_write(catalogue: Catalogue) -> list[int]:
-    return [1 if catalogue.backend == "postgres" else 0]
+    return [(1)]
 
 
 def _assertion(

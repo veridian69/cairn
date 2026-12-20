@@ -7,9 +7,11 @@ from enum import StrEnum
 from typing import NoReturn, cast
 from uuid import RFC_4122, UUID
 
-from cairn.catalogue.sqlite import CatalogueStorageError
-from cairn.catalogue.sqlite import canonical_timestamp as _catalogue_canonical_timestamp
-from cairn.catalogue.sqlite import parse_timestamp as _catalogue_parse_timestamp
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import (
+    canonical_timestamp as _catalogue_canonical_timestamp,
+)
+from cairn.catalogue.timestamps import parse_timestamp as _catalogue_parse_timestamp
 
 AUDIT_SCHEMA = "cairn.audit/v1"
 AUDIT_SCHEMA_V2 = "cairn.audit/v2"
@@ -103,6 +105,13 @@ class Classification(StrEnum):
     RESTRICTED = "restricted"
 
 
+CLEARANCE_ORDER: dict[Classification, int] = {
+    Classification.PUBLIC: 0,
+    Classification.INTERNAL: 1,
+    Classification.RESTRICTED: 2,
+}
+
+
 class TrustClass(StrEnum):
     CANDIDATE = "candidate"
     VALIDATED = "validated"
@@ -128,6 +137,14 @@ class ScopeSegment:
             or _SEGMENT_ID.fullmatch(self.identifier) is None
         ):
             raise AuditValueError("invalid_scope_segment_id")
+
+
+def is_scope_prefix(
+    prefix: tuple[ScopeSegment, ...], candidate: tuple[ScopeSegment, ...]
+) -> bool:
+    if len(prefix) > len(candidate):
+        return False
+    return candidate[: len(prefix)] == prefix
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,20 +1,11 @@
-"""Real custody, response loss and writer-fence regressions for durable turns.
+"""Reflect committed custody changes from a concurrent transaction.
 
-On both backends (plan slice 4, PR C4). A write the code under test makes
-in its own transaction stays its own where ``cairn_app`` may make it: the
-revocation of a grant, registered for the test (``Catalogue.extend``). A
-write PostgreSQL refuses there, a change to an immutable row past its
-trigger, is on PostgreSQL a ``catalogue.tamper`` block of its own in the
-narrowest mode, committed while the writer waits in its hook, so that the
-writer's next read, at READ COMMITTED, sees it; on SQLite it stays the
-writer's own statement, rolled back with the denial. The competing write
-of a race goes through the catalogue's store, and each test counts its
-hook's firings.
+The hook commits its changes while the writer waits. The writer's next
+READ COMMITTED snapshot sees them. Competing writes use the catalogue
+store, and each test counts the hook's firings.
 """
 
 import json
-import subprocess
-import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -124,7 +115,7 @@ def _custody_rows(path: Path) -> tuple[int, int]:
 
 def _name(catalogue: Catalogue, path: Path) -> str:
     """The fixture's name for the PostgreSQL catalogue at ``path``."""
-    assert catalogue.backend == "postgres"
+
     name = catalogue.name_of(path)
     assert name is not None, path
     return name
@@ -132,7 +123,7 @@ def _name(catalogue: Catalogue, path: Path) -> str:
 
 # The bindings the custody writer reads again, each changed by the test
 # inside that writer (``test_custody_writer_checks_every_preparation_binding_
-# before_replay``), with the value SQLite's statement writes.
+# before_replay``).
 _BINDINGS = {
     "instance": ("memory_sessions", "instance_id"),
     "owner": ("memory_sessions", "principal_id"),
@@ -154,14 +145,9 @@ def _changed_on_postgres(
     """PostgreSQL: the binding ``field`` changed to ``value`` by a ``data``
     tamper block, committed; returns what puts it back.
 
-    The table's no-update or no-delete trigger is what refuses the change,
-    and the foreign keys are judged when the block closes. SQLite's
-    statement must first delete the claims and terminals that refer to a
-    preparation's digest, since its keys are immediate; here the keys are
-    the block's bypass, and the reference left dangling is a refusal of the
-    block's own, so the one row is all that changes. What is put back is
-    that row, so that what the call left is judged by the same assertions
-    as on SQLite, where the denial's rollback takes the change with it."""
+    The tamper bypasses the immutable-row trigger and commits the change
+    the writer must see. Restore the affected row after the command returns.
+    """
     name = _name(catalogue, path)
     if field == "missing":
         (row,) = catalogue_rows.rows(path, _PREPARATION)
@@ -334,22 +320,11 @@ def test_ingest_writer_requires_exact_durable_claim_before_replay(
         guard = kwargs["commit_guard"]
 
         def change(transaction: Any) -> None:
-            if catalogue.backend == "sqlite":
-                transaction.execute(
-                    "DROP TRIGGER memory_session_commit_claims_no_update"
-                )
-                transaction.execute(
-                    "UPDATE memory_session_commit_claims SET command_digest=?",
+            with catalogue.tamper(_name(catalogue, tmp_path), "data") as raw:
+                raw.execute(
+                    "UPDATE memory_session_commit_claims SET command_digest = ?",
                     (b"x" * 32,),
                 )
-            else:
-                # Refused to cairn_app and by the no-update trigger: a data
-                # tamper, committed while this writer waits here.
-                with catalogue.tamper(_name(catalogue, tmp_path), "data") as raw:
-                    raw.execute(
-                        "UPDATE memory_session_commit_claims SET command_digest = ?",
-                        (b"x" * 32,),
-                    )
             changes.append("claim")
             guard(transaction)
 
@@ -620,74 +595,17 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
         guard = kwargs["commit_guard"]
 
         def changed(transaction: Any) -> None:
-            # Simulate corrupted/racing state inside the writer itself. The
-            # denial must roll this transaction back, including dropped triggers.
-            table, sql, values = {
-                "instance": (
-                    "memory_sessions",
-                    "UPDATE memory_sessions SET instance_id=?",
-                    (str(uuid4()),),
-                ),
-                "owner": (
-                    "memory_sessions",
-                    "UPDATE memory_sessions SET principal_id=?",
-                    (str(uuid4()),),
-                ),
-                "scope": (
-                    "memory_sessions",
-                    "UPDATE memory_sessions SET scope_segments='[]'",
-                    (),
-                ),
-                "classification": (
-                    "memory_sessions",
-                    "UPDATE memory_sessions SET classification='restricted'",
-                    (),
-                ),
-                "attempt": (
-                    "memory_session_turns",
-                    "UPDATE memory_session_turns SET attempt_id=?",
-                    (str(uuid4()),),
-                ),
-                "digest": (
-                    "memory_session_preparations",
-                    "UPDATE memory_session_preparations SET payload_digest=?",
-                    (b"x" * 32,),
-                ),
-                "payload": (
-                    "memory_session_preparations",
-                    "UPDATE memory_session_preparations SET payload=?",
-                    (b"{}",),
-                ),
-                "missing": (
-                    "memory_session_preparations",
-                    "DELETE FROM memory_session_preparations",
-                    (),
-                ),
+            value = {
+                "instance": str(uuid4()),
+                "owner": str(uuid4()),
+                "scope": "[]",
+                "classification": "restricted",
+                "attempt": str(uuid4()),
+                "digest": b"x" * 32,
+                "payload": b"{}",
+                "missing": None,
             }[field]
-            if catalogue.backend == "postgres":
-                literal = {"scope": "[]", "classification": "restricted"}
-                value = values[0] if values else literal.get(field)
-                put_back.append(_changed_on_postgres(catalogue, tmp_path, field, value))
-                changes.append(field)
-                guard(transaction)
-                return
-            transaction.execute(
-                f"DROP TRIGGER {table}_no_{'delete' if field == 'missing' else 'update'}"
-            )
-            if field in {"missing", "digest"} and replay:
-                transaction.execute("DROP TRIGGER memory_session_terminals_no_delete")
-                transaction.execute("DELETE FROM memory_session_terminals")
-            if field in {"missing", "digest"}:
-                transaction.execute(
-                    "DROP TRIGGER memory_session_commit_claims_no_delete"
-                )
-                transaction.execute("DELETE FROM memory_session_commit_claims")
-            if field == "owner":
-                transaction.execute(
-                    "INSERT INTO principals VALUES (?, 'workload', 'synthetic-other', ?)",
-                    (values[0], f._TS),
-                )
-            transaction.execute(sql, values)
+            put_back.append(_changed_on_postgres(catalogue, tmp_path, field, value))
             changes.append(field)
             guard(transaction)
 
@@ -710,7 +628,7 @@ def test_custody_writer_checks_every_preparation_binding_before_replay(
     )
     assert _facts(tmp_path) == before
     assert _custody_rows(tmp_path) == (int(replay), int(replay))
-    assert len(put_back) == (1 if catalogue.backend == "postgres" else 0)
+    assert len(put_back) == 1
     for restore in put_back:
         restore()
     assert _facts(tmp_path) == before
@@ -742,50 +660,6 @@ def test_grant_loss_at_terminal_writer_never_records_completion(
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_terminals") == [(0,)]
 
 
-@pytest.mark.sqlite_only
-def test_real_process_exit_after_custody_recovers_same_batch(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    """SQLite only: the child process builds its own service on the data
-    path, which there is the catalogue file. On PostgreSQL the fixture's
-    store and its lease live in this process; a child would need the
-    database's login and a lease of its own, taken after the fixture
-    released its lease without dropping the database, which is PR D's
-    (plan slice 4, PR D Step 6b)."""
-    _, sid, tid = _prepared(tmp_path)
-    code = """
-import os, sys
-from pathlib import Path
-from uuid import UUID
-sys.path.insert(0, 'tests/authority')
-sys.path.insert(0, 'tests')
-from test_session_custody import _commit
-from test_sessions import _service
-from cairn.catalogue.transactions import Committed
-service = _service(Path(sys.argv[1]))
-actual = service._authority.ingest
-def crash(*args, **kwargs):
-    outcome = actual(*args, **kwargs)
-    assert isinstance(outcome, Committed)
-    os._exit(73)
-service._authority.ingest = crash
-_commit(service, UUID(sys.argv[2]), UUID(sys.argv[3]))
-"""
-    process = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path), str(sid), str(tid)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    assert process.returncode == 73, process.stderr
-    before = _facts(tmp_path)
-    assert len(before) == 2
-    service = _service(tmp_path)
-    assert _read(service, sid, tid).state == "prepared"
-    assert isinstance(_commit(service, sid, tid), Committed)
-    assert _facts(tmp_path) == before
-
-
 @pytest.mark.parametrize("wrong", ["preparation", "digest"])
 def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
     catalogue: Catalogue, tmp_path: Path, wrong: str
@@ -801,14 +675,11 @@ def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
     )
     assert isinstance(prepared, Committed)
     # The database's own key refuses: the no-update trigger is put out of
-    # the way by a schema block (dropped on SQLite, disabled on PostgreSQL,
-    # where a foreign key's own triggers stay enabled), and the update is
-    # made by the schema's owner with every key in force.
+    # the way by a schema block. The schema owner updates the row with
+    # foreign-key triggers enabled.
     with _tampered(catalogue, tmp_path, "schema") as connection:
         connection.execute(
-            "DROP TRIGGER memory_session_terminals_no_update"
-            if catalogue.backend == "sqlite"
-            else "ALTER TABLE memory_session_terminals "
+            "ALTER TABLE memory_session_terminals "
             "DISABLE TRIGGER memory_session_terminals_no_update"
         )
         with pytest.raises(Exception, match="(?i)foreign key") as refused:
@@ -822,12 +693,7 @@ def test_terminal_fk_binds_exact_preparation_not_just_any_existing_row(
                     "UPDATE memory_session_terminals SET preparation_digest=?",
                     (b"x" * 32,),
                 )
-    if catalogue.backend == "sqlite":
-        assert (type(refused.value).__name__, str(refused.value)) == (
-            "IntegrityError",
-            "FOREIGN KEY constraint failed",
-        )
-        return
+
     # The key of four columns, to the preparation's identity and digest:
     # the single-column key to its mutation alone would admit the first.
     assert isinstance(refused.value, psycopg.errors.ForeignKeyViolation)

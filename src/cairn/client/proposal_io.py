@@ -10,7 +10,7 @@ import httpx
 
 from cairn.authority.custody import CustodyValueError, validate_reason
 from cairn.catalogue.audit import AuditValueError, Classification, Scope
-from cairn.catalogue.sqlite import CatalogueStorageError
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.client.diagnostics import _unique_object, safe_failure
 from cairn.client.errors import MemoryOperationFailure
 from cairn.client.proposal_types import (

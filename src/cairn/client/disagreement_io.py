@@ -15,11 +15,8 @@ from uuid import RFC_4122, UUID
 
 import httpx
 
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.client.diagnostics import _document, safe_failure
 from cairn.client.errors import MemoryOperationFailure
 from cairn.client.types import PersistenceReceipt, PersistenceStatus, freeze_object

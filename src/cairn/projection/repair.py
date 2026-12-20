@@ -1,41 +1,30 @@
 """I-99: targeted repair of retrieval-index coverage.
 
-The deliverer deletes an outbox row once ``project`` returns, and SQLite
-records that durably. FalkorDB can still lose its last writes in a host
-hard reset, which leaves a fact torn — an episode without its marker or
-vectors — or absent altogether, with no row left to retry it. The torn
-case closes both read-side coverage gates for its whole partition, so
-semantic recall stays degraded until an operator rebuilds everything;
-the absent case passes the gates and silently drops the fact from
-semantic search.
+The deliverer deletes an outbox row once ``project`` returns. The index can
+still hold a fact torn, its rows missing or defective, or not at all, with
+no row left to retry it; ``coverage_audit`` names both (on PostgreSQL,
+design note 2b, decision 3).
 
 This module finds exactly those facts and writes a ``fact-rebuild`` row
 for each, the row shape ``rebuild.py`` writes, so the normal deliverer
-repairs them through ``project``. That path already resumes an unmarked
-episode and re-runs ``_ensure_fact_vectors`` for a marked one (P-38).
-Nothing is cleared. Recall keeps reporting degraded until the last row
-drains, ``/v1/retrieve`` through I-83 and graded memory recall through the
-verification gate below, so a repair in progress never serves a partial
-result.
+repairs them through ``project``. Nothing is cleared.
 
 Two callers, by Operator's ruling (21 October 2026): the delivery loop at
 startup, up to ``delivery.repair_cap`` facts, and the CLI-only
 ``repair-index``, uncapped. The cap bounds what the server spends on
-providers without an operator: re-projection reruns extraction for a fact
-whose marker was lost and embeddings for its vectors, both normally
-served by the P-90 caches, but not guaranteed to be. Above the cap the
-startup pass enqueues nothing at all rather than a first slice — a
-partial repair spends money without reopening the gate — and says so.
-Until a startup audit completes within the cap and every fact it found
-torn or absent has projected, the server keeps the index unverified and semantic search fails closed: an
-absent fact passes both gates, and graded memory recall does not read the
-outbox, so nothing else would reveal the gap.
+providers without an operator: re-projection re-embeds each fact it
+repairs. Above the cap the startup pass enqueues nothing at all rather
+than a first slice, since a partial repair spends money without closing
+the gap, and says so. ``set_coverage_verified`` tells the index whether
+such an audit has completed and every fact it found has projected;
+``PostgresIndex`` accepts it and never reads it, so search stays on
+throughout (slice 6, rulings 2 and 3).
 
-Both run with nothing else writing the graph: startup repair inside the
+Both run with nothing else writing the index: startup repair inside the
 delivery task before its first drain, and the CLI under the instance
-lease. The catalogue snapshot is read before the graph, so a fact
+lease. The catalogue snapshot is read before the index, so a fact
 ingested in between only has a pending row the snapshot does not see,
-never a graph entry it cannot explain.
+never an index entry it cannot explain.
 """
 
 import logging
@@ -180,7 +169,7 @@ def rows_remain(transactions: CatalogueTransactions, fact_ids: frozenset[str]) -
     A row is deleted only when its fact projected successfully, so none
     left means every one of them is back in the index — whether the repair
     wrote the row or the fact already had a custody row that it left to
-    deliver. Batched under SQLite's bound on query parameters."""
+    deliver. Use bounded batches of bind parameters."""
 
     def work(tx: CompoundTransaction) -> bool:
         for group in batched(sorted(fact_ids), 500):

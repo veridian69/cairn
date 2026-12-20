@@ -25,6 +25,7 @@ from conftest import (
     instance_uuid,
     pytest_runtest_makereport,
     pytest_sessionfinish,
+    pytest_testnodedown,
     render_report,
 )
 from support.pg_inventory import REPORT_ENV
@@ -45,10 +46,8 @@ class _Marker:
 class _CallSpec:
     """The transport parameterisation the emitter reads a run off."""
 
-    def __init__(self, transport: str, backend: str | None) -> None:
+    def __init__(self, transport: str) -> None:
         self.params = {"transport": transport}
-        if backend is not None:
-            self.params["store_backend"] = backend
 
 
 class _Item:
@@ -58,10 +57,12 @@ class _Item:
         self,
         scenario_id: str | None,
         transport: str = REST,
-        backend: str | None = "sqlite",
+        *,
+        uses_catalogue: bool = True,
     ) -> None:
         self._marker = None if scenario_id is None else _Marker(scenario_id)
-        self.callspec = _CallSpec(transport, backend)
+        self.callspec = _CallSpec(transport)
+        self.fixturenames = ["catalogue"] if uses_catalogue else []
         self.nodeid = f"tests/conformance/test_x.py::test_y[{transport}]"
 
     def get_closest_marker(self, name: str) -> _Marker | None:
@@ -77,10 +78,15 @@ class _Report:
         failed: bool = False,
         skipped: bool = False,
         wasxfail: str | None = None,
+        skip_reason: str | None = None,
     ) -> None:
         self.when = when
         self.failed = failed
         self.skipped = skipped
+        # What pytest gives a skip: (path, line, "Skipped: <reason>").
+        self.longrepr = (
+            ("x.py", 1, f"Skipped: {skip_reason}") if skip_reason is not None else None
+        )
         # Set only when pytest would set it: the emitter reads its
         # presence, so a stub that always carried it would prove nothing.
         if wasxfail is not None:
@@ -229,31 +235,189 @@ def test_the_hook_records_the_outcome(
     assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == expected
 
 
+UNAVAILABLE_REASON = "PostgreSQL for tests unavailable: docker: not found"
+
+
+def test_a_postgres_case_that_passes_is_recorded_passed(isolated: Path) -> None:
+    drive(_Item("AUTH-01"), _Report(when="setup"))
+    drive(_Item("AUTH-01"), _Report(when="call"))
+
+    assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == "passed"
+
+
+def test_a_postgres_case_that_fails_is_recorded_failed(isolated: Path) -> None:
+    drive(_Item("AUTH-01"), _Report(when="call", failed=True))
+
+    assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == "failed"
+
+
+def test_a_postgres_case_skipped_for_want_of_a_server_is_unavailable(
+    isolated: Path,
+) -> None:
+    drive(
+        _Item("AUTH-01"),
+        _Report(when="setup", skipped=True, skip_reason=UNAVAILABLE_REASON),
+    )
+
+    assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == "unavailable"
+
+
+def test_a_run_without_postgres_writes_no_report_and_removes_a_stale_one(
+    isolated: Path,
+) -> None:
+    """Every scenario ran (skipped), so the corpus is complete, yet the
+    run established nothing: no report claiming 54 failures, no report at
+    all, and the earlier one is not left to read as current."""
+    isolated.parent.mkdir(parents=True, exist_ok=True)
+    isolated.write_text('{"transport": "rest"}\n', encoding="utf-8")
+    for scenario_id in APPLICABLE:
+        drive(
+            _Item(scenario_id),
+            _Report(when="setup", skipped=True, skip_reason=UNAVAILABLE_REASON),
+        )
+
+    pytest_sessionfinish(None, 0)  # type: ignore[arg-type]
+
+    assert not isolated.exists()
+
+
+def test_an_unavailable_scenario_withholds_the_report_alone(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One scenario without a server is enough: the rest passing does not
+    make the report complete."""
+    monkeypatch.setattr(emitter, "_git_commit", lambda: COMMIT)
+    for scenario_id in APPLICABLE[1:]:
+        drive(_Item(scenario_id), _Report(when="call"))
+    drive(
+        _Item(APPLICABLE[0]),
+        _Report(when="setup", skipped=True, skip_reason=UNAVAILABLE_REASON),
+    )
+
+    pytest_sessionfinish(None, 0)  # type: ignore[arg-type]
+
+    assert not isolated.exists()
+
+
+def test_a_failure_is_not_laundered_into_unavailable(isolated: Path) -> None:
+    drive(_Item("AUTH-01"), _Report(when="call", failed=True))
+    drive(
+        _Item("AUTH-01"),
+        _Report(when="setup", skipped=True, skip_reason=UNAVAILABLE_REASON),
+    )
+
+    assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == "failed"
+
+
 @pytest.mark.parametrize(
     "report",
     [
-        pytest.param(_Report(when="call"), id="passed"),
-        pytest.param(_Report(when="call", failed=True), id="failed"),
-        pytest.param(_Report(when="setup", failed=True), id="setup-error"),
+        pytest.param(
+            _Report(when="setup", skipped=True, skip_reason="not today"),
+            id="another-skip-in-setup",
+        ),
+        pytest.param(
+            _Report(when="call", skipped=True, skip_reason=UNAVAILABLE_REASON),
+            id="the-same-words-in-the-call-phase",
+        ),
+        pytest.param(_Report(when="setup", skipped=True), id="a-skip-with-no-reason"),
     ],
 )
-def test_a_postgres_case_records_nothing(isolated: Path, report: _Report) -> None:
-    """The report is SQLite's: a PostgreSQL case of a scenario, whatever
-    its outcome, is no row of it and overwrites none."""
-    drive(_Item("AUTH-01"), _Report(when="call"))
-    recorded = {key: dict(value) for key, value in emitter._outcomes.items()}
-    assert recorded[(REST, "AUTH-01")]["outcome"] == "passed"
+def test_any_other_skip_is_still_a_failure(isolated: Path, report: _Report) -> None:
+    drive(_Item("AUTH-01"), report)
 
-    drive(_Item("AUTH-01", backend="postgres"), report)
-    drive(_Item("AUTH-02", backend="postgres"), report)
-
-    assert emitter._outcomes == recorded
+    assert emitter._outcomes[(REST, "AUTH-01")]["outcome"] == "failed"
 
 
-def test_a_scenario_on_no_declared_backend_is_refused(isolated: Path) -> None:
-    """Asserted rather than defaulted, as the transport is."""
+class _Node:
+    """An xdist worker node as far as ``pytest_testnodedown`` looks."""
+
+    def __init__(self, outcomes: list[list[str]]) -> None:
+        self.workeroutput = {"conformance_outcomes": outcomes}
+
+
+def _serial(item_outcome: str, nodeid: str) -> None:
+    """Delivers one outcome through the serial hook."""
+    report = {
+        "passed": _Report(when="call"),
+        "failed": _Report(when="call", failed=True),
+        "unavailable": _Report(
+            when="setup", skipped=True, skip_reason=UNAVAILABLE_REASON
+        ),
+    }[item_outcome]
+    report.nodeid = nodeid
+    drive(_Item("AUTH-01"), report)
+
+
+def _handed_over(outcome: str, nodeid: str) -> None:
+    """Delivers one outcome as a finished worker's handover."""
+    pytest_testnodedown(_Node([[REST, "AUTH-01", outcome, nodeid]]), None)
+
+
+_ORDERED_PAIRS = [
+    ("failed", "passed", "failed"),
+    ("passed", "failed", "failed"),
+    ("failed", "unavailable", "failed"),
+    ("unavailable", "failed", "failed"),
+    ("unavailable", "passed", "unavailable"),
+    ("passed", "unavailable", "unavailable"),
+]
+
+
+@pytest.mark.parametrize("deliver", [_serial, _handed_over], ids=["serial", "worker"])
+@pytest.mark.parametrize(("first", "second", "kept"), _ORDERED_PAIRS)
+def test_outcomes_merge_by_precedence_whatever_the_order(
+    isolated: Path, deliver: Any, first: str, second: str, kept: str
+) -> None:
+    """failed beats unavailable beats passed, in either arrival order,
+    and the evidence is the winning outcome's."""
+    deliver(first, "node-first")
+    deliver(second, "node-second")
+
+    held = emitter._outcomes[(REST, "AUTH-01")]
+    assert held["outcome"] == kept
+    assert held["evidence"] == ("node-first" if first == kept else "node-second")
+
+
+@pytest.mark.parametrize("deliver", [_serial, _handed_over], ids=["serial", "worker"])
+@pytest.mark.parametrize("outcome", ["passed", "failed", "unavailable"])
+def test_among_equal_outcomes_the_first_seen_is_kept(
+    isolated: Path, deliver: Any, outcome: str
+) -> None:
+    deliver(outcome, "node-first")
+    deliver(outcome, "node-second")
+
+    assert emitter._outcomes[(REST, "AUTH-01")] == {
+        "outcome": outcome,
+        "evidence": "node-first",
+    }
+
+
+@pytest.mark.parametrize("held", [None, "passed", "failed", "unavailable"])
+def test_an_outcome_outside_the_three_is_refused_and_records_nothing(
+    isolated: Path, held: str | None
+) -> None:
+    """First for its key or not: an unknown outcome that arrived first used
+    to be stored unchecked, and the summary then counted it as passed."""
+    key = (REST, "AUTH-01")
+    if held is not None:
+        emitter.record_outcome(key, held, "node-first")
+    before = dict(emitter._outcomes)
+
+    with pytest.raises(AssertionError, match="not a conformance outcome"):
+        emitter.record_outcome(key, "unknown", "node-second")
+    with pytest.raises(AssertionError, match="not a conformance outcome"):
+        _handed_over("unknown", "node-second")
+
+    assert emitter._outcomes == before
+
+
+def test_a_scenario_without_the_catalogue_fixture_is_refused(isolated: Path) -> None:
+    """A scenario must exercise the PostgreSQL catalogue."""
     with pytest.raises(AssertionError):
-        drive(_Item("AUTH-01", backend=None), _Report(when="call"))
+        drive(_Item("AUTH-01", uses_catalogue=False), _Report(when="call"))
+
+    assert emitter._outcomes == {}
 
 
 def test_an_unexpected_pass_is_not_a_pass(isolated: Path) -> None:
@@ -330,7 +494,7 @@ def test_a_run_that_is_not_a_conformance_run_leaves_the_reports_alone(
     other = emitter.report_path("mcp")
     other.write_text('{"transport": "mcp"}\n', encoding="utf-8")
 
-    drive(_Item("AUTH-01", backend="postgres"), _Report(when="call"))
+    drive(_Item("AUTH-01"), _Report(when="call"))
     pytest_sessionfinish(None, 0)  # type: ignore[arg-type]
     for scenario_id in APPLICABLE:
         drive(_Item(scenario_id), _Report(when="call"))

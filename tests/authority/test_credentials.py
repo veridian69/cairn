@@ -355,7 +355,7 @@ def test_an_unreadable_expiry_denies_rather_than_raising(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     """``ck_credentials_expires_at`` constrains the shape of an instant, not
-    that the instant exists, so this row is one SQLite stores happily.
+    that the instant exists, so the stored timestamp still needs decoding.
     ``parse_timestamp`` answers it with ``CatalogueStorageError``, which is
     not an ``AuthenticationDenied`` and would escape the authentication path
     of every request as a raw exception. The storage layer's own code becomes

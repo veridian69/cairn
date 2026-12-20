@@ -16,8 +16,6 @@ from test_arrival_briefing import memory_support as memory_support
 from test_memory_cli import checkpoint, profile
 from test_memory_cli_process import server
 
-from cairn.catalogue.sqlite import read_connection
-
 
 @pytest.mark.host_isolation
 def test_actual_wheel_cli_inside_nested_sandbox(
@@ -96,7 +94,7 @@ def test_actual_wheel_cli_inside_nested_sandbox(
             remembered["persistence"]["result"]["fact_ids"]
             == resumed["persistence"]["result"]["fact_ids"]
         )
-    with read_connection(instance.data_path) as connection:
+    with instance.write() as connection:
         assert connection.execute("SELECT count(*) FROM facts").fetchone()[0] == 1
 
 

@@ -20,7 +20,7 @@ from conftest import (
 )
 from support.catalogue_fixture import Catalogue
 
-from cairn.catalogue.sqlite import canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 
 
 @scenario("AUTH-01")

@@ -18,17 +18,16 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
-from support.store import catalogue_store
+from support import catalogue_rows
+from support.memory_catalogue import composed_at, store_for
 
 from cairn.authority.credentials import mint_token
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import _open_write_connection, canonical_timestamp
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.projection.memory import MemoryIndex
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import (
     AtticConfig,
     CairnConfig,
-    GraphitiConfig,
     HttpConfig,
     PathConfig,
 )
@@ -42,6 +41,9 @@ FUTURE_TS = canonical_timestamp(datetime(2099, 1, 1, tzinfo=UTC))
 REALM = "acme"
 IDEMPOTENCY_KEY = "3fa85f64-5717-4562-b3fc-2c963f66afa6"
 REPO = {"kind": "repository", "identifier": "acme-repo"}
+# The index partition of the realm root, which these tests ingest at: the
+# realm, a line feed and the empty segment list as JSON.
+ROOT_PARTITION = REALM + "\n[]"
 
 _ALL_DATA_OPERATIONS = ["ingest", "invalidate", "promote", "retrieve"]
 
@@ -55,7 +57,7 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def make_config(data_path: Path, *, graphiti: bool = True) -> CairnConfig:
+def make_config(data_path: Path) -> CairnConfig:
     data = data_path / "data"
     credentials = data_path / "credentials"
     data.mkdir(exist_ok=True)
@@ -66,8 +68,8 @@ def make_config(data_path: Path, *, graphiti: bool = True) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data, credentials=credentials),
+        store=store_for(data, INSTANCE_ID, NOW),
         attic=AtticConfig(enabled=False),
-        graphiti=GraphitiConfig(enabled=graphiti),
     )
 
 
@@ -77,10 +79,8 @@ def seed(
     operations: list[str] | None = None,
     segments: list[dict[str, str]] | None = None,
 ) -> str:
-    migrate_catalogue(config, lambda: NOW)
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
-    with _open_write_connection(config.paths.data, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(config.paths.data) as connection:
         connection.execute(
             "INSERT INTO realms (realm_id, created_at) VALUES (?, ?)", (REALM, TS)
         )
@@ -127,7 +127,6 @@ def seed(
                 TS,
             ),
         )
-        connection.commit()
     return minted.text
 
 
@@ -188,13 +187,16 @@ async def ingest(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_ingested_fact_round_trips_through_retrieve(tmp_path: Path) -> None:
     """The whole slice in one request pair: ingest over ``/v1``, project
     through the composed index, retrieve it back with its stored fields."""
     config = make_config(tmp_path)
     token = seed(config)
     index = MemoryIndex()
-    application = build_application(config, index_adapter=index)
+    application, handle = composed_at(
+        config.paths.data, lambda: build_application(config, index_adapter=index)
+    )
 
     async with LifespanManager(application):
         transport = ASGITransport(app=application)
@@ -207,7 +209,12 @@ async def test_an_ingested_fact_round_trips_through_retrieve(tmp_path: Path) -> 
             assertion_id = ingested.json()["result"]["assertion_id"]
             # Stand in for the delivery loop, deterministically: this test
             # is about the route, and the loop has its own lifecycle tests.
-            _drain(config, index)
+            _drain(handle, index)
+            # The index itself finds the fact by the route's query in the
+            # realm-root partition, spelled here: on PostgreSQL retrieval
+            # also matches catalogue words when the index has nothing.
+            assert set(index._facts) == {UUID(fact_id)}
+            assert index.search("build", 1000, (ROOT_PARTITION,)) == (UUID(fact_id),)
 
             response = await retrieve(
                 client, token, body={"trust_filters": ["candidate"]}
@@ -235,21 +242,29 @@ async def test_an_ingested_fact_round_trips_through_retrieve(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_trust_filters_travel_and_default_to_validated(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     token = seed(config)
     index = MemoryIndex()
-    application = build_application(config, index_adapter=index)
+    application, handle = composed_at(
+        config.paths.data, lambda: build_application(config, index_adapter=index)
+    )
 
     async with LifespanManager(application):
         transport = ASGITransport(app=application)
         async with AsyncClient(transport=transport, base_url="http://cairn") as client:
-            assert (
-                await ingest(
-                    client, token, body_text="a candidate claim", key=IDEMPOTENCY_KEY
-                )
-            ).status_code == 200
-            _drain(config, index)
+            claimed = await ingest(
+                client, token, body_text="a candidate claim", key=IDEMPOTENCY_KEY
+            )
+            assert claimed.status_code == 200
+            _drain(handle, index)
+            # The index itself finds the fact by the test's query in the
+            # realm-root partition, spelled here: on PostgreSQL retrieval
+            # also matches catalogue words when the index has nothing.
+            claimed_id = UUID(claimed.json()["result"]["fact_ids"][0])
+            assert set(index._facts) == {claimed_id}
+            assert index.search("candidate", 1000, (ROOT_PARTITION,)) == (claimed_id,)
 
             defaulted = await retrieve(client, token, body={"query": "candidate"})
             widened = await retrieve(
@@ -265,6 +280,7 @@ async def test_trust_filters_travel_and_default_to_validated(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_idempotency_key_is_refused(tmp_path: Path) -> None:
     """I-27's read rule at the wire, as on the other two read routes."""
     config = make_config(tmp_path)
@@ -281,6 +297,7 @@ async def test_an_idempotency_key_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unauthenticated_retrieve_is_denied(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     seed(config)
@@ -306,6 +323,7 @@ async def test_an_unauthenticated_retrieve_is_denied(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_retrieve_without_the_operation_is_denied(tmp_path: Path) -> None:
     """`AUTH-07` shaped: a token with every data operation *except*
     ``retrieve`` cannot read."""
@@ -332,6 +350,7 @@ async def test_retrieve_without_the_operation_is_denied(tmp_path: Path) -> None:
         pytest.param({"as_of": "2026-08-07T12:00:00"}, id="naive-as-of"),
     ],
 )
+@pytest.mark.postgres
 async def test_values_the_pipeline_refuses_are_invalid_request(
     tmp_path: Path, body: dict[str, object]
 ) -> None:
@@ -361,6 +380,7 @@ async def test_values_the_pipeline_refuses_are_invalid_request(
         pytest.param({"query": None}, id="null-query"),
     ],
 )
+@pytest.mark.postgres
 async def test_strict_parsing_refuses_malformed_bodies(
     tmp_path: Path, body: dict[str, object]
 ) -> None:
@@ -378,6 +398,7 @@ async def test_strict_parsing_refuses_malformed_bodies(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_query_is_refused_at_the_wire(tmp_path: Path) -> None:
     """I-31: the query is screened caller content. The failure carries the
     I-72 bounded detail — policy, rule and field path — and never the
@@ -390,7 +411,11 @@ async def test_a_secret_bearing_query_is_refused_at_the_wire(tmp_path: Path) -> 
         transport = ASGITransport(app=application)
         async with AsyncClient(transport=transport, base_url="http://cairn") as client:
             response = await retrieve(
-                client, token, body={"query": "-----BEGIN RSA PRIVATE KEY-----"}
+                client,
+                token,
+                body={
+                    "query": "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge"
+                },
             )
 
     # I-73 maps secret_rejected to 400, not 422: it is a refusal of the
@@ -403,12 +428,13 @@ async def test_a_secret_bearing_query_is_refused_at_the_wire(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_retrieval_is_refused_when_the_index_is_disabled(
     tmp_path: Path,
 ) -> None:
     """P-48's disabled posture at the wire: ``invalid_request``, never a
     503, because no retry will help."""
-    config = make_config(tmp_path, graphiti=False)
+    config = make_config(tmp_path)
     token = seed(config)
     application = build_application(config)
 
@@ -422,34 +448,44 @@ async def test_retrieval_is_refused_when_the_index_is_disabled(
 
 
 @pytest.mark.anyio
-async def test_undelivered_projection_work_is_a_503_with_retry_after(
+@pytest.mark.postgres
+async def test_a_retryable_index_failure_is_a_503_with_retry_after(
     tmp_path: Path,
 ) -> None:
-    """I-83 at the wire: the index is known to be behind, so the answer is
-    the after-delay class with the header a client needs to honour it."""
+    class UnavailableOnce(MemoryIndex):
+        unavailable = True
+
+        def search(
+            self, query: str, limit: int, partition_keys: tuple[str, ...]
+        ) -> tuple[UUID, ...]:
+            if self.unavailable:
+                self.unavailable = False
+                raise RuntimeError("index temporarily unavailable")
+            return super().search(query, limit, partition_keys)
+
     config = make_config(tmp_path)
     token = seed(config)
-    application = build_application(config, index_adapter=MemoryIndex())
-
-    async with LifespanManager(application):
-        transport = ASGITransport(app=application)
-        async with AsyncClient(transport=transport, base_url="http://cairn") as client:
-            assert (
-                await ingest(
-                    client, token, body_text="not yet indexed", key=IDEMPOTENCY_KEY
-                )
-            ).status_code == 200
-            # Deliberately not drained.
-            response = await retrieve(client, token)
+    application = build_application(config, index_adapter=UnavailableOnce())
+    async with (
+        LifespanManager(application),
+        AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://cairn"
+        ) as client,
+    ):
+        response = await retrieve(client, token)
+        retried = await retrieve(client, token)
 
     assert response.status_code == 503
-    assert response.json()["failure"]["code"] == "index_pending"
-    assert "Retry-After" in response.headers
+    assert response.headers["Retry-After"] == "1"
+    assert response.json()["failure"]["code"] == "dependency_unavailable"
+    assert response.json()["failure"]["retry"] == "after-delay"
+    assert retried.status_code == 200
 
 
-def _drain(config: CairnConfig, index: MemoryIndex) -> None:
+def _drain(handle: Any, index: MemoryIndex) -> None:
     """Runs the projection deliverer once, synchronously — the loop's job,
-    done here without its timing so the route assertions stay exact."""
+    done here without its timing so the route assertions stay exact —
+    through the running server's own store handle, under its lease."""
     import threading
     from uuid import uuid4
 
@@ -458,7 +494,7 @@ def _drain(config: CairnConfig, index: MemoryIndex) -> None:
 
     deliver_projection_outbox(
         CatalogueTransactions(
-            catalogue_store(config.paths.data),
+            handle,
             writer_gate=threading.Lock(),
             clock=lambda: NOW,
             uuid_factory=uuid4,

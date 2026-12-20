@@ -1,10 +1,8 @@
 import hashlib
 import itertools
 import json
-import sqlite3
 import threading
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -14,17 +12,14 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from support import catalogue_rows, catalogue_scan
+from support.memory_catalogue import store_for
 from support.store import catalogue_store
 
 from cairn.authority.credentials import CredentialAuthenticator, mint_token
 from cairn.authority.gate import Actor
 from cairn.catalogue.audit import ActionKind
-from cairn.catalogue.migration import migrate_catalogue
-from cairn.catalogue.sqlite import (
-    CATALOGUE_FILENAME,
-    _open_write_connection,
-    canonical_timestamp,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, Rejected
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.screening import SecretScreen
@@ -40,11 +35,11 @@ CORRELATION_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 ACTOR = Actor(principal_id=PRINCIPAL_ID, credential_id=CREDENTIAL_ID)
 NOW = datetime(2026, 8, 7, 12, 0, 0, tzinfo=UTC)
 TS = canonical_timestamp(NOW)
-# The canonical AWS documentation example key — a synthetic positive that
-# trips cairn.secret/v1/upstream/AWSKeyDetector (verified against the real
-# screen before this file was written), never a real credential.
-AWS_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
-AWS_RULE = "cairn.secret/v1/upstream/AWSKeyDetector"
+# A fabricated AWS-shaped key from tests/screening/secret-corpus.json — a
+# synthetic positive that trips cairn.secret/v2/provider-token, never a real
+# credential. (AWS's published example key ends in "EXAMPLE" and passes v2.)
+AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
+AWS_RULE = "cairn.secret/v2/provider-token"
 
 
 @pytest.fixture
@@ -59,6 +54,7 @@ def make_config(data_path: Path) -> CairnConfig:
         mode="test",
         http=HttpConfig(host="127.0.0.1", port=8000),
         paths=PathConfig(data=data_path, credentials=data_path / "credentials"),
+        store=store_for(data_path, INSTANCE_ID, NOW),
     )
 
 
@@ -67,10 +63,9 @@ def seed_credential(data_path: Path, *, expires_at: str | None = None) -> str:
     direct rows, the ``test_credentials.py`` recipe — returning the bearer
     token text. Expiry is set at insert because credential rows are
     immutable once written."""
-    migrate_catalogue(make_config(data_path), lambda: NOW)
+    make_config(data_path)
     minted = mint_token(CREDENTIAL_ID, lambda count: bytes(range(count)))
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -82,20 +77,17 @@ def seed_credential(data_path: Path, *, expires_at: str | None = None) -> str:
             "VALUES (?, ?, ?, ?, ?)",
             (str(CREDENTIAL_ID), str(PRINCIPAL_ID), minted.verifier, TS, expires_at),
         )
-        connection.commit()
     return minted.text
 
 
 def revoke_credential(data_path: Path) -> None:
-    with _open_write_connection(data_path, create=False) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with catalogue_rows.write(data_path) as connection:
         connection.execute(
             "INSERT INTO credential_revocations "
             "(credential_id, revoked_at, revoked_by, reason_code) "
             "VALUES (?, ?, ?, ?)",
             (str(CREDENTIAL_ID), TS, str(PRINCIPAL_ID), "superseded"),
         )
-        connection.commit()
 
 
 def seed_expired_credential(data_path: Path) -> str:
@@ -130,14 +122,11 @@ def make_transactions(data_path: Path) -> CatalogueTransactions:
 
 
 def instance_events(data_path: Path) -> list[dict[str, object]]:
-    with (
-        closing(sqlite3.connect(data_path / CATALOGUE_FILENAME)) as connection,
-        connection,
-    ):
-        rows = connection.execute(
-            "SELECT canonical_event FROM audit_events "
-            "WHERE chain_kind = 'instance' ORDER BY sequence"
-        ).fetchall()
+    rows = catalogue_rows.rows(
+        data_path,
+        "SELECT canonical_event FROM audit_events "
+        "WHERE chain_kind = 'instance' ORDER BY sequence",
+    )
     parsed: list[dict[str, object]] = []
     for row in rows:
         document = json.loads(row[0])
@@ -212,6 +201,7 @@ CLEAN_BODY: dict[str, object] = {
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_valid_bearer_token_reaches_the_application(tmp_path: Path) -> None:
     token = seed_credential(tmp_path)
     application, calls = make_stub_application(tmp_path)
@@ -228,6 +218,7 @@ async def test_a_valid_bearer_token_reaches_the_application(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_absent_credential_is_denied_with_a_durable_event(
     tmp_path: Path,
 ) -> None:
@@ -253,6 +244,7 @@ async def test_an_absent_credential_is_denied_with_a_durable_event(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_bad_credentials_are_publicly_indistinguishable(
     tmp_path: Path,
 ) -> None:
@@ -299,6 +291,7 @@ async def test_bad_credentials_are_publicly_indistinguishable(
         pytest.param(seed_revoked_credential, "credential_is_revoked", id="revoked"),
     ],
 )
+@pytest.mark.postgres
 async def test_expired_and_revoked_credentials_are_denied_coarsely(
     tmp_path: Path,
     seed: Callable[[Path], str],
@@ -321,6 +314,7 @@ async def test_expired_and_revoked_credentials_are_denied_coarsely(
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_duplicated_authorization_header_is_denied(tmp_path: Path) -> None:
     token = seed_credential(tmp_path)
     application, calls = make_stub_application(tmp_path)
@@ -348,6 +342,7 @@ async def test_a_duplicated_authorization_header_is_denied(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_non_bearer_scheme_is_denied(tmp_path: Path) -> None:
     seed_credential(tmp_path)
     application, calls = make_stub_application(tmp_path)
@@ -365,6 +360,7 @@ async def test_a_non_bearer_scheme_is_denied(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_every_denial_reason_is_publicly_identical(tmp_path: Path) -> None:
     """The full `AUTH-03` surface in one place: all eight denial reasons —
     three extraction failures and five authenticator reasons — answer with
@@ -433,6 +429,7 @@ async def test_every_denial_reason_is_publicly_identical(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_a_secret_bearing_scope_identifier_is_rejected_durably(
     tmp_path: Path,
 ) -> None:
@@ -448,23 +445,24 @@ async def test_a_secret_bearing_scope_identifier_is_rejected_durably(
         }
     }
 
-    response = await post_stub(
-        application,
-        body=body,
-        headers={"Authorization": f"Bearer {token}"},
-    )
+    with catalogue_scan.recording(tmp_path) as sent:
+        response = await post_stub(
+            application,
+            body=body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
 
     assert response.status_code == 400
     failure = response.json()["failure"]
     assert failure["code"] == "secret_rejected"
     assert failure["detail"] == {
-        "policy": "cairn.secret/v1",
+        "policy": "cairn.secret/v2",
         "rule": AWS_RULE,
         "field_path": "scope.segments[0].identifier",
     }
     assert calls == []
     (event,) = instance_events(tmp_path)
-    assert event["reason_code"] == "secret_upstream_awskeydetector"
+    assert event["reason_code"] == "secret_provider_token"
     assert event["requested_scope"] is None
     assert event["source_scope"] is None
     assert event["target_scope"] is None
@@ -472,11 +470,12 @@ async def test_a_secret_bearing_scope_identifier_is_rejected_durably(
     assert event["credential_verifier_id"] == str(CREDENTIAL_ID)
     expected = hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
     assert event["safe_request_fingerprint"] == expected
-    catalogue_bytes = (tmp_path / CATALOGUE_FILENAME).read_bytes()
-    assert AWS_EXAMPLE_KEY.encode() not in catalogue_bytes
+    assert catalogue_scan.scan(tmp_path).find(AWS_EXAMPLE_KEY) == []
+    assert sent.find(AWS_EXAMPLE_KEY) == []
 
 
 @pytest.mark.anyio
+@pytest.mark.postgres
 async def test_an_unauthenticated_secret_bearing_request_gets_no_verdict(
     tmp_path: Path,
 ) -> None:
@@ -542,6 +541,7 @@ async def test_an_unauthenticated_secret_bearing_request_gets_no_verdict(
         ),
     ],
 )
+@pytest.mark.postgres
 def test_every_addressing_location_is_screened(
     tmp_path: Path,
     body: dict[str, object],
@@ -567,6 +567,7 @@ def test_every_addressing_location_is_screened(
     assert rejected.failure.detail.rule == AWS_RULE
 
 
+@pytest.mark.postgres
 def test_the_first_hostile_field_in_documented_order_is_reported(
     tmp_path: Path,
 ) -> None:
@@ -599,6 +600,7 @@ def test_the_first_hostile_field_in_documented_order_is_reported(
     assert len(instance_events(tmp_path)) == 1
 
 
+@pytest.mark.postgres
 def test_mis_shaped_addressing_is_left_to_model_validation(tmp_path: Path) -> None:
     """A non-dict segment or non-list segments carries no screenable text;
     the screen skips it and model validation refuses it downstream."""
@@ -623,6 +625,7 @@ def test_mis_shaped_addressing_is_left_to_model_validation(tmp_path: Path) -> No
     assert instance_events(tmp_path) == []
 
 
+@pytest.mark.postgres
 def test_clean_addressing_passes_without_an_event(tmp_path: Path) -> None:
     seed_credential(tmp_path)
 

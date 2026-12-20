@@ -1,8 +1,4 @@
-"""Evidence delivery (P-15) on both backends (slice 5, PR 5.1c): the
-fixture's catalogue, with SQLite's Attic file beside it or ``PostgresAttic``
-in it. Every double is ``support.pg_custody.Double`` around the backend's
-real Attic, so that on PostgreSQL it offers ``store_in``; a test whose
-expectation differs by backend says why, by design note 1's rules."""
+"""Evidence delivery through the fenced PostgreSQL Attic."""
 
 import hashlib
 import itertools
@@ -29,7 +25,7 @@ from cairn.catalogue.audit import Classification, Scope, ScopeSegment, TrustClas
 from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.evidence import delivery
 from cairn.evidence.adapter import FetchedPayload, PayloadCorrupt, PayloadStored
-from cairn.evidence.attic import AtticStorageError, SqliteAttic
+from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.delivery import DeliveryReport, deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics, OutboxQueue
@@ -58,11 +54,7 @@ _ALL_CLASSIFICATIONS = frozenset(Classification)
 def _real_attic(
     catalogue: Catalogue, data_path: Path, transactions: CatalogueTransactions
 ) -> Any:
-    """The backend's own Attic: a file of its own beside a SQLite catalogue,
-    the catalogue's own table on PostgreSQL."""
-    if catalogue.backend == "postgres":
-        return PostgresAttic(transactions)
-    return SqliteAttic(data_path)
+    return PostgresAttic(transactions)
 
 
 def _attic(
@@ -76,14 +68,11 @@ def _attic(
 
 def _unreachable(catalogue: Catalogue) -> Exception:
     """What an Attic that cannot be reached raises (P-14: adapter
-    infrastructure failures raise). On SQLite any exception from ``store()``
-    is ``attic_unavailable``. On PostgreSQL only the adapter's closed failure
+    infrastructure failures raise). Only the adapter's closed failure
     is, ``AtticStorageError`` or the store's ``StoreError`` (design note 1,
     rule 8); any other exception propagates and records nothing (rule 9,
     ``test_pg_delivery.py::test_an_unexpected_exception_propagates_and_records_nothing``)."""
-    if catalogue.backend == "postgres":
-        return AtticStorageError("attic_store_failed")
-    return RuntimeError("attic unreachable")
+    return AtticStorageError("attic_store_failed")
 
 
 def _raising(
@@ -544,28 +533,6 @@ def test_pending_work_survives_restart_and_completes_on_second_run(
     assert _outbox_rows(tmp_path) == []
 
 
-@pytest.mark.sqlite_only
-def test_crash_between_store_and_confirmation_recovers_via_idempotent_restore(
-    catalogue: Catalogue, tmp_path: Path
-) -> None:
-    _seed_catalogue(catalogue, tmp_path)
-    _seed_ingester(tmp_path)
-    evidence_id = _ingest_evidence(tmp_path, b"crash-recovery payload", 1)
-
-    # Simulate a crash between a successful store() and its confirming
-    # delete: the payload reaches Attic, but the outbox row is never
-    # touched, exactly as if the process died right there.
-    real_attic = SqliteAttic(tmp_path)
-    assert real_attic.store(evidence_id, b"crash-recovery payload") == PayloadStored()
-    assert len(_outbox_rows(tmp_path)) == 1
-
-    transactions = _transactions(tmp_path)
-    report = deliver_evidence_outbox(transactions, real_attic, clock=lambda: _NOW)
-
-    assert report == DeliveryReport(delivered=1, failed=0, remaining=0)
-    assert _outbox_rows(tmp_path) == []
-
-
 def test_rows_deliver_oldest_first_and_limit_bounds_one_run(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -926,9 +893,7 @@ def test_unreadable_oldest_created_at_degrades_gracefully(
     _seed_ingester(tmp_path)
     good_evidence_id = _ingest_evidence(tmp_path, b"good payload", 1)
     _delete_outbox_rows(tmp_path, good_evidence_id)
-    # Schema-legal (passes ck_evidence_outbox_created_at's shape CHECK,
-    # confirmed against a real SQLite connection — see the task-11 report)
-    # but not a real calendar timestamp, so parse_timestamp rejects it.
+    # The shape CHECK admits this value, but parse_timestamp rejects it.
     _insert_outbox_row_raw(
         tmp_path,
         work_id_raw=str(uuid4()),

@@ -10,7 +10,10 @@ compares with its configuration before it publishes (I-41). It opens one connect
 timeout), in one ``REPEATABLE READ READ ONLY`` transaction whose search
 path is ``pg_catalog, pg_temp``, and reads only catalogues that ``PUBLIC``
 may read (``pg_roles``, never ``pg_authid``) and, last, the activation
-receipt and stored instance identity from the pinned catalogue tables.
+receipt and stored instance identity from the pinned catalogue tables; of
+a catalogue whose definition is not the head's, it also reads the highest
+recorded schema version, once the history table has been guarded from the
+catalogues (step 5).
 Every operator and type it names is ``pg_catalog``'s, so nothing a role
 planted in a schema it can create in is resolved. This includes the reused
 runner statements. The expected roles are explicit (``roles``): the
@@ -36,9 +39,17 @@ The order, first failure wins, each a closed ``PgStartupError.code``:
 4. ``catalogue_definition_mismatch``: the runner's catalogue-only checks
    (``pg_migration.first_not_owned``, with ``roles.owner``, and
    ``first_foreign_access_method``), before any deparser runs.
-5. ``catalogue_not_migrated`` (neither Cairn schema exists) and
-   ``catalogue_definition_mismatch``: the definition digest, by the
-   verifier's own function (``postgres_verifier.pinned_definition``).
+5. ``catalogue_not_migrated`` (neither Cairn schema exists), then the
+   definition digest, by the verifier's own function
+   (``postgres_verifier.pinned_definition``): the head's pin passes; an
+   earlier packaged version's pin is ``catalogue_schema_behind`` (serving
+   never migrates: ``pg_migration.BEHIND_REMEDY`` says what to do); any
+   other definition whose
+   ``cairn.schema_migrations``, guarded from the catalogues first
+   (``pg_migration.claimed_version``), holds this release's packaged rows
+   and claims a version past the head is
+   ``catalogue_schema_ahead``; the rest is
+   ``catalogue_definition_mismatch``.
 6. ``store_public_create``: CREATE on schema ``public`` for PUBLIC or the
    application role. ``store_default_privileges``: a row of
    ``pg_default_acl`` for one of the three roles, or granting to one of
@@ -88,7 +99,9 @@ from cairn.catalogue.pg_definition import SCHEMAS
 from cairn.catalogue.pg_migration import (
     EXTENSION_STATE,
     PgLogin,
+    PgMigrationSet,
     Roles,
+    claimed_version,
     discard_driver_traceback,
     first_foreign_access_method,
     first_not_owned,
@@ -104,6 +117,8 @@ PgStartupCode = Literal[
     "store_role_invalid",
     "catalogue_definition_mismatch",
     "catalogue_not_migrated",
+    "catalogue_schema_behind",
+    "catalogue_schema_ahead",
     "store_public_create",
     "store_default_privileges",
     "store_role_defaults",
@@ -334,14 +349,14 @@ def preflight(
     ``LeaseError("data_unavailable")`` when the database cannot be asked."""
     if not isinstance(login, PgLogin):
         raise TypeError("a PgLogin is required, not a connection string")
-    pinned = load_pg_migration_set().definition_digest
+    packaged = load_pg_migration_set()
     raw = _connect(login)
     if raw is None:
         raise LeaseError("data_unavailable")
     unanswered = False
     stored: str | None = None
     try:
-        code = _judge(raw, roles, pinned)
+        code = _judge(raw, roles, packaged)
         if code is None:
             if _row(raw, _ACTIVATION) != (True,) and not allow_unactivated:
                 code = "store_not_activated"
@@ -377,7 +392,9 @@ def _close(raw: Connection) -> None:
         discard_driver_traceback(error)
 
 
-def _judge(raw: Connection, roles: Roles, pinned: str) -> PgStartupCode | None:
+def _judge(
+    raw: Connection, roles: Roles, packaged: PgMigrationSet
+) -> PgStartupCode | None:
     for text in _OPENING:
         raw.execute(text)
     names = {"owner": roles.owner, "app": roles.app, "backup": roles.backup}
@@ -401,8 +418,9 @@ def _judge(raw: Connection, roles: Roles, pinned: str) -> PgStartupCode | None:
         return "catalogue_definition_mismatch"
     if _row(raw, _PRESENT, {"schemas": list(SCHEMAS)})[0] == 0:
         return "catalogue_not_migrated"
-    if not pinned_definition(raw, pinned)[1]:
-        return "catalogue_definition_mismatch"
+    digest, current = pinned_definition(raw, packaged.definition_digest)
+    if not current:
+        return _not_current(raw, roles, packaged, digest.value)
     public = raw.execute(_PUBLIC_CREATE, {"app": roles.app}).fetchone()
     if public is not None and public[0] is not False:
         return "store_public_create"
@@ -413,6 +431,28 @@ def _judge(raw: Connection, roles: Roles, pinned: str) -> PgStartupCode | None:
     if _row(raw, _DURABILITY) != ("on", "on", "on"):
         return "store_durability_invalid"
     return _prove(raw, roles.app, SEARCH_PATH.format(extension.quoted))
+
+
+def _not_current(
+    raw: Connection, roles: Roles, packaged: PgMigrationSet, live: str | None
+) -> PgStartupCode:
+    """A definition that is not the head's: an earlier packaged version's
+    pin is ``catalogue_schema_behind`` (start-up never migrates); a guarded
+    history that holds this release's packaged rows and claims a version
+    past the head (``claimed_version``, read in a savepoint, a failed read
+    counting as no claim) is ``catalogue_schema_ahead``; anything else is
+    drift."""
+    if live is not None and live in packaged.digests[:-1]:
+        return "catalogue_schema_behind"
+    claimed: int | None = None
+    try:
+        with raw.transaction():
+            claimed = claimed_version(raw, roles.owner, packaged)
+    except psycopg.Error as error:
+        discard_driver_traceback(error)
+    if claimed is not None and claimed > packaged.head:
+        return "catalogue_schema_ahead"
+    return "catalogue_definition_mismatch"
 
 
 def default_privileges_present(raw: Connection, roles: Roles) -> bool:

@@ -1,27 +1,8 @@
-"""Faults for the inner pytest runs that prove the catalogue fixture's
-run-time check is wired to real converted tests (plan slice 4, PR C,
-regressions 2 and 3, and the store-free check), not only that its rules
-hold. ``tests/support/test_catalogue_rows.py`` loads it into an inner run
-of one test with ``-p support.backend_faults``; without its variables it
-does nothing.
+"""Fault injection for inner pytest runs checking catalogue admission guards.
 
-``FAULT_ENV`` names one fault, applied to every test of the run:
-
-* ``fallback``: ``support.catalogue_rows._owner`` finds no catalogue for
-  the length of the test's body, so its helpers fall back to SQLite;
-* ``prebound``: once the body has run, a ``connect`` bound by
-  ``from sqlite3 import connect`` before any guard existed opens a
-  catalogue file in the test's directory, and its refusal is swallowed;
-* ``skip-body``: the body is not run (``pytest_pyfunc_call`` answers for
-  it), so its store is handed out and sent nothing.
-* ``unserved``: ``support.served.store_block`` gives no ``store:`` block
-  for the length of the body, so a test that serves composes its server
-  on SQLite;
-* ``undriven``: ``support.served.driving`` marks nothing for the length of
-  the body, so no store block a served application enters is the test's.
-
-``INVENTORY_ENV`` names an inventory file the fixture reads instead of its
-own, from the start of the run.
+These faults simulate a missing fixture lookup, a body that uses no store,
+an application that touches its data directory, or a served test that
+never marks operations as its own.
 """
 
 from __future__ import annotations
@@ -30,18 +11,13 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-# Bound at import, before any guard is entered: what an attribute patch of
-# ``sqlite3.connect`` never sees.
-from sqlite3 import connect
-
 import pytest
 
-from cairn.catalogue.sqlite import CATALOGUE_FILENAME
 from support import catalogue_fixture, catalogue_rows
 
 FAULT_ENV = "CAIRN_TEST_BACKEND_FAULT"
 INVENTORY_ENV = "CAIRN_TEST_BACKEND_INVENTORY"
-FAULTS = ("fallback", "prebound", "skip-body", "unserved", "undriven")
+FAULTS = ("fallback", "skip-body", "unserved", "undriven")
 
 
 class _Unmarked:
@@ -81,26 +57,25 @@ def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(catalogue_rows, "_owner", lambda path: None)
             return (yield)
-    if fault in ("unserved", "undriven"):
-        # Imported here: the module composes a server, and an inner run of
-        # a test that serves nothing should not load one.
-        from support import served
     if fault == "unserved":
+        from cairn.runtime.ownership import Owned, Owner
+
+        acquire = Owner.acquire
+
+        def touches_data(owner: Owner) -> Owned:
+            (owner._config.paths.data / "unexpected-file").write_bytes(b"probe")
+            return acquire(owner)
+
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(served, "store_block", lambda database, directory: None)
+            patch.setattr(Owner, "acquire", touches_data)
             return (yield)
     if fault == "undriven":
+        from support import served
+
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(served, "_DRIVING", _Unmarked())
             return (yield)
-    result = yield
-    if fault == "prebound":
-        directory: Path = item.funcargs["tmp_path"]  # type: ignore[attr-defined]
-        try:
-            connect(directory / CATALOGUE_FILENAME).close()
-        except pytest.fail.Exception:
-            pass  # swallowed: the fixture must fail the test all the same
-    return result
+    return (yield)
 
 
 @pytest.hookimpl(tryfirst=True)

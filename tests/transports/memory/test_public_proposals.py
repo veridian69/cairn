@@ -12,11 +12,7 @@ from asgi_lifespan import LifespanManager
 from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
-from cairn.catalogue.sqlite import (
-    _open_write_connection,
-    canonical_timestamp,
-    read_connection,
-)
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.errors import MemoryOperationFailure
 from cairn.client.memory import MemoryClient
 
@@ -27,8 +23,25 @@ def anyio_backend() -> str:
 
 
 def rows(instance: Instance, table: str) -> list[tuple[Any, ...]]:
-    with read_connection(instance.data_path) as con:
-        return [tuple(row) for row in con.execute(f'SELECT * FROM "{table}"')]
+    with instance.write() as con:
+        # Sorted: PostgreSQL returns a table's rows in no stated order.
+        return sorted(
+            (tuple(row) for row in con.execute(f'SELECT * FROM "{table}"')), key=repr
+        )
+
+
+def _snapshot(
+    instance: Instance, tables: list[str]
+) -> dict[str, list[tuple[Any, ...]]]:
+    """Every row of ``tables``, read in one transaction."""
+    with instance.write() as con:
+        return {
+            table: sorted(
+                (tuple(row) for row in con.execute(f'SELECT * FROM "{table}"')),
+                key=repr,
+            )
+            for table in tables
+        }
 
 
 @pytest.mark.anyio
@@ -74,15 +87,14 @@ async def test_i27_public_keys_refuse_safely_and_v5_replays(
             # The persistent outbox has no asyncio notification to await.
             while rows(instance, "evidence_outbox"):  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
-        with read_connection(instance.data_path) as con:
-            tables = [
-                row[0]
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-                if not row[0].startswith("audit_") and row[0] != "sqlite_sequence"
-            ]
-        before = {table: rows(instance, table) for table in tables}
+            # On PostgreSQL the delivered payload is then made searchable
+            # (``attic_search``), by the same background loop.
+            while len(rows(instance, "attic_search")) < len(  # noqa: ASYNC110
+                rows(instance, "attic_payloads")
+            ):
+                await asyncio.sleep(0.01)
+        tables = [name for name in instance.tables() if not name.startswith("audit_")]
+        before = _snapshot(instance, tables)
         good_key = str(uuid5(NAMESPACE_URL, transport + operation))
         bad_keys = [
             *(f"22222222-2222-5222-{n}222-222222222222" for n in "01234567cdef"),
@@ -95,14 +107,17 @@ async def test_i27_public_keys_refuse_safely_and_v5_replays(
             good_key.replace("-", ""),
             good_key + " ",
         ]
+        audit_count = len(rows(instance, "audit_events"))
         for key in bad_keys:
-            audit_count = len(rows(instance, "audit_events"))
             result = await api.call(operation, body, key=key)
             assert result["failure"]["code"] == "invalid_request", result
             assert key not in json.dumps(result)
-            assert {table: rows(instance, table) for table in tables} == before
-            assert len(rows(instance, "audit_events")) == audit_count + 1
-            with read_connection(instance.data_path) as con:
+            # One read per refusal: each opens a session on PostgreSQL.
+            found = _snapshot(instance, [*tables, "audit_events"])
+            assert len(found.pop("audit_events")) == audit_count + 1
+            audit_count += 1
+            assert found == before
+            with instance.write() as con:
                 event = json.loads(
                     con.execute(
                         "SELECT canonical_event FROM audit_events WHERE chain_kind='instance' ORDER BY sequence DESC LIMIT 1"
@@ -115,11 +130,11 @@ async def test_i27_public_keys_refuse_safely_and_v5_replays(
             assert key not in json.dumps(event)
         committed = await api.call(operation, body, key=good_key)
         assert committed["outcome"] == "committed"
-        after = {table: rows(instance, table) for table in tables}
+        after = _snapshot(instance, tables)
         replay = await api.call(operation, body, key=good_key)
         assert replay["outcome"] == "replayed"
         assert replay["mutation_receipt"] == committed["mutation_receipt"]
-        assert {table: rows(instance, table) for table in tables} == after
+        assert _snapshot(instance, tables) == after
         assert len(rows(instance, "facts")) == (
             2 if operation == "proposal-accept" else 1
         )
@@ -232,7 +247,7 @@ async def test_actual_client_rejection_receipt_and_audit(tmp_path: Path) -> None
         assert (
             str(view.decision.mutation_id) == rejected.mutation_receipt["mutation_id"]
         )
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             row = con.execute(
                 "SELECT canonical_event FROM audit_events WHERE event_id=?",
                 (rejected.audit_receipt["event_id"],),
@@ -275,7 +290,7 @@ async def test_malformed_public_proposals_are_opaque_and_audited(
         )
         assert result.get("failure", {}).get("code") == "invalid_request", result
         assert "private-input" not in str(result)
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert (
                 con.execute(
                     "SELECT count(*) FROM audit_events WHERE action_code='memory-proposal-list'"
@@ -472,12 +487,11 @@ async def test_public_scope_grant_loss_and_publication_disclosure(
         assert wrong["failure"]["code"] == "authorisation_denied"
         assert (await public.call("proposal-list", context))["items"] == []
         before = rows(instance, "memory_proposals")
-        with _open_write_connection(instance.data_path, create=False) as con:
+        with instance.write() as con:
             con.execute(
                 "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                 (canonical_timestamp(instance.clock()), str(worker)),
             )
-            con.commit()
         replay = await author.call("propose", proposal, key=key)
         assert replay["failure"]["code"] == "authorisation_denied"
         assert rows(instance, "memory_proposals") == before
@@ -645,7 +659,7 @@ async def test_duplicate_json_and_read_only_tool_annotations(tmp_path: Path) -> 
             content=b'{"scope":{},"scope":{}}',
         )
         assert response.status_code == 400
-        with read_connection(instance.data_path) as con:
+        with instance.write() as con:
             assert (
                 con.execute(
                     "SELECT count(*) FROM audit_events WHERE action_code='memory-propose'"
@@ -838,12 +852,11 @@ async def test_client_success_survives_read_grant_loss_after_commit(
                 request.url.path.endswith("proposal-accept")
                 and response.status_code == 200
             ):
-                with _open_write_connection(instance.data_path, create=False) as con:
+                with instance.write() as con:
                     con.execute(
                         "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) SELECT grant_id, ?, 'test_revocation' FROM grants WHERE principal_id=?",
                         (canonical_timestamp(instance.clock()), str(principal)),
                     )
-                    con.commit()
             return response
 
     async with (

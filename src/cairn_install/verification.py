@@ -12,10 +12,30 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 
-from cairn_install.core import MAX_OUTPUT, TOKEN, Context, InstallError, read_owned
+from cairn_install.core import (
+    MAX_OUTPUT,
+    TOKEN,
+    Context,
+    InstallError,
+    installation_realm,
+    read_owned,
+)
 
 PAYLOAD = "Cairn Attic check: café.\nExact second line.\n"
 BODY = "The example repository uses a locked dependency set."
+
+# The shared retrieval script defaults to local. Supply the scoped request in
+# its own process so restored installs retain its byte checks and retry policy.
+_SCOPED_RETRIEVAL = """\
+import runpy
+import sys
+
+helper, realm, *arguments = sys.argv[1:]
+sys.argv = [helper, *arguments]
+script = runpy.run_path(helper)
+script["REQUEST"]["scope"]["realm"] = realm
+raise SystemExit(script["main"]())
+"""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -177,7 +197,7 @@ def ingest(ctx: Context, token: str) -> dict[str, Any]:
         json.dumps(
             {
                 "scope": {
-                    "realm": "local",
+                    "realm": installation_realm(ctx.state),
                     "segments": [{"kind": "repository", "identifier": "example"}],
                 },
                 "classification": "internal",
@@ -206,9 +226,11 @@ def ingest(ctx: Context, token: str) -> dict[str, Any]:
 
 def verify_reads(ctx: Context, python: str, receipt: dict[str, Any]) -> None:
     helper = ctx.source / "scripts" / "verify-retrieval.py"
-    common = [
-        python,
-        str(helper),
+    realm = installation_realm(ctx.state)
+    command = [python, str(helper)]
+    if realm != "local":
+        command = [python, "-I", "-c", _SCOPED_RETRIEVAL, str(helper), realm]
+    common = command + [
         "--base-url",
         f"http://127.0.0.1:{ctx.port}",
         "--credential-file",
@@ -228,8 +250,6 @@ def verify_reads(ctx: Context, python: str, receipt: dict[str, Any]) -> None:
             ["--payload-file", str(ctx.root / "checks" / "payload.txt")],
         )
     ]
-    if ctx.semantic:
-        checks.append(("semantic", "--fact-id", receipt["result"]["fact_ids"][0], []))
     for name, flag, identity, extra in checks:
         raw = ctx.command(common + [flag, identity] + extra, timeout=135)
         try:

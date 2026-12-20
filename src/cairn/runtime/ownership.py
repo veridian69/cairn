@@ -1,38 +1,29 @@
-"""Ownership of the catalogue, on either backend: the store factory and the
-server's handle (plan slice 4, PR D, Steps 1 and 2).
+"""Ownership of the PostgreSQL catalogue and the server's store handle.
 
 ``open_owner(config)`` is the one way into a catalogue. ``Owner.acquire()``
 takes ownership and returns an ``Owned``: the concrete store and
 ``check()``; ``Owner.release()`` ends it. An owner is one generation: it
 acquires once, and a new generation is a new owner.
 
-* SQLite (no ``store:`` block): ``DataDirectoryLease`` then
-  ``SqliteStore(paths.data)``, the objects and the order of before, with
-  the same codes. ``check()`` asks nothing: a held ``flock`` is not lost.
-* PostgreSQL: ``PostgresLease.acquire()``, the pre-publication preflight
-  (``catalogue/pg_startup.py``, through ``_preflight``), the comparison of
-  the catalogue's stored instance identifier with the configuration's,
-  ``publish()``, then ``PostgresStore``, whose constructor needs the
-  published ownership. The comparison comes before the publication because
-  the publication is a write (I-41): a configuration pointed at another
-  instance's database is refused with ``LeaseError("instance_mismatch")``
-  and leaves that database's gate as it was.
-  Nothing under ``paths.data`` is opened or created. ``acquire()`` is all
-  or nothing: whatever fails after the lease key is taken, an interrupt
-  included, closes what was opened, the lease connection last, before the
-  exception leaves. A publication followed by a failed store construction
-  releases the lease, and the next owner raises the epoch again. A
-  refusal is ``LeaseError``: ``already_locked``, ``instance_mismatch`` or
-  ``data_unavailable``, the last with the preflight's closed code as
-  ``detail`` when it was the preflight's. ``check()`` is the lease's probe.
+Acquisition takes the lease, runs preflight and compares the catalogue's
+instance identifier with the configuration. A mismatch raises
+``LeaseError("instance_mismatch")`` and leaves the catalogue's gate as it
+was. Once the identity matches, the owner publishes the lease and
+constructs the store.
+Nothing under ``paths.data`` is opened or created. ``acquire()`` is all
+or nothing: whatever fails after the lease key is taken, an interrupt
+included, closes what was opened, the lease connection last, before the
+exception leaves. A publication followed by a failed store construction
+releases the lease, and the next owner raises the epoch again. A
+refusal is ``LeaseError``: ``already_locked``, ``instance_mismatch`` or
+``data_unavailable``, the last with the preflight's closed code as
+``detail`` when it was the preflight's. ``check()`` is the lease's probe.
 
 The login is built once per owner (``build_login``), from the config
-alone. The environment is not checked (Operator, 28 November 2026: Kubernetes
-service links create variables such as ``PG_CAIRN_SERVICE_HOST``, and a
-start must not be refused for them). Instead every libpq keyword that
-decides the endpoint, TLS, authentication or the session's own settings is
-passed explicitly on every connection, and an explicit keyword wins over
-its ``PG*`` variable: see ``_parameters`` for the list and for what libpq
+alone. Cairn refuses ``PGSERVICE`` because it selects a libpq service file.
+Every libpq keyword that decides the endpoint, TLS, authentication or the
+session's own settings is passed explicitly on every connection. An explicit
+keyword wins over its ``PG*`` variable. See ``_parameters`` for what libpq
 still reads from the environment. The password file is read then
 (``credentials_unavailable`` if unreadable or empty). A DNS host is
 resolved once, and the one ``PgLogin`` carries the name, for certificate
@@ -64,10 +55,9 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
-from cairn.catalogue.sqlite_store import SqliteStore
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreConnection,
@@ -87,7 +77,7 @@ from cairn.runtime.config import (
 
 # STORE_REFUSALS is re-exported: the allowlist of LeaseError.detail.
 from cairn.runtime.lease import STORE_REFUSALS as STORE_REFUSALS
-from cairn.runtime.lease import DataDirectoryLease, LeaseError
+from cairn.runtime.lease import LeaseError
 
 if TYPE_CHECKING:
     from cairn.catalogue.pg_lease import PostgresLease
@@ -366,27 +356,18 @@ class Owned:
 
     __slots__ = ("_lease", "store")
 
-    def __init__(
-        self, store: SqliteStore | PostgresStore, lease: PostgresLease | None
-    ) -> None:
+    def __init__(self, store: PostgresStore, lease: PostgresLease) -> None:
         self.store = store
         self._lease = lease
 
     @property
-    def dialect(self) -> Literal["sqlite", "postgres"]:
-        return self.store.dialect
-
-    @property
-    def postgres_generation(self) -> tuple[int, str] | None:
+    def postgres_generation(self) -> tuple[int, str]:
         """The PostgreSQL generation this store opened under."""
-        if self._lease is None:
-            return None
         generation = self._lease.ownership
         return generation.epoch, generation.run_id
 
     def check(self) -> None:
-        if self._lease is not None:
-            self._lease.check()
+        self._lease.check()
 
 
 class Owner:
@@ -398,17 +379,11 @@ class Owner:
         self,
         config: CairnConfig,
         *,
-        login: PgLogin | None = None,
-        roles: Roles | None = None,
+        login: PgLogin,
+        roles: Roles,
         write_idle_timeout_ms: int | None = None,
         allow_unactivated: bool = False,
     ) -> None:
-        if (config.store is None) != (login is None) or (login is None) != (
-            roles is None
-        ):
-            raise ValueError("a PostgreSQL owner has a login and roles, SQLite none")
-        if allow_unactivated and login is None:
-            raise ValueError("an unactivated open requires a PostgreSQL store")
         self._config = config
         self._login = login
         self._roles = roles
@@ -417,17 +392,12 @@ class Owner:
         self._lock = threading.Lock()
         self._used = False
         self._owned: Owned | None = None
-        self._data_lease: DataDirectoryLease | None = None
         self._pg_lease: PostgresLease | None = None
         self._pg_store: PostgresStore | None = None
 
     @property
-    def dialect(self) -> Literal["sqlite", "postgres"]:
-        return "sqlite" if self._login is None else "postgres"
-
-    @property
-    def login(self) -> PgLogin | None:
-        """The generation's one login; None on SQLite."""
+    def login(self) -> PgLogin:
+        """The generation's one login."""
         return self._login
 
     def acquire(self) -> Owned:
@@ -435,9 +405,6 @@ class Owner:
             if self._used:
                 raise LeaseError("data_unavailable")
             self._used = True
-            if self._login is None:
-                return self._acquire_sqlite()
-            assert self._roles is not None
             return self._acquire_postgres(self._login, self._roles)
 
     # Whatever acquisition opens is registered on the owner before it is
@@ -447,22 +414,6 @@ class Owner:
     # that ends something, the unwinding and release() alike, clears its
     # registration only after the end has returned, so release() can be
     # called again after an interrupt at any point.
-
-    def _acquire_sqlite(self) -> Owned:
-        paths = self._config.paths
-        lease = DataDirectoryLease(paths.data, self._config.instance_id)
-        self._data_lease = lease
-        try:
-            lease.acquire()
-            self._owned = Owned(SqliteStore(paths.data), None)
-        except BaseException:
-            self._owned = None
-            # Cleared only once released: an interrupt inside the release
-            # leaves it registered for release() to end.
-            _release_quietly(lease)
-            self._data_lease = None
-            raise
-        return self._owned
 
     def _acquire_postgres(self, login: PgLogin, roles: Roles) -> Owned:
         from cairn.catalogue.pg_lease import PostgresLease
@@ -518,28 +469,10 @@ class Owner:
     def release(self) -> None:
         """Ends what ``acquire()`` took, or whatever part of it an
         interrupted ``acquire()`` left registered: the store's pool, then
-        the lease, always. Nothing if nothing was acquired. A SQLite lease
-        that cannot be released is ``LeaseError("data_unavailable")``, as
-        before."""
+        the lease, always."""
         with self._lock:
             self._used = True
-            self._owned = None
-            data_lease = self._data_lease
-            if data_lease is not None:
-                # Cleared only once released, as below: whatever interrupts
-                # or fails the release leaves it registered, and a later
-                # release() ends it.
-                data_lease.release()
-                self._data_lease = None
-                return
             self._unwind_postgres()
-
-
-def _release_quietly(lease: DataDirectoryLease) -> None:
-    try:
-        lease.release()
-    except LeaseError:
-        pass
 
 
 def _refusal(error: BaseException) -> LeaseError | None:
@@ -588,24 +521,19 @@ def open_owner(
     write_idle_timeout_ms: int | None = None,
     allow_unactivated: bool = False,
 ) -> Owner:
-    """The owner of ``config``'s catalogue, not yet acquired. On SQLite
-    nothing is read. With ``store:`` set the login is built and the
-    packaged roles read, once, here: ``ConfigError`` for the login,
-    ``LeaseError("data_unavailable")`` for a host that resolves to
-    nothing, ``PackagingError`` for a packaged set that cannot be read.
-    A supplied ``login`` must match the configured app login and the
-    command's separately supplied ``hostaddr``. Ignored on SQLite.
+    """Build the login and read the packaged roles for an unacquired owner.
+    A login failure raises ``ConfigError``, a host resolution failure raises
+    ``LeaseError("data_unavailable")`` and an unreadable packaged set raises
+    ``PackagingError``. A supplied login must match the configured app login
+    and the command's separately supplied ``hostaddr``.
 
-    ``write_idle_timeout_ms`` is ``PostgresStore``'s write idle allowance,
-    for an offline command whose write transaction computes for long
-    between two statements (the scope-index rebuild); a serving owner
-    leaves it unset. Ignored on SQLite.
+    ``write_idle_timeout_ms`` is the store's write idle allowance. An offline
+    command can set it for a long computation between statements; a serving
+    owner leaves it unset.
 
-    Only restore's PostgreSQL verification tenure sets ``allow_unactivated``.
-    It permits an absent activation receipt. The remaining preflight checks
-    and the instance comparison still run before publication."""
-    if config.store is None:
-        return Owner(config, allow_unactivated=allow_unactivated)
+    Only restore verification sets ``allow_unactivated``, permitting an
+    absent activation receipt. The rest of preflight and the instance
+    comparison still run before publication."""
     from cairn.catalogue.pg_migration import PgMigrationError, load_pg_migration_set
 
     if login is None:
@@ -644,10 +572,9 @@ def open_owner(
 
 
 class ServingStore:
-    """The catalogue store the server's object graph holds (``dialect``
-    from config): ``describe``, ``read``, ``write`` and ``resolve`` reach
-    the bound store directly. Before ``bind`` and after ``close`` each
-    raises ``StoreUnavailable("store_not_open")`` and nothing reaches a store.
+    """The server's catalogue handle. ``describe``, ``read``, ``write`` and
+    ``resolve`` reach the bound store directly. Each raises
+    ``StoreUnavailable("store_not_open")`` before ``bind`` or after ``close``.
 
     ``bind`` is allowed once per handle and never on a closed one: a
     second is ``LeaseError("data_unavailable")``, so one application
@@ -662,8 +589,7 @@ class ServingStore:
     the store's. A block already entered goes on under the database's
     rules."""
 
-    def __init__(self, dialect: Literal["sqlite", "postgres"]) -> None:
-        self.dialect: Literal["sqlite", "postgres"] = dialect
+    def __init__(self) -> None:
         self._store: CatalogueStore | None = None
         self._used = False
         self._lock = threading.Lock()
@@ -673,8 +599,6 @@ class ServingStore:
         return self._used
 
     def bind(self, store: CatalogueStore) -> None:
-        if store.dialect != self.dialect:
-            raise ValueError("the store is of another dialect")
         with self._lock:
             if self._used:
                 raise LeaseError("data_unavailable")
@@ -698,17 +622,13 @@ class ServingStore:
         return self._admitted().describe()
 
     def reachable(self, within: float) -> bool:
-        """For readiness: a bound PostgreSQL store answers within about
-        ``within`` seconds. A SQLite store is a file the process holds, so
-        it is reachable while bound; nothing bound is not."""
+        """Check whether the bound store responds within the readiness budget."""
         store = self._store
         if store is None:
             return False
-        if self.dialect != "postgres":
-            return True
         from cairn.catalogue.postgres_store import PostgresStore
 
-        # A test's stand-in of the dialect has no server to ask.
+        # Injected test stores have no server to ask.
         if not isinstance(store, PostgresStore):
             return True
         return store.reachable(within)

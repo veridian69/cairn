@@ -65,7 +65,6 @@ class World:
         self.calls: list[str] = []
         self.builds: dict[str, dict[str, str]] = {}
         self.staged: dict[str, dict[str, str]] = {}
-        self.binaries = {hashlib.sha256(b"old").hexdigest(): b"old"}
         self.copies: list[Path] = []
         self.pruned: list[Any] = []
         self.running = True
@@ -97,12 +96,10 @@ class Hooks:
             digest = hashlib.sha256(
                 (source / "garden/main.go").read_bytes()
             ).hexdigest()
-            world.binaries[digest] = (source / "garden/main.go").read_bytes()
-            world.builds[journal["id"]] = (
-                {"binary_sha256": digest}
-                if world.ctx.mode == "native"
-                else {"image": f"owned:g-{digest[:22]}", "id": "sha256:" + digest}
-            )
+            world.builds[journal["id"]] = {
+                "image": f"owned:g-{digest[:22]}",
+                "id": "sha256:" + digest,
+            }
             world.staged[journal["id"]] = world.builds[journal["id"]]
         world.hit("stage:after")
         return world.staged[journal["id"]]
@@ -121,12 +118,9 @@ class Hooks:
             world.copies.append(dest)
             digest = hashlib.sha256(dest.read_bytes()).hexdigest()
             world.ctx.state["owned_files"][str(dest)] = digest
-            if world.ctx.mode == "native":
-                world.ctx.state.setdefault("file_intents", {})[str(dest)] = digest
-            else:
-                world.ctx.state["resources"]["docker"].setdefault(
-                    "garden_captures", {}
-                )[str(dest)] = {"sha256": digest, "bytes": dest.stat().st_size}
+            world.ctx.state["resources"]["docker"].setdefault("garden_captures", {})[
+                str(dest)
+            ] = {"sha256": digest, "bytes": dest.stat().st_size}
             world.ctx.save()
         world.hit("copy:after")
 
@@ -134,16 +128,10 @@ class Hooks:
         world = self.world
         assert world.ctx.state["garden"]["upgrade"]["phase"] == "swapped"
         assert not world.running
-        if world.ctx.mode == "docker":
-            world.ctx.state["resources"]["docker"]["garden_image"] = {
-                "reference": artefact["image"],
-                "id": artefact["id"],
-            }
-        else:
-            path = world.ctx.root / "garden/bin/garden"
-            atomic_write(path, world.binaries[artefact["binary_sha256"]], 0o755)
-            world.ctx.state["owned_files"][str(path)] = artefact["binary_sha256"]
-            world.ctx.save()
+        world.ctx.state["resources"]["docker"]["garden_image"] = {
+            "reference": artefact["image"],
+            "id": artefact["id"],
+        }
         world.hit("swap:after")
 
     def garden_start(self) -> None:
@@ -208,7 +196,7 @@ class Env:
             return hooks
 
         monkeypatch.setattr(workflow, "backend", backend)
-        monkeypatch.setattr(workflow, "_garden_adapter", lambda ctx, adapter: adapter)
+        monkeypatch.setattr(workflow, "_garden_adapter", lambda adapter: adapter)
         monkeypatch.setattr(garden, "verify", self.verify)
         monkeypatch.setattr(garden, "profiles", lambda ctx: None)
         monkeypatch.setattr(platform, "system", lambda: "Linux")
@@ -228,6 +216,7 @@ class Env:
                 "source": str(self.source),
                 "source_fingerprint": cli.source_fingerprint(self.source),
                 "mode": mode,
+                "store": "postgres",
                 "port": 19000,
                 "semantic": False,
             },
@@ -245,10 +234,6 @@ class Env:
             data = ctx.root / "garden/data"
             data.mkdir(parents=True, mode=0o700)
             (data / "state.db").write_bytes(world.messages)
-            binary = ctx.root / "garden/bin/garden"
-            binary.parent.mkdir(mode=0o700)
-            atomic_write(binary, b"old", 0o755)
-            ctx.state["owned_files"][str(binary)] = hashlib.sha256(b"old").hexdigest()
             ctx.state["resources"]["docker"] = {
                 "garden_image": {"reference": "owned:old", "id": "sha256:" + "a" * 64}
             }
@@ -297,7 +282,7 @@ class Env:
         return upgrade.run(Namespace(**args), self.root)
 
 
-@pytest.fixture(params=["native", "docker"])
+@pytest.fixture(params=["docker"])
 def env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> Env:
@@ -355,10 +340,19 @@ def _resume_after_terminal_interrupt(env: Env) -> None:
         ctx.save()
 
 
-def test_fingerprint_scope_and_legacy_backfill(env: Env) -> None:
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_fingerprint_scope_and_legacy_backfill(env: Env, explicit: bool) -> None:
+    with open_context(env.root, "demo") as ctx:
+        options = ctx.state["garden"]["options"]
+        options.update(
+            kubernetes_service_type="LoadBalancer" if explicit else "ClusterIP",
+            allowed_cidrs=["192.0.2.0/24"] if explicit else [],
+        )
+        ctx.save()
     original = env.state()["source_fingerprint"]
     env.run()
     state = env.state()
+    assert state["garden"]["options"] == options
     assert state["source_fingerprint"] == original
     assert state["source_fingerprint_scope"] == "excluding_garden"
     assert state["cairn_fingerprint"] == cli.source_fingerprint(
@@ -425,12 +419,9 @@ def test_changed_legacy_source_is_never_backfilled(env: Env, part: str) -> None:
 
 
 def test_changed_owned_artefact_is_never_backfilled(env: Env) -> None:
-    if env.state()["mode"] == "native":
-        (env.root / "demo/instance/garden/bin/garden").write_bytes(b"tampered")
-    else:
-        with open_context(env.root, "demo") as ctx:
-            del ctx.state["resources"]["docker"]["garden_image"]["id"]
-            ctx.save()
+    with open_context(env.root, "demo") as ctx:
+        del ctx.state["resources"]["docker"]["garden_image"]["id"]
+        ctx.save()
     with pytest.raises(InstallError, match="[Oo]wned Garden"):
         env.run()
     assert "source" not in env.state()["garden"]
@@ -457,9 +448,7 @@ def test_missing_legacy_docker_image_refuses_backfill_without_writes(
         return docker.Backend(ctx)
 
     monkeypatch.setattr(workflow, "backend", backend)
-    monkeypatch.setattr(
-        workflow, "_garden_adapter", lambda ctx, adapter: Hooks(env.world)
-    )
+    monkeypatch.setattr(workflow, "_garden_adapter", lambda adapter: Hooks(env.world))
     monkeypatch.setattr(docker.Backend, "_ids", lambda *a, **kw: [])
     monkeypatch.setattr(docker.Backend, "_optional_image_details", lambda *a: None)
     before = env.state_path.read_bytes()
@@ -581,11 +570,7 @@ def test_refused_staging_output_is_rebuilt_after_revert(
     env.run()
     artefact = env.state()["garden"]["source"]["artefact"]
     built = hashlib.sha256(original).hexdigest()
-    assert artefact == (
-        {"binary_sha256": built}
-        if env.world.ctx.mode == "native"
-        else {"image": f"owned:g-{built[:22]}", "id": "sha256:" + built}
-    )
+    assert artefact == {"image": f"owned:g-{built[:22]}", "id": "sha256:" + built}
 
 
 @pytest.mark.parametrize("phase", PHASES)
@@ -644,15 +629,15 @@ def test_lifecycle_refuses_inflight_upgrade(env: Env, operation: str) -> None:
     assert env.state_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("mode", ["kubernetes"])
+@pytest.mark.parametrize("mode", ["kubernetes", "garden-server"])
 def test_unsupported_modes_refused_without_writes(env: Env, mode: str) -> None:
     with open_context(env.root, "demo") as ctx:
         ctx.state["mode"] = mode
         ctx.save()
     before = env.state_path.read_bytes()
-    with pytest.raises(InstallError, match="later release") as error:
+    with pytest.raises(InstallError) as error:
         env.run()
-    assert error.value.code == "invalid_arguments"
+    assert error.value.code == "mode_removed"
     assert env.state_path.read_bytes() == before
     assert env.world.calls == []
 
@@ -921,18 +906,6 @@ def test_initial_live_failure_leaves_resume_available(env: Env) -> None:
         assert workflow._garden_pending(ctx) is None
 
 
-def test_native_cold_copy_limit_refused_before_journal(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if env.state()["mode"] != "native":
-        pytest.skip("native measurement")
-    monkeypatch.setattr(upgrade, "_COLD_COPY_LIMIT", 1024)
-    with pytest.raises(InstallError, match="8 GiB cold-copy limit"):
-        env.run()
-    assert "upgrade" not in env.state()["garden"]
-    assert not env.world.builds and env.world.running
-
-
 def test_complete_journal_does_not_excuse_a_later_failure(env: Env) -> None:
     env.run()
     with open_context(env.root, "demo") as ctx:
@@ -944,33 +917,6 @@ def test_complete_journal_does_not_excuse_a_later_failure(env: Env) -> None:
     with pytest.raises(InstallError, match="run resume first"):
         env.run(rollback=True, keep_data=True)
     assert env.state_path.read_bytes() == before
-
-
-def test_native_space_boundary_before_journal(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if env.state()["mode"] != "native":
-        pytest.skip(
-            "native measurement; Docker measurement is a shared-interface decision"
-        )
-    import shutil
-    from collections import namedtuple
-
-    Usage = namedtuple("Usage", "total used free")
-    size = len(env.world.messages)
-    monkeypatch.setattr(
-        shutil,
-        "disk_usage",
-        lambda path: Usage(1000, 1000 - (2 * size - 1), 2 * size - 1),
-    )
-    with pytest.raises(InstallError, match="twice the data size"):
-        env.run()
-    assert "upgrade" not in env.state()["garden"]
-    assert not env.world.builds
-    monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: Usage(1000, 1000 - 2 * size, 2 * size)
-    )
-    env.run()
 
 
 def test_gate_reads_the_path_this_release_renders_and_requires() -> None:
@@ -1067,11 +1013,8 @@ def test_v1_configuration_is_refused_at_every_forward_phase(
     assert env.state()["garden"]["source"]["version"] == "1.0.0"
     assert env.host.read_bytes() == host
     assert env.world.running
-    if env.state()["mode"] == "native":
-        assert (env.host.parent / "bin/garden").read_bytes() == b"old"
-    else:
-        image = env.state()["resources"]["docker"]["garden_image"]
-        assert image["reference"] == "owned:old"
+    image = env.state()["resources"]["docker"]["garden_image"]
+    assert image["reference"] == "owned:old"
 
 
 def test_matching_v1_release_still_upgrades_a_v1_configuration(
@@ -1132,5 +1075,5 @@ def test_older_installer_failure_rolls_back_to_the_v1_configuration(
     assert record["source"]["version"] == "1.0.0"
     assert record["upgrade"]["direction"] == "rollback"
     assert env.host.read_bytes() == host
-    if env.state()["mode"] == "native":
-        assert (env.host.parent / "bin/garden").read_bytes() == b"old"
+    image = env.state()["resources"]["docker"]["garden_image"]
+    assert image["reference"] == "owned:old"

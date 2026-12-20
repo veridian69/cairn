@@ -12,8 +12,7 @@ the ``(work_id, attempts)`` pair observed when the row was read.
 
 Two things differ from the evidence queue, both from I-78:
 
-*Ordering is by ``sequence``*, the column migration 0004 added, rather
-than by ``created_at``. That is the whole reason the column exists: two
+*Ordering is by ``sequence``*, instead of ``created_at``. That is the whole reason the column exists: two
 rows written in one transaction share a timestamp, so ``created_at``
 alone leaves their order undefined.
 
@@ -47,11 +46,8 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.sqlite import (
-    CatalogueStorageError,
-    canonical_timestamp,
-    parse_timestamp,
-)
+from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.projection.adapter import (
@@ -70,7 +66,7 @@ from cairn.runtime.logging import (
 
 _INDEX_UNAVAILABLE = "index_unavailable"
 _INDEX_REFUSED = "index_refused"
-# ck_projection_outbox_last_failure_code (migration 0003): an adapter's own
+# ck_projection_outbox_last_failure_code: an adapter's own
 # ProjectionFailed.code is caller data until it has passed this, and a code
 # the CHECK rejects would abort the confirming transaction — losing the
 # retry record over a badly behaved adapter.
@@ -455,8 +451,7 @@ def emit_bulk_demoted(
     error: Exception | None,
     shape: BulkDemotionShape,
 ) -> None:
-    """Public to this package: ``cairn.projection.rebuild``'s chunked loop
-    demotes the same way and must sound the same. Every demotion carries
+    """Every demotion carries
     the chunk size and a partition-free failure shape (P-82 gate-4
     ruling); ``error`` additionally names the exception class where one
     demoted the chunk, and is ``None`` for a malformed bulk answer.

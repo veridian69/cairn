@@ -9,7 +9,6 @@ import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.authority.recall_snapshots import SnapshotStore
-from cairn.catalogue.sqlite import read_connection
 
 
 @pytest.fixture
@@ -18,7 +17,7 @@ def anyio_backend() -> str:
 
 
 def _audit_rows(instance: Instance) -> list[tuple[str, str, str, dict[str, Any]]]:
-    with read_connection(instance.data_path) as connection:
+    with instance.write() as connection:
         rows = connection.execute(
             "SELECT action_code, outcome, reason_code, canonical_event FROM audit_events"
         ).fetchall()
