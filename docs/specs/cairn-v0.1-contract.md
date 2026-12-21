@@ -511,11 +511,22 @@ and cannot as can not), so a statement never folds into its negation; two
 facts without content tokens fold only when their bodies are identical. Promoted facts are never folded. Every folded fact is counted in `not_returned`, named or not. `subject_capped` counts eligible facts placed
 after the tenth hit because three hits above them already share their
 subject; they are still returned when the budget allows and are not counted
-in `not_returned`. It is always 0 from this server. The counts cover only facts the caller may read. A predecessor shown in
+in `not_returned`. It is always 0 from this server. `best_skipped_score` is
+the highest `relevance_score` among the facts counted in `budget_skipped`,
+the score each would show if returned, and null when `budget_skipped` is 0.
+Folded facts and predecessors never feed it. Displayed scores never rise down
+the ranking and a predecessor shows its successor's score, so when a hit is
+returned and `skipped_higher_ranked` is false it is at most the lowest
+returned score. It
+says how strong the best hit the caller did not see is, compared with those
+it did: page on if it is close to the last hit's score. It is not a
+probability, and it does not say whether the skipped facts hold an answer.
+The counts and the score cover only facts the caller may read. A predecessor shown in
 `history` intent (below) is disclosed but is not an eligible fact: no counter
 includes it, and one that does not fit the budget is not shown and sets
 `budget_exhausted`. A server older than `folded` and `subject_capped` sends
-`omitted` without them.
+`omitted` without them, and one older than v3.1.0 sends it without
+`best_skipped_score`.
 
 `intent`, one of `current`, `history` or `lookup`, says how to read the query;
 an invalid value is refused as `invalid_request`. Without it, the query is read by
@@ -571,8 +582,9 @@ described or not. On every other path (`fused/v1`, degraded, members only)
 no descriptor is read and ranking is exactly as for a store without
 descriptors. When the query has a content token and some such fact has a
 subject or question, the string names body words "over body and
-descriptors" and a descriptor-words list that confers eligibility (a
-content token of the query in a fact's descriptors) and orders nothing;
+descriptors" and a descriptor-words list that orders nothing and
+confers no eligibility of its own (the label is kept for
+clients that check the string against a closed set);
 when the query has an identifier and some such fact has descriptor
 identifiers, it names the identifier list "identifiers (body and
 descriptors)". Otherwise the string is the one without descriptors. A
@@ -598,9 +610,13 @@ list can be active and hold no hit) and the identifier tier when it
 applies. With `relevant_only` true, a fact is eligible only if
 it shares an identifier with the query, is a graded fact or member of the
 semantic evidence (on PostgreSQL, only if it holds one of the body-vector
-list's 256 places), shares a word with the query: any raw word when a grading semantic
-source answered, otherwise a content token, or, on the `fused/v2` path, has
-descriptors that share a content token with the query. The filter is therefore broad:
+list's 256 places), or shares a word with the query. On the `fused/v2`
+path the word must be a content token of the query held by at most 20
+percent of the facts the caller may read that pass `trust_filters`, or by
+at most 50 of them when that is more, counted once per fact over its
+body-words document (body and descriptors together). On `fused/v1` any raw
+word counts when a grading semantic source answered; otherwise a content
+token does. The filter is therefore broad:
 the ranking and the byte budget decide what a caller sees. `relevance_score` is the displayed
 score in [0, 1], and it does not rise down the hits of a `recall` response.
 
@@ -618,10 +634,13 @@ its `minimum_budget`. It freezes at most 4,096 eligible facts:
 `selection_complete` false means more were eligible, and those beyond the
 first 4,096 cannot be paged. Rewording the query does not reduce eligibility
 when `relevant_only` is false, since every fact in scope is then eligible.
-To narrow it, repeat the first page's request at the same scope without the
+To try to narrow it, repeat the first page's request at the same scope without the
 cursor and change one thing only: set `relevant_only` true if it was false;
 or, to narrow by trust, drop at least one of the trust classes already
-allowed while keeping at least one. Keep `trust_filters` as it was otherwise:
+allowed while keeping at least one. That is a fresh search with a stricter
+filter: on `fused/v2` a token's 20 percent limit is counted over the facts
+allowed, so the eligible set can shrink, stay the same or grow. Keep `trust_filters` as it
+was otherwise:
 omitting it, or sending an empty list, allows every class. When a page
 reports `facts_remaining` true without a `next_cursor`, no continuation
 cursor is available: repeat the first page's request without the cursor.

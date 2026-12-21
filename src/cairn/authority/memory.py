@@ -14,8 +14,9 @@ cutoff, usage reinforcement or mutation on recall. Catalogue candidates remain
 available when an optional semantic index is absent, behind, or returns opaque
 UUID order. By default (relevant_only) a fact is eligible, whatever its age,
 when it shares an identifier with the query, qualifies as a semantic member,
-or shares a word: a raw word when a grading source answered, otherwise a
-content token. PostgreSQL requires a place in the bounded vector list for
+or shares a word: on fused/v2 a content token held by few facts in scope, on
+fused/v1 a raw word when a grading source answered, otherwise a content
+token. PostgreSQL requires a place in the bounded vector list for
 semantic membership. Legacy evidence can confer membership beyond that depth.
 Recall pages freeze the resulting ranking for continuations.
 Budgets count the sum of canonical JSON bytes of disclosed records (not envelope
@@ -1584,6 +1585,10 @@ class CairnMemory:
                 # successor was not returned, is simply not shown.
                 eligible_count = eligible_returned = budget_skipped = 0
                 skipped_higher_ranked = False
+                # The best displayed score among eligible budget skips only:
+                # folded facts never enter this loop, and a predecessor that
+                # does not fit is not a skip.
+                best_skipped_score: float | None = None
                 returned_ids: set[UUID] = set()
                 scope_sizes: dict[Scope, int] = {}
                 # Both flags start false, the longer JSON boolean representation.
@@ -1613,7 +1618,11 @@ class CairnMemory:
                     size = _size(cut) if cut is not None else 0
                     if cut is None or size > room:
                         exhausted = True
-                        budget_skipped += 0 if predecessor else 1
+                        if not predecessor:
+                            budget_skipped += 1
+                            score = hit.relevance_score
+                            if best_skipped_score is None or score > best_skipped_score:
+                                best_skipped_score = score
                         continue
                     if not predecessor:
                         skipped_higher_ranked |= budget_skipped > 0
@@ -1692,6 +1701,7 @@ class CairnMemory:
                         skipped_higher_ranked,
                         named_folded,
                         len(fused.subject_capped),
+                        best_skipped_score,
                     ),
                     fused.intent,
                 )

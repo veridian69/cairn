@@ -277,6 +277,7 @@ def test_a_predecessor_is_audited_and_spends_the_budget(
     short = _recall(tmp_path, "quartz", budget=sum(sizes) - 1)
     assert _ids(short) == [(new, None)]
     assert short.budget_exhausted
+    # Nor does a predecessor that did not fit give best_skipped_score.
     assert short.omitted == RecallOmitted()
 
 
@@ -295,7 +296,10 @@ def test_a_predecessor_is_never_shown_without_its_successor(
     # predecessor, which only means something after it, is not shown.
     short = _recall(tmp_path, "quartz", budget=successor - 1)
     assert short.hits == () and short.budget_exhausted
-    assert short.omitted == RecallOmitted(1, 1, False)
+    # The successor is the skip, and its score is the one it showed whole.
+    assert short.omitted == RecallOmitted(
+        1, 1, False, best_skipped_score=whole.hits[0].relevance_score
+    )
     (_, event) = _recall_events(tmp_path)
     assert event["affected_fact_ids"] == []
 
@@ -378,6 +382,8 @@ def test_folded_names_the_first_sixteen_eligible_duplicates(
         "skipped_higher_ranked": False,
         "folded": [str(i) for i in ordered[1 : 1 + MAX_OMITTED_FOLDED]],
         "subject_capped": 0,
+        # Folded facts are not budget skips and give no score.
+        "best_skipped_score": None,
     }
 
 

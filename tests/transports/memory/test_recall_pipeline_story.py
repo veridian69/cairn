@@ -64,6 +64,8 @@ async def test_a_near_duplicate_by_the_same_writer_is_folded_and_named(
         "skipped_higher_ranked": False,
         "folded": [({first, second} - {kept}).pop()],
         "subject_capped": 0,
+        # A folded fact is not a budget skip, so it gives no score.
+        "best_skipped_score": None,
     }
     assert recalled["policy"].startswith("fused/v1: ")
     validate_recall(recalled, budget=16384)
@@ -148,7 +150,7 @@ def _older(packet: dict[str, Any]) -> dict[str, Any]:
     older = copy.deepcopy(packet)
     older["policy"] = RELEVANT_POLICY
     older["hits"] = [hit for hit in older["hits"] if "superseded_by" not in hit]
-    for key in ("folded", "subject_capped"):
+    for key in ("folded", "subject_capped", "best_skipped_score"):
         del older["omitted"][key]
     return _recount(older)
 
@@ -263,12 +265,29 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
         changed(group(ascending[1::-1], [second(2), second(1)])), budget=16384
     )
     validate_recall(changed(group(ascending[:2], [second(2), lower(1)])), budget=16384)
-    both = changed(omitted(budget_skipped=1, not_returned=2))
-    both["budget_exhausted"] = True
-    validate_recall(both, budget=16384)
+    # The lowest returned score: the predecessor's, which is its successor's.
+    lowest = hits[predecessor]["relevance_score"]
+    assert lowest == below
+
+    def skipped(best: Any, *, higher: bool = False) -> Any:
+        def edit(p: dict[str, Any]) -> None:
+            p["omitted"].update(
+                budget_skipped=1,
+                not_returned=2,
+                skipped_higher_ranked=higher,
+                best_skipped_score=best,
+            )
+            p["budget_exhausted"] = True
+
+        return edit
+
+    # A skip below every hit may score as much as the lowest of them, and
+    # one ranked above a hit (skipped_higher_ranked) as much as any.
+    for best, higher in ((lowest, False), (0, False), (0.0, False), (top, True)):
+        validate_recall(changed(skipped(best, higher=higher)), budget=16384)
 
     def counted_twice(p: dict[str, Any]) -> None:
-        p["omitted"].update(budget_skipped=1, not_returned=1)
+        p["omitted"].update(budget_skipped=1, not_returned=1, best_skipped_score=lowest)
         p["budget_exhausted"] = True
 
     for edit, code in (
@@ -284,6 +303,20 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
         # This server assigns no subjects, so its subject cap moves nothing.
         (omitted(subject_capped=1), "invalid_omitted"),
         (counted_twice, "invalid_omitted"),
+        # best_skipped_score: null exactly when nothing was skipped, else a
+        # number in [0, 1], and with no higher-ranked skip at most the
+        # lowest returned score.
+        (omitted(best_skipped_score=below), "invalid_omitted"),
+        (omitted(best_skipped_score=0), "invalid_omitted"),
+        (skipped(None), "invalid_omitted"),
+        (skipped(top), "invalid_omitted"),
+        (skipped(1.5, higher=True), "invalid_omitted"),
+        (skipped(-0.1, higher=True), "invalid_omitted"),
+        (skipped(float("nan"), higher=True), "invalid_omitted"),
+        (skipped(True, higher=True), "invalid_omitted"),
+        # An integer too large for a float is refused, not raised.
+        (skipped(10**400, higher=True), "invalid_omitted"),
+        (skipped(str(below)), "invalid_omitted"),
         # Folded ids name facts folded into a returned hit: none without one.
         (
             lambda p: (p.update(hits=[]), p["omitted"].update(not_returned=2)),
@@ -295,10 +328,11 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
             "invalid_superseded_by",
         ),
         (lambda p: p["hits"][successor].pop("supersedes"), "invalid_superseded_by"),
-        # A fused packet needs omitted with all five keys.
+        # A fused packet needs omitted with all six keys.
         (lambda p: p.pop("omitted"), "invalid_omitted"),
         (lambda p: p["omitted"].pop("subject_capped"), "object_fields"),
         (lambda p: p["omitted"].pop("folded"), "object_fields"),
+        (lambda p: p["omitted"].pop("best_skipped_score"), "object_fields"),
         # Scores in [0, 1], never rising down the hits.
         (score(office, 1.5), "invalid_relevance_score"),
         (score(office, below / 2), "invalid_relevance_score"),
@@ -342,6 +376,7 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
     for edit in (
         lambda p: p["hits"][0].update(superseded_by=p["hits"][1]["fact_id"]),
         lambda p: p["omitted"].update(folded=[], subject_capped=0),
+        lambda p: p["omitted"].update(best_skipped_score=None),
     ):
         with pytest.raises(ValueError, match="^object_fields$"):
             validate_recall(changed(edit, older), budget=16384)
@@ -391,6 +426,7 @@ def test_folded_ids_are_distinct_in_the_schema() -> None:
             skipped_higher_ranked=False,
             folded=[first, first],
             subject_capped=0,
+            best_skipped_score=None,
         )
     assert OmittedBody.model_json_schema()["properties"]["folded"]["uniqueItems"]
 
@@ -407,6 +443,13 @@ def test_recall_hits_publish_bounded_scores_and_uuid_ids() -> None:
         }
     folded = OmittedBody.model_json_schema()["properties"]["folded"]
     assert folded["items"] == {"type": "string", "format": "uuid"}
+    # Always sent; a number in [0, 1], or null when nothing was skipped.
+    omitted = OmittedBody.model_json_schema()
+    assert "best_skipped_score" in omitted["required"]
+    assert omitted["properties"]["best_skipped_score"]["anyOf"] == [
+        {"type": "number", "minimum": 0, "maximum": 1},
+        {"type": "null"},
+    ]
     # The shared model, which history, recall-page and suggest publish, is
     # unchanged.
     shared = MemoryFactBody.model_json_schema(mode="serialization")["properties"]

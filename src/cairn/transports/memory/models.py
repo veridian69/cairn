@@ -41,12 +41,7 @@ class CorrectRequest(InvalidateRequest):
     scope: ScopeBody | None = None
     superseded_by: str | None = Field(
         default=None,
-        description=(
-            "Verified replacement fact ID, already committed and read back. "
-            "Required by the replacement workflow; absent/null means deliberate "
-            "withdrawal without a link. Preserve unchanged parts of compound "
-            "facts before withdrawing them."
-        ),
+        description="Live replacement ID verified in history. Omit or use null to withdraw.",
     )
 
 
@@ -85,42 +80,29 @@ class DiagnoseBody(WireModel):
 class RememberFactBody(FactBody):
     supersedes: list[str] | None = Field(
         default=None,
-        description=(
-            "Optional IDs (at most 100 per call) of live facts at this exact "
-            "scope that this new fact replaces. They are invalidated in the same "
-            "transaction with superseded_by set to the new fact, under correct's "
-            "authority rules; if any cannot be, nothing is saved."
-        ),
+        description="Up to 100 live fact IDs per call at this scope. Corrected atomically.",
     )
     supersede_reason: str | None = Field(
         default=None,
-        description=(
-            "Correction reason recorded for supersedes; only with supersedes. "
-            "Default: a fixed reason naming remember."
-        ),
+        description="Reason for supersedes only. Defaults to a fixed remember reason.",
     )
     subject: str | None = Field(
         default=None,
-        description=(
-            "Optional search key, PostgreSQL only: what the fact is about, "
-            "named in full (1 to 160 UTF-8 bytes). Never part of the body."
-        ),
+        description="Optional PostgreSQL search topic, 1 to 160 UTF-8 bytes.",
     )
     questions: list[str] | None = Field(
         default=None,
         description=(
-            "Optional search keys, PostgreSQL only: up to 5 natural questions "
-            "this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case."
+            "PostgreSQL search keys: up to 5 questions this fact answers, each "
+            "8 to 200 UTF-8 bytes, distinct ignoring case."
         ),
     )
     identifiers: list[str] | None = Field(
         default=None,
         description=(
-            "Optional search keys, PostgreSQL only: up to 16 exact keys the "
-            "fact names (PR or issue numbers, commit hashes, versions, paths, "
-            "hosts, people), each 1 to 128 UTF-8 bytes, no control characters. "
-            "subject, questions and identifiers together take at most 2048 "
-            "bytes of canonical JSON per fact."
+            "Up to 16 exact PostgreSQL search keys, 1 to 128 UTF-8 bytes each, "
+            "without control characters. Combined descriptors: 2048 canonical "
+            "JSON bytes per fact."
         ),
     )
 
@@ -129,32 +111,21 @@ class RememberRequest(WireModel):
     scope: ScopeBody
     classification: str = Field(json_schema_extra=vocabulary(Classification))
     facts: list[RememberFactBody] = Field(
-        description=(
-            "Independently changeable candidate statements. Separate capacity "
-            "from schedule, location, proposals and unfinished work. Prefer "
-            "one fact per call; batch result IDs do not correspond to input order."
-        )
+        description="One self-contained candidate claim per item. Batch result IDs are unordered."
     )
     observed_at: str | None = None
     metadata: dict[str, object] | None = None
     evidence_payload: str | None = Field(
         default=None,
         description=(
-            "Supply the relevant bounded conversation/source excerpt for a "
-            "conversational save. It is stored as screened supporting evidence "
-            "in Attic when enabled, not as validated truth. Do not fabricate an "
-            "excerpt. If absent, fact custody can still succeed but this call "
-            "supplies no Attic text; there is no automatic transcript capture."
+            "Real source excerpt, screened and saved in Attic. When exact "
+            "evidence (Attic) is disabled, omit to avoid an evidence_disabled refusal."
         ),
     )
 
 
 AS_GIVEN_DESCRIPTION = (
-    "Default false: a query worded as a question (ending with ?, or opening "
-    "with a word such as what, when, how, is, does or can) is refused with "
-    "invalid_request and detail reason question_shaped_query. Reword it as "
-    "the statement you expect to find, or set true to take the query exactly "
-    "as given."
+    "Set true to send a question verbatim. Otherwise rephrase on question_shaped_query."
 )
 
 
@@ -163,27 +134,13 @@ class RecallRequest(WireModel):
     query: str
     relevant_only: bool = Field(
         default=True,
-        description=(
-            "Default true: a memory is eligible if it shares an identifier or a "
-            "word with the query, or qualifies as a semantic member (on "
-            "PostgreSQL, one of the body-vector list's 256 places). A common "
-            'word such as "the" counts only when a grading semantic source '
-            "answered; otherwise a shared content token is needed. The filter "
-            "is broad: the ranking and the byte budget decide what comes back. "
-            "Set false only when the task needs memories that do not match the "
-            "query; they are then eligible too."
-        ),
+        description="Include query matches only. Set false to admit non-matches.",
     )
     budget: int = Field(
         default=16384,
         ge=1,
         le=MAX_BUDGET_BYTES,
-        description=(
-            f"UTF-8 byte budget (1–{MAX_BUDGET_BYTES}) for the sum of canonical JSON disclosed "
-            "records, including attribution, reasons and relationships. Envelope "
-            "punctuation is excluded. Facts are admitted before bounded relationship "
-            "context; per-fact flags identify visible disagreement and omitted context."
-        ),
+        description=f"UTF-8 bytes of disclosed hits and relationships (1–{MAX_BUDGET_BYTES}).",
     )
     trust_filters: list[str] = Field(
         default_factory=list, json_schema_extra=vocabulary_items(TrustClass)
@@ -194,35 +151,18 @@ class RecallRequest(WireModel):
         ge=MIN_HIT_BYTES,
         le=MAX_HIT_BYTES,
         description=(
-            f"Optional cap ({MIN_HIT_BYTES}–{MAX_HIT_BYTES}) in UTF-8 bytes of "
-            "one hit's body; null is refused. A hit whose body is longer comes "
-            "back in the excerpt form: excerpt, the body's best-matching window "
-            "(see RecallExcerptHitBody), and body_bytes, with no body. An "
-            "excerpt changes a hit's size by the JSON-encoded body bytes it "
-            "leaves out against the fields it adds (excerpt with its offsets, "
-            "body_bytes), so a cap can increase or decrease how many hits fit. "
-            "history charges "
-            "the whole record, so to read the fact give it a budget comfortably "
-            "above body_bytes and retry larger if the fact is missing. Absent: "
-            "every hit carries its whole body."
+            "UTF-8 body cap. Longer hits return excerpt and body_bytes. "
+            "Use history for the full body. Omit for whole bodies."
         ),
         json_schema_extra=_no_default,
     )
     intent: Literal["current", "history", "lookup"] | None = Field(
         default=None,
         description=(
-            "Optional hint of how to read the query; null is refused. "
-            "current: facts as they stand. history: as current, and each of "
-            "the first three hits of the ranking, taken before the byte "
-            "budget, may be followed by up to 16 facts it directly superseded "
-            "that pass trust_filters, each "
-            "flagged superseded_by; one is shown only when its successor is "
-            "returned and it fits the budget. lookup: for a query about an "
-            "identifier (such as a dotted version, #n, PR n or issue n, an "
-            "ISO date, or a compound such as a path), ranked as the contract "
-            "describes. Absent: the server reads the "
-            "query by fixed rules described in the contract; intent overrides "
-            "them."
+            "current for live facts, lookup for identifiers. In history, only the "
+            "first three ranked hits can add up to 16 direct predecessors each "
+            "if they pass filters, their successor is returned and they fit. "
+            "For a specific lineage call history by fact ID. Omit to infer intent."
         ),
         json_schema_extra=_no_default,
     )
@@ -251,12 +191,7 @@ class HistoryRequest(WireModel):
         default=16384,
         ge=1,
         le=MAX_BUDGET_BYTES,
-        description=(
-            f"UTF-8 byte budget (1–{MAX_BUDGET_BYTES}) for the sum of canonical JSON disclosed "
-            "records, including attribution, reasons and relationships. Envelope "
-            "punctuation is excluded. Facts are admitted before bounded relationship "
-            "context; per-fact flags identify visible disagreement and omitted context."
-        ),
+        description=f"UTF-8 bytes of whole facts and history records (1–{MAX_BUDGET_BYTES}).",
     )
 
 
@@ -565,6 +500,19 @@ class OmittedBody(WireModel):
             "Absent from a server older than the field."
         ),
     )
+    best_skipped_score: float | None = Field(
+        ge=0,
+        le=1,
+        description=(
+            "The highest relevance_score among the facts counted in "
+            "budget_skipped, null when that is 0. It says how strong the best "
+            "hit you did not see is, compared with those you did: page on if "
+            "it is close to your last hit's score. It is not a probability "
+            "and does not say whether the answer is among the skipped facts. "
+            "When a hit is returned and skipped_higher_ranked is false it is "
+            "at most the lowest returned score."
+        ),
+    )
 
     @field_validator("folded")
     @classmethod
@@ -640,9 +588,8 @@ class RecallPageRequest(WireModel):
     time_basis: Literal["source", "recorded"] | None = Field(
         default=None,
         description=(
-            "For newest and oldest only; default source there. Omit it for "
-            "relevance: supplying it, even null, is refused. Source time is a "
-            "caller-supplied observation claim, not custody time."
+            "Newest/oldest only, default source (claimed observation time). "
+            "Omit for relevance; even null is refused."
         ),
     )
     relevant_only: bool = Field(

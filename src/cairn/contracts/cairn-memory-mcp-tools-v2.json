@@ -15,7 +15,7 @@
     "instance_mismatch",
     "internal_error"
   ],
-  "instructions": "You are connected to the user's personal memory, Cairn.\nConventions for every memory tool call:\n- scope: {\"realm\": \"<realm>\", \"segments\": []} on every memory tool call.\n- classification: \"internal\" on every call whose tool takes one (remember, disagree, diagnose, session-open).\n- idempotency_key: a fresh random UUID version 4 on every call that changes something (remember, disagree, resolve, correct and every other tool whose schema requires one). Reuse a key only to retry the same call, with identical arguments, after an uncertain response; never for a different call. Reads such as recall take none.\n- When the user asks you to remember something, call remember with one short, self-contained fact per item in facts, each as {\"body\": \"...\"}. Do not add facts the user did not state. A result may carry advice with the code descriptors_absent for each new fact: it only notes that the fact was saved without optional search questions. The fact is saved; nothing needs doing.\n- When something the user tells you replaces a memory you have read, give that memory's fact_id in the new item's supersedes, so the old one is corrected in the same call and recall stops returning it.\n- When the user asks about something they may have told you before, call recall before answering. Word the query as the statement you expect to find, not as a question, and keep the names, numbers and identifiers you have, but never a credential or other secret value: name that by a safe label. For \"When does the nightly backup run?\" send \"The nightly backup runs at a set time.\" A query worded as a question (ending with \"?\" or opening with a word such as what, when, how, is or does) is refused with question_shaped_query: reword it as a statement, or resend it with as_given true only if you need the question as given. Keep words that ask for history, such as \"earlier\", \"used to\" or \"changed from\", and set intent yourself when you look up an identifier (\"lookup\") or want what a memory replaced (\"history\"): rewording can change how the server reads the query. Recall returns ranked candidates. By default (relevant_only true) a memory is eligible if it shares an identifier or a word with the submitted query, or qualifies as a semantic member (on PostgreSQL, one of the body-vector list's 256 places). A common word such as \"the\" counts only when a grading semantic source answered; otherwise a shared content token is needed for a word match. The filter is broad: the order and the byte budget decide what you see. Keep the default for ordinary recall; set relevant_only false only when the task needs memories that do not match the query. Answer from what comes back; if nothing useful comes back, say that recall found nothing, not that nothing is stored.\n- omitted counts eligible memories a recall left out (in scope and passing the filters; with relevant_only false, memories that do not match are eligible too), and skipped_higher_ranked true means a better-ranked one was skipped to fit the budget. To read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true). To continue, send only scope, the next_cursor it returned as cursor, and budget (limit is optional): leave the query and the filters out, since a continuation that carries them is refused. If it refuses with page_budget_too_small, retry with at least its minimum_budget. selection_complete false means more than 4,096 memories were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), since rewording the query alone does not help when relevant_only is false. facts_remaining true without next_cursor means no continuation cursor is available: repeat the first page's request without the cursor. history charges each whole record against its own budget; if a memory you asked for is missing, retry with a larger budget. omitted.folded names up to 16 near duplicates of a higher hit, by the same writer, that recall left out; they count in not_returned.\n- recall takes an optional intent. \"history\" may also return memories that the first three ranked hits directly replaced, up to 16 per hit, that pass trust_filters, each placed after its replacement and marked superseded_by: such a memory is no longer current, and it is shown only when its replacement is returned and it fits the budget. \"lookup\" is for a query about an identifier, such as a version number, a PR or issue number, an ISO date or a path. Without intent, the server reads the query by fixed rules described in the contract; intent overrides them. The result's intent says how the query was read: if it says \"history\" and you did not want replaced memories, repeat the call with intent \"current\".\n- Memories you store are candidate claims attributed to this connector; the user validates them separately.",
+  "instructions": "Always pass scope {\"realm\": \"<realm>\", \"segments\": []}.\nUse classification \"internal\" on tools that take one.\nNever send secrets. Name them by a safe label.\nUse a fresh UUIDv4 idempotency_key per new write. After an uncertain result, retry with the same key and identical arguments, never a new key. Reads take no key.\nCall recall before answering about something the user may have told you. Use a statement-shaped query. Set intent to lookup for IDs or history for replaced facts. Recall returns ranked candidates. A miss cannot establish absence.\nCall remember when asked to save. Save only facts the user stated, one self-contained fact per item. Preserve still-valid details when replacing a fact you read and put its fact_id in supersedes.",
   "protocolVersion": "2025-11-25",
   "tools": [
     {
@@ -113,7 +113,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -610,7 +610,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -781,7 +781,7 @@
       }
     },
     {
-      "description": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. Prefer one fact per call when referring to individual facts later. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome with mutation_receipt and audit_receipt confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. Returned fact_ids are an unordered set, NOT aligned with input order. Call history for the saved IDs and match each returned fact_id with its body before reporting labels or using an ID in a correction. If read-back is missing, report the mapping as unverified; never guess or write again to obtain another ID. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. The result's supersessions then pairs each new fact_id with the IDs it superseded, so no read-back is needed for that link. Each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body. Every newly committed result, a plain remember's included, carries advice: descriptors_absent for each new fact saved without questions, [] when none; a replay returns the stored result. The advice is a note, not a fault: the fact is saved and nothing needs doing. A body must hold visible text and no terminal control or direction-override character, and observed_at may not lie more than a day ahead: such a write is invalid_request with detail reason invalid_body or invalid_validity. A superseded fact that is already withdrawn is refused with detail reason fact_already_invalidated. A write the secret screen refuses is secret_rejected, retry never, and stores nothing; detail names one rule and the field, never the text, and other rules may also have matched. The screen refuses only what is plainly a credential by its shape: a Cairn token, a private key block, a token of a known provider or a JWT, or a URI with a password in it; placeholders and masks pass. Do not store the credential in any wording: name it by a safe label or leave it out, and write the rest as a new call with a fresh idempotency_key. A password or key written after a label is not refused: leave it out all the same.",
+      "description": "Save candidate claims, one self-contained fact per item. Save only facts the user stated. Supply real source excerpts for conversation saves. When exact evidence (Attic) is disabled, omit evidence_payload to avoid an evidence_disabled refusal. Never invent evidence. Never send secrets in any wording; name them by a safe label. A committed or replayed result with mutation_receipt and audit_receipt confirms custody only. descriptors_absent means saved without search questions. Batch fact_ids are unordered. If exact IDs matter, prefer one fact per call and verify ID/body in history. Report unverified mappings without guessing or writing again. Preserve all still-valid details before choosing how to replace a fact. Use supersedes with IDs of live facts you have read at this scope to save and correct atomically under correct's rules. supersessions maps new IDs to old ones.",
       "inputSchema": {
         "$defs": {
           "RememberFactBody": {
@@ -804,7 +804,7 @@
                   }
                 ],
                 "default": null,
-                "description": "Optional search keys, PostgreSQL only: up to 16 exact keys the fact names (PR or issue numbers, commit hashes, versions, paths, hosts, people), each 1 to 128 UTF-8 bytes, no control characters. subject, questions and identifiers together take at most 2048 bytes of canonical JSON per fact.",
+                "description": "Up to 16 exact PostgreSQL search keys, 1 to 128 UTF-8 bytes each, without control characters. Combined descriptors: 2048 canonical JSON bytes per fact.",
                 "title": "Identifiers"
               },
               "questions": {
@@ -820,7 +820,7 @@
                   }
                 ],
                 "default": null,
-                "description": "Optional search keys, PostgreSQL only: up to 5 natural questions this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case.",
+                "description": "PostgreSQL search keys: up to 5 questions this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case.",
                 "title": "Questions"
               },
               "subject": {
@@ -833,7 +833,7 @@
                   }
                 ],
                 "default": null,
-                "description": "Optional search key, PostgreSQL only: what the fact is about, named in full (1 to 160 UTF-8 bytes). Never part of the body.",
+                "description": "Optional PostgreSQL search topic, 1 to 160 UTF-8 bytes.",
                 "title": "Subject"
               },
               "supersede_reason": {
@@ -846,7 +846,7 @@
                   }
                 ],
                 "default": null,
-                "description": "Correction reason recorded for supersedes; only with supersedes. Default: a fixed reason naming remember.",
+                "description": "Reason for supersedes only. Defaults to a fixed remember reason.",
                 "title": "Supersede Reason"
               },
               "supersedes": {
@@ -862,7 +862,7 @@
                   }
                 ],
                 "default": null,
-                "description": "Optional IDs (at most 100 per call) of live facts at this exact scope that this new fact replaces. They are invalidated in the same transaction with superseded_by set to the new fact, under correct's authority rules; if any cannot be, nothing is saved.",
+                "description": "Up to 100 live fact IDs per call at this scope. Corrected atomically.",
                 "title": "Supersedes"
               },
               "valid_from": {
@@ -959,11 +959,11 @@
               }
             ],
             "default": null,
-            "description": "Supply the relevant bounded conversation/source excerpt for a conversational save. It is stored as screened supporting evidence in Attic when enabled, not as validated truth. Do not fabricate an excerpt. If absent, fact custody can still succeed but this call supplies no Attic text; there is no automatic transcript capture.",
+            "description": "Real source excerpt, screened and saved in Attic. When exact evidence (Attic) is disabled, omit to avoid an evidence_disabled refusal.",
             "title": "Evidence Payload"
           },
           "facts": {
-            "description": "Independently changeable candidate statements. Separate capacity from schedule, location, proposals and unfinished work. Prefer one fact per call; batch result IDs do not correspond to input order.",
+            "description": "One self-contained candidate claim per item. Batch result IDs are unordered.",
             "items": {
               "$ref": "#/$defs/RememberFactBody"
             },
@@ -971,7 +971,7 @@
             "type": "array"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -1002,7 +1002,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -1209,7 +1209,7 @@
       }
     },
     {
-      "description": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v2 when PostgreSQL's staged semantic source answered, else fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. The result's intent names the reading used, given or inferred. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true); a continuation sends only scope, cursor, budget and limit, never the query. Raise the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor.",
+      "description": "Get ranked candidates. Phrase query as the expected statement, keeping identifiers and history cues. Never put a secret in the query; name it by a safe label. Set as_given=true only to send a question verbatim. Use current for live facts and lookup for identifiers. In history intent, only the first three ranked hits can add up to 16 direct predecessors each if they pass filters, their successor is returned and they fit. For a specific lineage call history by fact ID. Budget is in UTF-8 record bytes. For a full excerpted hit, use history with a budget above body_bytes. A miss leaves existence unknown. For whole-record pages use recall-page with the same query, trust_filters and relevant_only. omitted.best_skipped_score is the best skipped hit's score, not a probability: page on if it is close to your last hit's.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -1258,20 +1258,20 @@
         "properties": {
           "as_given": {
             "default": false,
-            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given.",
+            "description": "Set true to send a question verbatim. Otherwise rephrase on question_shaped_query.",
             "title": "As Given",
             "type": "boolean"
           },
           "budget": {
             "default": 16384,
-            "description": "UTF-8 byte budget (1–1048576) for the sum of canonical JSON disclosed records, including attribution, reasons and relationships. Envelope punctuation is excluded. Facts are admitted before bounded relationship context; per-fact flags identify visible disagreement and omitted context.",
+            "description": "UTF-8 bytes of disclosed hits and relationships (1–1048576).",
             "maximum": 1048576,
             "minimum": 1,
             "title": "Budget",
             "type": "integer"
           },
           "intent": {
-            "description": "Optional hint of how to read the query; null is refused. current: facts as they stand. history: as current, and each of the first three hits of the ranking, taken before the byte budget, may be followed by up to 16 facts it directly superseded that pass trust_filters, each flagged superseded_by; one is shown only when its successor is returned and it fits the budget. lookup: for a query about an identifier (such as a dotted version, #n, PR n or issue n, an ISO date, or a compound such as a path), ranked as the contract describes. Absent: the server reads the query by fixed rules described in the contract; intent overrides them.",
+            "description": "current for live facts, lookup for identifiers. In history, only the first three ranked hits can add up to 16 direct predecessors each if they pass filters, their successor is returned and they fit. For a specific lineage call history by fact ID. Omit to infer intent.",
             "enum": [
               "current",
               "history",
@@ -1281,7 +1281,7 @@
             "type": "string"
           },
           "max_hit_bytes": {
-            "description": "Optional cap (256–65536) in UTF-8 bytes of one hit's body; null is refused. A hit whose body is longer comes back in the excerpt form: excerpt, the body's best-matching window (see RecallExcerptHitBody), and body_bytes, with no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read the fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. Absent: every hit carries its whole body.",
+            "description": "UTF-8 body cap. Longer hits return excerpt and body_bytes. Use history for the full body. Omit for whole bodies.",
             "maximum": 65536,
             "minimum": 256,
             "title": "Max Hit Bytes",
@@ -1293,13 +1293,13 @@
           },
           "relevant_only": {
             "default": true,
-            "description": "Default true: a memory is eligible if it shares an identifier or a word with the query, or qualifies as a semantic member (on PostgreSQL, one of the body-vector list's 256 places). A common word such as \"the\" counts only when a grading semantic source answered; otherwise a shared content token is needed. The filter is broad: the ranking and the byte budget decide what comes back. Set false only when the task needs memories that do not match the query; they are then eligible too.",
+            "description": "Include query matches only. Set false to admit non-matches.",
             "title": "Relevant Only",
             "type": "boolean"
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "trust_filters": {
             "items": {
@@ -1414,6 +1414,20 @@
             "additionalProperties": false,
             "description": "What this recall left out, counted over eligible facts: those in scope\nthat the caller may read and that pass trust_filters and relevant_only.\nWith relevant_only false, facts that do not match the query are eligible\ntoo, whatever their age. A predecessor shown in history intent is not an\neligible fact and is never counted here.",
             "properties": {
+              "best_skipped_score": {
+                "anyOf": [
+                  {
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The highest relevance_score among the facts counted in budget_skipped, null when that is 0. It says how strong the best hit you did not see is, compared with those you did: page on if it is close to your last hit's score. It is not a probability and does not say whether the answer is among the skipped facts. When a hit is returned and skipped_higher_ranked is false it is at most the lowest returned score.",
+                "title": "Best Skipped Score"
+              },
               "budget_skipped": {
                 "description": "Of those, how many did not fit the byte budget. Any above zero means budget_exhausted is true.",
                 "minimum": 0,
@@ -1454,7 +1468,8 @@
               "budget_skipped",
               "skipped_higher_ranked",
               "folded",
-              "subject_capped"
+              "subject_capped",
+              "best_skipped_score"
             ],
             "title": "OmittedBody",
             "type": "object"
@@ -2039,7 +2054,7 @@
       }
     },
     {
-      "description": "Recall currently valid, attributed memories in relevance (default, relevant_only true), newest or oldest order, in whole-record pages with an opaque next_cursor. Source time is a caller-supplied observation claim; unavailable source times are ordered last and labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. selection_complete false means over 4,096 were eligible: repeat the first page's request at the same scope without the cursor, changing one thing only: relevant_only to true if it was false, or drop at least one allowed trust class while keeping one; omitted or empty trust_filters allows every class. A different query is a new search, which can admit other memories as well as leave some out; with relevant_only true and one trust class, the selection cannot be narrowed further. As with recall, a first page whose query is worded as a question is refused with question_shaped_query unless as_given is true; a continuation skips the question check and does not accept as_given.",
+      "description": "Page through live memories in relevance, newest or oldest order. Start with a statement query and filters. Continue using only scope, opaque next_cursor as cursor, budget and optional limit. On page_budget_too_small use at least minimum_budget. If selection_complete=false, only the first 4,096 can be paged. Restart at the same scope without cursor and change only relevant_only to true if false or drop a trust class, keeping at least one (a fresh search: the count can also grow). Empty trust_filters allows all classes. Report incomplete selection if the request cannot be narrowed further. Restart without cursor after corrections, on continuation_unavailable or if facts_remaining=true without next_cursor.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -2088,7 +2103,7 @@
         "properties": {
           "as_given": {
             "default": false,
-            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given. Initial request only.",
+            "description": "Set true to send a question verbatim. Otherwise rephrase on question_shaped_query. Initial request only.",
             "title": "As Given",
             "type": "boolean"
           },
@@ -2153,7 +2168,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "time_basis": {
             "anyOf": [
@@ -2169,7 +2184,7 @@
               }
             ],
             "default": null,
-            "description": "For newest and oldest only; default source there. Omit it for relevance: supplying it, even null, is refused. Source time is a caller-supplied observation claim, not custody time.",
+            "description": "Newest/oldest only, default source (claimed observation time). Omit for relevance; even null is refused.",
             "title": "Time Basis"
           },
           "trust_filters": {
@@ -2807,7 +2822,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "start": {
             "anyOf": [
@@ -2982,7 +2997,7 @@
       }
     },
     {
-      "description": "Read bounded, currently authorised facts and correction history. Use returned fact objects to verify exact fact_id/body mappings after remember and before correct; do not infer mappings from array order. After a replacement, read the OLD fact's history and verify its corrections entry explicitly names the new superseded_by ID before claiming a replacement link. Preserve omissions and candidate attribution; a missing or partial result does not establish that no history exists.",
+      "description": "Read authorised whole facts and their correction history. Verify exact ID/body mappings. The replacement link is history.corrections[].superseded_by on the entry whose fact_id is the old fact's ID. If a requested fact is missing, retry with a larger byte budget. Preserve candidate attribution and omissions.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -3031,7 +3046,7 @@
         "properties": {
           "budget": {
             "default": 16384,
-            "description": "UTF-8 byte budget (1–1048576) for the sum of canonical JSON disclosed records, including attribution, reasons and relationships. Envelope punctuation is excluded. Facts are admitted before bounded relationship context; per-fact flags identify visible disagreement and omitted context.",
+            "description": "UTF-8 bytes of whole facts and history records (1–1048576).",
             "maximum": 1048576,
             "minimum": 1,
             "title": "Budget",
@@ -3043,7 +3058,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -3611,7 +3626,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -3629,7 +3644,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -3813,7 +3828,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -3823,7 +3838,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "selected_fact_id": {
             "anyOf": [
@@ -3962,7 +3977,7 @@
       }
     },
     {
-      "description": "Invalidate whole facts with current authority, retaining history. This does NOT edit selected words or create a replacement. To save a replacement and supersede the old fact in one step, use remember with supersedes instead. Otherwise, for a correction with a replacement: read the old fact's exact body; remember the replacement with source evidence; verify the new ID/body by history; then set superseded_by to that verified new fact ID here. If the old fact is compound, preserve ALL still-valid details in the replacement or separately committed facts BEFORE invalidating it. Never drop date, time or venue when changing only capacity. Omitting superseded_by or setting null means withdrawal WITHOUT a replacement link; use that only for an intentional withdrawal. Without invalidate authority you may still withdraw or supersede candidate facts you remembered yourself, while you are still allowed to write their classification at their scope: superseded_by, if given, must name another live fact you remembered at the same scope, in a classification you are still allowed to write. Any other fact (another principal's, promoted, validated or failed-approach) is refused with authorisation_denied unless you hold invalidate authority over it. Withdrawing a validated fact needs promote authority as well as invalidate. superseded_by may not name a fact being corrected, nor one that is itself withdrawn. A named fact that is already withdrawn is refused with invalid_request and detail reason fact_already_invalidated: nothing was written, and its history shows the earlier correction. Finally read the old fact's history to verify the link. Report incomplete steps honestly; do not retry an uncertain mutation under a new key.",
+      "description": "Invalidate whole facts and retain history. Preserve all still-valid details before choosing how to replace a fact. For an atomic replacement, use remember with supersedes. For a separate correction, set superseded_by to a live replacement already saved and verified by ID/body in history. It must be outside the correction set. Use exact scope and current retrieve access for all IDs. Omit superseded_by or use null only for deliberate withdrawal. Without invalidate authority, correct only your own live candidate facts with current write access. Any replacement then needs the same scope, your authorship and current write access. Withdrawing validated facts also requires promote authority. On fact_already_invalidated, read the earlier correction in history. Verify the replacement link at history.corrections[].superseded_by on the entry whose fact_id is the old fact's ID.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -4017,7 +4032,7 @@
             "type": "array"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -4035,7 +4050,7 @@
               }
             ],
             "default": null,
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "superseded_by": {
             "anyOf": [
@@ -4047,7 +4062,7 @@
               }
             ],
             "default": null,
-            "description": "Verified replacement fact ID, already committed and read back. Required by the replacement workflow; absent/null means deliberate withdrawal without a link. Preserve unchanged parts of compound facts before withdrawing them.",
+            "description": "Live replacement ID verified in history. Omit or use null to withdraw.",
             "title": "Superseded By"
           }
         },
@@ -4242,13 +4257,13 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -4730,7 +4745,7 @@
       }
     },
     {
-      "description": "Claim a turn attempt. Only a newly committed begin permits generation; replay does not.",
+      "description": "Claim a turn attempt. Generate only after a newly committed begin.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -4786,7 +4801,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -4804,7 +4819,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -5291,7 +5306,7 @@
       }
     },
     {
-      "description": "Prepare bounded immutable output; this is not fact custody.",
+      "description": "Checkpoint immutable output for the claimed attempt.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -5398,7 +5413,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -5417,7 +5432,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -5906,7 +5921,7 @@
       }
     },
     {
-      "description": "Reconcile prepared observations with actual normal candidate custody.",
+      "description": "Finish the intended prepared turn by turn_id. Check custody_result, custody_receipt and custody_audit_receipt to confirm fact custody. Empty observations commit as skipped with no fact custody.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -5958,13 +5973,13 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -6450,7 +6465,7 @@
       }
     },
     {
-      "description": "Explicitly fence an unprepared interrupted turn.",
+      "description": "Fence the intended interrupted turn by turn_id while it is started and unprepared.",
       "inputSchema": {
         "$defs": {
           "ScopeBody": {
@@ -6502,7 +6517,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
@@ -6512,7 +6527,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -7052,7 +7067,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -7563,13 +7578,13 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -8102,13 +8117,13 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated UUID. Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "type": "string"
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "session_id": {
             "title": "Session Id",
@@ -8646,7 +8661,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "maxLength": 36,
             "minLength": 36,
@@ -8665,7 +8680,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "source_fact_id": {
             "title": "Source Fact Id",
@@ -8879,7 +8894,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -9189,7 +9204,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [
@@ -9464,7 +9479,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "maxLength": 36,
             "minLength": 36,
@@ -9477,7 +9492,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           },
           "target_classification": {
             "enum": [
@@ -9693,7 +9708,7 @@
             "type": "string"
           },
           "idempotency_key": {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "format": "uuid",
             "maxLength": 36,
             "minLength": 36,
@@ -9712,7 +9727,7 @@
           },
           "scope": {
             "$ref": "#/$defs/ScopeBody",
-            "description": "The server never fills in a scope from its configuration. Its instructions name this deployment's realm when one is configured."
+            "description": "Pass an explicit scope; the server never defaults it."
           }
         },
         "required": [

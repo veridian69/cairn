@@ -32,7 +32,8 @@ The steps:
    fact; an undescribed fact's is its body alone, as before. A
    descriptor-words list (BM25 over the descriptor texts alone) then names
    the facts whose descriptors share a content token with the query; it
-   confers relevance and orders nothing.
+   orders nothing and confers no relevance of its own (on this path a
+   rare query content token in the joined words document does).
 3. Fusion, in integer arithmetic. When the staged PostgreSQL source
    answered (``VectorEvidence.pooled`` is a mapping, possibly empty;
    fused/v2): a convex combination of each list's score over its best
@@ -139,6 +140,15 @@ UNIT_SCALE = 1_000_000
 # In a lookup, first-tier scores lie in [TIER_FLOOR, UNIT_SCALE] and the
 # rest in [0, TIER_FLOOR].
 TIER_FLOOR = UNIT_SCALE // 2
+# On the fused/v2 path a shared query content token makes a fact relevant
+# only when it is rare: held by at most RARE_TOKEN_PERCENT of the request's
+# allowed facts, or by at most RARE_TOKEN_FLOOR of them, whichever is more,
+# so a small scope keeps every content token (on the private
+# trial store this cut median eligibility for unanswerable queries from
+# 2,515 to 545 and lost no labelled answer; the floor lies below 20 percent
+# of both measured corpora, so it changes none of those results).
+RARE_TOKEN_PERCENT = 20
+RARE_TOKEN_FLOOR = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -999,11 +1009,19 @@ def rank(
     probes = _probes(query_keys)
     cues = sorted(query_tokens)
     cue_set = frozenset(cues)
-    # Each path keeps its earlier reach: with graded evidence a shared raw word,
-    # as lexical-graded/v4; without it (no source, degraded, or members
-    # only) a shared content token, as lexical-age/v2, so a common word
-    # alone does not make a fact relevant.
-    raw_words = vectors is not None and vectors.graded
+    # Descriptors take part on the fused/v2 path alone: there a described
+    # fact's words document is its body and its descriptor text together
+    # (decided by measurement: a separate descriptor list favours described
+    # facts whatever the query), and its descriptor identifiers join its
+    # identifier keys. On every other path ranking reads no descriptor.
+    convex = fused_v2(vectors)
+    # The word that makes a fact relevant: on fused/v2 a rare shared content
+    # token (RARE_TOKEN_PERCENT); on the other paths each keeps
+    # its earlier reach: with graded evidence a shared raw word, as
+    # lexical-graded/v4; without it (no source, degraded, or members only)
+    # a shared content token, as lexical-age/v2, so a common word alone
+    # does not make a fact relevant.
+    raw_words = vectors is not None and vectors.graded and not convex
     query_words = lexical.words(query) if raw_words else None
     # One pass reads every body, keeping only what the later steps use; no
     # profile is held beyond its own body's turn, so bodies too long to
@@ -1012,12 +1030,6 @@ def rank(
     # positions holding it and alongside them the counts, not a copy of
     # them per body.
     words_count = vectors is None and WORDS_ONLY_ORDER == "count"
-    # Descriptors take part on the fused/v2 path alone: there a described
-    # fact's words document is its body and its descriptor text together
-    # (decided by measurement: a separate descriptor list favours described
-    # facts whatever the query), and its descriptor identifiers join its
-    # identifier keys. On every other path ranking reads no descriptor.
-    convex = fused_v2(vectors)
     lengths: list[int] = []
     word_scores: dict[int, int] = {}
     postings: dict[str, list[int]] = {t: [] for t in cues}
@@ -1078,7 +1090,8 @@ def rank(
             }
         lists[BODY_WORDS] = _ranks_at(word_scores, micros, order_ids)
         if described:
-            # Named and relevance only: BM25 over the descriptor texts alone.
+            # Named only (the policy keeps its "relevance only" label for
+            # clients' closed check): BM25 over the descriptor texts alone.
             described_order = sorted(described)
             descriptor_postings: dict[str, list[int]] = {t: [] for t in cues}
             descriptor_frequencies: dict[str, list[int]] = {t: [] for t in cues}
@@ -1193,17 +1206,21 @@ def rank(
         for position, score in scores_exact.items():
             exact[position] = score
             fused[position] = units[position]
-    # A shared raw word or content token (as read above), an identifier, and
-    # a semantic member. Staged PostgreSQL advice requires a vector rank;
-    # legacy advice can confer membership beyond the list's ranking depth.
-    word_relevant = word_match if raw_words else set(word_scores)
-    # A content token shared with a fact's descriptors also makes it
-    # relevant (not a raw word: questions are full of common words).
+    # A shared word (a rare content token on fused/v2, else a raw word or
+    # content token as read above), an identifier, and a semantic member.
+    # Staged PostgreSQL advice requires a vector rank; legacy advice can
+    # confer membership beyond the list's ranking depth.
+    if convex:
+        # A rare content token, counted over the words document (body and
+        # descriptors), so one held only by a fact's descriptors counts too.
+        limit = max(size * RARE_TOKEN_PERCENT // 100, RARE_TOKEN_FLOOR)
+        word_relevant = {
+            p for held_by in postings.values() if len(held_by) <= limit for p in held_by
+        }
+    else:
+        word_relevant = word_match if raw_words else set(word_scores)
     relevant = [
-        position in word_relevant
-        or position in shared_keys
-        or position in semantic
-        or position in descriptor_scores
+        position in word_relevant or position in shared_keys or position in semantic
         for position in range(size)
     ]
     ordered = sorted(
