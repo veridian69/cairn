@@ -1,6 +1,6 @@
 # Security policy
 
-Cairn `v3.0.1` is the current stable source release. There is no long-term
+Cairn `v3.1.0` is the current stable source release. There is no long-term
 support policy yet.
 
 ## Report a vulnerability

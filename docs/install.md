@@ -73,6 +73,14 @@ Existing valid Cairn credentials keep working. Test a known recall query
 before and after the switch. With semantic search active, `fused/v2` ranking
 can change which facts appear and in what order.
 
+After the switch, refresh every MCP client: refresh or reconnect the
+connector in ChatGPT and claude.ai, and start new Claude Code and Codex
+sessions. Many clients keep the tool list they fetched when they connected,
+so until then they can show the previous release's tool descriptions; that
+is not a server fault. Confirm the client shows the new list before judging
+it. The memory MCP `diagnose` tool reports the running release as
+`product_version`.
+
 Pause writers and background jobs that can change the source. Take and
 verify a PostgreSQL bundle with the source release using its backup and
 restore instructions. Keep it separately with the original image,

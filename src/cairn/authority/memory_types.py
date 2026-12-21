@@ -141,6 +141,10 @@ class RecallOmitted:
     ``not_returned`` eligible facts were not returned; ``budget_skipped`` of
     them did not fit the byte budget; ``skipped_higher_ranked`` is true when
     one of those ranked above a fact that was returned.
+    ``best_skipped_score`` is the highest displayed ``relevance_score`` among
+    the budget skips, None when there are none. Displayed scores never rise
+    down the ranking, so when a hit is returned and ``skipped_higher_ranked``
+    is false it is at most the lowest returned hit's score.
 
     ``folded`` names up to ``MAX_OMITTED_FOLDED`` eligible facts folded into
     a higher hit as near duplicates, in fold order; they are counted in
@@ -152,6 +156,7 @@ class RecallOmitted:
     skipped_higher_ranked: bool = False
     folded: tuple[UUID, ...] = ()
     subject_capped: int = 0
+    best_skipped_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

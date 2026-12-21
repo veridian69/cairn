@@ -815,6 +815,101 @@ def test_a_descriptor_token_confers_relevance_a_common_word_does_not() -> None:
     assert order(result) == [1]
 
 
+# ---------------------------------------------------------------- rare tokens
+
+
+def _held_by(count: int, size: int, *, token: str = "kettle") -> list[rp.Candidate]:
+    """``size`` facts, the first ``count`` of them holding ``token``."""
+    return [
+        fact(n, f"{token} note{n}" if n <= count else f"filler note{n}")
+        for n in range(1, size + 1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("size", "limit"),
+    [
+        # 20 percent of the scope, rounded down, above the floor.
+        (300, 60),
+        (301, 60),
+        (1000, 200),
+        # The floor: up to 250 facts any token held by at most 50 counts.
+        (250, 50),
+        (100, 50),
+        (3, 50),
+    ],
+)
+def test_on_fused_v2_only_a_rare_content_token_confers_relevance(
+    size: int, limit: int
+) -> None:
+    assert limit == max(size * rp.RARE_TOKEN_PERCENT // 100, rp.RARE_TOKEN_FLOOR)
+    at_limit = min(limit, size)
+    held = rp.rank("kettle", _held_by(at_limit, size), vectors=NO_POOLED)
+    assert set(order(held)) == set(range(1, at_limit + 1))
+    if limit < size:
+        common = rp.rank("kettle", _held_by(limit + 1, size), vectors=NO_POOLED)
+        assert common.hits == ()
+        # The token still ranks: it is eligibility, not scoring, that changes.
+        everything = rp.rank(
+            "kettle",
+            _held_by(limit + 1, size),
+            vectors=NO_POOLED,
+            relevant_only=False,
+        )
+        assert {h.fact_id.int for h in everything.hits if h.fused > 0} == set(
+            range(1, limit + 2)
+        )
+
+
+def test_a_rare_token_keeps_a_fact_that_also_holds_a_common_one() -> None:
+    size = 300
+    facts = [
+        fact(n, f"kettle spout{n}" if n == 1 else f"kettle note{n}")
+        for n in range(1, size + 1)
+    ]
+    # "kettle" is in every fact, "spout1" in one.
+    result = rp.rank("kettle spout1", facts, vectors=NO_POOLED)
+    assert order(result) == [1]
+
+
+def test_on_fused_v2_a_common_raw_word_no_longer_confers_relevance() -> None:
+    facts = [fact(1, "kettle"), fact(2, "the spout")]
+    convex = rp.rank("the kettle", facts, vectors=NO_POOLED)
+    assert order(convex) == [1]
+    # fused/v1 with graded evidence keeps the raw word, as lexical-graded/v4.
+    graded = VectorEvidence({UUID(int=9): 0.5}, frozenset())
+    v1 = rp.rank("the kettle", facts, vectors=graded)
+    assert v1.policy.startswith("fused/v1: ")
+    assert set(order(v1)) == {1, 2}
+
+
+def test_identifiers_and_semantic_members_stay_eligible_whatever_the_words() -> None:
+    size = 300
+    facts = _held_by(size, size)  # "kettle" held by every fact
+    facts.append(fact(size + 1, "see #7"))
+    vectors = VectorEvidence(
+        {UUID(int=5): 0.9},
+        frozenset(),
+        bounded_membership=True,
+        pooled={UUID(int=5): 0.9},
+    )
+    result = rp.rank("kettle #7", facts, intent="current", vectors=vectors)
+    assert result.policy.startswith("fused/v2: ")
+    assert set(order(result)) == {5, size + 1}
+
+
+def test_a_rare_descriptor_only_token_counts_a_common_one_does_not() -> None:
+    size = 300
+    facts = [
+        fact(n, f"note{n}", described="kettle care" if n <= 61 else "")
+        for n in range(1, size + 1)
+    ]
+    facts.append(fact(size + 1, "unrelated", described="descaling routine"))
+    result = rp.rank("kettle descaling", facts, vectors=NO_POOLED)
+    # "kettle" is in 61 of 301 facts' documents (limit 60): not rare.
+    assert order(result) == [size + 1]
+
+
 def test_descriptor_identifiers_join_the_identifier_list_and_the_lookup_tier() -> None:
     facts = [
         fact(1, "release notes", identifiers=("cairn-edge",)),

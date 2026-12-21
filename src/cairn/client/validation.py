@@ -207,7 +207,7 @@ def _excerpt(fact: dict[str, object], max_hit_bytes: int) -> None:
 
 
 _OMITTED_FIELDS = frozenset({"not_returned", "budget_skipped", "skipped_higher_ranked"})
-_OMITTED_SELECTION = frozenset({"folded", "subject_capped"})
+_OMITTED_SELECTION = frozenset({"folded", "subject_capped", "best_skipped_score"})
 
 
 def _omitted(
@@ -217,6 +217,7 @@ def _omitted(
     exhausted: bool,
     hit_ids: frozenset[str],
     selection: bool,
+    lowest: float | None = None,
 ) -> None:
     """What the server's budget loop can produce: skips are a subset of
     the eligible facts not returned; a skip sets budget_exhausted; a skipped
@@ -228,11 +229,16 @@ def _omitted(
     cut to fit, and context exists only for returned hits: with no hit,
     budget_exhausted true needs a skip.
 
-    With ``selection`` (a fused packet) ``folded`` and ``subject_capped`` are
-    required, and without it (a legacy packet) refused. Folded facts are
-    distinct, are not hits, and are counted in ``not_returned`` apart from
-    the budget skips. ``subject_capped`` is 0: this server assigns no
-    subjects, so its subject cap never moves a fact."""
+    With ``selection`` (a fused packet) ``folded``, ``subject_capped`` and
+    ``best_skipped_score`` are required, and without it (a legacy packet)
+    refused. Folded facts are distinct, are not hits, and are counted in
+    ``not_returned`` apart from the budget skips. ``subject_capped`` is 0:
+    this server assigns no subjects, so its subject cap never moves a fact.
+    ``best_skipped_score`` is null exactly when nothing was skipped, else a
+    score in [0, 1]. Displayed scores never rise down the ranking and a
+    predecessor shows its successor's score, so with a hit and no
+    higher-ranked skip it is at most ``lowest``, the lowest score among the
+    hits (None when there is no hit)."""
     omitted = _object(
         value, _OMITTED_FIELDS | _OMITTED_SELECTION if selection else _OMITTED_FIELDS
     )
@@ -260,6 +266,23 @@ def _omitted(
             or (folded and not hit_ids)
             or type(capped) is not int
             or capped != 0
+        ):
+            raise ValueError("invalid_omitted")
+        best = omitted["best_skipped_score"]
+        if best is None:
+            if skipped > 0:
+                raise ValueError("invalid_omitted")
+            return
+        if type(best) not in {int, float}:
+            raise ValueError("invalid_omitted")
+        try:
+            number = float(cast(int | float, best))
+        except OverflowError:
+            raise ValueError("invalid_omitted") from None
+        if (
+            skipped == 0
+            or not 0 <= number <= 1
+            or (not higher and lowest is not None and number > lowest)
         ):
             raise ValueError("invalid_omitted")
 
@@ -522,11 +545,11 @@ def validate_recall(
     """Validate the complete current recall packet without discarding fields.
 
     A packet whose policy is of the fused family must carry ``omitted``
-    with all five keys and meets ``_fused_hits``; ``intent`` is the one the
+    with all six keys and meets ``_fused_hits``; ``intent`` is the one the
     request sent, if any. A legacy packet keeps the legacy rules: ``omitted``
     is checked when present and accepted when absent, from a server older
     than the field, and neither ``superseded_by`` nor ``omitted``'s
-    ``folded`` and ``subject_capped`` may appear. Excerpts are accepted only
+    ``folded``, ``subject_capped`` and ``best_skipped_score`` may appear. Excerpts are accepted only
     when the request sent ``max_hit_bytes``.
     """
     fused = type(value) is dict and _fused(value.get("policy"))
@@ -553,6 +576,11 @@ def validate_recall(
     hits = _list(document["hits"])
     returned = _fused_hits(hits, intent=intent) if fused else len(hits)
     if reported:
+        # Every hit's score is a finite number by now (``_fact``).
+        scores = [
+            float(cast(int | float, cast(dict[str, object], hit)["relevance_score"]))
+            for hit in hits
+        ]
         _omitted(
             document["omitted"],
             returned=returned,
@@ -561,6 +589,7 @@ def validate_recall(
                 cast(str, cast(dict[str, object], hit)["fact_id"]) for hit in hits
             ),
             selection=fused,
+            lowest=min(scores, default=None),
         )
     return document
 

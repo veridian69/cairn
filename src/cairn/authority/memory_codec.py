@@ -80,6 +80,7 @@ def memory_value(value: object) -> object:
             "skipped_higher_ranked": value.skipped_higher_ranked,
             "folded": [str(identity) for identity in value.folded],
             "subject_capped": value.subject_capped,
+            "best_skipped_score": value.best_skipped_score,
         }
     if isinstance(value, MemoryHistory) and not value.descriptors:
         # Absent rather than empty, so a history without descriptors shows

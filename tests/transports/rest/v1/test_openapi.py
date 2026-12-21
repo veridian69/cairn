@@ -207,7 +207,12 @@ def test_the_document_carries_no_environment_derived_content() -> None:
     text = ARTEFACT.read_text(encoding="utf-8")
     info = document()["info"]
 
-    assert __version__ not in text
+    # The OpenAPI specification version can equal the product version
+    # (both 3.1.0 at the v3.1.0 release); only the product version is
+    # environment-derived, so the spec field is left out of the search.
+    spec = f'"openapi": "{OPENAPI_VERSION}"'
+    assert text.count(spec) == 1
+    assert __version__ not in text.replace(spec, "")
     assert str(REPOSITORY_ROOT) not in text
     assert info["version"] == CONTRACT_VERSION
     assert info["summary"] == f"The {CONTRACT_IDENTITY} contract."

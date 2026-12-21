@@ -203,6 +203,7 @@ def fused_recall_body(*facts: dict[str, Any]) -> dict[str, Any]:
         "skipped_higher_ranked": False,
         "folded": [],
         "subject_capped": 0,
+        "best_skipped_score": None,
     }
     return result
 

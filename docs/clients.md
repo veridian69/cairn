@@ -48,6 +48,8 @@ mix `cairn.audit/v1` and `cairn.audit/v2` events. See the
 [mixed audit page check below](#upgrade-order-for-memory-predecessors).
 Hooks and scripts that send question-shaped recall queries must reword them
 as statements or send `as_given`.
+The [shared-memory client guide](shared-memory-client.md#memory-tool-calls)
+covers capture, exact retries, ranked recall and how to read a full excerpted hit.
 
 Before changing the memory endpoint, list every caller that names it: REST and
 MCP clients, each relay (`upstream_url` or the configured upstream), each
@@ -173,6 +175,22 @@ unchanged; `suggest`'s retrieval candidates are ranked as `recall` ranks
 them, so which of those it returns can differ from earlier servers. After the
 server upgrade, check one `recall` with `intent` `history` on a corrected
 fact and one `suggest` through the upgraded clients.
+
+From v3.1.0, `recall`'s `omitted` always carries `best_skipped_score`: the
+highest `relevance_score` among the facts counted in `budget_skipped`, or
+null when that count is 0. Use it to compare the best hit you did not see
+with the ones you did, and page on with `recall-page` if it is close to your
+last hit's score. It is not a probability and does not say whether an answer
+was skipped. This break has no safe order, so upgrade the server and its
+Python clients together. A v3.0.x client validates the closed `omitted`
+object and refuses every `recall` from a v3.1.0 server (`object_fields`). A
+v3.1.0 client requires the field on every `fused/v1` and `fused/v2` packet,
+so it refuses every `recall` from a v3.0.x server, and it enforces the
+field's rules: null exactly when nothing was skipped, otherwise a number in
+[0, 1], and, when a hit is returned and `skipped_higher_ranked` is false, no
+higher than the lowest returned score. Legacy packets are unchanged: they may not carry the field.
+After the upgrade, check one
+`recall` with a budget too small for every hit through the upgraded clients.
 
 Breaking change: `recall`, and the first page of `recall-page`, refuse a query
 worded as a question. A query is question-shaped when, trimmed, it ends with
@@ -574,3 +592,9 @@ the [relay operations guide](operations/cairn-mcp-relay.md) for its STDIO and
 HTTP configurations, credential-file rules and rotation procedure.
 
 Browser connectors do not use the relay. They reach the memory MCP mount through the edge mapper described in [the edge runbook](operations/cairn-edge.md) and are set up per [the browser connector guide](operations/browser-connectors.md).
+
+Many MCP clients keep the tool list they fetched when they connected. After
+a server upgrade, refresh or reconnect each connector and start new agent
+sessions, and confirm the client shows the new list; until then it can show
+the previous release's tool descriptions. On the memory MCP endpoint,
+`diagnose` reports the running release as `product_version`.

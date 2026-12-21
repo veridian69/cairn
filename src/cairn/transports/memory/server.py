@@ -19,6 +19,7 @@ from cairn.catalogue.transactions import (
 from cairn.runtime.logging import OutcomeCode
 from cairn.transports.mcp.server import (
     ACTOR_STATE_KEY,
+    IDEMPOTENCY_KEY_ARGUMENT,
     _idempotency_key,
     build_tool,
     failure_result,
@@ -34,6 +35,7 @@ from cairn.transports.memory.instructions import SCOPE_DESCRIPTION
 from cairn.transports.memory.operations import (
     AUDITED_READ_TOOL_NAMES,
     BY_TOOL,
+    MCP_DESCRIPTIONS,
     OPERATIONS,
     PROPOSAL_TOOL_NAMES,
     SESSION_TOOL_NAMES,
@@ -52,6 +54,15 @@ from cairn.transports.v1.wire import failure_envelope
 
 MOUNT_PATH = "/memory/v2/mcp"
 
+KEY_RETRY_DESCRIPTION = (
+    "Fresh UUIDv4 per new write. On uncertainty, retry with the "
+    "same key and identical arguments, never a new key."
+)
+MUTATION_KEY_DESCRIPTION = (
+    "Canonical lowercase hyphenated RFC 4122 variant UUID, any version. "
+    + KEY_RETRY_DESCRIPTION
+)
+
 # I-27: mutation identity, not a Cairn-assigned UUIDv4 object reference.
 PROPOSAL_KEY_SCHEMA = {
     "type": "string",
@@ -60,19 +71,25 @@ PROPOSAL_KEY_SCHEMA = {
     "maxLength": 36,
     "pattern": r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     "description": (
-        "A canonical lowercase hyphenated RFC 4122 variant UUID; version is "
-        "not restricted (UUIDv5 is valid). Replaying one returns the original "
-        "receipt with outcome 'replayed'."
+        "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. "
+        + KEY_RETRY_DESCRIPTION
     ),
 }
 
 
 def build_memory_tool(entry: OperationEntry) -> Tool:
     tool = build_tool(entry)
+    tool.description = MCP_DESCRIPTIONS.get(entry.tool, entry.summary)
     if "scope" in tool.inputSchema["properties"]:
         tool.inputSchema["properties"]["scope"]["description"] = SCOPE_DESCRIPTION
-    if entry.tool in PROPOSAL_TOOL_NAMES and entry.mutation:
-        tool.inputSchema["properties"]["idempotency_key"] = dict(PROPOSAL_KEY_SCHEMA)
+    if entry.mutation:
+        properties = tool.inputSchema["properties"]
+        if entry.tool in PROPOSAL_TOOL_NAMES:
+            properties[IDEMPOTENCY_KEY_ARGUMENT] = dict(PROPOSAL_KEY_SCHEMA)
+        else:
+            properties[IDEMPOTENCY_KEY_ARGUMENT]["description"] = (
+                MUTATION_KEY_DESCRIPTION
+            )
     if entry.tool in {"suggest", "proposal-list", "proposal-read"}:
         tool.annotations = ToolAnnotations(
             readOnlyHint=True,

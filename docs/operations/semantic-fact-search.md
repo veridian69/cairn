@@ -52,7 +52,8 @@ descriptors as one text with statistics over every allowed fact. Two
 independent conditions change the policy string: when the query has a
 content token and some allowed fact has a descriptor subject or question,
 it names body words "over body and descriptors" and a descriptor-words
-list that confers eligibility and orders nothing; when the query has an
+list that orders nothing and confers no eligibility of its own (the label is
+kept for clients' closed policy check); when the query has an
 identifier and some allowed fact has descriptor identifiers, it names the
 identifier list "identifiers (body and descriptors)". No other path reads
 descriptors. Question vectors are
@@ -72,8 +73,11 @@ evidence is present, by quantised grade, ungraded members sharing the next
 rank if it is within 256. Ties go to the newer fact, then the fact UUID. With
 `relevant_only` a fact is eligible if it shares an identifier with the query, is
 a graded fact or member of the semantic evidence (on PostgreSQL, only if it
-holds one of the body-vector list's 256 places), or shares a word: any raw word when a
-grading source answered, otherwise a content token. Raw words and content
+holds one of the body-vector list's 256 places), or shares a word. On
+fused/v2 that is a content token held by at most 20 percent of the facts the
+caller may read that pass `trust_filters`, or by at most 50 of them when that
+is more, counted once per fact over body and descriptors; on fused/v1 any raw word when a grading source answered,
+otherwise a content token. Raw words and content
 tokens are defined in `cairn.authority.lexical`; content tokens drop common
 words and fold endings. The filter is therefore broad: the ranking and the
 byte budget decide what a caller sees. Admission/currentness precedes eligible-body binding

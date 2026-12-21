@@ -1677,10 +1677,12 @@ def test_excluded_grades_cannot_displace_a_readable_grade_from_a_saturated_pool(
         "RecallPageResult",
     ] + ([] if exclusion == "trust" else ["SuggestionResult"]) + ["RecallResult"] * 4
     assert [len(found.hits) for found in alone[:4]] == [1, 1, 1, 1]
+    # The skipped readable fact shows the score it has when returned.
+    skipped = [found.hits[0].relevance_score for found in (alone[-3], alone[-1])]
     assert [(len(found.hits), found.omitted) for found in alone[-4:]] == [
-        (0, RecallOmitted(1, 1, False)),
+        (0, RecallOmitted(1, 1, False, best_skipped_score=skipped[0])),
         (1, RecallOmitted()),
-        (0, RecallOmitted(1, 1, False)),
+        (0, RecallOmitted(1, 1, False, best_skipped_score=skipped[1])),
         (1, RecallOmitted()),
     ]
     if exclusion != "trust":

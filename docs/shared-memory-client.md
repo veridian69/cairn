@@ -148,6 +148,84 @@ with existing callers. Scope-omitting legacy requests retain their existing
 grant-based behaviour; the Python host wrapper always opts into the additional
 exact-scope restriction. Frozen `/v1` request models are unchanged.
 
+## Memory tool calls
+
+Pass the authorised scope on each call. Use `internal` for connector tools
+that take a classification. Ordinary and proposal mutations accept canonical
+lowercase hyphenated RFC 4122 variant UUIDs of any version, including UUIDv5.
+For a new connector write, generate a fresh UUIDv4 `idempotency_key`. After
+an uncertain result, retry with the same key and identical arguments, never
+a new key. Reads take no key.
+
+### Capture and correction
+
+Save one self-contained candidate claim per item. Keep independently
+changeable details separate. For example, save room capacity separately
+from the meeting schedule and venue. When exact evidence (Attic) is enabled,
+send the relevant real excerpt as `evidence_payload` for a conversation save.
+Cairn stores it as screened supporting evidence. Omit `evidence_payload` when
+Attic is disabled. Supplying it then causes Cairn to refuse the entire save
+with `evidence_disabled`. Omitting it still permits a fact save. Cairn captures
+no transcript on its own. Leave secrets out of all arguments and refer to
+them by safe labels.
+
+A committed or replayed `remember` with `mutation_receipt` and
+`audit_receipt` confirms candidate custody. Searchability remains
+unconfirmed. `evidence_id` identifies the supporting source. Advice
+`descriptors_absent` means the fact was saved without optional search
+questions. Descriptors are separate from the fact body and appear in
+`history`. The [memory contract](specs/cairn-v0.1-contract.md)
+details the write refusals and descriptor limits.
+
+Prefer one fact per call if an exact ID matters. Batch `fact_ids` are
+unordered. Use `history` to match each ID to its body before reporting
+the mapping or using the ID in a correction. If the match cannot be
+verified, report it as unverified and keep the original receipt.
+
+Preserve all still-valid details before choosing how to replace a fact.
+Use `supersedes` on a new fact to replace live facts at the same scope in
+one transaction. A refusal leaves the batch unsaved. The result's
+`supersessions` gives the new-to-old ID mapping directly. For a separate
+`correct`, read the old fact and verify the replacement ID and body in
+`history` before naming it in `superseded_by`. Reserve omitting the field or
+sending null for a deliberate withdrawal. Verify the replacement link at
+`history.corrections[].superseded_by` on the entry whose `fact_id` is the old
+fact's ID.
+
+### Ranked recall (`recall`)
+
+For "When does the nightly backup run?", send "The nightly backup runs at a
+set time." Keep names, numbers and history cues such as "used to". Use safe
+labels for secrets. Rephrase a question on `question_shaped_query`, or set
+`as_given` if the original query is needed. Explicit `intent` overrides the
+server's inference. Use `lookup` for identifiers such as issue numbers or paths,
+and `current` for live facts. If inferred `history` returned predecessors
+you did not want, retry with `current`.
+
+`history` intent may follow each of the first three ranked hits with up
+to 16 facts it directly superseded, subject to trust filters and the byte
+budget. Each predecessor is marked `superseded_by` and appears only when
+its replacement is disclosed. These predecessors are outside the omission
+count. `omitted.not_returned` counts eligible facts left out, including
+folded near duplicates and facts skipped to fit the budget.
+`omitted.skipped_higher_ranked` means the positions of returned hits do
+not represent their original ranks. `omitted.best_skipped_score` is the
+highest `relevance_score` among the hits skipped to fit the budget, null
+when none was. It tells you how strong the best hit you did not see is,
+compared with those you did: page on if it is close to your last hit's
+score. It is not a probability and does not say whether an answer was
+skipped. A miss leaves existence unknown.
+
+Recall and history budgets count UTF-8 bytes of canonical JSON records,
+including attribution and charged relationship context. Envelope
+punctuation is excluded. With `max_hit_bytes`, an oversized body returns
+its best content-word window as `excerpt` and its full length as
+`body_bytes`. Excerpt metadata can offset the bytes saved, so a smaller
+body cap can change how many hits fit in either direction. For the full
+fact, call `history` with a budget comfortably above `body_bytes` and
+retry with more bytes if needed. The [memory contract](specs/cairn-v0.1-contract.md)
+specifies ranking, eligibility, excerpt selection and folding.
+
 ## Ordered recall (`recall-page`)
 
 `POST /memory/v2/recall-page` and the MCP tool `recall-page` return recall
@@ -186,7 +264,7 @@ and trust before disclosure.
 | `budget` | 1-1,048,576 canonical-record byte units, default 16,384. |
 | `trust_filters` | As for `recall`; empty is not the core API's validated-only rule. |
 
-A continuation sends exactly `scope`, `cursor`, `budget` and `limit`. The query,
+A continuation sends only `scope`, `cursor`, `budget` and optional `limit`. The query,
 order, time basis, relevance and trust settings were bound when the cursor was
 issued and cannot change. The scope must match the original exactly. `cursor`
 is an opaque 43-character URL-safe token; do not parse it.
@@ -218,16 +296,18 @@ Besides the `recall` fields, a page carries:
   by its bounds. Use `history` for the rest.
 - `selection_complete`: false when more eligible matches existed than a
   snapshot holds. It says nothing about recall quality or whole-archive
-  completeness. To shrink the eligible set, repeat the first page's request
+  completeness. To try to shrink the eligible set, repeat the first page's request
   at the same scope without the cursor and change one thing only: set
   `relevant_only` true if it was false; or, to narrow by trust, drop at least
-  one of the trust classes already allowed while keeping at least one. Keep
-  `trust_filters` as it was otherwise: omitting it, or sending an empty list,
+  one of the trust classes already allowed while keeping at least one. That
+  is a fresh search with a stricter filter: on fused/v2 a word's 20 percent
+  limit is counted over the facts allowed, so the eligible set can shrink,
+  stay the same or grow. Keep `trust_filters` as it was otherwise: omitting it, or sending an empty list,
   allows every class. Rewording the query does not shrink the set while
   `relevant_only` is false, and a different query is a new search, which can
   admit other memories as well as leave some out. With `relevant_only`
   already true and only one trust class allowed, the selection cannot be
-  narrowed further from that request.
+  narrowed further from that request. Report that the selection is incomplete.
 
 `budget_exhausted` reports budget and context omissions, not the page count.
 
@@ -410,10 +490,14 @@ checkpoint semantics.
 
 `relevant_only` defaults to `True`: a fact is eligible if it shares an
 identifier or a word with the query, or qualifies as a semantic member (on
-PostgreSQL, one of the body-vector list's 256 places). A common word such as
-"the" counts only when a grading semantic source answered; otherwise a shared
-content token is needed. The filter is broad: the ranking and the byte budget
-decide what a caller sees. Keep the default for ordinary recall and pass
+PostgreSQL, one of the body-vector list's 256 places). On PostgreSQL's fused/v2
+ranking the shared word must be a content token held by at most 20 percent of
+the facts the caller may read that pass `trust_filters` (or by at most 50 of
+them in a small scope), counted over body and descriptors, so a word that
+most facts hold does not make them all eligible. On the other paths a common
+word such as "the" counts only when a grading semantic source answered;
+otherwise a shared content token is needed. The filter is still broad: the
+ranking and the byte budget decide what a caller sees. Keep the default for ordinary recall and pass
 `relevant_only=False` only when the task needs facts that do not match; they
 are then eligible too. The client always sends the field, so
 the result does not depend on the server's default. A lexical-only installation cannot reliably recall a

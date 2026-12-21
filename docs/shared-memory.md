@@ -89,10 +89,23 @@ body-vector list and reports `semantic_degraded`.
 
 By default (`relevant_only: true`) a fact is eligible only if it shares an
 identifier with the query, the semantic index graded it or returned it as a
-member, or it shares a word with the query. When a grading semantic index
-answered, any shared word counts, a common one such as "the" included;
-otherwise only a shared content token counts (common words dropped, endings
-folded), so a common word alone does not. On PostgreSQL a fact that qualifies
+member, or it shares a word with the query. When the policy is fused/v2,
+only a shared content token (common words dropped, endings folded) counts
+that is held by at most 20 percent of the facts the caller may read that pass
+`trust_filters`, or by at most 50 of them when that is more, each fact counted
+once over its body and descriptors together. The count covers only those
+facts, so it reveals nothing about others. A writer who can add facts the
+caller reads can take a fact's word match away by making every query content
+token that fact holds common. A token held by c of N allowed facts stops
+counting once k new holders leave it held by more than the limit over the
+N + k facts allowed afterwards: c + k > 20 percent of N + k (about
+N/4 - 1.25c new facts) where that limit exceeds 50, and c + k > 50
+otherwise. The new facts are attributed, and `relevant_only: false` bypasses
+the filter. The word rule leaves identifier matches alone, but the new facts
+change the population, so they can also displace a fact from the body-vector
+list's 256 places. On fused/v1, when a grading semantic index answered, any
+shared word counts, a common one such as "the" included; otherwise only a
+shared content token counts, so a common word alone does not. On PostgreSQL a fact that qualifies
 only through the index must also hold one of the body-vector list's 256
 places. Membership is the index's answer, not a check that the fact is about
 the query. The filter is therefore broad: the ranking and the byte budget

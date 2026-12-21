@@ -54,10 +54,11 @@ def test_i27_schema_specialisation_does_not_mutate_shared_v1_keys() -> None:
     from cairn.transports.mcp.server import build_tool
     from cairn.transports.memory.instructions import SCOPE_DESCRIPTION
     from cairn.transports.memory.operations import OPERATIONS
+    from cairn.transports.memory.server import MUTATION_KEY_DESCRIPTION
     from cairn.transports.rest.v1.openapi import _path_item
 
-    # Every non-proposal operation must still use precisely its shared builder,
-    # plus the MCP-only scope hint.
+    # Ordinary mutations keep the shared structure and use memory-specific
+    # MCP prose for scope and retry keys.
     document = openapi_document()
     tools = {t["name"]: t for t in manifest_document()["tools"]}
     for entry in OPERATIONS:
@@ -82,6 +83,9 @@ def test_i27_schema_specialisation_does_not_mutate_shared_v1_keys() -> None:
             assert path == _path_item(entry)
             expected = build_tool(entry).inputSchema
             expected["properties"]["scope"]["description"] = SCOPE_DESCRIPTION
+            expected["properties"]["idempotency_key"]["description"] = (
+                MUTATION_KEY_DESCRIPTION
+            )
             assert tools[entry.tool]["inputSchema"] == expected
 
 

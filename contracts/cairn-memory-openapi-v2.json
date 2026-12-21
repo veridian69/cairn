@@ -325,7 +325,7 @@
               }
             ],
             "default": null,
-            "description": "Verified replacement fact ID, already committed and read back. Required by the replacement workflow; absent/null means deliberate withdrawal without a link. Preserve unchanged parts of compound facts before withdrawing them.",
+            "description": "Live replacement ID verified in history. Omit or use null to withdraw.",
             "title": "Superseded By"
           }
         },
@@ -1007,7 +1007,7 @@
         "properties": {
           "budget": {
             "default": 16384,
-            "description": "UTF-8 byte budget (1–1048576) for the sum of canonical JSON disclosed records, including attribution, reasons and relationships. Envelope punctuation is excluded. Facts are admitted before bounded relationship context; per-fact flags identify visible disagreement and omitted context.",
+            "description": "UTF-8 bytes of whole facts and history records (1–1048576).",
             "maximum": 1048576,
             "minimum": 1,
             "title": "Budget",
@@ -1454,6 +1454,20 @@
         "additionalProperties": false,
         "description": "What this recall left out, counted over eligible facts: those in scope\nthat the caller may read and that pass trust_filters and relevant_only.\nWith relevant_only false, facts that do not match the query are eligible\ntoo, whatever their age. A predecessor shown in history intent is not an\neligible fact and is never counted here.",
         "properties": {
+          "best_skipped_score": {
+            "anyOf": [
+              {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The highest relevance_score among the facts counted in budget_skipped, null when that is 0. It says how strong the best hit you did not see is, compared with those you did: page on if it is close to your last hit's score. It is not a probability and does not say whether the answer is among the skipped facts. When a hit is returned and skipped_higher_ranked is false it is at most the lowest returned score.",
+            "title": "Best Skipped Score"
+          },
           "budget_skipped": {
             "description": "Of those, how many did not fit the byte budget. Any above zero means budget_exhausted is true.",
             "minimum": 0,
@@ -1494,7 +1508,8 @@
           "budget_skipped",
           "skipped_higher_ranked",
           "folded",
-          "subject_capped"
+          "subject_capped",
+          "best_skipped_score"
         ],
         "title": "OmittedBody",
         "type": "object"
@@ -3022,7 +3037,7 @@
         "properties": {
           "as_given": {
             "default": false,
-            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given. Initial request only.",
+            "description": "Set true to send a question verbatim. Otherwise rephrase on question_shaped_query. Initial request only.",
             "title": "As Given",
             "type": "boolean"
           },
@@ -3102,7 +3117,7 @@
               }
             ],
             "default": null,
-            "description": "For newest and oldest only; default source there. Omit it for relevance: supplying it, even null, is refused. Source time is a caller-supplied observation claim, not custody time.",
+            "description": "Newest/oldest only, default source (claimed observation time). Omit for relevance; even null is refused.",
             "title": "Time Basis"
           },
           "trust_filters": {
@@ -3129,20 +3144,20 @@
         "properties": {
           "as_given": {
             "default": false,
-            "description": "Default false: a query worded as a question (ending with ?, or opening with a word such as what, when, how, is, does or can) is refused with invalid_request and detail reason question_shaped_query. Reword it as the statement you expect to find, or set true to take the query exactly as given.",
+            "description": "Set true to send a question verbatim. Otherwise rephrase on question_shaped_query.",
             "title": "As Given",
             "type": "boolean"
           },
           "budget": {
             "default": 16384,
-            "description": "UTF-8 byte budget (1–1048576) for the sum of canonical JSON disclosed records, including attribution, reasons and relationships. Envelope punctuation is excluded. Facts are admitted before bounded relationship context; per-fact flags identify visible disagreement and omitted context.",
+            "description": "UTF-8 bytes of disclosed hits and relationships (1–1048576).",
             "maximum": 1048576,
             "minimum": 1,
             "title": "Budget",
             "type": "integer"
           },
           "intent": {
-            "description": "Optional hint of how to read the query; null is refused. current: facts as they stand. history: as current, and each of the first three hits of the ranking, taken before the byte budget, may be followed by up to 16 facts it directly superseded that pass trust_filters, each flagged superseded_by; one is shown only when its successor is returned and it fits the budget. lookup: for a query about an identifier (such as a dotted version, #n, PR n or issue n, an ISO date, or a compound such as a path), ranked as the contract describes. Absent: the server reads the query by fixed rules described in the contract; intent overrides them.",
+            "description": "current for live facts, lookup for identifiers. In history, only the first three ranked hits can add up to 16 direct predecessors each if they pass filters, their successor is returned and they fit. For a specific lineage call history by fact ID. Omit to infer intent.",
             "enum": [
               "current",
               "history",
@@ -3152,7 +3167,7 @@
             "type": "string"
           },
           "max_hit_bytes": {
-            "description": "Optional cap (256–65536) in UTF-8 bytes of one hit's body; null is refused. A hit whose body is longer comes back in the excerpt form: excerpt, the body's best-matching window (see RecallExcerptHitBody), and body_bytes, with no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read the fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. Absent: every hit carries its whole body.",
+            "description": "UTF-8 body cap. Longer hits return excerpt and body_bytes. Use history for the full body. Omit for whole bodies.",
             "maximum": 65536,
             "minimum": 256,
             "title": "Max Hit Bytes",
@@ -3164,7 +3179,7 @@
           },
           "relevant_only": {
             "default": true,
-            "description": "Default true: a memory is eligible if it shares an identifier or a word with the query, or qualifies as a semantic member (on PostgreSQL, one of the body-vector list's 256 places). A common word such as \"the\" counts only when a grading semantic source answered; otherwise a shared content token is needed. The filter is broad: the ranking and the byte budget decide what comes back. Set false only when the task needs memories that do not match the query; they are then eligible too.",
+            "description": "Include query matches only. Set false to admit non-matches.",
             "title": "Relevant Only",
             "type": "boolean"
           },
@@ -3280,7 +3295,7 @@
               }
             ],
             "default": null,
-            "description": "Optional search keys, PostgreSQL only: up to 16 exact keys the fact names (PR or issue numbers, commit hashes, versions, paths, hosts, people), each 1 to 128 UTF-8 bytes, no control characters. subject, questions and identifiers together take at most 2048 bytes of canonical JSON per fact.",
+            "description": "Up to 16 exact PostgreSQL search keys, 1 to 128 UTF-8 bytes each, without control characters. Combined descriptors: 2048 canonical JSON bytes per fact.",
             "title": "Identifiers"
           },
           "questions": {
@@ -3296,7 +3311,7 @@
               }
             ],
             "default": null,
-            "description": "Optional search keys, PostgreSQL only: up to 5 natural questions this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case.",
+            "description": "PostgreSQL search keys: up to 5 questions this fact answers, each 8 to 200 UTF-8 bytes, distinct ignoring case.",
             "title": "Questions"
           },
           "subject": {
@@ -3309,7 +3324,7 @@
               }
             ],
             "default": null,
-            "description": "Optional search key, PostgreSQL only: what the fact is about, named in full (1 to 160 UTF-8 bytes). Never part of the body.",
+            "description": "Optional PostgreSQL search topic, 1 to 160 UTF-8 bytes.",
             "title": "Subject"
           },
           "supersede_reason": {
@@ -3322,7 +3337,7 @@
               }
             ],
             "default": null,
-            "description": "Correction reason recorded for supersedes; only with supersedes. Default: a fixed reason naming remember.",
+            "description": "Reason for supersedes only. Defaults to a fixed remember reason.",
             "title": "Supersede Reason"
           },
           "supersedes": {
@@ -3338,7 +3353,7 @@
               }
             ],
             "default": null,
-            "description": "Optional IDs (at most 100 per call) of live facts at this exact scope that this new fact replaces. They are invalidated in the same transaction with superseded_by set to the new fact, under correct's authority rules; if any cannot be, nothing is saved.",
+            "description": "Up to 100 live fact IDs per call at this scope. Corrected atomically.",
             "title": "Supersedes"
           },
           "valid_from": {
@@ -3394,11 +3409,11 @@
               }
             ],
             "default": null,
-            "description": "Supply the relevant bounded conversation/source excerpt for a conversational save. It is stored as screened supporting evidence in Attic when enabled, not as validated truth. Do not fabricate an excerpt. If absent, fact custody can still succeed but this call supplies no Attic text; there is no automatic transcript capture.",
+            "description": "Real source excerpt, screened and saved in Attic. When exact evidence (Attic) is disabled, omit to avoid an evidence_disabled refusal.",
             "title": "Evidence Payload"
           },
           "facts": {
-            "description": "Independently changeable candidate statements. Separate capacity from schedule, location, proposals and unfinished work. Prefer one fact per call; batch result IDs do not correspond to input order.",
+            "description": "One self-contained candidate claim per item. Batch result IDs are unordered.",
             "items": {
               "$ref": "#/components/schemas/RememberFactBody"
             },
@@ -5680,12 +5695,12 @@
             }
           },
           {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": true,
             "schema": {
-              "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+              "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
               "format": "uuid",
               "maxLength": 36,
               "minLength": 36,
@@ -6449,12 +6464,12 @@
             }
           },
           {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": true,
             "schema": {
-              "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+              "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
               "format": "uuid",
               "maxLength": 36,
               "minLength": 36,
@@ -6714,12 +6729,12 @@
             }
           },
           {
-            "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+            "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": true,
             "schema": {
-              "description": "A canonical lowercase hyphenated RFC 4122 variant UUID; version is not restricted (UUIDv5 is valid). Replaying one returns the original receipt with outcome 'replayed'.",
+              "description": "Canonical lowercase hyphenated RFC 4122 variant UUID, any version, including UUIDv5. Fresh UUIDv4 per new write. On uncertainty, retry with the same key and identical arguments, never a new key.",
               "format": "uuid",
               "maxLength": 36,
               "minLength": 36,
@@ -7227,7 +7242,7 @@
             }
           }
         },
-        "summary": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v2 when PostgreSQL's staged semantic source answered, else fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. The result's intent names the reading used, given or inferred. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true); a continuation sends only scope, cursor, budget and limit, never the query. Raise the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
+        "summary": "Recall authorised, attributed memories, ranked deterministically; policy names the ranking (fused/v2 when PostgreSQL's staged semantic source answered, else fused/v1) and the lists active for the request. relevance_score is the displayed score in [0, 1] and does not rise down the hits. Optional intent (see its field): history may add facts that the first three ranked hits directly superseded, each flagged superseded_by; lookup is for identifier queries. The result's intent names the reading used, given or inferred. Word the query as the statement you expect to find, not as a question; keep history words and set intent for an identifier lookup or for history, because rewording can change the intent the server infers. Put no credential or other secret value in the query: name it by a safe label. A question-shaped query is refused (invalid_request, detail reason question_shaped_query, with a fixed remedy; checked after authentication and before the query is used, and audited with the same denial event as a wire refusal) unless as_given is true: reword it, or set as_given to insist. Optional max_hit_bytes caps each body: a longer body comes back as excerpt, its best window by content words (it can miss common words of the query), with body_bytes and no body. An excerpt changes a hit's size by the JSON-encoded body bytes it leaves out against the fields it adds (excerpt with its offsets, body_bytes), so a cap can increase or decrease how many hits fit. history charges the whole record, so to read an excerpted fact give it a budget comfortably above body_bytes and retry larger if the fact is missing. omitted counts eligible memories (in scope, passing the filters; with relevant_only false also non-matches) not returned and how many did not fit the budget; skipped_higher_ranked true means hit positions are not ranks; best_skipped_score is the best skipped hit's relevance_score, to compare with your last hit's: page on if it is close (it is not a probability); folded names near duplicates of a higher hit left out and counted there; superseded_by hits are never counted. Not returned is not absent: to read further eligible memories in whole records, call recall-page with the same query, trust_filters and relevant_only (its default is true); a continuation sends only scope, cursor, budget and limit, never the query. Raise the budget to minimum_budget on page_budget_too_small. selection_complete false means over 4,096 were eligible and only the first 4,096 can be paged: repeat the first page's request at the same scope without the cursor, changing only relevant_only to true if it was false, or dropping at least one allowed trust class while keeping one (omitted or empty trust_filters allows every class; a fresh search with a stricter filter, whose eligible count can shrink, stay or grow), as rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
       }
     },
     "/memory/v2/recall-page": {
@@ -7489,7 +7504,7 @@
             }
           }
         },
-        "summary": "Recall currently valid, attributed memories in relevance (default, relevant_only true), newest or oldest order, in whole-record pages with an opaque next_cursor. Source time is a caller-supplied observation claim; unavailable source times are ordered last and labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. selection_complete false means over 4,096 were eligible: repeat the first page's request at the same scope without the cursor, changing one thing only: relevant_only to true if it was false, or drop at least one allowed trust class while keeping one; omitted or empty trust_filters allows every class. A different query is a new search, which can admit other memories as well as leave some out; with relevant_only true and one trust class, the selection cannot be narrowed further. As with recall, a first page whose query is worded as a question is refused with question_shaped_query unless as_given is true; a continuation skips the question check and does not accept as_given."
+        "summary": "Recall currently valid, attributed memories in relevance (default, relevant_only true), newest or oldest order, in whole-record pages with an opaque next_cursor. Source time is a caller-supplied observation claim; unavailable source times are ordered last and labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. After a recall, page on if its omitted.best_skipped_score is close to its last hit's relevance_score. selection_complete false means over 4,096 were eligible: repeat the first page's request at the same scope without the cursor, changing one thing only: relevant_only to true if it was false, or drop at least one allowed trust class while keeping one (a fresh search with a stricter filter, whose eligible count can shrink, stay or grow); omitted or empty trust_filters allows every class. A different query is a new search, which can admit other memories as well as leave some out; with relevant_only true and one trust class, the selection cannot be narrowed further. As with recall, a first page whose query is worded as a question is refused with question_shaped_query unless as_given is true; a continuation skips the question check and does not accept as_given."
       }
     },
     "/memory/v2/remember": {

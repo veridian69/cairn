@@ -75,7 +75,11 @@ async def test_recall_excerpts_only_when_asked_and_always_reports_omitted(
             "skipped_higher_ranked": False,
             "folded": [],
             "subject_capped": 0,
+            "best_skipped_score": None,
         }
+        # The long fact ranks first.
+        assert plain["hits"][0]["body"] == _LONG
+        long_score = plain["hits"][0]["relevance_score"]
 
         cut = await api.call("recall", _query(max_hit_bytes=256, intent="lookup"))
         # The hint changes only the reading the result names (v2.0.2).
@@ -97,12 +101,14 @@ async def test_recall_excerpts_only_when_asked_and_always_reports_omitted(
         # Too small for the long fact whole, enough for its excerpt.
         tight = await api.call("recall", _query(budget=2000))
         assert [hit["body"] for hit in tight["hits"]] == [_SHORT]
+        # The skipped long fact's score is the one it shows when returned.
         assert tight["omitted"] == {
             "not_returned": 1,
             "budget_skipped": 1,
             "skipped_higher_ranked": True,
             "folded": [],
             "subject_capped": 0,
+            "best_skipped_score": long_score,
         }
         tight_cut = await api.call("recall", _query(budget=2000, max_hit_bytes=256))
         assert len(tight_cut["hits"]) == 2
@@ -205,11 +211,15 @@ async def test_client_checks_omitted_against_the_packet(tmp_path: Path) -> None:
         for body in (_LONG, _SHORT):
             await api.remember(body)
         tight = await api.call("recall", _query(budget=2000))
+    best = tight["omitted"]["best_skipped_score"]
     assert tight["omitted"] == {
         **_omitted(1, 1, True),
         "folded": [],
         "subject_capped": 0,
+        "best_skipped_score": best,
     }
+    # Skipped above the returned hit, so it scores above it.
+    assert best > tight["hits"][0]["relevance_score"]
     assert tight["budget_exhausted"]
     assert len(tight["hits"]) == 1
     assert validate_recall(tight, budget=2000) is tight
@@ -226,12 +236,20 @@ async def test_client_checks_omitted_against_the_packet(tmp_path: Path) -> None:
             {**empty, "omitted": omitted, "budget_exhausted": exhausted},
             budget=16384,
         )
+
     # Possible with a hit: relationship context cut alone exhausts the
     # budget with no skip; more facts not returned than skipped. ``tight``
-    # is a fused/v1 packet, so its omitted keeps all five keys.
-    selection = {"folded": [], "subject_capped": 0}
+    # is a fused/v1 packet, so its omitted keeps all six keys.
+    def selection(omitted: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **omitted,
+            "folded": [],
+            "subject_capped": 0,
+            "best_skipped_score": best if omitted["budget_skipped"] else None,
+        }
+
     for omitted in (_omitted(0, 0, False), _omitted(3, 1, True)):
-        validate_recall({**tight, "omitted": {**omitted, **selection}}, budget=2000)
+        validate_recall({**tight, "omitted": selection(omitted)}, budget=2000)
     # Impossible with no hit: exhausted with nothing skipped (public recall
     # has no other cause without a returned hit); a higher-ranked skip with
     # no hit below it; a skip without exhaustion; more skips than facts not
@@ -261,7 +279,7 @@ async def test_client_checks_omitted_against_the_packet(tmp_path: Path) -> None:
             validate_recall(
                 {
                     **tight,
-                    "omitted": {**omitted, **selection},
+                    "omitted": selection(omitted),
                     "budget_exhausted": exhausted,
                 },
                 budget=2000,
@@ -348,7 +366,12 @@ def test_the_published_hit_forms_are_closed_and_exclusive() -> None:
         "budget_exhausted": False,
         "policy": "p",
         "semantic_degraded": False,
-        "omitted": {**_omitted(0, 0, False), "folded": [], "subject_capped": 0},
+        "omitted": {
+            **_omitted(0, 0, False),
+            "folded": [],
+            "subject_capped": 0,
+            "best_skipped_score": None,
+        },
         "intent": "current",
     }
     for hit in (

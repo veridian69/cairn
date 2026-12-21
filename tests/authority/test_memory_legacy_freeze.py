@@ -204,8 +204,8 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     packet["properties"]["intent"] = intent
     packet["required"] = [*packet["required"], "intent"]
     # The fifth adds folded, distinct fact IDs, and subject_capped, both
-    # always sent.
-    assert _constraints(schemas["OmittedBody"]) == {
+    # always sent. The tenth, below, adds to this literal.
+    omitted_body: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
         "required": [
@@ -337,6 +337,47 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
                 {"$ref": f"#/components/schemas/{local}"},
             ]
         }
+    # The ninth (v3.0.1 to v3.0.2): three field
+    # descriptions were cut to what a caller needs, to fit clients'
+    # instruction and description limits; types, bounds and defaults are
+    # unchanged.
+    for name, field, text in (
+        (
+            "RecallRequest",
+            "relevant_only",
+            "Include query matches only. Set false to admit non-matches.",
+        ),
+        (
+            "RecallRequest",
+            "budget",
+            "UTF-8 bytes of disclosed hits and relationships (1–1048576).",
+        ),
+        (
+            "HistoryRequest",
+            "budget",
+            "UTF-8 bytes of whole facts and history records (1–1048576).",
+        ),
+    ):
+        described = frozen["schemas"][name]["properties"][field]
+        assert described["description"].startswith(
+            "Default true" if field == "relevant_only" else "UTF-8 byte budget"
+        )
+        described["description"] = text
+    # The tenth (v3.0.x to v3.1.0): omitted gains best_skipped_score, always
+    # sent, the highest relevance_score among the budget skips or null when
+    # there are none. A v3.0.x client validating the closed omitted object
+    # refuses every recall from this server, and this client requires the
+    # field on a fused packet, so clients and server upgrade together; Operator
+    # accepted the break on 20 December 2026 (docs/clients.md). Pinned here
+    # as a literal.
+    omitted_body["required"] = [*omitted_body["required"], "best_skipped_score"]
+    omitted_body["properties"]["best_skipped_score"] = {
+        "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1},
+            {"type": "null"},
+        ]
+    }
+    assert _constraints(schemas["OmittedBody"]) == omitted_body
     for name, schema in frozen["schemas"].items():
         assert current["components"]["schemas"][name] == schema, name
     for path, item in frozen["paths"].items():

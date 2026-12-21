@@ -111,6 +111,7 @@ def test_without_max_hit_bytes_hits_keep_their_shape_and_bytes(
         "skipped_higher_ranked": False,
         "folded": [],
         "subject_capped": 0,
+        "best_skipped_score": None,
     }
 
 
@@ -433,10 +434,15 @@ def test_omitted_counts_a_skipped_higher_ranked_fact(
     _store(tmp_path)
     sizes = _sizes(tmp_path)
     budget = sum(sizes[body] for body in _SHORT)
+    full = _ok(_recall(tmp_path))
+    assert full.hits[0].fact.body == _LONG
     result = _ok(_recall(tmp_path, budget=budget))
     assert {hit.fact.body for hit in result.hits} == set(_SHORT)
     assert result.budget_exhausted
-    assert result.omitted == RecallOmitted(1, 1, True)
+    # The skipped fact shows the score it has when returned, above the hits.
+    best = full.hits[0].relevance_score
+    assert result.omitted == RecallOmitted(1, 1, True, best_skipped_score=best)
+    assert best > min(hit.relevance_score for hit in result.hits)
 
 
 def test_omitted_counts_a_skipped_lowest_ranked_fact(
@@ -449,7 +455,11 @@ def test_omitted_counts_a_skipped_lowest_ranked_fact(
     budget = sum(len(_bytes(hit)) for hit in full.hits[:3])
     result = _ok(_recall(tmp_path, budget=budget))
     assert [hit.fact.body for hit in result.hits] == ranked[:3]
-    assert result.omitted == RecallOmitted(1, 1, False)
+    # The best omitted score is the next candidate's, and no higher than
+    # the last returned hit's.
+    best = full.hits[3].relevance_score
+    assert result.omitted == RecallOmitted(1, 1, False, best_skipped_score=best)
+    assert best <= result.hits[-1].relevance_score
 
 
 def test_omitted_is_zero_when_everything_eligible_fits(
@@ -462,15 +472,19 @@ def test_omitted_is_zero_when_everything_eligible_fits(
     assert result.omitted == RecallOmitted(0, 0, False)
     tight = _ok(_recall(tmp_path, budget=1))
     assert tight.hits == ()
-    assert tight.omitted == RecallOmitted(4, 4, False)
+    # Nothing returned: the best skip is the first-ranked fact.
+    assert tight.omitted == RecallOmitted(
+        4, 4, False, best_skipped_score=result.hits[0].relevance_score
+    )
 
 
 def test_response_is_byte_identical_with_and_without_hidden_facts(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
     """Facts the caller may not read change nothing it receives, omitted
-    counts included: above its clearance, in a sibling or child scope, or
-    recorded after its now."""
+    counts and best_skipped_score included: above its clearance, in a
+    sibling or child scope, or recorded after its now. Among them are facts
+    that would rank above every readable one and not fit the budget."""
     _store(tmp_path)
     _seed_outsider(tmp_path)
     _insert_grant(
@@ -501,7 +515,16 @@ def test_response_is_byte_identical_with_and_without_hidden_facts(
 
     before = read()
     first = _ok(_recall(tmp_path, budget=budget, actor=_outsider_actor()))
-    assert first.omitted == RecallOmitted(1, 1, True)
+    # A skip below 1, so a hidden fact's higher score could not hide behind
+    # the ceiling: the outsider's three best fit and its fourth is skipped.
+    full = _ok(_recall(tmp_path, actor=_outsider_actor()))
+    low_budget = sum(len(_bytes(hit)) for hit in full.hits[:3])
+    low = _ok(_recall(tmp_path, budget=low_budget, actor=_outsider_actor()))
+    assert low.omitted.best_skipped_score == full.hits[3].relevance_score < 1
+    assert first.omitted.best_skipped_score is not None
+    assert first.omitted == RecallOmitted(
+        1, 1, True, best_skipped_score=first.omitted.best_skipped_score
+    )
 
     hidden = ("Harbour crane ledger hidden.", _LONG + " hidden", "harbour hidden")
     _ingest_facts(tmp_path, bodies=hidden, classification=Classification.RESTRICTED)
@@ -513,9 +536,15 @@ def test_response_is_byte_identical_with_and_without_hidden_facts(
     # (counted in not_returned; nothing is skipped for budget here).
     agent = _ok(_recall(tmp_path))
     assert agent.omitted.budget_skipped == 0
+    # Folded facts are not budget skips and give no score.
+    assert agent.omitted.best_skipped_score is None
     assert len(agent.hits) + agent.omitted.not_returned == 4 + len(hidden)
 
     assert read() == before
+    after = _ok(_recall(tmp_path, budget=budget, actor=_outsider_actor()))
+    assert after.omitted == first.omitted
+    low_after = _ok(_recall(tmp_path, budget=low_budget, actor=_outsider_actor()))
+    assert low_after.omitted == low.omitted
 
 
 def test_audit_names_a_fact_returned_as_an_excerpt(

@@ -165,7 +165,10 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "counts eligible memories (in scope, passing the filters; with "
             "relevant_only false also non-matches) not returned and how "
             "many did not fit the budget; skipped_higher_ranked true means hit "
-            "positions are not ranks; folded names near duplicates of a higher "
+            "positions are not ranks; best_skipped_score is the best skipped "
+            "hit's relevance_score, to compare with your last hit's: page on "
+            "if it is close (it is not a probability); folded names near "
+            "duplicates of a higher "
             "hit left out and counted there; superseded_by hits are never "
             "counted. Not returned is not absent: to read further eligible "
             "memories in whole records, call recall-page with the same query, "
@@ -177,7 +180,8 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "the first 4,096 can be paged: repeat the first page's request at "
             "the same scope without the cursor, changing only relevant_only to "
             "true if it was false, or dropping at least one allowed trust class while keeping "
-            "one (omitted or empty trust_filters allows every class), as "
+            "one (omitted or empty trust_filters allows every class; a fresh "
+            "search with a stricter filter, whose eligible count can shrink, stay or grow), as "
             "rewording does not help when relevant_only is false. facts_remaining true without next_cursor: repeat the first page's request without the cursor."
         ),
         RecallRequest,
@@ -196,10 +200,13 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "with an opaque next_cursor. Source time is a caller-supplied "
             "observation claim; unavailable source times are ordered last and "
             "labelled. Recent is not truer. After corrections, repeat the first page's request without the cursor. "
+            "After a recall, page on if its omitted.best_skipped_score is close "
+            "to its last hit's relevance_score. "
             "selection_complete false means over 4,096 were eligible: repeat "
             "the first page's request at the same scope without the cursor, "
             "changing one thing only: relevant_only to true if it was false, "
-            "or drop at least one allowed trust class while keeping one; "
+            "or drop at least one allowed trust class while keeping one (a fresh "
+            "search with a stricter filter, whose eligible count can shrink, stay or grow); "
             "omitted or empty trust_filters allows every class. A different "
             "query is a new search, which can admit other memories as well as "
             "leave some out; with relevant_only true and one trust class, the "
@@ -456,3 +463,79 @@ SESSION_TOOL_NAMES = frozenset(
 BY_TOOL = {entry.tool: entry for entry in OPERATIONS}
 # Reads whose wire refusals are audited through the fingerprinted path (R9).
 AUDITED_READ_TOOL_NAMES = frozenset({"recall", "recall-page", "evidence-window"})
+
+# Keep compact MCP guidance separate from the published REST summaries.
+MCP_DESCRIPTIONS = {
+    "remember": (
+        "Save candidate claims, one self-contained fact per item. Save only facts "
+        "the user stated. Supply real source excerpts for conversation saves. "
+        "When exact evidence (Attic) is disabled, omit evidence_payload to "
+        "avoid an evidence_disabled refusal. Never invent evidence. "
+        "Never send secrets in any wording; name them by a safe label. "
+        "A committed or replayed result with mutation_receipt and "
+        "audit_receipt confirms custody only. descriptors_absent means saved "
+        "without search questions. Batch fact_ids are unordered. If exact IDs "
+        "matter, prefer one fact per call and verify ID/body in history. "
+        "Report unverified mappings without guessing or writing again. "
+        "Preserve all still-valid details before choosing how to replace a fact. "
+        "Use supersedes with IDs of live facts you have read at this scope "
+        "to save and correct atomically under correct's rules. supersessions "
+        "maps new IDs to old ones."
+    ),
+    "recall": (
+        "Get ranked candidates. Phrase query as the expected statement, keeping "
+        "identifiers and history cues. Never put a secret in the query; name it by "
+        "a safe label. Set as_given=true only to send a question verbatim. "
+        "Use current for live facts and lookup for identifiers. In history intent, "
+        "only the first three ranked hits can add up to 16 direct predecessors each "
+        "if they pass filters, their successor is returned and they fit. "
+        "For a specific lineage call history by fact ID. Budget is in UTF-8 "
+        "record bytes. For a full excerpted hit, use history with a budget above body_bytes. A miss "
+        "leaves existence unknown. For whole-record pages use recall-page with "
+        "the same query, trust_filters and relevant_only. "
+        "omitted.best_skipped_score is the best skipped hit's score, not a "
+        "probability: page on if it is close to your last hit's."
+    ),
+    "recall-page": (
+        "Page through live memories in relevance, newest or oldest order. "
+        "Start with a statement query and filters. Continue using only scope, "
+        "opaque next_cursor as cursor, budget and optional limit. On "
+        "page_budget_too_small use at least minimum_budget. If "
+        "selection_complete=false, only the first 4,096 can be paged. "
+        "Restart at the same scope without cursor "
+        "and change only relevant_only to true if false or drop a trust class, "
+        "keeping at least one (a fresh search: the count can also grow). "
+        "Empty trust_filters allows all classes. "
+        "Report incomplete selection if the request cannot be narrowed further. "
+        "Restart without cursor after corrections, on continuation_unavailable "
+        "or if facts_remaining=true without next_cursor."
+    ),
+    "history": (
+        "Read authorised whole facts and their correction history. Verify exact "
+        "ID/body mappings. The replacement link is history.corrections[].superseded_by "
+        "on the entry whose fact_id is the old fact's ID. If a requested fact "
+        "is missing, retry with a larger byte budget. Preserve candidate attribution and omissions."
+    ),
+    "correct": (
+        "Invalidate whole facts and retain history. Preserve all still-valid "
+        "details before choosing how to replace a fact. For an atomic replacement, "
+        "use remember with supersedes. For a separate correction, set superseded_by "
+        "to a live replacement already saved and verified by ID/body in history. It must be outside the correction "
+        "set. Use exact scope and current retrieve access for all IDs. "
+        "Omit superseded_by or use null only for deliberate withdrawal. Without "
+        "invalidate authority, correct only your own live candidate facts "
+        "with current write access. Any replacement then needs the same scope, "
+        "your authorship and current write access. Withdrawing validated facts "
+        "also requires promote authority. On fact_already_invalidated, "
+        "read the earlier correction in history. Verify the replacement link at "
+        "history.corrections[].superseded_by on the entry whose fact_id is the old fact's ID."
+    ),
+    "turn-begin": "Claim a turn attempt. Generate only after a newly committed begin.",
+    "turn-prepare": "Checkpoint immutable output for the claimed attempt.",
+    "turn-commit": (
+        "Finish the intended prepared turn by turn_id. Check custody_result, "
+        "custody_receipt and custody_audit_receipt to confirm fact custody. "
+        "Empty observations commit as skipped with no fact custody."
+    ),
+    "turn-abandon": "Fence the intended interrupted turn by turn_id while it is started and unprepared.",
+}

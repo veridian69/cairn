@@ -2,10 +2,11 @@
 
 ``words`` splits text into distinct raw words exactly as v0.11.6 did:
 casefolded ``\\w+`` runs, no stop list, no folding and no compounds. When a
-grading semantic source answered (fused/v1 or fused/v2), recall
+grading semantic source answered on the fused/v1 path, recall
 (cairn.authority.recall_pipeline) treats a fact sharing one with the query as
-relevant; otherwise it needs a shared content token. On both paths an identifier shared with the
-query also makes a fact relevant, and so does the semantic evidence: a grade
+relevant; on fused/v2 it needs a shared content token that few facts hold
+(``RARE_TOKEN_PERCENT``); otherwise it needs a shared content token. On every
+path an identifier shared with the query also makes a fact relevant, and so does the semantic evidence: a grade
 or membership, except on the staged PostgreSQL source, where a fact must hold
 one of the body-vector list's 256 places (``LIST_DEPTH``) to count. Content
 tokens, described below, feed the
