@@ -289,7 +289,11 @@ DESCRIPTORS_V1: Final = Recipe(
     name="descriptors/v1",
     prompt=_DESCRIPTOR_PROMPT,
     schema=_DESCRIPTOR_SCHEMA,
-    max_output_tokens=1536,
+    # Sent as max_tokens, which on reasoning models also bounds the hidden
+    # reasoning: at 1536 about a third of answers ended at the cap and were
+    # refused as answer_incomplete. Not part of the binding, so raising it
+    # keeps the recipe name and every stored row.
+    max_output_tokens=4096,
     read=read_descriptor,
 )
 RECIPES: Final[Mapping[str, Recipe]] = {DESCRIPTORS_V1.name: DESCRIPTORS_V1}
