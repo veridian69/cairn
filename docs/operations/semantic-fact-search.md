@@ -301,8 +301,10 @@ cairn derive-descriptors --config /etc/cairn/config.yaml \
 block. It prints `candidates`, `restricted_skipped`, `requests` (what a run
 with the same flags would send), `estimated_input_tokens` (request bytes over
 four plus 1024 framing tokens a request) and `max_output_tokens` (the
-requests times the recipe's cap of 1536). Multiply by the provider's prices:
-the second figure is a ceiling, typical answers are a few hundred tokens.
+requests times the recipe's cap of 4096). Multiply by the provider's prices:
+the second figure is a ceiling. The answer itself is a few hundred tokens, but
+a reasoning model also spends this cap on hidden reasoning, often 1,000 tokens
+or more; an answer that reaches the cap is refused as `answer_incomplete`.
 
 **Undo.** Derived descriptors are immutable rows, as author descriptors are:
 the catalogue refuses UPDATE, DELETE and TRUNCATE on the table, and a backup

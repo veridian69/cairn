@@ -191,6 +191,13 @@ def test_the_request_sends_the_body_only_as_the_user_message() -> None:
     assert payload["response_format"]["json_schema"]["strict"] is True  # type: ignore[index]
 
 
+def test_the_output_cap_leaves_room_for_a_reasoning_model() -> None:
+    # Reasoning models spend max_tokens on hidden reasoning before the JSON;
+    # replays at 1536 ended at the cap on 6 of 16 requests.
+    payload = derive.request_payload(derive.DESCRIPTORS_V1, "m", "BODY")
+    assert payload["max_tokens"] == derive.DESCRIPTORS_V1.max_output_tokens == 4096
+
+
 def _completion(content: object, **choice: object) -> bytes:
     message: dict[str, object] = {"role": "assistant", "content": content}
     first: dict[str, object] = {"index": 0, "message": message, "finish_reason": "stop"}

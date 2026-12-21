@@ -5,11 +5,11 @@
 
 # The Cairn image the Compose project runs. NOT yet digest-pinned, and
 # deliberately so: nothing is published to a registry, the package
-# version is 3.1.0, and a locally built digest changes on every rebuild.
-# The tag names the v3.1.0 source build. This source release publishes no Cairn
+# version is 3.1.1, and a locally built digest changes on every rebuild.
+# The tag names the v3.1.1 source build. This source release publishes no Cairn
 # image; the local build tag is not a registry release claim.
-CAIRN_IMAGE=cairn:v3.1.0
-CAIRN_EDGE_IMAGE=cairn-edge:v3.1.0
+CAIRN_IMAGE=cairn:v3.1.1
+CAIRN_EDGE_IMAGE=cairn-edge:v3.1.1
 
 # The PostgreSQL of the single-host development and acceptance rig
 # (deploy/compose/compose.postgres.yaml): PostgreSQL 17 with pgvector, the
