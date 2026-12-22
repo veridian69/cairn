@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -33,6 +34,7 @@ import httpx2
 import openai._base_client as openai_base_client
 import pytest
 from openai import AsyncOpenAI, OpenAI
+from support.tls_server import tls_server
 
 import cairn.projection.embedding as embedding_module
 import cairn.projection.fact_vectors as fact_vectors_module
@@ -1271,6 +1273,76 @@ def test_compatible_classifies_status_without_reading_error_body(
     assert closed
 
 
+_UNSERVED = [
+    (429, "unreachable"),
+    (503, "unreachable"),
+    (400, "content"),
+    (413, "content"),
+    (422, "content"),
+    (402, None),
+    (404, None),
+    (408, None),
+    (500, None),
+    (502, None),
+    (504, None),
+    (httpx2.ConnectError("no route"), "unreachable"),
+    (httpx2.ConnectTimeout("no answer"), "unreachable"),
+    (httpx2.ReadTimeout("too slow"), None),
+    (httpx2.RemoteProtocolError("cut off"), None),
+]
+
+
+@pytest.mark.parametrize("route", ["pinned", "compatible"])
+@pytest.mark.parametrize(("answer", "fault"), _UNSERVED, ids=lambda value: str(value))
+def test_an_unserved_request_says_what_it_means_for_the_next_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[..., OpenAIEmbedding],
+    route: str,
+    answer: int | Exception,
+    fault: str | None,
+) -> None:
+    """Beside the code, which stays the one it was, as does the text."""
+
+    def reply(_: httpx2.Request) -> httpx2.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx2.Response(answer, headers={"retry-after": "7"})
+
+    with contextlib.ExitStack() as stack, pytest.raises(EmbeddingError) as error:
+        if route == "pinned":
+            embedder: Any = build(Stub(reply)).projection
+        else:
+            monkeypatch.setattr(
+                httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+            )
+            embedder = stack.enter_context(
+                _compatible_embedding("http://127.0.0.1:1/v1", tmp_path)
+            ).projection
+        run_embedding(embedder.create_batch(["fact"]))
+    assert error.value.args == ("embedding_unavailable",)
+    assert error.value.fault == fault
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_says_nothing_about_the_next_request(
+    tmp_path: Path, build: Callable[..., OpenAIEmbedding], status: int
+) -> None:
+    with pytest.raises(EmbeddingError) as pinned:
+        _query(build(Stub(lambda _: httpx2.Response(status))))
+    assert (_code(pinned), pinned.value.fault) == ("embedding_unavailable", None)
+    with (
+        _compatible_server(lambda _: (status, {}, b"")) as (url, _requests),
+        _compatible_embedding(url, tmp_path) as embedding,
+        pytest.raises(EmbeddingError) as compatible,
+    ):
+        run_embedding(embedding.query.create_batch(["query"]))
+    assert (_code(compatible), compatible.value.fault) == (
+        "embedding_key_refused",
+        None,
+    )
+
+
 @pytest.fixture
 def compatible_tls(tmp_path: Path) -> tuple[ssl.SSLContext, Path]:
     ca, key = (tmp_path / name for name in ("root.pem", "key.pem"))
@@ -1312,6 +1384,36 @@ def test_untrusted_compatible_certificate_is_permanent(
     ):
         run_embedding(embedding.query.create_batch(["query"]))
     assert not requests
+
+
+def test_a_refused_certificate_means_no_connection_on_both_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[..., OpenAIEmbedding],
+) -> None:
+    """Each route keeps its code; delivery reads the same from either."""
+
+    def reply(_: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("handshake") from ssl.SSLCertVerificationError()
+
+    with pytest.raises(EmbeddingError) as pinned:
+        _query(build(Stub(reply)))
+    monkeypatch.setattr(
+        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+    )
+    with (
+        _compatible_embedding("http://127.0.0.1:1/v1", tmp_path) as embedding,
+        pytest.raises(EmbeddingError) as compatible,
+    ):
+        run_embedding(embedding.query.create_batch(["query"]))
+    assert (_code(pinned), pinned.value.fault) == (
+        "embedding_unavailable",
+        "unreachable",
+    )
+    assert (_code(compatible), compatible.value.fault) == (
+        "embedding_tls_refused",
+        "unreachable",
+    )
 
 
 def test_compatible_peer_closing_during_handshake_is_retryable(tmp_path: Path) -> None:
@@ -1490,3 +1592,45 @@ def test_a_query_deadline_prevents_starting_another_batch(
         with pytest.raises(EmbeddingError, match="^embedding_unavailable$"):
             run_embedding(query.embed_text("é" * 700, deadline=3.0))
     assert [body["input"] for _, _, body in requests] == [["q: " + "é" * 258]]
+
+
+@pytest.mark.parametrize("trust", ["SSL_CERT_FILE", "SSL_CERT_DIR", None])
+@pytest.mark.parametrize("proxied", [False, True])
+def test_the_openai_route_writes_no_key_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trust: str | None,
+    proxied: bool,
+) -> None:
+    """To the origin or an https proxy, and each trust setting still chooses
+    the roots."""
+    keylog = tmp_path / "keys.log"
+    for name in list(os.environ):
+        if name.lower() in {"https_proxy", "all_proxy"}:
+            monkeypatch.delenv(name)
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    with tls_server(tmp_path) as server:
+        roots = tmp_path / "roots"
+        roots.mkdir()
+        shutil.copy(server.cafile, roots / "root.pem")
+        subprocess.run(["openssl", "rehash", str(roots)], check=True)
+        if trust is not None:
+            value = server.cafile if trust == "SSL_CERT_FILE" else roots
+            monkeypatch.setenv(trust, str(value))
+        url = server.url
+        if proxied:
+            monkeypatch.setenv("HTTPS_PROXY", server.url)
+            url = "https://embedding.example.test"
+        with httpx2.Client(transport=embedding_module._transport()) as client:
+            if trust is None:
+                with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY"):
+                    client.get(url)
+            elif proxied:
+                with pytest.raises(httpx2.ProxyError):
+                    client.get(url)
+            else:
+                assert client.get(url).status_code == 500
+        assert server.handshakes == ([] if trust is None else ["http/1.1"])
+    assert not keylog.exists()

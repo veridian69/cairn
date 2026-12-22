@@ -249,11 +249,19 @@ func expandHome(cfg *Config) {
 	}
 }
 
+// MinStreamMaxAge is the shortest nonzero max_age NATS accepts for Garden's
+// stream: its messages must not expire before its duplicate window has passed.
+const MinStreamMaxAge = 5 * time.Minute
+
 func (s StreamConfig) MaxAgeDuration() (time.Duration, error) {
 	if s.MaxAge == "" || s.MaxAge == "0" {
 		return 0, nil
 	}
-	return time.ParseDuration(s.MaxAge)
+	age, err := time.ParseDuration(s.MaxAge)
+	if err == nil && age != 0 && age < MinStreamMaxAge {
+		return 0, fmt.Errorf("must be 0 (no limit) or at least %s, not %s", MinStreamMaxAge, s.MaxAge)
+	}
+	return age, err
 }
 
 func validate(cfg *Config) error {

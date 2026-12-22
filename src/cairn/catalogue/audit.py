@@ -363,7 +363,10 @@ def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
                 parse_constant=_reject_constant,
             ),
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except AuditValueError:
+        raise
+    # An integer past the interpreter's digit limit is a bare ValueError.
+    except (ValueError, RecursionError) as error:
         raise AuditValueError("invalid_event_json") from error
 
     version_two = isinstance(raw, dict) and raw.get("schema") == AUDIT_SCHEMA_V2

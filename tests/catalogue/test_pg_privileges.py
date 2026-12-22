@@ -50,6 +50,7 @@ import test_pg_triggers as triggers
 from psycopg import sql
 from support import pg_app_privileges, pg_catalogue
 from support.postgres import PostgresDatabase
+from support.served import lease_free
 
 from cairn.catalogue import pg_migration, pg_privileges
 from cairn.catalogue.pg_definition import SCHEMAS
@@ -81,7 +82,7 @@ FOUR = (OWNER, APP, BACKUP, NOBODY)
 MANIFEST = load_privilege_manifest()
 # Every table of both schemas, unqualified, with its schema (slice 5 adds
 # the first of cairn_index).
-SCHEMA_OF = pg_app_privileges.baseline_tables()
+SCHEMA_OF = pg_app_privileges.head_tables()
 TABLES = sorted(SCHEMA_OF)
 PACKAGED = Path(pg_catalogue.__file__).resolve().parents[2] / "src/cairn/catalogue/pg"
 
@@ -847,8 +848,6 @@ def test_the_app_tables_are_the_derivations_output() -> None:
     assert {k: v for k, v in listed.items() if k not in reasoned} == derived
     assert set(listed) - set(derived) == {
         "cairn.instance_gate",
-        "cairn.projection_embedding_cache",
-        "cairn.projection_extraction_cache",
         "cairn.store_activation",
         "cairn.store_marker",
     }
@@ -1081,7 +1080,8 @@ def test_applying_needs_the_baseline(
 def _edited(tmp_path: Path, edit: Any) -> Path:
     root = tmp_path / "pg"
     root.mkdir()
-    shutil.copyfile(PACKAGED / "0001_baseline.sql", root / "0001_baseline.sql")
+    for resource in PACKAGED.glob("0*.sql"):
+        shutil.copyfile(resource, root / resource.name)
     document = json.loads((PACKAGED / "manifest.json").read_text(encoding="utf-8"))
     edit(document["privileges"])
     (root / "manifest.json").write_text(json.dumps(document), encoding="utf-8")
@@ -1468,6 +1468,7 @@ def test_applying_refuses_beside_an_owner_of_the_catalogue(
         assert _acls(postgres_database) == acls
     finally:
         lease.release()
+    lease_free(postgres_database)
     apply_privileges(postgres_database.owner.login())
     assert _acls(postgres_database) == acls
 

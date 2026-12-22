@@ -245,7 +245,7 @@ func TestOpenCodeDeliveryFailureRollsBackAndRedeliversAfterSessionReport(t *test
 	}
 }
 
-// TestOpenCodeInstructionsRefreshWithLeaseState checks that lease loss and regain push
+// TestOpenCodeInstructionsRefreshWithLeaseState checks that a takeover pushes
 // replacement instructions to the plugin, which then replaces its copy.
 func TestOpenCodeInstructionsRefreshWithLeaseState(t *testing.T) {
 	f, r := harnessRemote(t, "heartbeat", "who")
@@ -298,14 +298,8 @@ func TestOpenCodeInstructionsRefreshWithLeaseState(t *testing.T) {
 		}
 		return frame.Params.Text
 	}
-	if text := readText(); !strings.Contains(text, "paused because another session holds this identity") {
-		t.Fatalf("instructions after lease loss = %q, want the paused sentence", text)
-	}
-	f.mu.Lock()
-	f.holder = ""
-	f.mu.Unlock()
-	if text := readText(); strings.Contains(text, "paused") || !strings.Contains(text, "You are connected to Garden as Spike") {
-		t.Fatalf("instructions after lease regain = %q, want the connected text", text)
+	if text := readText(); !strings.Contains(text, "status-only") || !strings.Contains(text, "taken over the identity Spike") {
+		t.Fatalf("instructions after a takeover = %q, want the status-only text", text)
 	}
 }
 
@@ -319,8 +313,8 @@ func TestHarnessInstructionsNameTheRightAcknowledgement(t *testing.T) {
 	if strings.Contains(openCode, "When a channel message arrives") || strings.Contains(openCode, "acknowledge_delivery") {
 		t.Fatalf("OpenCode instructions still ask for the hidden tool: %q", openCode)
 	}
-	if paused := harnessInstructions("oc", nil, false, true); !strings.Contains(paused, "paused") {
-		t.Fatalf("paused instructions lack the pause sentence: %q", paused)
+	if paused := harnessInstructions("oc", nil, false, true); !strings.Contains(paused, "status-only") {
+		t.Fatalf("instructions after a takeover do not say so: %q", paused)
 	}
 }
 

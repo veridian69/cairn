@@ -307,6 +307,7 @@ def test_status_and_ls_still_read_a_garden_server_record(
     assert cli.main(["status", "--name", "demo", "--state-root", str(state_root)]) == 0
     output = capsys.readouterr().out
     assert "Mode: garden-server" in output
+    assert "  Features: Garden server\n" in output
     status = json.loads(output[output.index("{") :])
     assert status["status"] == "verified"
     assert status["features"] == "Garden server"

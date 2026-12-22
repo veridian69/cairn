@@ -80,7 +80,7 @@ def fresh(
                 build.execute(sql.SQL("SET search_path = public, {}").format(place))
                 build.execute("CREATE TABLE public.throwaway (a bigint, b text)")
                 build.execute("DROP TABLE public.throwaway")
-                build.execute(pg_catalogue.baseline_sql())
+                build.execute(pg_catalogue.head_sql())
             with psycopg.connect(
                 postgres_server.conninfo(name).reveal(), autocommit=True
             ) as connection:

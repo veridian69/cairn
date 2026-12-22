@@ -6,13 +6,16 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import ssl
 import subprocess
 import sys
 import tarfile
+import urllib.error
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from support.tls_server import assert_as_strict, tls_server
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPOSITORY_ROOT / "scripts/check-runtime-currency"
@@ -58,7 +61,7 @@ def test_unauthenticated_gh_falls_back_to_public_api(
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, 4, "", "gh auth login required")
 
-    def public(request: object, timeout: int) -> io.BytesIO:
+    def public(request: object, timeout: int, context: object) -> io.BytesIO:
         requested.append(getattr(request, "full_url", ""))
         return io.BytesIO(b'{"ok": true}')
 
@@ -198,3 +201,37 @@ def test_unreadable_postgres_runtime_fails_and_says_so(
     assert written["result"] == "failed"
     assert written["lines"] == []
     assert message in written["error"]
+
+
+def test_the_public_api_connection_writes_no_key_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checker = _checker()
+    request = checker.urllib.request.Request
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(checker.shutil, "which", lambda name: None)
+    # urlopen keeps its first opener for the whole process: start afresh.
+    monkeypatch.setattr(checker.urllib.request, "_opener", None)
+    with tls_server(tmp_path) as server:
+        monkeypatch.setenv("SSL_CERT_FILE", str(server.cafile))
+        monkeypatch.setattr(
+            checker.urllib.request,
+            "Request",
+            lambda url, headers: request(
+                url.replace("https://api.github.com", server.url), headers=headers
+            ),
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            checker.fetch("rate_limit", None)
+        refused.value.close()
+        assert server.handshakes == ["http/1.1"]
+    assert not keylog.exists()
+
+
+def test_the_public_api_context_is_at_least_as_strict_as_urllib_makes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+    assert_as_strict(_checker().tls_context(), ssl.create_default_context())

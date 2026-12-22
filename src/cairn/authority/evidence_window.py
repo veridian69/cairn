@@ -12,8 +12,13 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from cairn.authority.evidence_read import _read_verified
-from cairn.authority.gate import INVALID_REQUEST_MESSAGE, Actor, realm_draft
+from cairn.authority.evidence_read import AdmitRefusal, _read_verified
+from cairn.authority.gate import (
+    INVALID_REQUEST_MESSAGE,
+    Actor,
+    realm_draft,
+    secret_detail,
+)
 from cairn.authority.literal_locator import MAX_TERMS, TooManyTerms, locate
 from cairn.authority.memory import _json
 from cairn.authority.memory_codec import memory_value
@@ -31,7 +36,7 @@ from cairn.catalogue.transactions import (
 from cairn.evidence.adapter import AtticAdapter
 from cairn.operations.metrics import Metrics
 from cairn.runtime.logging import SafeLogger
-from cairn.screening import SecretScreen, first_finding
+from cairn.screening import SecretScreen, audit_reason_code, first_finding
 
 ACTION = "memory-evidence-window"
 DEFAULT_BUDGET = 16384
@@ -290,16 +295,16 @@ def evidence_window(
     any lock; only the final audit append takes the writer gate.
     """
 
-    def admit() -> tuple[str, FailureCode] | None:
+    def admit() -> AdmitRefusal | None:
         query, start, budget = command.query, command.start, command.budget
         if type(budget) is not int or not 1 <= budget <= MAX_BUDGET_BYTES:
-            return "invalid_budget", FailureCode.INVALID_REQUEST
+            return "invalid_budget", FailureCode.INVALID_REQUEST, None
         if query is not None and start is not None:
-            return "invalid_query", FailureCode.INVALID_REQUEST
+            return "invalid_query", FailureCode.INVALID_REQUEST, None
         if start is not None and (
             type(start) is not int or not 0 <= start <= MAX_START_BYTE
         ):
-            return "invalid_offset", FailureCode.INVALID_REQUEST
+            return "invalid_offset", FailureCode.INVALID_REQUEST, None
         if query is not None:
             if (
                 type(query) is not str
@@ -308,9 +313,14 @@ def evidence_window(
                 # The locator's own term rule, decided before any Attic I/O.
                 or len(set(query.strip().casefold().split())) > MAX_TERMS
             ):
-                return "invalid_query", FailureCode.INVALID_REQUEST
-            if first_finding(screen, (("query", query),)) is not None:
-                return "memory_secret_rejected", FailureCode.SECRET_REJECTED
+                return "invalid_query", FailureCode.INVALID_REQUEST, None
+            finding = first_finding(screen, (("query", query),))
+            if finding is not None:
+                return (
+                    audit_reason_code(finding.rule),
+                    FailureCode.SECRET_REJECTED,
+                    secret_detail(finding),
+                )
         return None
 
     verified = _read_verified(

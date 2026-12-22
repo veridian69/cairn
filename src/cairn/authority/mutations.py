@@ -22,7 +22,9 @@ revocation, and the audit timestamps stay deterministic.
 The separate memory surface opts into an additional fresh-clock grant check
 under the transaction lock, before either a new write or idempotent replay.
 This leaves v1's accepted clock, screening and replay behaviour unchanged,
-including the custody records' request-time timestamps.
+including the custody records' request-time timestamps, with one exception:
+an invalidation, replays included, is denied while the clock is behind the
+recording time of a fact it names.
 
 ``CairnAuthority`` holds no Attic adapter (P-14). A disabled exact-evidence
 store is represented by absence — the single ``exact_evidence_enabled`` flag —
@@ -34,7 +36,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
@@ -101,6 +103,7 @@ from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactionError,
     CatalogueTransactions,
+    Committed,
     FailureCode,
     FailureDetail,
     MutationOutcome,
@@ -207,6 +210,10 @@ class SupersedingIngested(AssertionIngested):
     # unless the memory surface's remember asked for advice on PostgreSQL,
     # then possibly empty.
     advice: tuple[tuple[UUID, tuple[str, ...]], ...] | None = None
+    # Per ``fact_ids`` entry, the draft it was saved from, or None when the
+    # drafts it could be are identical. None as a whole unless the memory
+    # surface's remember asked. Worked out per call and never stored.
+    fact_indexes: tuple[int | None, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +361,8 @@ class CairnAuthority:
         supersedes: tuple[Supersede | None, ...] = (),
         descriptors: tuple[Descriptors | None, ...] = (),
         advise: bool = False,
+        index_facts: bool = False,
+        hide_realm: bool = False,
     ) -> MutationOutcome[AssertionIngested]:
         """Ingest with an optional internal, transaction-scoped policy guard.
 
@@ -375,6 +384,13 @@ class CairnAuthority:
         receipt's ``advice``: ``descriptors_absent`` for each
         new fact saved without questions, carried on a
         ``SupersedingIngested``. v1 ingest never advises.
+        ``index_facts``, likewise, asks for the receipt's ``fact_indexes``.
+        The stored result holds the fact IDs sorted, without their draft
+        order, so a replay matches the stored facts to the drafts instead.
+
+        ``hide_realm``, from the memory surface's remember only, answers a
+        realm that does not exist as one without a grant (I-105). The audit
+        reason still says which it was. The frozen v1 ingest keeps not_found.
         """
         effective_at = self._clock()
         scope = command.scope
@@ -428,8 +444,10 @@ class CairnAuthority:
                     correlation_id,
                     _INGEST,
                     "realm_not_found",
-                    FailureCode.NOT_FOUND,
-                    _NOT_FOUND_MESSAGE,
+                    FailureCode.AUTHORISATION_DENIED
+                    if hide_realm
+                    else FailureCode.NOT_FOUND,
+                    _AUTHORISATION_DENIED_MESSAGE if hide_realm else _NOT_FOUND_MESSAGE,
                     _realm_fingerprint(scope.realm),
                 )
             elif isinstance(authorising, str):
@@ -461,6 +479,23 @@ class CairnAuthority:
                 _INVALID_REQUEST_MESSAGE,
                 limit_failure,
                 action_code=_INGEST,
+            )
+        # Before the command digest, which writes each time in UTC. No stored
+        # row can hold such a time, so no replay is refused here.
+        beyond_utc = _time_beyond_utc(command)
+        if beyond_utc is not None:
+            return self._deny(
+                actor,
+                scope,
+                grant_id,
+                correlation_id,
+                FailureCode.INVALID_REQUEST,
+                _INVALID_REQUEST_MESSAGE,
+                "invalid_validity",
+                action_code=_INGEST,
+                detail=FailureDetail(
+                    policy="", rule="invalid_validity", field_path=beyond_utc
+                ),
             )
         # Deterministic identity assignment: assertion, then facts in draft
         # order, then evidence, then work rows. The receipt's fact_ids are
@@ -732,7 +767,39 @@ class CairnAuthority:
                     value.fact_ids,
                 )
 
-        return self._transactions.mutate_idempotent(
+        keys = _fact_keys(
+            facts,
+            dict(_descriptor_digests(fact_ids, descriptors)),
+            {
+                item.replacement: tuple(sorted(item.command.fact_ids, key=str))
+                for item in supersessions
+            },
+        )
+        stored_digests: dict[UUID, str] = {}
+        stored_keys: dict[UUID, _FactKey] = {}
+
+        def decode(data: bytes) -> tuple[AssertionIngested, MutationReceipt]:
+            if index_facts:
+                stored_digests.update(_stored_descriptor_digests(data))
+            return _decode_assertion_ingested(data)
+
+        def on_replay(
+            transaction: _GuardedTransaction, value: AssertionIngested
+        ) -> None:
+            if admitted:
+                authorise_replay(transaction, value)
+            if index_facts and len(facts) > 1:
+                stored_keys.update(
+                    _fact_keys(
+                        _load_sources(transaction.query, value.fact_ids).values(),
+                        stored_digests,
+                        dict(value.supersessions)
+                        if isinstance(value, SupersedingIngested)
+                        else {},
+                    )
+                )
+
+        outcome = self._transactions.mutate_idempotent(
             draft,
             principal_id=actor.principal_id,
             operation=_INGEST,
@@ -746,12 +813,22 @@ class CairnAuthority:
                 supersessions,
                 _descriptor_digests(fact_ids, descriptors),
             ),
-            decode=_decode_assertion_ingested,
+            decode=decode,
             restate_identities=_restate_assertion_identities,
             reauthorise=reauthorise
             if reauthorise_at_commit or commit_guard is not None or admitted
             else None,
-            authorise_replay=authorise_replay if admitted else None,
+            authorise_replay=on_replay if admitted or index_facts else None,
+        )
+        if not index_facts or isinstance(outcome, Rejected):
+            return outcome
+        return replace(
+            outcome,
+            value=_with_fact_indexes(
+                outcome.value,
+                tuple(keys.values()),
+                keys if isinstance(outcome, Committed) else stored_keys,
+            ),
         )
 
     def promote(
@@ -1437,12 +1514,14 @@ class CairnAuthority:
         code: FailureCode,
         message: str,
         correlation_id: UUID,
+        detail: FailureDetail | None = None,
     ) -> Rejected:
         failure = StableFailure(
             code=code,
             safe_message=message,
             correlation_id=correlation_id,
             retry=RetryClass.NEVER,
+            detail=detail,
         )
         return self._transactions.reject(draft, failure)
 
@@ -1565,6 +1644,7 @@ class CairnAuthority:
         reason_code: str,
         *,
         action_code: str,
+        detail: FailureDetail | None = None,
     ) -> Rejected:
         draft = _realm_draft(
             realm_id=scope.realm,
@@ -1577,7 +1657,7 @@ class CairnAuthority:
             reason_code=reason_code,
             correlation_id=correlation_id,
         )
-        return self._reject(draft, code, message, correlation_id)
+        return self._reject(draft, code, message, correlation_id, detail)
 
 
 # --- the custody secret denial (I-74, P-26) ----------------------------------
@@ -2271,7 +2351,11 @@ def _invalidation_standing(
     try:
         sources = _load_sources(fetch, command.fact_ids)
         visibility = _invalidate_visibility(
-            command.fact_ids, sources, grants, effective_at
+            command.fact_ids,
+            sources,
+            _recorded_at(fetch, command.fact_ids),
+            grants,
+            effective_at,
         )
         if allow_own_supersession and visibility == "invalidate_grant_not_held":
             visibility = _own_supersession_grant(
@@ -2414,6 +2498,7 @@ def _standing_denial(
 def _invalidate_visibility(
     fact_ids: tuple[UUID, ...],
     sources: dict[UUID, _SourceFact],
+    recorded: dict[UUID, str],
     grants: _GrantCache,
     effective_at: datetime,
 ) -> GrantRecord | str:
@@ -2432,7 +2517,8 @@ def _invalidate_visibility(
     for the same reason.
 
     I-67: an unknown identity and an identity outside the actor's invalidate
-    authority are publicly identical and differ only here, in the reason.
+    authority are publicly identical and differ only here, in the reason. A
+    fact recorded after ``effective_at`` is an unknown one.
     """
     authorising: GrantRecord | None = None
     for fact_id in fact_ids:
@@ -2448,6 +2534,8 @@ def _invalidate_visibility(
         )
         if authorising is None:
             return "invalidate_grant_not_held"
+        if _not_yet_recorded(recorded[fact_id], effective_at):
+            return "fact_unknown"
         if source.trust is TrustClass.VALIDATED and not _holds_promote(
             grants, source.scope, effective_at
         ):
@@ -2477,19 +2565,26 @@ def _holds_promote(grants: _GrantCache, scope: Scope, at: datetime) -> bool:
 
 
 def _superseded_by_failure(
-    fetch: _Fetch, superseded_by: UUID, realm_id: str
+    fetch: _Fetch, superseded_by: UUID, realm_id: str, effective_at: datetime
 ) -> str | None:
     """``superseded_by`` must name an existing fact in the same realm as the
-    batch being invalidated.
+    batch being invalidated, already recorded at ``effective_at``.
 
     By the time this runs, standing over the named facts is already proven,
     so the realm is legitimately known to the actor — the I-67 concern here
     is a *different* pair from the one above: a ``superseded_by`` that does
     not exist at all, and one that exists but in another realm, must produce
-    byte-identical public denials. Both are simply ``superseded_by_unknown``.
+    byte-identical public denials. Both are simply ``superseded_by_unknown``,
+    and so is one not yet recorded.
     """
     rows = fetch("SELECT realm_id FROM facts WHERE fact_id = ?", (str(superseded_by),))
-    if not rows or cast(str, rows[0][0]) != realm_id:
+    if (
+        not rows
+        or cast(str, rows[0][0]) != realm_id
+        or _not_yet_recorded(
+            _recorded_at(fetch, (superseded_by,))[superseded_by], effective_at
+        )
+    ):
         return "superseded_by_unknown"
     return None
 
@@ -2654,7 +2749,7 @@ def _replacement_refusal(
     elif standing.own_supersession:
         reason = _own_replacement_failure(fetch, actor, replacement, scope, grant, at)
     else:
-        reason = _superseded_by_failure(fetch, replacement, scope.realm)
+        reason = _superseded_by_failure(fetch, replacement, scope.realm, at)
     return (
         None
         if reason is None
@@ -3557,6 +3652,22 @@ def _observation_instant(value: datetime | None) -> datetime | None:
         raise CustodyValueError("invalid_validity") from None
 
 
+def _time_beyond_utc(command: IngestAssertion) -> str | None:
+    """The field path of the first time on an ingest that UTC cannot
+    represent, or ``None``. A naive time is the records' to refuse."""
+    times = [("observed_at", command.observed_at)]
+    for index, draft in enumerate(command.facts):
+        times.append((f"facts[{index}].valid_from", draft.valid_from))
+        times.append((f"facts[{index}].valid_to", draft.valid_to))
+    for field_path, value in times:
+        if value is not None and value.utcoffset() is not None:
+            try:
+                value.astimezone(UTC)
+            except OverflowError:
+                return field_path
+    return None
+
+
 def _screen_ingest_payload(
     command: IngestAssertion,
     screen: SecretScreen,
@@ -3781,6 +3892,61 @@ def _descriptor_digests(
             ),
             key=lambda pair: str(pair[0]),
         )
+    )
+
+
+# What tells one fact of a batch from another: its body, its validity, the
+# digest of its descriptors and the facts it superseded.
+type _FactKey = tuple[
+    str, datetime | None, datetime | None, str | None, tuple[UUID, ...]
+]
+
+
+def _fact_keys(
+    facts: Iterable[FactRecord | _SourceFact],
+    digests: dict[UUID, str],
+    superseded: dict[UUID, tuple[UUID, ...]],
+) -> dict[UUID, _FactKey]:
+    return {
+        fact.fact_id: (
+            fact.body,
+            fact.valid_from,
+            fact.valid_to,
+            digests.get(fact.fact_id),
+            superseded.get(fact.fact_id, ()),
+        )
+        for fact in facts
+    }
+
+
+def _with_fact_indexes(
+    value: AssertionIngested,
+    drafts: tuple[_FactKey, ...],
+    saved: dict[UUID, _FactKey],
+) -> SupersedingIngested:
+    """``value`` with each saved fact's draft index. A key two drafts share,
+    or one no draft has, proves nothing and gives None. A commit goes through
+    the same match, so its replay says the same."""
+    indexes: dict[_FactKey, int | None] = {}
+    for index, key in enumerate(drafts):
+        indexes[key] = None if key in indexes else index
+    found = (
+        (0,)
+        if len(drafts) == 1
+        else tuple(
+            indexes.get(saved[fact_id]) if fact_id in saved else None
+            for fact_id in value.fact_ids
+        )
+    )
+    if isinstance(value, SupersedingIngested):
+        return replace(value, fact_indexes=found)
+    return SupersedingIngested(
+        value.assertion_id,
+        value.fact_ids,
+        value.evidence_id,
+        (),
+        (),
+        fact_indexes=found,
     )
 
 
@@ -4133,6 +4299,17 @@ def _decode_assertion_ingested(
             value.assertion_id, value.fact_ids, value.evidence_id, pairs, keys, advice
         )
     return value, _receipt_from_document(document["mutation_receipt"])
+
+
+def _stored_descriptor_digests(data: bytes) -> dict[UUID, str]:
+    """The ``descriptor_sha256`` record of a stored ingest result."""
+    try:
+        return {
+            UUID(item["fact_id"]): item["sha256"]
+            for item in json.loads(data)["result"].get("descriptor_sha256", ())
+        }
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise CatalogueTransactionError("idempotency_result_corrupt") from error
 
 
 def _restate_assertion_identities(

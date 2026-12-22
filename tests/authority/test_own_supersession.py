@@ -7,10 +7,12 @@ that same scope. Anything else is the ordinary ``authorisation_denied`` and
 writes nothing.
 """
 
+import json
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,8 +24,22 @@ from support.store import catalogue_store
 from cairn.authority.credentials import GrantOperation
 from cairn.authority.gate import AUTHORISATION_DENIED_MESSAGE
 from cairn.authority.mutations import CairnAuthority, InvalidateFacts
-from cairn.catalogue.audit import Classification, Scope, ScopeSegment, TrustClass
-from cairn.catalogue.transactions import Committed, FailureCode, Rejected, Replayed
+from cairn.catalogue.audit import (
+    Classification,
+    Scope,
+    ScopeSegment,
+    TrustClass,
+    parse_canonical_audit_bytes,
+)
+from cairn.catalogue.transactions import (
+    CatalogueTransactions,
+    Committed,
+    FailureCode,
+    MutationReceipt,
+    Rejected,
+    Replayed,
+)
+from cairn.catalogue.verification import verify_store
 
 _REPLACEMENT_ID = UUID("cccccccc-3333-4ccc-8ccc-cccccccccccc")
 _REPLACEMENT_ASSERTION_ID = UUID("cccccccc-0000-4ccc-8ccc-000000000003")
@@ -173,6 +189,58 @@ def _assert_denied(
     assert h._audit_rows(path)[-1][-1] == reason
 
 
+def _receipt_bytes(_value: None, receipt: MutationReceipt) -> bytes:
+    """A canonical stored result that holds its receipt alone."""
+    return json.dumps(
+        {
+            "mutation_receipt": {
+                "command_digest": receipt.command_digest.hex(),
+                "mutation_id": str(receipt.mutation_id),
+            }
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+
+
+def _no_replay(_stored: bytes) -> tuple[None, MutationReceipt]:
+    raise AssertionError("a fresh key replays nothing")
+
+
+def _audit_seeded_ingests(path: Path) -> None:
+    """The audited ingest the verifier expects of each fact ``seed`` planted:
+    this test's own invalidate event, renamed to an ingest of both."""
+    # The first: a replay's event follows the original's.
+    (raw,), *_ = h._rows(
+        path,
+        "SELECT canonical_event FROM audit_events "
+        "WHERE action_code = 'invalidate' ORDER BY sequence",
+    )
+    draft = parse_canonical_audit_bytes(cast(bytes, raw)).draft
+    assert draft.principal_id is not None
+    CatalogueTransactions(
+        catalogue_store(path),
+        writer_gate=threading.Lock(),
+        clock=lambda: h._NOW,
+        uuid_factory=uuid4,
+    ).mutate_idempotent(
+        replace(
+            draft,
+            action_code="ingest",
+            reason_code="assertion_ingested",
+            affected_fact_ids=(h._SOURCE_FACT_ID, _REPLACEMENT_ID),
+        ),
+        principal_id=draft.principal_id,
+        operation="ingest",
+        idempotency_key=uuid4(),
+        command_digest=bytes(32),
+        result_schema="cairn.authority.assertion/v1",
+        mutation=lambda _tx: None,
+        encode=_receipt_bytes,
+        decode=_no_replay,
+    )
+
+
 @pytest.mark.parametrize("scope", [h._SOURCE_SCOPE, None])
 def test_agent_supersedes_its_own_candidate(
     catalogue: Catalogue, tmp_path: Path, scope: Scope | None
@@ -185,6 +253,11 @@ def test_agent_supersedes_its_own_candidate(
     assert event["reason_code"] == "own_facts_superseded"
     assert event["grant_id"] == str(h._INGEST_GRANT_ID)
     assert event["action_code"] == "invalidate"
+    # Its own audited event accounts for the row.
+    _audit_seeded_ingests(tmp_path)
+    assert (
+        verify_store(catalogue_store(tmp_path), h._INSTANCE_ID).invalidation_count == 1
+    )
 
 
 def test_replay_returns_original_receipt(catalogue: Catalogue, tmp_path: Path) -> None:
@@ -241,6 +314,10 @@ def test_agent_withdraws_its_own_candidate_without_a_replacement(
     replay = supersede(authority, replacement=None, scope=scope)
     assert isinstance(replay, Replayed) and replay.value == result.value
     assert len(_invalidations(tmp_path)) == 1
+    _audit_seeded_ingests(tmp_path)
+    assert (
+        verify_store(catalogue_store(tmp_path), h._INSTANCE_ID).invalidation_count == 1
+    )
 
 
 def test_contract_invalidate_surface_gains_no_withdrawal(

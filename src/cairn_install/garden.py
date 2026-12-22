@@ -18,15 +18,15 @@ import stat
 import sys
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 from uuid import UUID, uuid4
 
 from cairn_install.core import TOKEN, Context, InstallError, read_owned
-from cairn_install.output import paint
+from cairn_install.output import emit, paint
 from cairn_install.verification import request as _request
 from cairn_install.verification import validate_instance
 
@@ -60,6 +60,11 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~:/@+%-]{0,254}")
 GO_DURATION = re.compile(r"(?:(?P<h>[0-9]+)h)?(?:(?P<m>[0-9]+)m)?(?:(?P<s>[0-9]+)s)?")
 MAX_INT64 = 2**63 - 1
 ADD_RETENTION: dict[str, Any] = {"max_age": "168h", "max_bytes": 1073741824}
+# What install gives Garden when its options name no stream: no limits.
+INSTALL_RETENTION: dict[str, Any] = {"max_age": "0", "max_bytes": 0}
+# NATS refuses a stream whose messages expire before its duplicate window, five
+# minutes in Garden (garden/internal/transport/stream.go), has passed.
+MIN_MAX_AGE_SECONDS = 300
 REVOKE_REASON = "garden_remove"
 FINGERPRINT_EXCLUDED = frozenset(
     {".cache", "__pycache__", ".codex", ".superpowers", ".worktrees"}
@@ -154,6 +159,33 @@ def request(
     return _request(ctx, endpoint, token, data=data, key=key)
 
 
+def split_endpoint(value: object) -> SplitResult:
+    """The parts of a public endpoint, or ValueError.
+
+    The one rule for what an endpoint looks like: load_options applies it to
+    new options and records the text unchanged, and reading a record applies
+    it again. A stricter rule here would refuse existing installations.
+    """
+    if not isinstance(value, str):
+        raise ValueError("endpoint must be a string")
+    endpoint = urlsplit(value)
+    if (
+        endpoint.scheme != "https"
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.password is not None
+        or endpoint.path != "/mcp"
+        or endpoint.query
+        or endpoint.fragment
+        or endpoint.netloc.endswith(":")
+        or "%" in endpoint.netloc
+    ):
+        raise ValueError("HTTPS public endpoint must end in /mcp")
+    if endpoint.port is not None and endpoint.port < 1:
+        raise ValueError("invalid public endpoint port")
+    return endpoint
+
+
 def load_options(
     path: Path | str, mode: str, *, retained: object = None
 ) -> dict[str, Any]:
@@ -167,22 +199,7 @@ def load_options(
         port = value.setdefault("port", 8443)
         if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError("Garden listener port must be between 1024 and 65535")
-        endpoint = urlsplit(value["endpoint"])
-        if (
-            endpoint.scheme != "https"
-            or not endpoint.hostname
-            or endpoint.username is not None
-            or endpoint.password is not None
-            or endpoint.path != "/mcp"
-            or endpoint.query
-            or endpoint.fragment
-            or endpoint.netloc.endswith(":")
-            or "%" in endpoint.netloc
-        ):
-            raise ValueError("HTTPS public endpoint must end in /mcp")
-        if endpoint.port is not None and endpoint.port < 1:
-            raise ValueError("invalid public endpoint port")
-        host = endpoint.hostname
+        host = split_endpoint(value["endpoint"]).hostname or ""
         if host.lower() == "localhost" or host.lower().endswith(".localhost"):
             raise ValueError("public endpoint must not be loopback")
         try:
@@ -274,6 +291,14 @@ def load_options(
             value["listen_address"] = _listen_address(value["listen_address"])
         if "stream" in value:
             _stream(value["stream"])
+            # Not in _stream, which also reads recorded settings: resume must
+            # still be able to replace a short one.
+            if max_age_too_short(value["stream"]):
+                raise ValueError(
+                    "stream max_age must be 0 (no limit) or at least "
+                    f"{MIN_MAX_AGE_SECONDS // 60}m; Garden cannot start with a "
+                    "shorter one"
+                )
         hashes = {}
         for field in ("tls_cert_file", "tls_key_file", "tls_ca_file"):
             if field == "tls_ca_file" and field not in value:
@@ -292,7 +317,7 @@ def load_options(
             value["tls_cert_file"], value["tls_key_file"], password=lambda: ""
         )
         if "tls_ca_file" in value:
-            ssl.create_default_context(cafile=value["tls_ca_file"])
+            client_tls(value["tls_ca_file"])
         value["tls_hashes"] = hashes
         return value
     except (KeyError, TypeError, ValueError, OSError) as error:
@@ -333,18 +358,21 @@ def _stream(value: Any) -> None:
     if not isinstance(age, str):
         raise ValueError("stream max_age must be a duration string")
     if age != "0":
-        match = GO_DURATION.fullmatch(age)
-        if not age or match is None:
+        if not age or GO_DURATION.fullmatch(age) is None:
             raise ValueError("stream max_age must be a duration such as 168h or 1h30m")
-        nanoseconds = (
-            int(match["h"] or 0) * 3600
-            + int(match["m"] or 0) * 60
-            + int(match["s"] or 0)
-        ) * 10**9
-        if nanoseconds > MAX_INT64:
+        if _seconds(age) * 10**9 > MAX_INT64:
             raise ValueError("stream max_age is too large")
     if type(size) is not int or not 0 <= size <= MAX_INT64:
         raise ValueError("stream max_bytes must be a nonnegative integer")
+
+
+def _seconds(age: str) -> int:
+    match = GO_DURATION.fullmatch(age)
+    if match is None:  # "0", the one validated value without a unit
+        return 0
+    return (
+        int(match["h"] or 0) * 3600 + int(match["m"] or 0) * 60 + int(match["s"] or 0)
+    )
 
 
 def recorded_cidrs_warning(state: Mapping[str, Any]) -> str | None:
@@ -362,10 +390,9 @@ def recorded_cidrs_warning(state: Mapping[str, Any]) -> str | None:
 
 def warn_recorded_cidrs(state: Mapping[str, Any]) -> None:
     if warning := recorded_cidrs_warning(state):
-        print(
+        emit(
             f"{paint('warning', 'warning', fd=2)}: {warning} {RESTRICT_ACCESS}",
-            file=sys.stderr,
-            flush=True,
+            sys.stderr,
         )
 
 
@@ -396,11 +423,111 @@ def retention(
     return None if legacy is None else dict(legacy)
 
 
-def with_add_defaults(options: dict[str, Any]) -> dict[str, Any]:
-    """Options recorded by garden-add; never applied by load_options."""
-    result = dict(options)
-    result.setdefault("stream", dict(ADD_RETENTION))
+def explain_crash(error: InstallError, crash: Callable[[], str | None]) -> None:
+    """Put a stopping container's own reason before the failure it caused.
+
+    A stopped Garden looks like a TLS or timeout failure from outside. The
+    error itself is amended, so its code and other fields reach the operator.
+    """
+    if error.code == "interrupted":
+        return
+    try:
+        reason = crash()
+    except InstallError as failure:
+        if failure.code == "interrupted":
+            raise
+        return
+    if reason:
+        error.args = (f"{reason}. The check that failed reported: {error}",)
+
+
+def stored_retention(saved: str) -> dict[str, Any] | None:
+    """Garden's kept stream settings, from docker.py's read of its metadata."""
+    value = json.loads(saved)
+    if value is None:
+        return None
+    seconds, fraction = divmod(value["max_age"], 10**9)
+    if fraction:
+        raise ValueError("stream max_age is not in whole seconds")
+    age = "0"
+    if seconds:
+        unit, size = next(
+            (unit, size)
+            for unit, size in (("h", 3600), ("m", 60), ("s", 1))
+            if seconds % size == 0
+        )
+        age = f"{seconds // size}{unit}"
+    # NATS stores an unlimited size as -1.
+    result = {"max_age": age, "max_bytes": max(value["max_bytes"], 0)}
+    _stream(result)
     return result
+
+
+def _same_retention(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return (_seconds(left["max_age"]), left["max_bytes"]) == (
+        _seconds(right["max_age"]),
+        right["max_bytes"],
+    )
+
+
+def with_add_defaults(
+    options: dict[str, Any], kept: dict[str, Any] | None, operation: str = "garden-add"
+) -> dict[str, Any]:
+    """Options recorded by garden-add; never applied by load_options.
+
+    Garden refuses to open a kept stream under other settings, so its own are
+    the default and a different request is refused before anything changes.
+    """
+    result = dict(options)
+    result.setdefault("stream", dict(kept or ADD_RETENTION))
+    requested = result["stream"]
+    if kept is not None and not _same_retention(requested, kept):
+        raise InstallError(
+            f"Garden's kept data uses stream max_age {kept['max_age']} and max_bytes "
+            f"{kept['max_bytes']}; {operation} cannot change that to max_age "
+            f"{requested['max_age']} and max_bytes {requested['max_bytes']}. Nothing "
+            "was changed. Remove stream from the Garden configuration to use the "
+            "kept settings",
+            "invalid_arguments",
+        )
+    return result
+
+
+def add_needs_kept_retention(
+    options: dict[str, Any], kept: dict[str, Any] | None
+) -> bool:
+    """Whether an unfinished add records settings its kept stream refuses."""
+    try:
+        _stream(options.get("stream"))
+    except ValueError as error:
+        raise InstallError(f"Recorded Garden options are invalid: {error}") from None
+    return kept is not None and not _same_retention(options["stream"], kept)
+
+
+def max_age_too_short(stream: dict[str, Any]) -> bool:
+    """Whether NATS refuses to create a stream with this validated max_age."""
+    return 0 < _seconds(stream["max_age"]) < MIN_MAX_AGE_SECONDS
+
+
+def adopt_retention(ctx: Context, stream: dict[str, Any], reason: str) -> None:
+    """Give an unfinished add the stream settings Garden can start with.
+
+    The file goes first: an interruption then repeats this.
+    """
+    garden = ctx.state["garden"]
+    path = ctx.root / "garden/host.json"
+    if path.exists():
+        host = _document(read_owned(path)) | {"stream": stream}
+        ctx.replace_file(
+            path, json.dumps(host, indent=2, sort_keys=True) + "\n", mode=0o644
+        )
+    garden["options"]["stream"] = dict(stream)
+    garden.pop("options_digest", None)
+    ctx.save()
+    ctx.note(
+        f"{reason}: stream max_age {stream['max_age']}, "
+        f"max_bytes {stream['max_bytes']}."
+    )
 
 
 def source_version(source: Path) -> str:
@@ -1043,6 +1170,22 @@ def _plugin_readme(name: str, adapter: str) -> str:
     )
 
 
+def client_tls(ca_file: str | None) -> ssl.SSLContext:
+    """A verifying client context: ca_file's trust alone, or the host's."""
+    # Construct the context directly: create_default_context also reads
+    # SSLKEYLOGFILE and would write the connection's secrets there.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = max(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+    if sys.version_info >= (3, 13):
+        # As create_default_context sets since Python 3.13.
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    if ca_file is None:
+        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    else:
+        context.load_verify_locations(cafile=ca_file)
+    return context
+
+
 class _LocalTLS(http.client.HTTPSConnection):
     def __init__(
         self,
@@ -1121,9 +1264,15 @@ def verify(ctx: Context, connect_port: int | None = None) -> None:
     options = garden["options"]
     connect_host = connect_address(options)
     endpoint = urlsplit(options["endpoint"])
+    agents = garden.get("agents", {})
+    if "tls" not in garden or any(
+        not isinstance(agents.get(name, {}).get("token_file"), str)
+        for name in options["participants"]
+    ):
+        raise InstallError("Recorded Garden enrolment is incomplete; run resume")
     if garden["tls"].get("ca_file"):
         ctx.check_file(Path(garden["tls"]["ca_file"]))
-    tls = ssl.create_default_context(cafile=garden["tls"].get("ca_file"))
+    tls = client_tls(garden["tls"].get("ca_file"))
     deadline = time.monotonic() + READY_SECONDS
     verified = {}
     ctx.note(

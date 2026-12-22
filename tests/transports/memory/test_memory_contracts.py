@@ -107,6 +107,29 @@ def test_published_supersedes_description_does_not_promise_complete_history() ->
         assert expected in json.dumps(document)
 
 
+def test_operations_returning_other_principals_text_call_it_untrusted() -> None:
+    from cairn.transports.memory.operations import OPERATIONS
+
+    # The rest return IDs, receipts, grants or the caller's own session text.
+    expected = {
+        "suggest",
+        "recall",
+        "recall-page",
+        "history",
+        "evidence-window",
+        "proposal-list",
+        "proposal-read",
+    }
+    paths = openapi_document()["paths"]
+    for described in (
+        {e.tool: json.dumps(paths[e.path]["post"]) for e in OPERATIONS},
+        {t["name"]: t["description"] for t in manifest_document()["tools"]},
+    ):
+        assert {n for n, text in described.items() if "untrusted data" in text} == (
+            expected
+        )
+
+
 def _refs(node: Any, root: Any) -> None:
     if isinstance(node, dict):
         if "$ref" in node:
@@ -160,12 +183,13 @@ def test_all_contract_references_resolve_and_tool_schemas_are_closed() -> None:
             _refs(value, value)
             assert value["additionalProperties"] is False
     recall = next(t for t in manifest_document()["tools"] if t["name"] == "recall")
-    # Two closed hit forms: the whole fact (recall's own, which may carry
-    # superseded_by), or its excerpt.
+    # Three closed hit forms: the whole fact (recall's own, which may carry
+    # superseded_by), its excerpt, or the brief record of a detail request.
     forms = recall["outputSchema"]["properties"]["hits"]["items"]["anyOf"]
     assert [form["$ref"].rsplit("/", 1)[-1] for form in forms] == [
         "RecallFactBody",
         "RecallExcerptHitBody",
+        "RecallBriefHitBody",
     ]
     assert "omitted" in recall["outputSchema"]["required"]
     assert "cairn.memory/v2" in json.dumps(document)

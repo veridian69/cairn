@@ -269,6 +269,30 @@ def best_window(body: str, query: str, limit: int) -> tuple[int, int]:
     return start, _boundary(encoded, start, limit)
 
 
+_GAP = re.compile(r"\s+")
+
+
+def shortest_window(body: str, limit: int) -> int:
+    """A lower bound, in bytes, on ``best_window`` of a body longer than
+    ``limit``, whatever the query, without a search.
+
+    The chosen window ends where the next gap and word do not fit, starts
+    where the word and gap before it do not, or holds every word: a later
+    window that also reaches the last word is part of an earlier one and
+    never beats it. So it is short of ``limit`` by less than one gap and one
+    word, or is the body without its outer whitespace. A cut inside a word or
+    whitespace is short of ``limit`` by at most 3 bytes, the rest of a UTF-8
+    sequence."""
+    inner = body.strip()
+    if not inner:
+        return limit - 3
+    # A character is one byte in ASCII text and at most four in any other.
+    width = 1 if inner.isascii() else 4
+    word = max(map(len, inner.split()))
+    gap = max(map(len, _GAP.findall(inner)), default=0)
+    return max(0, min(len(inner), limit - max((word + gap) * width, 3)))
+
+
 def _boundary(encoded: bytes, start: int, limit: int) -> int:
     """The largest end at most ``start + limit`` not inside a UTF-8 sequence."""
     end = min(len(encoded), start + limit)

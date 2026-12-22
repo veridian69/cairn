@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "drystane-cairn"
 # A release has the same identity in source and history-free exports.
-version = "3.1.1"
+version = "3.2.0"
 description = "A scoped, evidence-aware memory authority"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -16,6 +16,10 @@ dependencies = [
   # anyio.to_thread from runtime code, and a runtime import must not rest on
   # Starlette's transitive pin. Same locked version, not a new dependency.
   "anyio==4.16.0",
+  # certifi promoted to direct: Cairn's HTTP clients load its roots, as httpx
+  # does by default, and a runtime import must not rest on httpx's transitive
+  # pin. Same locked version, not a new dependency.
+  "certifi==2026.10.19",
   # The PostgreSQL provisioning command generates its TLS bundle in process.
   "cryptography==50.0.0",
   "fastapi==0.165.0",

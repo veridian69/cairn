@@ -20,7 +20,11 @@ from cairn.authority.credentials import CredentialAuthenticator, mint_token
 from cairn.authority.gate import Actor
 from cairn.catalogue.audit import ActionKind
 from cairn.catalogue.timestamps import canonical_timestamp
-from cairn.catalogue.transactions import CatalogueTransactions, Rejected
+from cairn.catalogue.transactions import (
+    CatalogueTransactions,
+    FailureCode,
+    Rejected,
+)
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.screening import SecretScreen
 from cairn.transports.rest.v1.errors import failure_response
@@ -278,7 +282,10 @@ async def test_bad_credentials_are_publicly_indistinguishable(
         events, ("garbage", unknown, wrong_secret), strict=True
     ):
         expected = hashlib.sha256(f"Bearer {presented}".encode()).hexdigest()
-        assert event["safe_request_fingerprint"] == expected
+        # A value that is no token of Cairn's may be a password.
+        assert event["safe_request_fingerprint"] == (
+            None if presented == "garbage" else expected
+        )
         assert event["principal_id"] is None
         assert event["credential_verifier_id"] is None
 
@@ -311,6 +318,8 @@ async def test_expired_and_revoked_credentials_are_denied_coarsely(
     assert calls == []
     (event,) = instance_events(tmp_path)
     assert event["reason_code"] == reason_code
+    expected = hashlib.sha256(f"Bearer {token}".encode()).hexdigest()
+    assert event["safe_request_fingerprint"] == expected
 
 
 @pytest.mark.anyio
@@ -336,27 +345,33 @@ async def test_a_duplicated_authorization_header_is_denied(tmp_path: Path) -> No
     assert calls == []
     (event,) = instance_events(tmp_path)
     assert event["reason_code"] == "authorization_header_duplicated"
-    joined = f"Bearer {token}\nBearer {token}"
-    expected = hashlib.sha256(joined.encode()).hexdigest()
-    assert event["safe_request_fingerprint"] == expected
+    assert event["safe_request_fingerprint"] is None
 
 
 @pytest.mark.anyio
 @pytest.mark.postgres
-async def test_a_non_bearer_scheme_is_denied(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "header",
+    ["Basic am9uOmh1bnRlcjI=", "bearer hunter2", "Bearer", "hunter2"],
+    ids=["basic", "lower-case", "no-value", "no-scheme"],
+)
+async def test_a_non_bearer_scheme_is_denied(tmp_path: Path, header: str) -> None:
+    """The event holds no fingerprint: the header may be a guessable
+    password, and only the exact ``Bearer`` scheme carries a token."""
     seed_credential(tmp_path)
     application, calls = make_stub_application(tmp_path)
 
     response = await post_stub(
         application,
         body=CLEAN_BODY,
-        headers={"Authorization": "Basic am9uOmh1bnRlcjI="},
+        headers={"Authorization": header},
     )
 
     assert response.status_code == 401
     assert calls == []
     (event,) = instance_events(tmp_path)
     assert event["reason_code"] == "authorization_scheme_unsupported"
+    assert event["safe_request_fingerprint"] is None
 
 
 @pytest.mark.anyio
@@ -433,7 +448,7 @@ async def test_every_denial_reason_is_publicly_identical(tmp_path: Path) -> None
 async def test_a_secret_bearing_scope_identifier_is_rejected_durably(
     tmp_path: Path,
 ) -> None:
-    """P-27's headline proof: the denial event carries a fingerprint and no
+    """P-27's headline proof: the denial event carries no fingerprint and no
     scope fields, is durable before the response, and the secret text never
     reaches the catalogue bytes."""
     token = seed_credential(tmp_path)
@@ -468,9 +483,9 @@ async def test_a_secret_bearing_scope_identifier_is_rejected_durably(
     assert event["target_scope"] is None
     assert event["principal_id"] == str(PRINCIPAL_ID)
     assert event["credential_verifier_id"] == str(CREDENTIAL_ID)
-    expected = hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
-    assert event["safe_request_fingerprint"] == expected
-    assert catalogue_scan.scan(tmp_path).find(AWS_EXAMPLE_KEY) == []
+    assert event["safe_request_fingerprint"] is None
+    digest = hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
+    assert catalogue_scan.scan(tmp_path).find(AWS_EXAMPLE_KEY, digest) == []
     assert sent.find(AWS_EXAMPLE_KEY) == []
 
 
@@ -642,3 +657,35 @@ def test_clean_addressing_passes_without_an_event(tmp_path: Path) -> None:
 
     assert rejected is None
     assert instance_events(tmp_path) == []
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("field", ["realm_id", "grant.realm_id"])
+def test_a_finding_in_text_with_no_utf8_form_is_invalid_request(
+    tmp_path: Path, field: str
+) -> None:
+    """A lone surrogate beside a secret: the request is malformed whatever
+    the screen finds in it. The denial is recorded without a fingerprint."""
+    seed_credential(tmp_path)
+    value = AWS_EXAMPLE_KEY + " \ud800"
+    body: dict[str, object] = (
+        {"realm_id": value} if field == "realm_id" else {"grant": {"realm_id": value}}
+    )
+
+    rejected = screen_addressing(
+        body,
+        screen=SecretScreen(),
+        actor=ACTOR,
+        transactions=make_transactions(tmp_path),
+        store=catalogue_store(tmp_path),
+        action_code="create-grant",
+        action_kind=ActionKind.ADMINISTRATION,
+        correlation_id=CORRELATION_ID,
+    )
+
+    assert rejected is not None
+    assert rejected.failure.code is FailureCode.INVALID_REQUEST
+    assert rejected.failure.detail is None
+    (event,) = instance_events(tmp_path)
+    assert event["reason_code"] == "invalid_request"
+    assert event["safe_request_fingerprint"] is None

@@ -16,6 +16,8 @@ import pytest
 from cairn_install import cli
 from cairn_install.core import InstallError, open_context, open_read_context
 
+from .record_support import garden_options, journal
+
 
 def source_tree(tmp_path: Path) -> Path:
     source = tmp_path / "source"
@@ -354,7 +356,7 @@ def test_pending_garden_operations_refuse_cli_recovery(
             "source": str(tmp_path / "missing"),
             "port": 8000,
             "semantic": False,
-            "garden": {pending: {"phase": "recorded"}},
+            "garden": {"options": garden_options(), pending: journal(pending)},
         },
     ) as ctx:
         saved = (ctx.directory / "state.json").read_bytes()
@@ -437,7 +439,7 @@ def test_garden_options_are_immutable_but_runtime_receipts_can_accumulate(
 
     monkeypatch.setattr(cli, "platform", SimpleNamespace(system=lambda: "Linux"))
     source = source_tree(tmp_path)
-    options = {"endpoint": "https://garden.example:8443/mcp", "port": 8443}
+    options = garden_options()
     monkeypatch.setattr(garden, "load_options", lambda path, mode: dict(options))
 
     def install(ctx: object) -> None:
@@ -874,13 +876,24 @@ def test_source_launcher_runs_without_an_installed_package(tmp_path: Path) -> No
 
 
 def test_sigterm_stops_active_child_before_releasing_lock(tmp_path: Path) -> None:
+    """The child is held inside its own SIGTERM handler, a point the test
+    controls: a second installer is refused the lock there, and takes it
+    once the child has gone."""
     source = source_tree(tmp_path)
     state_root = tmp_path / "state"
     child_pid_file = tmp_path / "child.pid"
+    child_stopping = tmp_path / "child.stopping"
+    child_may_go = tmp_path / "child.may-go"
     # The pid is written whole under another name and renamed into place:
     # the file the test waits for never exists empty or half written.
     child_program = (
-        "import os,time; from pathlib import Path; "
+        "import os,signal,time\n"
+        "from pathlib import Path\n"
+        "def stop(*_):\n"
+        f"    Path({str(child_stopping)!r}).touch()\n"
+        f"    while not Path({str(child_may_go)!r}).exists(): time.sleep(0.01)\n"
+        "    os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
         f"ready = Path({str(child_pid_file)!r}); "
         "partial = ready.with_name(ready.name + '.partial'); "
         "partial.write_text(str(os.getpid())); os.replace(partial, ready); "
@@ -924,6 +937,17 @@ raise SystemExit(cli.main([
             child_pid = int(child_pid_file.read_text())
 
             process.send_signal(signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not child_stopping.exists():
+                time.sleep(0.01)
+            assert child_stopping.exists(), "the child was never told to stop"
+            # The installer kills a child that outstays its five seconds'
+            # grace, so this is asked at once, and once.
+            with pytest.raises(InstallError, match="another installer is using"):
+                with open_context(state_root, "signal-test"):
+                    pass
+            os.kill(child_pid, 0)  # it was still there when that was refused
+            child_may_go.touch()
             _stdout, stderr = process.communicate(timeout=10)
 
             assert process.returncode == 2
@@ -997,7 +1021,9 @@ def test_main_outside_main_thread_does_not_install_signal_handlers(
                 ],
                 default_source=source,
             )
-        )
+        ),
+        # A run that never ends fails this test and does not keep pytest.
+        daemon=True,
     )
 
     worker.start()
@@ -1017,11 +1043,7 @@ def test_resume_reports_expired_garden_authority_before_rechecking_the_file(
 
     monkeypatch.setattr(cli, "platform", SimpleNamespace(system=lambda: "Linux"))
     source = source_tree(tmp_path)
-    options = {
-        "endpoint": "https://garden.example:8443/mcp",
-        "port": 8443,
-        "expires_at": "2000-01-01T00:00:00.000000Z",
-    }
+    options = garden_options(expires_at="2000-01-01T00:00:00.000000Z")
     calls: list[int] = []
 
     def load_options(path: object, mode: object) -> dict[str, object]:
@@ -1171,7 +1193,7 @@ def test_non_linux_refuses_a_retained_installation_before_any_change(
             "semantic": False,
             "source": str(source),
             "source_fingerprint": cli.source_fingerprint(source),
-            "garden": {"options": {"port": 8443}},
+            "garden": {"options": garden_options()},
         },
     ):
         pass

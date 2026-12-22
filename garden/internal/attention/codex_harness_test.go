@@ -236,8 +236,8 @@ func TestCodexInstructionsSayAcknowledgementIsAutomaticAndAskForStatus(t *testin
 			t.Fatalf("codex instructions lack %q: %s", want, text)
 		}
 	}
-	if paused := codexInstructions("spike", nil, false); !strings.Contains(paused, "paused") {
-		t.Fatal("a session that lost its lease is not described as paused")
+	if paused := codexInstructions("spike", nil, false); !strings.Contains(paused, "status-only") {
+		t.Fatal("a session that lost its lease is not described as status-only")
 	}
 }
 

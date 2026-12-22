@@ -46,6 +46,133 @@ process uses the one address, with the name kept for certificate checks.
   release.
 - TLS 1.2 is the minimum. TLS traffic keys are never written to a key log.
 
+## The store's TLS certificates
+
+`cairn store secrets` makes a private CA (`ca.key`, `ca.crt`), valid for
+825 days, and the server's certificate (`server.key`, `server.crt`), valid
+for 397 days and always ending at least a day before the CA. It makes no
+server certificate from a CA with less than 30 days left
+(`tls_ca_expiring`). Cairn connects with `sslmode: verify-full`, so once
+the server certificate expires Cairn cannot reach its store, and once the
+CA expires no certificate it issued is accepted.
+
+### Reading the expiry dates
+
+`cairn store tls-expiry --dir DIR` reads `ca.crt` and `server.crt` (never
+a key, and it writes nothing) and prints one JSON line: for each, its end
+as `not_after` (UTC), the whole days left as `days_left`, and whether it
+is `expiring`; for the server certificate also `reissue`, whether a
+reissue would replace it now. It exits 0 when neither is expiring and 1
+when one is, so a scheduled run can alert on the exit status alone; a
+missing or unreadable file is refused with its closed code (exit 4), as
+`store secrets` refuses it. In a guided installation the directory is the
+installation's `postgres/secrets`; run the command in the Cairn image the
+installation uses, as the owner of that directory:
+
+```sh
+docker run --rm --pull=never --network=none --user "$(id -u):$(id -g)" \
+  --mount type=bind,source=/path/to/installation/postgres/secrets,target=/secrets \
+  CAIRN_IMAGE store tls-expiry --dir /secrets
+```
+
+`openssl x509 -noout -enddate -in server.crt` shows the same end date.
+
+A certificate is expiring:
+
+- the server's, with less than 60 days left (or already expired). Sixty
+  days spans two monthly maintenance windows, and is about a sixth of its
+  lifetime;
+- the CA, with less than 90 days left: 60 days before the last day a server
+  certificate can be made from it.
+
+`serve` warns of the same at start, after `catalogue_verified` and before
+`runtime_started`: one `store_certificate_expiring` line (level warning)
+for each, with `certificate` (`server` or `ca`), `not_after` and
+`days_left`. It reads the server's certificate with one TLS handshake to
+the store, made as libpq makes it, verified against `sslrootcert`, with
+no login, so the server logs nothing; and it judges the CA in
+`sslrootcert` that issued it. A certificate it could not read gives
+`store_certificate_unchecked` with `certificate` instead. Neither line
+stops the start. Without `verify-ca` or `verify-full` there is no CA to
+judge, and nothing is checked. The check runs only at start, so run
+`store tls-expiry` on a schedule as well.
+
+### Reissuing the server certificate
+
+```sh
+cairn store secrets --dir DIR --reissue-server-certificate [--tls-name NAME ...]
+```
+
+Repeat every `--tls-name` the certificate was made with; other names are
+refused (`tls_leaf_invalid`). The option makes a new key and certificate
+from the existing CA and replaces `server.key` and `server.crt`, at mode
+0600; `ca.key` and `ca.crt` are only read and stay byte for byte as they
+were, so the copies of `ca.crt` that Cairn and the installer already hold
+stay valid. It acts only when the certificate is expiring, so a repeated
+run changes nothing: the result lists what it replaced as `reissued`,
+empty when nothing was due. A certificate that already ends where its CA
+requires (a day before it) is not replaced; only a new CA renews it, and
+the CA warning is on by then. Everything else `store secrets` does runs as
+usual, under the same lock.
+
+It refuses, changing nothing:
+
+- `tls_certificate_expired`: the CA has expired. (An expired server
+  certificate is what a reissue replaces, and is not refused.)
+- `tls_ca_expiring`: the CA has less than 30 days left.
+- `tls_ca_invalid`: `ca.key` does not match `ca.crt`, or the CA is not one
+  `store secrets` made.
+- `tls_leaf_not_issued_by_ca`: `server.crt` was not issued by this CA.
+- `tls_key_mismatch`: `server.key` does not match `server.crt`.
+
+The pair is staged complete in `.tls-leaf.reissue` first and then renamed
+into place. If a reissue is interrupted, run the same command again (or
+plain `store secrets`): it finishes or discards the staged pair before it
+checks the bundle.
+
+In a guided installation, run it in the image as above, with
+`store secrets --dir /secrets --reissue-server-certificate`.
+
+### Rolling it out
+
+PostgreSQL reads its certificate when its container starts: the
+container's command copies the two files into a private tmpfs, and a
+running server keeps the old ones. So:
+
+1. Reissue as above, and check that `store tls-expiry` reports
+   `server.crt` with a later `not_after` and `reissue: false`. It also
+   shows `expiring: false` unless the CA has fewer than about 61 days
+   left: the new certificate ends a day before the CA, so inside that
+   window it still reads `expiring: true`, and the command exits 1 while
+   the CA is inside its own 90-day warning. Both need the CA replaced.
+2. Restart the PostgreSQL container. For a guided installation, find it
+   by its labels and restart it:
+
+   ```sh
+   docker ps --filter label=io.cairn.install.instance=INSTANCE_ID \
+     --filter label=com.docker.compose.service=postgres --format '{{.Names}}'
+   docker restart NAME
+   ```
+
+   For the project of `deploy/compose`, `docker compose restart postgres`
+   with the files and environment its other commands use. A restart, not a
+   reload: the file binds are made again from the new
+   files at each start, and the copy into the tmpfs is made then.
+3. Cairn loses its lease when PostgreSQL restarts and exits with
+   `lease_lost`; its `restart: always` policy starts it again, and its
+   start log should then show no `store_certificate_expiring` line for the
+   server. Requests fail with `503` while Cairn is still running and the
+   store is down, and are refused (or answered by the proxy in front of
+   Cairn) while Cairn restarts; Docker's restart back-off can lengthen that
+   if PostgreSQL is still starting.
+
+No installer step is needed: the installer's publisher of `ca.crt` sees the
+same file, and a later installer run validates the new pair as it found it.
+
+A CA that is expiring cannot be renewed by these commands, and the
+installer refuses a changed `ca.crt`; plan its replacement well before the
+CA warning's 90 days run out.
+
 ## The database
 
 - Provision the three roles of the privilege manifest (`cairn_owner`,
@@ -123,6 +250,7 @@ byte for byte, and every start step with every kind of failure.
 | Store lost during start | unreachable, or fenced by a successor, after verification | 3 | `{"code": "data_unavailable", "status": "error"}` | `failure_code: data_unavailable`, `dependency: catalogue` |
 | Unreadable outbox | an outbox row the sample cannot read | 3 | `{"code": "catalogue_invalid", "status": "error"}` | `failure_code: catalogue_invalid`, `dependency: catalogue` |
 | Unexpected failure | any other ordinary exception | 3 | `{"code": "data_unavailable", "status": "error"}` | `failure_code: data_unavailable` |
+| Port not bound | `http.port` already in use, or `http.host` and `http.port` cannot be bound | 3 | `{"code": "http_bind_failed", "status": "error"}` | none; the start itself succeeded, so the log lines are `runtime_started` and `runtime_stopped` |
 | Lost lease | the lease's session ended after the start | 3 | `{"code": "lease_lost", "status": "error"}` | none; the log line is `lease_lost` |
 
 `verify`, `bootstrap` and `recover` print the same configuration and
@@ -138,12 +266,55 @@ ownership is one case; a verification read that cannot be made while
 ownership still holds is another), and every other finding is its own
 code, exit 4.
 
-In v3.0.0, a read that encounters invalid UTF-8 in a fact body or an
-invalidation reason fails with `store_value_unreadable`. A successful
-`cairn verify` does not guarantee that these values are valid UTF-8.
-Verification does not handle fact bodies, and its custody checks only
-measure the byte length of bodies and invalidation reasons. An SQL validity
-check in `cairn verify` is planned after v3.0.0.
+A read that encounters invalid UTF-8 in a fact body or an invalidation
+reason fails with `store_value_unreadable`. From v3.2.0, `cairn verify` and
+`cairn restore` look for such values and refuse with
+`stored_text_unreadable`; `verify` exits 4. The refusal carries
+`unreadable_texts`: how many `bodies` and `reasons`, how many `facts` they
+belong to, and in `fact_ids` the first 100 of those facts by id. It never
+shows a text. The check runs last, so any other finding is reported first,
+and it runs inside PostgreSQL, so no body or reason leaves the database.
+A server's start and the scope-index rebuild do not make this check, so one
+damaged text does not stop the server. It does more harm than failed reads
+of its own fact, though. While a fact body cannot be read:
+
+- `recall` answers `internal_error` to every query whose scope covers the
+  fact, because it reads the bodies of all the facts in the scope and the
+  scopes above it. For a fact at the realm's root that is every query in
+  the realm.
+- Projection delivery stops when it reaches a queued entry of that fact:
+  the entries it reads together with it are not delivered either, and each
+  later pass fails in the same way.
+- With semantic search configured, the index repair at a server's start fails
+  (it is logged, and the server still starts), `cairn repair-index` fails, and
+  the semantic index check of `cairn verify` stays incomplete.
+
+An invalidation reason that cannot be read fails only a `history` that
+includes its fact.
+
+Earlier releases only measured the length of these values, so an earlier
+release's successful `cairn verify` does not show that they can be read.
+
+`cairn verify --accept-unreadable-texts` accepts this finding and no other:
+it exits 0 and reports the same `unreadable_texts`. Use it wherever a
+procedure asks for a successful `cairn verify` of a catalogue whose
+unreadable texts you have already accepted. Where Cairn compares two stored
+texts, for example a proposal's with that of the fact it became, it cannot
+compare them once one is unreadable, so a change to the other goes unnoticed
+from then on. To list every affected fact when
+there are more than 100, run this as `cairn_owner` on the database, with
+Cairn stopped or running. It changes nothing, and prints ids and never a
+text:
+
+```sql
+SELECT text, fact_id FROM (
+  SELECT 'body' AS text, fact_id, body AS value FROM cairn.facts
+  UNION ALL
+  SELECT 'reason', fact_id, reason FROM cairn.fact_invalidations
+) AS texts
+WHERE encode(value, 'hex') !~ '^([0-7].|(c[2-9a-f]|d.)[89ab].|e0[ab].[89ab].|(e[1-9a-c]|e[ef])[89ab].[89ab].|ed[89].[89ab].|f0[9ab].([89ab].){2}|f[1-3]([89ab].){3}|f48.([89ab].){2})*$'
+ORDER BY fact_id, text;
+```
 
 When custody has verified, `verify` on PostgreSQL also checks the Attic's
 search rows against the payloads, and adds to its `"status": "ok"` line
@@ -171,17 +342,31 @@ receipt is absent), then verification.
 
 A catalogue holds a schema version: the baseline is version 1, and each
 ordered migration step a release packages after it adds one. This release
-packages no step yet, so its head is version 1. `cairn store migrate`
+packages one step, so its head is version 2: `drop_projection_caches`
+drops `cairn.projection_extraction_cache` and
+`cairn.projection_embedding_cache`, unused since v3.0.0, with their grants
+and any rows they still hold. `cairn store migrate`
 applies every pending step in one transaction and prints, on success,
 `"outcome"` `created` (an empty database built to the head), `current`
 (already at the head) or `migrated` (with `"previous_schema_version"` and
 `"applied"`, the steps' names in order), always with `"schema_version"`,
 the version the catalogue now holds. A refused or interrupted migration
-rolls back to the version it found; running it again is safe. Serving
+rolls back to the version it found. The grants follow in a transaction of
+their own, so an error there, or a connection lost at the commit
+(`migration_outcome_unknown`), can leave the catalogue migrated; running the
+command again is safe in every case. The operator's procedure is
+[Upgrading across a schema version](#upgrading-across-a-schema-version). Serving
 never migrates, and `cairn store migrate` refuses while Cairn or another
 command owns the database (`catalogue_in_use`), as it refuses while a
 session such as a running backup holds a lock on a Cairn table past its
 lock timeout.
+
+`cairn backup` takes only a catalogue at the head; one behind is refused
+as `catalogue_schema_behind`. `cairn restore` accepts a bundle from any
+schema version of this release, loads it at that version and applies the
+pending steps before it activates the target; a bundle from a later release
+is `bundle_incompatible` (see
+[Bundles from an earlier schema version](backup-restore.md#bundles-from-an-earlier-schema-version)).
 
 Start-up (`serve`, `verify`, `bootstrap`, `recover`, `rebuild-index`,
 `repair-index`) compares the catalogue's definition with each packaged
@@ -193,7 +378,7 @@ version's. Each refusal is exit 3, printed by `serve`, `rebuild-index` and
 
 | Code | Meaning | Remedy | `cairn store migrate` |
 |---|---|---|---|
-| `catalogue_schema_behind` | the definition is an earlier version's of this release | stop Cairn and take a backup with the release that last served this database, before switching to this release (this release's `cairn backup` refuses a catalogue behind it); then run `cairn store migrate` with this release | applies the pending steps |
+| `catalogue_schema_behind` | the definition is an earlier version's of this release | stop Cairn and take a backup with the release that last served this database, before switching to this release (this release's `cairn backup` refuses a catalogue behind it as `catalogue_schema_behind`); then run `cairn store migrate` with this release | applies the pending steps |
 | `catalogue_schema_ahead` | the recorded history holds this release's versions and claims one past its head | this database was migrated by a later Cairn release: run that release. Downgrade is not supported; to go back, restore a backup taken before the upgrade, with the release that took it | refused the same way, exit 4, its `hint` naming both versions |
 | `catalogue_definition_mismatch` | the definition is no version of this release: it was changed outside the migration runner | restore a backup, or recreate the database | refused the same way, exit 4 |
 
@@ -267,7 +452,6 @@ stopped, then start it again.
 | `CREATE` on that schema for `PUBLIC` or `cairn_app` | `extension_invalid` | refused | `REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC, cairn_app` |
 | No `USAGE` on that schema for `cairn_owner` | `migration_execution_failed` (the vector tables cannot be created) | refused | `GRANT USAGE ON SCHEMA <schema> TO cairn_owner` |
 | No `USAGE` on that schema for `cairn_app` or `cairn_backup` | not checked | refused | `GRANT USAGE ON SCHEMA <schema> TO cairn_app, cairn_backup` |
-| `cairn_app` without `USAGE` on the type `vector` | not checked | refused (the proof) | `GRANT USAGE ON TYPE <schema>.vector TO cairn_app` |
 | `cairn_owner` without `USAGE` on the type `vector` (only where `USAGE` on it was revoked from `PUBLIC`) | `migration_execution_failed` (the vector tables cannot be created) | not checked | `GRANT USAGE ON TYPE <schema>.vector TO cairn_owner` |
 | `cairn_app` without `EXECUTE` on `cosine_distance`, `vector_dims` or `vector_in` | not checked | refused (the proof) | `GRANT EXECUTE ON FUNCTION <schema>.cosine_distance(<schema>.vector, <schema>.vector) TO cairn_app`; `GRANT EXECUTE ON FUNCTION <schema>.vector_dims(<schema>.vector) TO cairn_app`; `GRANT EXECUTE ON FUNCTION <schema>.vector_in(pg_catalog.cstring, pg_catalog.oid, integer) TO cairn_app` |
 
@@ -294,8 +478,325 @@ earlier checks pass.
   start-up refuses with `store_extension_invalid` where the extension's
   metadata or a role's `USAGE` on its schema fails start-up's rules, and
   otherwise as above with `catalogue_definition_mismatch`: the old
-  definition is met before the proof, so a missing `USAGE` on the type or
-  `EXECUTE` on a routine is not reported for an old database.
+  definition is met before the proof, so a missing `EXECUTE`
+  on a routine is not reported for an old database.
+
+## Upgrading across a schema version
+
+Follow this when the release you are moving to has a later
+[schema version](#schema-versions) than the one that serves now. v3.0.x and
+v3.1.x are at version 1; v3.2.0 is the first release at version 2. From
+v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
+instead. A [guided installation](#a-guided-installation) takes another route,
+below.
+
+These commands are for the reference Compose project of `deploy/compose`.
+For another PostgreSQL deployment, run the same `cairn` commands in the same
+order with your own tooling. Keep each release's checkout in its own
+directory and keep the old image and the pre-upgrade bundle until you have
+accepted the new release: going back needs both.
+
+Set these in a Bash shell, with your own paths, and again in every new shell.
+`instance_env` is the env file the project runs with; its `CAIRN_CONFIG_FILE`
+must be an absolute path. The configuration file and the database name are read
+from it, so the configuration's database line must be plain: two spaces,
+`database: ` and the name, without quotes or a comment. The block ends by
+printing the live database; if it prints `Stop` instead, correct what it names
+before going on. The password files, `$backups`
+and a bundle must meet the
+[ownership and mode requirements](backup-restore.md#in-the-reference-compose-project)
+for UID 65532; the owner password is mounted read-only, for the one command
+that needs it. If your project uses further Compose files, add them to the
+function.
+
+```sh
+old_release=/srv/cairn/v3.1.1
+new_release=/srv/cairn/v3.2.0
+instance_env=/srv/cairn/instance.env
+project=cairn
+backups=/srv/cairn/backups
+backup_password=/srv/cairn/secrets/cairn-backup-password
+owner_password=/srv/cairn/secrets/cairn-owner-password
+release="$old_release"
+config="$(sed -n 's/^CAIRN_CONFIG_FILE=//p' "$instance_env")"
+read_database() { sed -n 's/^  database: \([a-z0-9_]*\)$/\1/p' "$config"; }
+database="$(read_database)"
+compose() {
+  env -i PATH="$PATH" HOME="$HOME" \
+    docker --host unix:///var/run/docker.sock compose \
+    --env-file "$release/deploy/images.lock" --env-file "$instance_env" \
+    -p "$project" -f "$release/deploy/compose/compose.yaml" \
+    -f "$release/deploy/compose/compose.postgres.yaml" "$@"
+}
+take_backup() {
+  compose run --rm --no-deps -T \
+    -v "$backup_password":/run/cairn-backup-password:ro \
+    -v "$backups":/backups \
+    cairn backup --config /etc/cairn/config.yaml --output /backups \
+    --backup-password-file /run/cairn-backup-password
+}
+confirm_live() {
+  database="$(read_database)"
+  container="$(docker --host unix:///var/run/docker.sock ps -aq \
+    --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.service=cairn \
+    --filter label=com.docker.compose.oneoff=False)"
+  mounted="$(docker --host unix:///var/run/docker.sock inspect --format \
+    '{{range .Mounts}}{{if eq .Destination "/etc/cairn/config.yaml"}}{{.Source}}{{end}}{{end}}' \
+    "$container")"
+  if [ -n "$database" ] && [ "$mounted" = "$config" ]; then
+    echo "Live database: $database"
+  else
+    echo "Stop: Cairn uses '$mounted'; selected '$config', database '$database'" >&2
+    return 1
+  fi
+}
+confirm_live
+```
+
+1. Build the new image, under the name its `images.lock` gives. Nothing that
+   is running changes. The two releases must name different images, or the
+   build would replace the old one.
+
+   ```sh
+   image_name() { sed -n 's/^CAIRN_IMAGE=//p' "$1/deploy/images.lock"; }
+   if [ "$(image_name "$old_release")" = "$(image_name "$new_release")" ]; then
+     echo "Stop: both releases name the same image" >&2
+   else
+     docker build --pull=false --tag "$(image_name "$new_release")" "$new_release"
+   fi
+   ```
+
+2. Pause every caller and scheduled job, then take a backup with the current
+   image. Copy the bundle off the host and
+   [check the copy](guided-installation.md#check-a-bundle). The new image
+   cannot take this backup: it refuses the old schema.
+
+   ```sh
+   take_backup
+   ```
+
+3. Stop Cairn, leave PostgreSQL running, and keep the result of `verify` to
+   compare with step 6.
+
+   ```sh
+   compose stop cairn
+   compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml
+   ```
+
+4. Select the new image. Every later `compose` command in this shell uses it.
+
+   ```sh
+   release="$new_release"
+   ```
+
+5. Migrate, and act on the outcome (below).
+
+   ```sh
+   confirm_live && compose run --rm --no-deps -T \
+     -v "$owner_password":/run/cairn-owner-password:ro \
+     cairn store migrate --config /etc/cairn/config.yaml \
+     --owner-password-file /run/cairn-owner-password
+   ```
+
+6. Verify, then start Cairn and check that it is ready and runs the new image.
+   The `curl` address is the instance's `CAIRN_HOST_PORT`.
+
+   ```sh
+   compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml
+   compose up -d --wait --wait-timeout 300 --no-deps --force-recreate cairn
+   compose ps cairn
+   curl --fail --silent --show-error http://127.0.0.1:8080/health/ready
+   ```
+
+7. Take a backup with the new image and export it, then resume callers. The
+   old release cannot restore this bundle.
+
+   ```sh
+   take_backup
+   ```
+
+| `store migrate` result | Meaning | Next |
+|---|---|---|
+| exit 0, `"outcome": "migrated"` | the pending steps were applied and committed | step 6 |
+| exit 0, `"outcome": "current"`, `schema_version` the new release's (2 for v3.2.0) | already migrated, for example by an earlier run | step 6 |
+| exit 0, `"outcome": "current"`, a lower `schema_version` | the old image ran, and nothing changed | steps 4 and 5 |
+| exit 0, `"outcome": "created"` | the configuration names an empty database, and an empty catalogue was built in it | stop: this is not your catalogue. Correct the configuration |
+| exit 3, `migration_outcome_unknown` | the connection failed during the commit, so the migration may or may not have committed | run step 5 again: it answers `current` if it had, `migrated` if not |
+| exit 4, `catalogue_in_use` | Cairn, a running backup or another command holds the database | stop it, then run step 5 again |
+| exit 4, `migration_leaves_schemas` with a `hint` | something outside Cairn's schemas changed meanwhile, for example another application's role settings on the same server; nothing was applied | run step 5 again; if it is refused again, find what makes the change |
+| any other error | a refusal, or a failure before or after the commit | fix the cause and run step 5 again, which is safe |
+
+The steps and the grants that follow them are two transactions, so an error
+does not prove that nothing was migrated. To find out, run `verify` with the
+old image: `catalogue_schema_ahead` means that the migration committed.
+
+If the new image is started before the migration, it changes nothing: it
+exits 3 with `catalogue_schema_behind`, and its restart policy repeats that.
+Run `compose stop cairn` and continue at step 5, or, if you have no backup
+yet, set `release="$old_release"` and begin at step 2.
+
+### Going back
+
+**Before the migration committed**, select the old image again. Nothing is
+lost.
+
+```sh
+release="$old_release"
+compose up -d --wait --wait-timeout 300 --no-deps --force-recreate cairn
+```
+
+**After it committed**, the old release refuses the catalogue with
+`catalogue_schema_ahead`, and there is no down-migration. Restore the
+pre-upgrade bundle with the old image into a new, empty database beside the
+migrated one. This loses every write made since the backup, and every
+credential or grant revoked since then is valid again.
+
+1. Pause callers. While the new release still serves, save the later writes you
+   want to keep. In each realm, `POST /v1/read-audit-events` with an empty
+   `scope_prefix` and with `after_sequence` set to that realm's `sequence` in
+   the pre-upgrade backup's `audit_boundary`; repeat with the returned
+   `next_after_sequence` until it is null. Events hold no content: read a fact
+   by its ID with `POST /memory/v2/history` and a payload with
+   `POST /v1/read-evidence`. Note the facts invalidated or corrected too, since
+   they come back as they were.
+
+2. Take a last backup, stop Cairn and list the revocations. Keep those later
+   than the pre-upgrade bundle. Save this as `revocations.sql`:
+
+   ```sql
+   SELECT revoked_at, 'credential' AS kind, credential_id AS id, reason_code
+     FROM cairn.credential_revocations
+   UNION ALL
+   SELECT revoked_at, 'grant', grant_id, reason_code FROM cairn.grant_revocations
+   ORDER BY 1;
+   ```
+
+   ```sh
+   release="$new_release"
+   take_backup
+   compose stop cairn
+   confirm_live && compose exec -T postgres sh -c \
+     'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -U postgres -d "$1"' \
+     sh "$database" < revocations.sql
+   ```
+
+3. Choose a name that no database on the server has yet. Save the SQL for
+   [a cluster that already has the three roles](backup-restore.md#the-target-a-dedicated-empty-database)
+   as `target.sql`, in the variant for the bundle's `pgvector_schema`, and
+   create the database:
+
+   ```sh
+   new_database=cairn_restored
+   sed "s/cairn_restored/$new_database/g" target.sql | compose exec -T postgres sh -c \
+     'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -q -U postgres -d postgres'
+   ```
+
+4. Switch the configuration to it, keeping a copy that names the migrated
+   database, and select the old image. Go on only if this prints the new name.
+
+   ```sh
+   if [ -n "$database" ] && [ -n "$new_database" ] &&
+     [ "$database" != "$new_database" ]; then
+     cp -p "$config" "$config.$database" &&
+       sed -i "s/^  database: $database\$/  database: $new_database/" "$config"
+   fi
+   release="$old_release"
+   confirm_live
+   ```
+
+5. Restore the bundle of step 2 of the upgrade, and verify. Compare the result
+   with the one kept in step 3 of the upgrade.
+   [`search_drift`](#refusals-as-the-operator-sees-them) with `missing` rows
+   is normal until Cairn has served for a while.
+
+   ```sh
+   bundle="$backups/cairn-backup-..."   # the directory that backup printed
+   compose run --rm --no-deps -T \
+     -v "$owner_password":/run/cairn-owner-password:ro \
+     -v "$bundle":/backup/bundle:ro \
+     cairn restore --config /etc/cairn/config.yaml --bundle /backup/bundle \
+     --owner-password-file /run/cairn-owner-password --attest-trusted-source
+   compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml
+   ```
+
+6. Start the old release with callers still paused. Revoke the listed
+   credentials and grants again, and re-enter or invalidate the facts you noted.
+   Only then resume callers.
+
+   ```sh
+   compose up -d --wait --wait-timeout 300 --no-deps --force-recreate cairn
+   ```
+
+The project's own configuration now names the restored database, so a later
+upgrade or return starts from it. Keep the migrated database, and the copy of the
+configuration that names it, until you no longer need them. With semantic
+search, the restored store
+[embeds its facts again](backup-restore.md#spend-after-a-restore).
+
+### A guided installation
+
+`cairn-install` has no in-place upgrade. It records the source checkout's path
+and content, builds the image from it and writes that image into the
+installation's `compose.yaml`. `resume` refuses a changed checkout or another
+`--source`, and `resume` and `rollback` refuse an edited `compose.yaml`. Do not
+run a newer image's `cairn store migrate` against the installation's database:
+the next `resume` puts the old image back, which then refuses the migrated
+catalogue with `catalogue_schema_ahead`. `rollback` stops the containers and
+keeps the data; it does not undo a migration.
+
+The supported route is to replace the installation: back it up with the old
+release, remove it, and restore the bundle with the new release's installer,
+which migrates it. Read
+[what a restore brings back](guided-installation.md#restore-from-a-backup)
+first. It gives a new administrator credential; callers' credentials keep
+working. **It does not bring back a managed Garden, its messages or its
+participants' names, so an installation whose Garden you must keep has no
+supported way across a schema step**: stay on the old release. `garden-upgrade`
+changes Garden alone.
+
+1. Leave the old checkout unchanged and put the new release in another
+   directory. Pause callers.
+2. Take the [backup](backup-restore.md#in-a-guided-installation), then stop
+   Cairn with the function that section defines: `installation stop cairn`.
+3. Follow
+   [Replace a damaged installation on the same host](guided-installation.md#replace-a-damaged-installation-on-the-same-host):
+   run `status` and `blitz` from the old checkout, and
+   `install --restore-from` from the new one. Between the two, the bundle is
+   the only copy of the data, so check its copy first.
+4. Take a backup, which the same guided command now makes with the new image,
+   then resume callers.
+
+To go back before the blitz, run `./cairn-install resume --name NAME` from the
+old checkout. To go back after it, which loses later writes and revocations as
+above:
+
+1. Pause callers and save the later writes, as in step 1 of
+   [Going back](#going-back).
+2. Take a last backup and stop Cairn, as in step 2 above. List the revocations,
+   with `revocations.sql` from [Going back](#going-back), before the blitz
+   deletes the database:
+
+   ```sh
+   installation exec -T postgres sh -c \
+     'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -U postgres -d cairn' \
+     < revocations.sql
+   ```
+
+3. Run `status` and `blitz` from the new checkout, then
+   `install --restore-from` from the old one, with the bundle taken before the
+   upgrade. The installer starts Cairn itself: keep callers paused.
+4. With the new administrator credential, revoke the listed credentials and
+   grants again. Re-enter or invalidate the facts you noted, then resume callers.
+
+## Semantic search: reaching the provider
+
+Cairn calls a compatible provider (`semantic.base_url`) directly from its own
+container and ignores the proxy variables there. There is no proxy setting for
+it, so the endpoint must be reachable from the container without one. Only the
+pinned OpenAI provider, which is used when `semantic.base_url` is not set, goes
+through a proxy: the one that `HTTPS_PROXY` names, or else `ALL_PROXY`.
+`NO_PROXY` has no effect.
 
 ## Semantic search: the embedding drift check
 
@@ -497,6 +998,36 @@ start.
   otherwise. It is set again at every start, so an alert on it survives a
   restart.
 
+### In diagnose
+
+From v3.2.0, `diagnose` with `include_embedding_drift` true (REST
+`POST /memory/v2/diagnose`, the memory MCP tool, or `cairn-memory --profile PATH
+check --embedding-drift`) shows the same state to any authenticated caller, whatever
+the scope. An index held for a confirmed drift answers, for example:
+
+```json
+{"status": "held", "drift_state": "confirmed", "detected_at": "2030-01-01T09:30:00.000000Z", "similarity": 0.5, "canary": 4}
+```
+
+`status` is `held` exactly when `cairn_embedding_drift_held` is 1. The other
+fields then hold the values of the drift row, as `embedding_drift_held` logs
+them: `detected_at` is when a confirmed drift was confirmed, or when a pending
+one was first seen; `similarity` is the lowest cosine; `canary` is that canary's
+position, the query side's first, then the document side's. Otherwise they are
+null and `status` is:
+
+- `not_held`: the index does not refuse semantic search. A mismatch still
+  awaiting its confirmation while serving refuses nothing, so it is not shown.
+- `undetermined`: semantic search is refused for another reason, for example
+  while a start is retried because the provider or the database did not answer.
+  The gauge is 0 then; read the `semantic_index_retrying` or
+  `semantic_index_refused` line for the reason.
+- `no_check`: no configured compatible provider, so no drift check.
+
+The value comes from what the running index holds in memory: `diagnose` reads no
+drift row and asks the provider nothing. `rebuild-index` runs with the server
+stopped, so the next start shows the hold lifted.
+
 ### Upgrading a store made before these tables
 
 A PostgreSQL database made on the preview baseline that lacked
@@ -511,12 +1042,11 @@ with `cairn store-move` from the stopped SQLite installation or the v0.11
 SQLite backup it came from, then upgrade; the first start then takes
 references with an empty index, as above.
 
-A PostgreSQL database on the v2.0.6 baseline opens on v3.0.0 in place without
-a schema migration. Before running `cairn derive-descriptors` on a database
-with v2.0.6's original grants, run `cairn store migrate` to apply the
-descriptor writer's grant. Future schema versions also use
-`cairn store migrate` (see "Schema versions"). No migration step is packaged
-in v3.0.0.
+A PostgreSQL database on the v2.0.6 baseline, which is schema version 1, opens
+on v3.0.x and v3.1.x in place without a schema migration; from v3.2.0,
+start-up refuses it until `cairn store migrate` has run. Before running
+`cairn derive-descriptors` on a database with v2.0.6's original grants, run
+`cairn store migrate` to apply the descriptor writer's grant.
 
 ## Semantic search: question vectors
 

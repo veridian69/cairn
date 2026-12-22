@@ -73,6 +73,8 @@ Rules:
   the command (`command_digest`, which covers the fact bodies) and over evidence
   payloads (`evidence_digest`), so a holder can confirm a guessed body or
   payload by hashing it; short or predictable content is practical to confirm.
+  An `idempotency_conflict` event carries no command digest: the secret
+  screen need not have read the refused command (22 December 2026).
   Grant `audit-read` only to principals already trusted to read the content at
   that prefix. (Accepted by Operator on 8 November 2026; keyed digests for new
   events remain the remedy should `audit-read` be delegated more widely.)
@@ -186,6 +188,11 @@ Each Cairn instance also owns one reserved local-only instance audit chain for
 attempts which cannot be bound safely to an existing realm, including a
 malformed or unknown realm request. Such an event stores only safe metadata
 and a request fingerprint; it never copies the untrusted realm or scope text.
+The event stores no fingerprint either when the secret screen refuses an
+addressing field, when a `/memory/v2` request is refused before screening, or
+when authentication fails without a single `Bearer` header that holds a
+well-formed token (Operator, 22 December 2026; the token format added by Spike,
+see I-53).
 The instance chain is visible only to local verification and backup evidence
 in v0.1. A realm-bound `audit-read` grant cannot access it, and recording an
 attempt there never creates or reserves a realm.
@@ -301,6 +308,80 @@ From v2.0.2 (Operator's rulings, 9 December 2026):
   always required the variant, so such a key previously failed as
   `internal_error`.
 
+From v3.2.0:
+
+- `diagnose` accepts an optional boolean `include_embedding_drift`, default
+  false. When it is true the answer carries `embedding_drift`; otherwise the key
+  is absent and the answer is exactly as before, a drift hold included.
+  `embedding_drift.status` is `held` while semantic search is refused for
+  embedding drift; `not_held` while the index does not refuse it; `undetermined`
+  while it is refused for another reason; `no_check` where the instance has no
+  drift check. Held, `drift_state` (`pending` or `confirmed`), `detected_at`,
+  `similarity` and `canary` describe the drift that holds; otherwise all four
+  are null. `canary` is a position, never the canary's text. The state is the
+  instance's, does not depend on the scope or on any grant, and says nothing
+  about stored memory.
+- A `recall` with `max_hit_bytes` searches at most 4,194,304 body bytes for
+  excerpts. Eligible facts left out at that bound are counted in the new
+  `omitted` field `excerpt_skipped`, never in `budget_skipped`. The field is
+  absent when there are none, so a `recall` within the bound answers exactly as
+  before; the memory surface's `recall`, below, gives the rule.
+- A fresh ingest whose `observed_at`, `valid_from` or `valid_to` is an instant
+  UTC cannot represent (outside years 1 to 9999) is refused as
+  `invalid_validity` too, by the rules above for naming it.
+- Text that has no UTF-8 form (a lone surrogate, which JSON can write as an
+  escape) is never repeated in a response. On both MCP endpoints a frame whose
+  `id`, or any object key, holds one is `invalid_request` before any tool
+  runs; a refused `id` is answered as null. A duplicated key that holds one is
+  named in `field_path` with the surrogate written as its escape.
+- Such text in the `query` of `/v1` `retrieve`, or in the top-level `realm_id`
+  of an administration operation or `read-audit-events`, is `invalid_request`,
+  where it was `internal_error`. The query is refused only once the `retrieve`
+  grant is proven; the realm identifier before any grant is looked at, as every
+  malformed one is. Text of this kind in which the secret screen also finds
+  something, there or in `create-grant`'s `grant.realm_id`, is
+  `invalid_request` too, where it was `internal_error`.
+- On both MCP endpoints a frame whose objects and arrays nest more than 128
+  deep, the frame itself counted, is `invalid_request` before any tool runs.
+  No tool arguments Cairn accepts make the frame nest more than 11 deep.
+- On both MCP endpoints a frame with a `result` or `error` member is
+  `invalid_request`, whatever else it holds: a call is not also an answer.
+- A `recall-page` continuation refuses every field but `scope`, `cursor`,
+  `budget` and `limit` as `unknown_field`, whatever its value.
+- `invalidate` treats a fact, or a `superseded_by`, recorded after the
+  request's evaluation time as one that does not exist: `authorisation_denied`.
+  This needs a server clock that is behind that fact's recording time. It holds
+  for a retry too, so until the clock passes that time, repeating a committed
+  `invalidate` is denied instead of answered from its receipt.
+- An `internal_error` on an operation that takes an idempotency key has the
+  retry class `same-request`, where it was `never`, once this request has
+  committed the caller's write, or may have, or the connection dropped at the
+  commit. That holds on every transport, `/v1` included. Repeating the call
+  with the same key and the same arguments returns the stored result or
+  performs what is missing, and writes nothing twice; until a repeat succeeds
+  the write may not be saved, or, for `turn-commit`, only part of it. A repeat
+  passes the same checks as any other replay, so it can still be refused, as
+  when a grant has been revoked meanwhile. The plaintext of an issued
+  credential is not stored, so a repeat that returns the stored result of
+  `issue-credential` has none. If the fault is in building the answer the
+  repeat can fail in the same way, so a client bounds its repeats. An
+  `internal_error` before the commit, for a commit the database refused, after
+  a refusal's or a read's audit event, or on any operation without a key stays
+  `never`. The code, message and HTTP status do not change.
+- An exact repeat of a committed `session-open`, `turn-begin`, `turn-prepare`,
+  `turn-abandon`, `visit-issue`, `visit-acknowledge`, `propose` or
+  `proposal-reject` returns the stored result even if a content rule added
+  since, the secret screen included, would refuse it now (Operator's ruling,
+  22 December 2026). `ingest`, `turn-commit` and `proposal-accept` already did.
+  Still checked first, on a repeat too: wire shape, the secret screen over the
+  request's addressing (the realm, kinds and identifiers of `scope` and
+  `target_scope`), authorisation, and that the target scope of `propose` is
+  allowed for its source. For `turn-prepare`, `turn-abandon`, `propose` and
+  `proposal-reject`, anything but an exact repeat is checked in full, under a
+  used key too: content the rules refuse gets that refusal, not
+  `idempotency_conflict`, and no digest of it is recorded. A refused request
+  stores nothing, so its repeat is checked afresh.
+
 The memory surface's `remember` may supersede in the same call. Each item of
 `facts` may carry `supersedes`, the identities (at most 100 in the call, none
 named twice) of facts the new fact replaces, and optionally
@@ -391,8 +472,8 @@ writer lock, and the caller holds every grant at admission.
   retrieve standing is lost as well, both denials can instead be recorded on
   the instance chain.
 
-The result then carries `supersessions`, pairing each such new fact with the
-facts it superseded; it is absent otherwise, so a remember without
+With `full_receipts` (below) the result then carries `supersessions`, pairing
+each such new fact with the facts it superseded; it is absent otherwise, so a remember without
 `supersedes` is unchanged, as is the contract `ingest` operation. A disclosed
 memory fact (in `recall`, `recall-page`, `history` and `suggest`) carries
 `supersedes`, at most 16 identities, sorted, of facts the caller may see that
@@ -418,12 +499,28 @@ under the writer lock, with field paths `facts[i].subject`,
 `facts[i].questions[j]` and `facts[i].identifiers[j]`; a finding is
 `secret_rejected` and stores nothing. The idempotency digest covers
 descriptors only when some fact carries them, so a remember without them
-keeps its digest. Every newly committed `remember` result, a plain one
-included, carries `advice`: for each new fact saved without `questions`, its
-`fact_id` with the closed code `descriptors_absent`, and `[]` when every
-new fact has questions. The contract `ingest` operation omits `advice`.
-A replay returns the result as stored, including any historical omission
-of `advice`.
+keeps its digest. A newly committed `remember` result carries `advice`
+only when the request sets `advise` to true (default false): for each new
+fact saved without `questions`, its `fact_id` with the closed code
+`descriptors_absent`, and `[]` when every new fact has questions. `advise`
+is not part of the idempotency digest. The contract `ingest` operation omits
+`advice`. A replay returns `advice` as stored, or none if none was.
+
+A successful `remember` returns a short envelope unless the request sets
+`full_receipts` to true (default false): `outcome`, `result` with `fact_ids`,
+`fact_indexes`, `evidence_id` when evidence was supplied and `advice` when it
+applies, and `audit_sequence`, the sequence of this call's event in the
+realm's audit chain. With `full_receipts` it returns the common mutation
+envelope, whose `result` also carries `fact_indexes`. `full_receipts` is not
+part of the idempotency digest and changes nothing that is stored or audited.
+Refusals and failures do not depend on it. `fact_indexes` holds, per
+`fact_ids` entry, the index of the submitted fact it was saved from, or null
+when submitted facts with the same body, validity, descriptors and
+`supersedes` leave it unproved. The stored result holds the fact IDs sorted
+and not their order, so a replay derives the indexes from the stored facts,
+whichever release stored the result. The contract `ingest` operation has
+none of these fields.
+
 The stored result of a `remember` with descriptors also records, per
 described fact, the SHA-256 of its stored descriptor bytes; it is not part
 of the public result. The verifier takes such a record only from an
@@ -448,8 +545,8 @@ Descriptors never appear in a `recall`, `recall-page` or `suggest` hit. The
 tables `fact_descriptors` and `fact_derived_descriptors` exist only on
 PostgreSQL, and a backup carries them.
 
-The memory surface's `recall` accepts two optional request fields;
-either may be absent, and an explicit null is refused as `invalid_request`.
+The memory surface's `recall` accepts three optional request fields;
+any may be absent, and an explicit null is refused as `invalid_request`.
 `max_hit_bytes`, 256 to 65,536, caps one hit's body in UTF-8 bytes. A hit
 whose body is longer comes in the excerpt form: `excerpt` (`text`, `start`,
 `end`) and `body_bytes`, the body's length in UTF-8 bytes, in place of `body`.
@@ -490,6 +587,26 @@ fact costs more than its `body_bytes`. Choose a budget comfortably above
 budget. At the default of 16,384 bytes a fact whose record is longer is
 omitted.
 
+`detail`, whose only value is `brief`, shortens every hit to `fact_id`,
+`trust` and `body`, or with `max_hit_bytes` `excerpt` and `body_bytes` for a
+longer body (Operator's ruling, 22 December 2026). A brief hit also carries each of
+these fields, and only when it applies, so that it cannot pass for more than
+it is: `has_disagreement` (always true) when a disagreement that the caller
+may see names the fact; `superseded_by` and `invalidated_at` on a predecessor
+shown in `history` intent; `valid_from` and `valid_to` when the fact has them,
+whether or not the time has passed; and `classification` when it is
+`restricted`, absent on any other fact. It leaves out scope, source,
+`recorded_at`, `relevance_score` and `supersedes`: read the fact with
+`history` for those. `disagreements` and `resolutions` are empty in a brief
+response, and the flags stand for them. Everything else in the response is
+still there, `semantic_degraded`, `budget_exhausted` and every count in
+`omitted` included, counted for the brief answer. `best_skipped_score` then
+has no hit score beside it to be compared with. The byte budget counts the
+brief records, so more of them fit; ranking and eligibility do not depend on
+`detail`. Every `intent` works with it. `recall-page`, `history` and `suggest`
+do not accept `detail` and refuse it as `invalid_request`. A request without
+`detail` gets the same bytes as before.
+
 Every `recall` response carries `omitted`, counted over eligible facts: those
 in scope that the caller may read and that pass `trust_filters` and
 `relevant_only`. With `relevant_only` false, facts that do not match the query
@@ -497,7 +614,8 @@ are eligible too, whatever their age. `not_returned` counts eligible facts not
 returned; `budget_skipped`, how many of those did not fit the budget (when it
 is above zero, `budget_exhausted` is true; `budget_exhausted` can also be true
 with it at zero when a hit was returned and its relationship context was cut);
-and `skipped_higher_ranked` is true when one of them ranked above a returned
+and `skipped_higher_ranked` is true when a fact counted in it or in
+`excerpt_skipped` ranked above a returned
 hit. `folded` lists the identities of at most 16 eligible facts folded as near
 duplicates into a higher-ranked hit that this response returns, in ranking
 order, and the audit event records them as referenced facts: among the first 64
@@ -512,8 +630,9 @@ facts without content tokens fold only when their bodies are identical. Promoted
 after the tenth hit because three hits above them already share their
 subject; they are still returned when the budget allows and are not counted
 in `not_returned`. It is always 0 from this server. `best_skipped_score` is
-the highest `relevance_score` among the facts counted in `budget_skipped`,
-the score each would show if returned, and null when `budget_skipped` is 0.
+the highest `relevance_score` among the facts counted in `budget_skipped` or
+`excerpt_skipped`, the score each would show if returned, and null when there
+are none.
 Folded facts and predecessors never feed it. Displayed scores never rise down
 the ranking and a predecessor shows its successor's score, so when a hit is
 returned and `skipped_higher_ranked` is false it is at most the lowest
@@ -521,6 +640,21 @@ returned score. It
 says how strong the best hit the caller did not see is, compared with those
 it did: page on if it is close to the last hit's score. It is not a
 probability, and it does not say whether the skipped facts hold an answer.
+`excerpt_skipped` is present only when it is above 0: absent means none. Only a
+request with `max_hit_bytes` can have any. Such a request searches at most
+4,194,304 bytes of bodies for their excerpts, counting each searched body whole. In ranking order, a hit is counted in `budget_skipped`
+without a search when the sizes of its record and of its longest word and gap
+show that no excerpt of it can fit the remaining budget. Any other hit longer
+than the cap is searched if its whole body fits
+what is left of the bound, and is otherwise left out and counted in
+`excerpt_skipped`, because whether its excerpt fits is not known. Later hits
+are still considered. The bound counts bytes, not time, so equal requests over
+equal facts get equal answers. It covers 64 bodies of the largest size, more
+than the first three hits of a ranking and all the predecessors shown after
+them, so no predecessor is left out at it. A fact left out at the bound is in
+`not_returned` and does not set `budget_exhausted`. Read it with `recall-page`:
+a larger budget does not bring it back, nor does a `recall` without
+`max_hit_bytes`, whose budget the whole bodies ranked above it fill first.
 The counts and the score cover only facts the caller may read. A predecessor shown in
 `history` intent (below) is disclosed but is not an eligible fact: no counter
 includes it, and one that does not fit the budget is not shown and sets

@@ -1332,8 +1332,9 @@ def _statement(start: str) -> str:
     return "\n".join(statement) + "\n"
 
 
-STUB = """import json, os, sys
+STUB = """import json, os, stat, sys
 record = {
+    "stdin_is_a_pipe": stat.S_ISFIFO(os.fstat(0).st_mode),
     "argv": sys.argv[1:],
     "stdin": sys.stdin.buffer.read().decode("latin-1") if sys.argv[1] == "scan" else "",
     "component_in_environment": "component" in os.environ,
@@ -1432,14 +1433,40 @@ def test_the_scan_call_sites_pass_only_on_the_helpers_proof(
         assert len(_records(tmp_path / "record")) == 1
 
 
-def test_a_here_string_that_cannot_be_set_up_fails_the_call_site(
+# Bash before 5.1 keeps every here-string in a temporary file; later versions
+# do the same for one longer than a pipe holds. So a secret this long shows on
+# any version whether the script feeds it through a pipe.
+LONGER_THAN_A_PIPE = 100_000
+
+
+def test_the_scanned_component_reaches_the_helper_through_a_pipe(
     stub_repo: Path, tmp_path: Path
 ) -> None:
-    """With no descriptor left for the here-string, bash runs nothing and
-    answers 1: the script's own call site must take it as a failure."""
+    completed = _bash(
+        _harness(stub_repo, SCAN_BODY), tmp_path, ["s" * LONGER_THAN_A_PIPE]
+    )
+    assert completed.returncode == 0, completed.stderr
+    records = _records(tmp_path / "record")
+    assert [len(record["stdin"]) for record in records] == [LONGER_THAN_A_PIPE + 1] * 2
+    assert [record["stdin_is_a_pipe"] for record in records] == [True, True]
+
+
+def test_no_secret_is_in_a_here_string_or_here_document() -> None:
+    names = r"component|token|secret|bootstrap_\w+|recovery_\w+"
+    fed = re.compile(rf"<<<.*\$\{{?(\w*({names}))\b")
+    assert fed.search('jq . <<<"$bootstrap_output"')
+    assert [line for line in SMOKE_TEXT.splitlines() if fed.search(line)] == []
+    assert re.findall(r"<<-?\s*['\"\\]?\w+", SMOKE_TEXT.replace("<<<", "")) == []
+
+
+def test_a_pipe_that_cannot_be_set_up_fails_the_call_site(
+    stub_repo: Path, tmp_path: Path
+) -> None:
+    """With no descriptor left for the pipe, bash runs nothing and ends the
+    script itself: a failure, and never a pass."""
     body = SCAN_BODY.replace("require_secret", "ulimit -n 3\nrequire_secret", 1)
     completed = _bash(_harness(stub_repo, body), tmp_path, [SECRET.decode()])
-    assert completed.returncode == 1
+    assert completed.returncode != 0
     assert b"reached" not in completed.stdout
     assert _records(tmp_path / "record") == []
 
@@ -1692,9 +1719,432 @@ def test_every_call_site_fails_on_any_non_zero_status_without_reading_it() -> No
     assert len(scans) == 2 and len(cleanups) == 2 and len(selfchecks) == 2
     for scan_site in scans:
         assert scan_site.startswith('"${smoke_checks[@]}" scan ')
-        assert re.search(r'<<<"\$component" \|\| fail "[^"]+"$', scan_site)
+        assert re.search(r' \|\| fail "[^"]+"$', scan_site)
     round_trip, trap = sorted(cleanups, key=lambda s: s.startswith("if"))
     assert re.fullmatch(
         r'"\$\{smoke_checks\[@\]\}" cleanup .* \|\| fail "[^"]+"', round_trip
     )
     assert trap.startswith('if ! "${smoke_checks[@]}" cleanup ')
+
+
+# ------------------------------------- the minted tokens out of Docker's logs
+
+
+@pytest.mark.parametrize(
+    "start, end, output",
+    [
+        ("bootstrap_output=", "bootstrap_secret=", "bootstrap_token"),
+        ("recovery_output=", "recovery_secret=", "recovery_token"),
+    ],
+)
+def test_the_one_offs_that_mint_a_token_run_without_logging_and_still_return_it(
+    tmp_path: Path, start: str, end: str, output: str
+) -> None:
+    """Docker's default driver would keep the token each prints. The script's
+    own statements run against a docker that prints one, with enough after it
+    that only a pipe keeps the output out of a temporary file."""
+    token = f"cairn1.{uuid.uuid4()}.{'A' * 43}"
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    docker = stub / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" >"{tmp_path}/argv"\n'
+        f'printf \'{{"token": "%s", "pad": "%0{LONGER_THAN_A_PIPE}d"}}\\n\' \'{token}\' 0\n'
+    )
+    docker.chmod(0o755)
+    jq = stub / "jq"
+    jq.write_text(
+        "#!/bin/sh\n"
+        f'[ -p /dev/stdin ] && echo pipe >>"{tmp_path}/jq-stdin"\n'
+        f'exec "{shutil.which("jq")}" "$@"\n'
+    )
+    jq.chmod(0o755)
+    first = SMOKE_TEXT.index(f'\n{start}"$(')
+    minting = SMOKE_TEXT[first : SMOKE_TEXT.index(f"\n{end}", first)]
+    completed = _bash(
+        "set -euo pipefail\n"
+        "IMAGE=img smoke_network=net secrets_volume=vol\n"
+        "bootstrap_container=one recovery_container=two\n"
+        "config_one=/c data_one=/d credentials_one=/k\n"
+        + "".join(
+            _function(name)
+            for name in (
+                "fail",
+                "docker_bounded",
+                "store_mount",
+                "run_administration_command",
+                "require_i62_token",
+            )
+        )
+        + minting
+        + f"\nprintf '%s' \"${output}\"\n",
+        tmp_path,
+        PATH=f"{stub}:{os.environ['PATH']}",
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.decode() == token
+    assert (tmp_path / "jq-stdin").exists(), "the token was in a temporary file"
+    options = (tmp_path / "argv").read_text().splitlines()
+    options = options[: options.index("img")]
+    assert ("--log-driver", "none") in zip(options, options[1:], strict=False)
+
+
+@pytest.mark.parametrize(
+    "prints, status, says",
+    [
+        ("refusal", 4, ""),
+        ("token", 0, "duplicate bootstrap exited 0, expected 4"),
+        ("token", 4, "duplicate bootstrap unexpectedly produced stdout"),
+        ("token-on-stderr", 4, "duplicate bootstrap did not report realm_exists"),
+        ("refusal", 125, "duplicate bootstrap exited 125, expected 4"),
+    ],
+)
+def test_a_duplicate_bootstrap_that_mints_a_token_leaves_it_nowhere(
+    tmp_path: Path, prints: str, status: int, says: str
+) -> None:
+    """The script's own statements run against a docker that prints a token
+    or the refusal. Only the refusal, with status 4, passes."""
+    token = f"cairn1.{uuid.uuid4()}.{'A' * 43}"
+    stub, smoke_root = tmp_path / "bin", tmp_path / "smoke"
+    stub.mkdir()
+    smoke_root.mkdir()
+    output = {
+        "refusal": """echo '{"code": "realm_exists"}' >&2""",
+        "token": f"""echo '{{"token": "{token}"}}'; """
+        """echo '{"code": "realm_exists"}' >&2""",
+        "token-on-stderr": f"""echo '{{"token": "{token}"}}' >&2""",
+    }[prints]
+    docker = stub / "docker"
+    docker.write_text(f"#!/bin/sh\n{output}\nexit {status}\n")
+    docker.chmod(0o755)
+    first = SMOKE_TEXT.index("\nprintf 'Refusing a duplicate bootstrap")
+    refusing = SMOKE_TEXT[first : SMOKE_TEXT.index("\nprintf 'Recovering", first)]
+    completed = _bash(
+        "set -euo pipefail\n"
+        f"IMAGE=img smoke_network=net secrets_volume=vol smoke_root={smoke_root}\n"
+        "bootstrap_conflict_container=one\n"
+        "config_one=/c data_one=/d credentials_one=/k\n"
+        + "".join(
+            _function(name)
+            for name in (
+                "fail",
+                "docker_bounded",
+                "store_mount",
+                "run_administration_command",
+            )
+        )
+        + refusing
+        + "\necho reached\n",
+        tmp_path,
+        PATH=f"{stub}:{os.environ['PATH']}",
+    )
+    assert says.encode() in completed.stderr
+    assert completed.returncode == (1 if says else 0), completed.stderr
+    assert completed.stdout.endswith(b"reached\n") is not bool(says)
+    kept = b"".join(path.read_bytes() for path in smoke_root.iterdir())
+    assert token.encode() not in kept + completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("status", [0, 1, 124])
+def test_a_postgres_command_helper_that_prints_and_then_fails_fails_the_smoke(
+    tmp_path: Path, status: int
+) -> None:
+    """The helper can print every argument and still exit non-zero, or be
+    stopped by its time limit. The server must not start on that."""
+    started = tmp_path / "started"
+    completed = _bash(
+        "set -euo pipefail\n"
+        f"IMAGE=img repo_root=/r smoke_root={tmp_path} smoke_network=net\n"
+        "secrets_volume=vol helper_container=h postgres_container=p\n"
+        + _function("fail")
+        + _function("start_catalogue_store")
+        + "pinned_postgres_image() { echo postgres; }\n"
+        "require_postgres_image() { :; }\n"
+        "run_store_command() { :; }\n"
+        "prepare_store_volume() { :; }\n"
+        "docker_bounded() {\n"
+        f'\tif [[ "$*" == *--detach* ]]; then printf "%s\\n" "$@" >{started}; fi\n'
+        "}\n"
+        "postgres_command() {\n"
+        f"\tprintf '%s\\0' postgres -c 'log_line_prefix=a b'; return {status}\n"
+        "}\n"
+        "start_catalogue_store\necho reached\n",
+        tmp_path,
+    )
+    if status == 0:
+        assert (completed.returncode, completed.stdout) == (0, b"reached\n")
+        assert started.read_text().splitlines()[-4:] == [
+            "postgres",
+            "postgres",
+            "-c",
+            "log_line_prefix=a b",
+        ]
+    else:
+        assert (completed.returncode, completed.stdout) == (1, b"")
+        assert b"could not read the postgres command" in completed.stderr
+        assert not started.exists()
+
+
+# ----------------------------------- a failed MCP request is a failed smoke
+
+
+MCP_CURL = """import json, os, sys
+url = sys.argv[-1]
+state = os.environ["STUB_RECORD"]
+if url.endswith("/v1/mcp"):
+    data = json.loads(sys.argv[sys.argv.index("--data") + 1])
+    name = data["params"]["name"]
+    digests = json.loads(os.environ["STUB_DIGESTS"])
+    content = {
+        "ingest": {"mutation_receipt": {"mutation_id": "m1"}},
+        "read-audit-events": {
+            "events": [{"mutation_id": "m1", "action_code": "ingest"}]
+        },
+        "instance": digests,
+    }[name]
+    answer = {"jsonrpc": "2.0", "id": 1,
+              "result": {"isError": False, "structuredContent": content}}
+else:
+    name = "rest"
+    answer = json.loads(os.environ["STUB_DIGESTS"])
+sys.stdin.read()
+with open(state, "a") as out:
+    out.write(json.dumps({"tool": name}) + "\\n")
+sys.stdout.write(json.dumps(answer) + "\\n200")
+sys.stdout.flush()
+sys.exit(18 if name == os.environ["STUB_FAILS"] else 0)
+"""
+
+
+def _run_mcp_checks(
+    tmp_path: Path, function: str, fails: str
+) -> subprocess.CompletedProcess[bytes]:
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    curl = stub / "curl"
+    curl.write_text(f"#!{sys.executable} -I\n" + MCP_CURL)
+    curl.chmod(0o755)
+    digests = {
+        key: (ROOT / "contracts" / f"{name}.json.sha256").read_text().split()[0]
+        for key, name in (
+            ("contract_digest", "cairn-openapi-v1"),
+            ("mcp_contract_digest", "cairn-mcp-tools-v1"),
+        )
+    }
+    return _bash(
+        f"set -euo pipefail\nrepo_root={ROOT}\ncontainer_suffix=test\n"
+        + "".join(
+            _function(name)
+            for name in (
+                "fail",
+                "smoke_curl",
+                "mcp_call",
+                "mcp_structured",
+                function,
+            )
+        )
+        + f"{function} http://x cairn1.token-for-test\necho reached\n",
+        tmp_path,
+        PATH=f"{stub}:{os.environ['PATH']}",
+        STUB_DIGESTS=json.dumps(digests),
+        STUB_FAILS=fails,
+    )
+
+
+@pytest.mark.parametrize(
+    "function, tool",
+    [
+        ("require_mcp_round_trip", "ingest"),
+        ("require_mcp_round_trip", "read-audit-events"),
+        ("require_both_digests_on_both_transports", "instance"),
+    ],
+)
+def test_an_mcp_request_that_answers_and_then_fails_fails_the_smoke(
+    tmp_path: Path, function: str, tool: str
+) -> None:
+    """curl can print a whole valid answer and still exit non-zero."""
+    (tmp_path / "good").mkdir()
+    (tmp_path / "bad").mkdir()
+    good = _run_mcp_checks(tmp_path / "good", function, "")
+    assert (good.returncode, good.stdout) == (0, b"reached\n"), good.stderr
+    bad = _run_mcp_checks(tmp_path / "bad", function, tool)
+    assert (bad.returncode, bad.stdout) == (1, b"")
+    assert f"the MCP {tool} request did not complete".encode() in bad.stderr
+    assert _records(tmp_path / "bad" / "record")[-1] == {"tool": tool}
+
+
+# ------------------------------------------ the bearer token off the argv
+
+
+def _names_curl_outside_the_helper(text: str) -> list[str]:
+    """The lines that name curl anywhere but in smoke_curl, in whatever
+    form: quoted, by path, behind ``command`` or in a comment."""
+    return re.findall(
+        r"^.*\bcurl\b.*$", text.replace(_function("smoke_curl"), "", 1), re.MULTILINE
+    )
+
+
+def test_only_the_helper_runs_curl() -> None:
+    """An argument is visible to every local user in the process list, so
+    every request goes through smoke_curl, which keeps the token out of
+    them; the tests below hold the helper to that."""
+    assert SMOKE_TEXT.count(_function("smoke_curl")) == 1
+    assert _names_curl_outside_the_helper(SMOKE_TEXT) == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'curl --silent -H "Authorization: Bearer $bootstrap_token" "$base_url/x"',
+        '/usr/bin/curl --silent -H "Authorization: Bearer $token" "$base_url/x"',
+        'command curl --config - "$base_url/x"',
+        '"curl" -H "$auth" "$base_url/x"',
+        "curl \\\n\t--silent \\\n\t$url",
+        "smoke_curl() { curl $@; }",
+    ],
+)
+def test_curl_outside_the_helper_is_refused_in_every_form(call: str) -> None:
+    assert _names_curl_outside_the_helper(f"{SMOKE_TEXT}{call}\n")
+
+
+TOKEN = "cairn1.token-for-test"
+
+
+@dataclass
+class Request:
+    completed: subprocess.CompletedProcess[bytes]
+    argv: list[str] | None  # None when curl never ran
+    stdin: str
+
+    def safe(self) -> bool:
+        """curl ran and got the token on standard input, and only there."""
+        return (
+            self.completed.returncode == 0
+            and self.argv is not None
+            and self.argv[0] == "--disable"
+            and TOKEN not in "\n".join(self.argv)
+            and self.argv[self.argv.index("--config") + 1] == "-"
+            and self.stdin == f'header = "Authorization: Bearer {TOKEN}"\n'
+            and TOKEN.encode() not in self.completed.stdout + self.completed.stderr
+        )
+
+
+def _request(
+    tmp_path: Path,
+    *,
+    call: str = 'mcp_call http://x "$1" instance "{}"',
+    old: str = "",
+    new: str = "",
+) -> Request:
+    """``call`` against a curl that records what it was given, with ``old``
+    replaced by ``new`` in the script's own functions."""
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    curl = stub / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" >"{tmp_path}/argv"\n'
+        f'cat >"{tmp_path}/stdin"\n'
+        'printf "{}\\n200"\n'
+    )
+    curl.chmod(0o755)
+    functions = "".join(_function(name) for name in ("fail", "smoke_curl", "mcp_call"))
+    if old:
+        assert functions.count(old) == 1
+        functions = functions.replace(old, new)
+    completed = subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\n{functions}{call}\n", "bash", TOKEN],
+        env={"PATH": f"{stub}:{os.environ['PATH']}"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    ran = (tmp_path / "argv").exists()
+    return Request(
+        completed,
+        (tmp_path / "argv").read_text().splitlines() if ran else None,
+        (tmp_path / "stdin").read_text() if ran else "",
+    )
+
+
+def test_the_bearer_header_reaches_curl_on_stdin_only(tmp_path: Path) -> None:
+    request = _request(tmp_path)
+    assert request.safe(), request.completed.stderr
+
+
+def test_the_token_is_printed_by_the_shell_itself() -> None:
+    """An external printf would hold the token in its own argument list."""
+    printfs = re.findall(r"^.*printf '.*$", _function("smoke_curl"), re.MULTILINE)
+    assert [line.split("'")[0].strip() for line in printfs] == ["builtin printf"]
+
+
+def test_an_anonymous_request_carries_no_header(tmp_path: Path) -> None:
+    request = _request(tmp_path, call='smoke_curl "" --silent http://x')
+    assert request.completed.returncode == 0, request.completed.stderr
+    assert request.argv == ["--disable", "--silent", "http://x"]
+    assert request.stdin == ""
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        # The header printed to standard output, curl left without it.
+        ('"$token" |\n', '"$token";\n'),
+        ("curl --disable --config -", "curl --config - --disable"),
+        ("curl --disable --config -", "curl --config -"),
+        ("curl --disable --config -", 'curl --disable --config - -H "x: $token"'),
+    ],
+)
+def test_a_helper_that_mishandles_the_header_is_caught(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    assert not _request(tmp_path, old=old, new=new).safe()
+
+
+URL = '"${base_url}/v1/mcp"'
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        (URL, f'--header "Authorization: Bearer $token" {URL}'),
+        (URL, f'--oauth2-bearer "${{token}}" {URL}'),
+        (URL, f'--user "x:$token" {URL}'),
+        (URL, f'--user "x:${{token##*.}}" {URL}'),
+        # Through a variable whose name says nothing.
+        (
+            '\tsmoke_curl "$token" ',
+            '\tlocal auth="authorization: $token"\n\tsmoke_curl "$token" --header "$auth" ',
+        ),
+        # After a jq filter whose parentheses once ended the scan early.
+        (
+            '{jsonrpc: "2.0", id: 1, method: "tools/call", params: '
+            "{name: $tool, arguments: $arguments}}'\n\t\t)\" \\\n",
+            '({jsonrpc: "2.0", id: 1, method: "tools/call", params: '
+            "{name: $tool, arguments: $arguments}})'\n\t\t)\" \\\n"
+            '\t\t--header "Authorization: Bearer $token" \\\n',
+        ),
+    ],
+)
+def test_a_credential_in_a_requests_arguments_stops_it_before_curl_runs(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    request = _request(tmp_path, old=old, new=new)
+    assert request.completed.returncode == 1
+    assert request.argv is None
+    assert b"refused a credential" in request.completed.stderr
+    assert TOKEN.encode() not in request.completed.stdout + request.completed.stderr
+
+
+@pytest.mark.parametrize(
+    "option", ["-v", "-sv", "--verbose", "--verb", "--trace -", "--trace-ascii -"]
+)
+def test_an_option_that_prints_the_header_stops_the_request(
+    tmp_path: Path, option: str
+) -> None:
+    request = _request(tmp_path, old=URL, new=f"{option} {URL}")
+    assert request.completed.returncode == 1
+    assert request.argv is None
+    assert b"refused an option" in request.completed.stderr

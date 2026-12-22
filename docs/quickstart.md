@@ -7,6 +7,8 @@ across a restart, and leaves it running. Nothing listens beyond `127.0.0.1`,
 and no model provider is called. When you have seen enough, `blitz` removes
 it.
 
+For semantic search, follow
+[Set up your own Compose deployment](operations/compose-deployment.md) instead.
 For the full installer reference, see [guided installation](operations/guided-installation.md).
 The installer runs on Linux only; macOS is not supported.
 

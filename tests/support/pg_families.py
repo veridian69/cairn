@@ -167,13 +167,15 @@ def _loop_members(module: Any, start: str, qualname: str | None = None) -> list[
                 and isinstance(loop.iter, ast.Tuple)
             ):
                 continue
-            values = [ast.literal_eval(element) for element in loop.iter.elts]
             for node in ast.walk(loop):
                 if (
                     isinstance(node, ast.JoinedStr)
                     and isinstance(node.values[0], ast.Constant)
                     and str(node.values[0].value).startswith(start)
                 ):
+                    # Only here: a loop without such an f-string may run
+                    # over anything.
+                    values = [ast.literal_eval(item) for item in loop.iter.elts]
                     site = site_at(path, tree, node.lineno)
                     code = compile(ast.Expression(node), "<site>", "eval")
                     members.extend(

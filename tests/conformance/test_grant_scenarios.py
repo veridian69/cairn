@@ -130,30 +130,35 @@ async def test_grant_01_within_envelope_succeeds(
             {"segments": [OTHER_REPO]},
             "scope_outside_envelope",
             id="GRANT-02",
+            marks=scenario("GRANT-02"),
         ),
         pytest.param(
             "GRANT-03",
             {"operations": ["promote"]},
             "operation_outside_envelope",
             id="GRANT-03",
+            marks=scenario("GRANT-03"),
         ),
         pytest.param(
             "GRANT-04",
             {"read_clearance": "restricted"},
             "clearance_exceeds_envelope",
             id="GRANT-04",
+            marks=scenario("GRANT-04"),
         ),
         pytest.param(
             "GRANT-05",
             {"write_classifications": ["restricted"]},
             "classification_outside_envelope",
             id="GRANT-05",
+            marks=scenario("GRANT-05"),
         ),
         pytest.param(
             "GRANT-06",
             {"expires_at": BEYOND_MANAGER_EXPIRY},
             "expiry_exceeds_envelope",
             id="GRANT-06",
+            marks=scenario("GRANT-06"),
         ),
     ],
 )
@@ -163,7 +168,6 @@ async def test_grants_02_to_06_delegation_beyond_the_envelope_is_rejected(
     scenario_id: str,
     override: dict[str, object],
     reason_code: str,
-    request: pytest.FixtureRequest,
     catalogue: Catalogue,
 ) -> None:
     """GRANT-02 scope, GRANT-03 operation, GRANT-04 read clearance,
@@ -176,7 +180,6 @@ async def test_grants_02_to_06_delegation_beyond_the_envelope_is_rejected(
     change that lets an earlier check answer for a later one — would
     leave all five rows green while proving one thing five times.
     """
-    request.node.add_marker(pytest.mark.scenario(scenario_id))
     instance = Instance(tmp_path, scenario_id, catalogue=catalogue)
     root_token, scoped_token, _ = seed_managers(instance)
 

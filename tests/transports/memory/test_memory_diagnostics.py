@@ -327,3 +327,42 @@ async def test_write_permission_uses_selected_grant_and_refreshes_after_revocati
                 (canonical_timestamp(instance.clock()), str(principal), restrictive),
             )
         assert not any((await api.call("diagnose", request))["permissions"].values())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_the_drift_state_is_answered_only_when_asked_for(
+    tmp_path: Path, transport: str
+) -> None:
+    """No embedding here, so no check. It is the instance's state: a caller
+    without a grant is told the same, and nothing about any scope."""
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    _, stranger = instance.add_actor(operations=[])
+    async with serve(instance) as http:
+        body = {"scope": SCOPE, "classification": "internal"}
+        asked = {**body, "include_embedding_drift": True}
+        shown = {
+            "status": "no_check",
+            "drift_state": None,
+            "detected_at": None,
+            "similarity": None,
+            "canary": None,
+        }
+        for bearer in (token, stranger):
+            api = Api(http, bearer, transport)
+            plain = await api.call("diagnose", body)
+            assert "embedding_drift" not in plain, plain
+            assert (
+                await api.call("diagnose", {**body, "include_embedding_drift": False})
+                == plain
+            )
+            assert await api.call("diagnose", asked) == {
+                **plain,
+                "embedding_drift": shown,
+            }
+        for value in (None, "true", 1):
+            refused = await api.call(
+                "diagnose", {**body, "include_embedding_drift": value}
+            )
+            assert refused["failure"]["code"] == "invalid_request", refused

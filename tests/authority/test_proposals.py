@@ -21,10 +21,12 @@ from support import catalogue_rows
 from support.catalogue_fixture import Catalogue
 from support.catalogue_scan import failing_at
 from support.store import catalogue_store
+from test_sessions import NewerScreen
 
 from cairn.authority.credentials import GrantOperation
 from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
+from cairn.authority.proposal_codec import digest
 from cairn.catalogue.audit import Classification
 from cairn.catalogue.transactions import (
     Committed,
@@ -1145,3 +1147,140 @@ def test_reference_disclosure_never_widens_explicit_source_closure(
     result = invoke(s, method, command, actor=actor)
     assert isinstance(result, Rejected)
     assert result.failure.code.value == "authorisation_denied"
+
+
+def _newer(path: Path) -> Any:
+    s = service(path)
+    s._screen = s._authority._screen = NewerScreen()
+    return s
+
+
+def _stored(path: Path) -> list[Any]:
+    return [
+        h._rows(path, f"SELECT count(*) FROM {table}")
+        for table in (
+            "memory_proposals",
+            "memory_proposal_decisions",
+            "idempotency_records",
+            "facts",
+        )
+    ]
+
+
+@pytest.mark.parametrize("method", ["propose", "reject"])
+def test_repeat_of_a_committed_reason_outlives_a_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path, method: str
+) -> None:
+    seed(tmp_path)
+    s, p, key = service(tmp_path), proposal(), uuid4()
+    command: Any = replace(p, reason="legacy one")
+    if method == "reject":
+        assert isinstance(invoke(s, "propose", p), Committed)
+        command = api().RejectProposal(p.scope, p.proposal_id, "legacy one")
+    first = invoke(s, method, command, key=key)
+    assert isinstance(first, Committed)
+    before = _stored(tmp_path)
+
+    newer = _newer(tmp_path)
+    again = invoke(newer, method, command, key=key)
+    assert isinstance(again, Replayed)
+    assert again.value == first.value
+    assert again.mutation_receipt == first.mutation_receipt
+
+    # Content the rules now refuse is refused under any key, the used one
+    # included, and its digest is kept nowhere. A clean change conflicts.
+    refused = replace(command, reason="legacy two")
+    for retry, changed in ((uuid4(), command), (uuid4(), refused), (key, refused)):
+        denied = invoke(newer, method, changed, key=retry)
+        assert isinstance(denied, Rejected)
+        assert denied.failure.code is FailureCode.SECRET_REJECTED
+    conflict = invoke(newer, method, replace(command, reason="clean"), key=key)
+    assert isinstance(conflict, Rejected)
+    assert conflict.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
+    events = repr(h._rows(tmp_path, "SELECT canonical_event FROM audit_events"))
+    assert digest(command).hex() in events
+    assert digest(refused).hex() not in events and "legacy" not in events
+
+    h._revoke_grant_row(
+        tmp_path,
+        h._INGEST_GRANT_ID if method == "propose" else h._PROMOTE_GRANT_ID,
+    )
+    for changed in (command, refused):
+        denied = invoke(newer, method, changed, key=key)
+        assert isinstance(denied, Rejected)
+        assert denied.failure.code is FailureCode.AUTHORISATION_DENIED
+    assert _stored(tmp_path) == before
+
+
+def test_repeat_of_an_acceptance_outlives_a_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The proposal's reason is screened again for a new acceptance only."""
+    seed(tmp_path)
+    s, key = service(tmp_path), uuid4()
+    done = replace(proposal(), reason="legacy one")
+    pending = replace(proposal(), reason="legacy two")
+    for p in (done, pending):
+        assert isinstance(invoke(s, "propose", p), Committed)
+    first = invoke(s, "accept", accept(done), key=key)
+    assert isinstance(first, Committed)
+    before = _stored(tmp_path)
+    newer = _newer(tmp_path)
+    again = invoke(newer, "accept", accept(done), key=key)
+    assert isinstance(again, Replayed) and again.value == first.value
+    refused = invoke(newer, "accept", accept(pending))
+    assert isinstance(refused, Rejected)
+    assert refused.failure.code is FailureCode.SECRET_REJECTED
+    assert _stored(tmp_path) == before
+    h._revoke_grant_row(tmp_path, h._PROMOTE_GRANT_ID)
+    denied = invoke(newer, "accept", accept(done), key=key)
+    assert isinstance(denied, Rejected)
+    assert denied.failure.code is FailureCode.AUTHORISATION_DENIED
+
+
+def test_repeat_of_a_refused_proposal_is_checked_afresh(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A refusal reserves nothing, so the rule of the day decides."""
+    seed(tmp_path)
+    p, key = replace(proposal(), reason="legacy one"), uuid4()
+    for _ in range(2):
+        refused = invoke(_newer(tmp_path), "propose", p, key=key)
+        assert isinstance(refused, Rejected)
+        assert refused.failure.code is FailureCode.SECRET_REJECTED
+    assert isinstance(invoke(service(tmp_path), "propose", p, key=key), Committed)
+
+
+@pytest.mark.parametrize("method", ["propose", "reject"])
+def test_another_principal_cannot_tell_stored_content_from_a_wrong_guess(
+    catalogue: Catalogue, tmp_path: Path, method: str
+) -> None:
+    """The committed key and content are a repeat for their principal only."""
+    seed(tmp_path)
+    s, p, key = service(tmp_path), proposal(), uuid4()
+    command: Any = replace(p, reason="legacy one")
+    if method == "reject":
+        assert isinstance(invoke(s, "propose", p), Committed)
+        command = api().RejectProposal(p.scope, p.proposal_id, "legacy one")
+    assert isinstance(invoke(s, method, command, key=key), Committed)
+    before = _stored(tmp_path)
+    other = reviewer(tmp_path)
+    h._insert_grant(
+        tmp_path,
+        grant_id=uuid4(),
+        principal_id=other.principal_id,
+        operations=frozenset({GrantOperation.INGEST}),
+    )
+    newer = _newer(tmp_path)
+    # Standing is proven: a clean change reaches the conflict decision.
+    clean = invoke(newer, method, replace(command, reason="ok"), key=key, actor=other)
+    assert isinstance(clean, Rejected)
+    assert clean.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
+    stored, guess = (
+        invoke(newer, method, replace(command, reason=reason), key=key, actor=other)
+        for reason in ("legacy one", "legacy two")
+    )
+    assert isinstance(stored, Rejected) and isinstance(guess, Rejected)
+    assert stored.failure == guess.failure
+    assert stored.failure.code is FailureCode.SECRET_REJECTED
+    assert _stored(tmp_path) == before

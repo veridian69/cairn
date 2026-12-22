@@ -309,7 +309,7 @@ async def test_wire_rejection_of_evidence_window_is_audited(
     assert event["correlation_id"] == refused["failure"]["correlation_id"]
     assert event["principal_id"] == str(principal)
     assert event["requested_scope"] is None
-    assert event["safe_request_fingerprint"] is not None
+    assert event["safe_request_fingerprint"] is None
 
 
 @pytest.mark.anyio

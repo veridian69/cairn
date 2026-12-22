@@ -437,12 +437,11 @@ async def test_a_secret_bearing_scope_prefix_leaves_no_trace_anywhere(
     assert denial["source_scope"] is None
     assert denial["target_scope"] is None
     assert denial["principal_id"] == str(PRINCIPAL_ID)
-    assert denial["safe_request_fingerprint"] == (
-        hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
-    )
+    assert denial["safe_request_fingerprint"] is None
     captured = capsys.readouterr()
-    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY) == []
-    assert sent.find(AWS_EXAMPLE_KEY) == []
+    digest = hashlib.sha256(AWS_EXAMPLE_KEY.encode()).hexdigest()
+    assert catalogue_scan.scan(config.paths.data).find(AWS_EXAMPLE_KEY, digest) == []
+    assert sent.find(AWS_EXAMPLE_KEY, digest) == []
     assert AWS_EXAMPLE_KEY not in json.dumps(result)
     assert AWS_EXAMPLE_KEY not in captured.out
     assert AWS_EXAMPLE_KEY not in captured.err

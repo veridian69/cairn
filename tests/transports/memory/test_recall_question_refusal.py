@@ -361,58 +361,43 @@ async def test_suggest_is_never_refused_for_question_shapes(
     assert "items" in by_observation, by_observation
 
 
-def _fingerprint(row: tuple[str, str, str, str]) -> str:
-    value = json.loads(row[3])["safe_request_fingerprint"]
-    assert isinstance(value, str) and len(value) == 64
-    return value
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
 @pytest.mark.parametrize("name", ["recall", "recall-page"])
-async def test_question_fingerprint_is_the_wire_refusal_fingerprint(
-    tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch
+async def test_the_question_denial_is_the_wire_refusal_denial(
+    tmp_path: Path, transport: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Identical request data gives the same fingerprint on the question
-    branch and on an ordinary wire refusal; like the wire fingerprint it
-    covers the whole request and its transport, not only the query."""
+    """The same request gives the same event on the question branch and on
+    an ordinary wire refusal, with no fingerprint of the unscreened query."""
     from cairn.transports.v1.parsing import WireRejection
     from cairn.transports.v1.wire import RULE_INVALID_VALUE
 
     def wire_refusal(query: str, as_given: bool) -> None:
         raise WireRejection(400, RULE_INVALID_VALUE, "query")
 
-    other_scope = {"realm": SCOPE["realm"], "segments": []}
     instance = Instance(tmp_path)
     _, token = instance.add_actor()
     body = {"scope": SCOPE, "query": QUESTION}
-    prints: dict[tuple[str, str], str] = {}
     async with serve(instance) as http:
-        for transport in ("rest", "mcp"):
-            for branch, scope in (
-                ("question", SCOPE),
-                ("wire", SCOPE),
-                ("other-scope", other_scope),
-            ):
-                count = len(_audit_rows(instance))
-                with monkeypatch.context() as patch:
-                    if branch == "wire":
-                        patch.setattr(translation, "_refuse_question", wire_refusal)
-                    _, document, _ = await _send(
-                        http, transport, name, {**body, "scope": scope}, token
-                    )
-                rows = _audit_rows(instance)
-                (row,) = rows[count:]
-                assert row[:3] == (f"memory-{name}", "deny", "invalid_request")
-                detail = document["failure"]["detail"]
-                assert detail.get("reason") == (
-                    None if branch == "wire" else "question_shaped_query"
-                ), document
-                prints[(transport, branch)] = _fingerprint(row)
-    for transport in ("rest", "mcp"):
-        assert prints[(transport, "question")] == prints[(transport, "wire")]
-        assert prints[(transport, "question")] != prints[(transport, "other-scope")]
-    assert prints[("rest", "question")] != prints[("mcp", "question")]
-    assert len(set(prints.values())) == 4
+        _, question, _ = await _send(http, transport, name, body, token)
+        monkeypatch.setattr(translation, "_refuse_question", wire_refusal)
+        _, wire, _ = await _send(http, transport, name, body, token)
+    assert question["failure"]["detail"]["reason"] == "question_shaped_query"
+    assert "reason" not in wire["failure"]["detail"]
+    events = [json.loads(row[3]) for row in _audit_rows(instance)]
+    assert len(events) == 2
+    for event in events:
+        assert event["reason_code"] == "invalid_request"
+        assert event["safe_request_fingerprint"] is None
+        for own in (
+            "correlation_id",
+            "event_id",
+            "previous_hash",
+            "recorded_at",
+            "sequence",
+        ):
+            del event[own]
+    assert events[0] == events[1]
 
 
 @pytest.mark.anyio

@@ -14,8 +14,13 @@ from typing import cast
 from uuid import RFC_4122, UUID
 
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
-from cairn.authority.custody import CustodyValueError, validate_reason
+from cairn.authority.custody import (
+    CustodyValueError,
+    _validate_tz_aware,
+    validate_reason,
+)
 from cairn.authority.gate import (
+    SECRET_REJECTED_MESSAGE,
     Actor,
     Fetch,
     fetch_from,
@@ -23,6 +28,7 @@ from cairn.authority.gate import (
     instance_id,
     realm_draft,
     realm_exists,
+    secret_detail,
 )
 from cairn.authority.grants import GrantRecord, find_authorising_grant
 from cairn.authority.mutations import (
@@ -58,9 +64,11 @@ from cairn.catalogue.audit import ActionKind, AuditValueError, Classification, O
 from cairn.catalogue.store import CatalogueStore, Utf8Text
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
+    CatalogueTransactionError,
     CatalogueTransactions,
     CompoundTransaction,
     FailureCode,
+    FailureDetail,
     MutationOutcome,
     MutationReceipt,
     MutationRejection,
@@ -71,7 +79,12 @@ from cairn.catalogue.transactions import (
     _MutationTransaction,
 )
 from cairn.projection.partition import canonical_segments_json
-from cairn.screening import SecretScreen, first_finding
+from cairn.screening import (
+    SecretFinding,
+    SecretScreen,
+    audit_reason_code,
+    first_finding,
+)
 
 _ACTIONS = {
     OpenSession: "session-open",
@@ -83,6 +96,61 @@ _ACTIONS = {
     ReadSession: "session-read",
     CommitTurn: "session-commit",
 }
+
+
+def _check_shape(command: SessionMutation) -> None:
+    """The types a command must have before it is compared with a stored one.
+
+    Its canonical form alone would let a list pass for a tuple, or a naive
+    time for the instant it has in the server's own time zone.
+    """
+    ids = [command.session_id]
+    if isinstance(command, (BeginTurn, PrepareTurn, AbandonTurn)):
+        ids.append(command.turn_id)
+    if isinstance(command, (BeginTurn, PrepareTurn)):
+        ids.append(command.attempt_id)
+    if isinstance(command, BeginTurn) and command.replaces_turn_id is not None:
+        ids.append(command.replaces_turn_id)
+    if isinstance(command, AcknowledgeVisit):
+        ids.append(command.visit_id)
+    if any(
+        type(identity) is not UUID or identity.variant != RFC_4122 for identity in ids
+    ):
+        raise CustodyValueError("invalid_session_identity")
+    if isinstance(command, PrepareTurn):
+        if type(command.response) is not str:
+            raise CustodyValueError("invalid_session_response")
+        if type(command.observations) is not tuple or any(
+            type(o) is not DurableObservation or type(o.body) is not str
+            for o in command.observations
+        ):
+            raise CustodyValueError("invalid_session_observations")
+        for o in command.observations:
+            for value in (o.observed_at, o.valid_from, o.valid_to):
+                if value is not None:
+                    _validate_tz_aware(value)
+    elif isinstance(command, AbandonTurn) and type(command.reason) is not str:
+        raise CustodyValueError("invalid_reason")
+
+
+def _canonical_payload(
+    fetch: Fetch,
+    actor: Actor,
+    command: SessionMutation,
+    classification: Classification,
+) -> bytes:
+    return canonical(
+        {
+            "schema": "cairn.session.preparation/v1"
+            if isinstance(command, PrepareTurn)
+            else "cairn.session.command/v1",
+            "instance_id": instance_id(fetch),
+            "principal_id": actor.principal_id,
+            "classification": classification,
+            "operation": _ACTIONS[type(command)],
+            "command": asdict(command),
+        }
+    )
 
 
 class CairnSessions:
@@ -112,11 +180,12 @@ class CairnSessions:
         reason: str = "session_authorisation_denied",
         *,
         standing: bool = False,
+        detail: FailureDetail | None = None,
     ) -> MutationRejection:
         messages = {
             FailureCode.AUTHORISATION_DENIED: "The requested operation is not authorised.",
             FailureCode.INVALID_REQUEST: "The request is invalid.",
-            FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
+            FailureCode.SECRET_REJECTED: SECRET_REJECTED_MESSAGE,
             FailureCode.IDEMPOTENCY_CONFLICT: "The request conflicts with an existing operation.",
         }
         action = _ACTIONS[type(command)]
@@ -143,7 +212,34 @@ class CairnSessions:
             )
         )
         return MutationRejection(
-            StableFailure(code, messages[code], correlation_id, RetryClass.NEVER), draft
+            StableFailure(
+                code, messages[code], correlation_id, RetryClass.NEVER, detail
+            ),
+            draft,
+        )
+
+    def _refuse_secret(
+        self,
+        fetch: Fetch,
+        actor: Actor,
+        command: SessionMutation,
+        correlation_id: UUID,
+        finding: SecretFinding,
+    ) -> MutationRejection:
+        # The ingest a preparation is checked as calls its observations facts;
+        # the caller is told the name that it sent.
+        path = finding.field_path
+        if path.startswith("facts["):
+            finding = replace(finding, field_path="observations" + path[5:])
+        return self._refuse(
+            fetch,
+            actor,
+            command,
+            correlation_id,
+            FailureCode.SECRET_REJECTED,
+            audit_reason_code(finding.rule),
+            standing=True,
+            detail=secret_detail(finding),
         )
 
     def _access(
@@ -228,38 +324,13 @@ class CairnSessions:
         correlation_id: UUID,
     ) -> bytes:
         try:
-            ids = [command.session_id]
-            if isinstance(command, (BeginTurn, PrepareTurn, AbandonTurn)):
-                ids.append(command.turn_id)
-            if isinstance(command, (BeginTurn, PrepareTurn)):
-                ids.append(command.attempt_id)
-            if isinstance(command, BeginTurn) and command.replaces_turn_id is not None:
-                ids.append(command.replaces_turn_id)
-            if isinstance(command, AcknowledgeVisit):
-                ids.append(command.visit_id)
-            if any(
-                type(identity) is not UUID or identity.variant != RFC_4122
-                for identity in ids
-            ):
-                raise CustodyValueError("invalid_session_identity")
+            _check_shape(command)
             fields: list[tuple[str, str]] = []
             if isinstance(command, PrepareTurn):
-                if (
-                    type(command.response) is not str
-                    or len(command.response.encode()) > 32768
-                ):
+                if len(command.response.encode()) > 32768:
                     raise CustodyValueError("invalid_session_response")
-                if (
-                    type(command.observations) is not tuple
-                    or len(command.observations) > 8
-                    or any(
-                        type(o) is not DurableObservation for o in command.observations
-                    )
-                ):
-                    raise CustodyValueError("invalid_session_observations")
-                if any(
-                    type(o.body) is not str or len(o.body.encode()) > 4096
-                    for o in command.observations
+                if len(command.observations) > 8 or any(
+                    len(o.body.encode()) > 4096 for o in command.observations
                 ):
                     raise CustodyValueError("invalid_session_observations")
                 fields.append(("response", command.response))
@@ -275,40 +346,18 @@ class CairnSessions:
                         ),
                     )
                     if finding is not None:
-                        raise self._refuse(
-                            fetch,
-                            actor,
-                            command,
-                            correlation_id,
-                            FailureCode.SECRET_REJECTED,
-                            "session_secret_rejected",
-                            standing=True,
+                        raise self._refuse_secret(
+                            fetch, actor, command, correlation_id, finding
                         )
             elif isinstance(command, AbandonTurn):
                 validate_reason(command.reason)
                 fields.append(("reason", command.reason))
-            if first_finding(self._screen, fields) is not None:
-                raise self._refuse(
-                    fetch,
-                    actor,
-                    command,
-                    correlation_id,
-                    FailureCode.SECRET_REJECTED,
-                    "session_secret_rejected",
-                    standing=True,
+            finding = first_finding(self._screen, fields)
+            if finding is not None:
+                raise self._refuse_secret(
+                    fetch, actor, command, correlation_id, finding
                 )
-            payload = canonical(
-                {
-                    "schema": "cairn.session.preparation/v1"
-                    if isinstance(command, PrepareTurn)
-                    else "cairn.session.command/v1",
-                    "instance_id": instance_id(fetch),
-                    "principal_id": actor.principal_id,
-                    "classification": classification,
-                    "operation": _ACTIONS[type(command)],
-                    "command": asdict(command),
-                }
-            )
+            payload = _canonical_payload(fetch, actor, command, classification)
             if len(payload) > 73728:
                 raise CustodyValueError("session_envelope_too_large")
             if isinstance(command, PrepareTurn) and command.observations:
@@ -332,14 +381,8 @@ class CairnSessions:
                     ),
                 )
                 if finding is not None:
-                    raise self._refuse(
-                        fetch,
-                        actor,
-                        command,
-                        correlation_id,
-                        FailureCode.SECRET_REJECTED,
-                        "session_secret_rejected",
-                        standing=True,
+                    raise self._refuse_secret(
+                        fetch, actor, command, correlation_id, finding
                     )
             return payload
         except (CustodyValueError, AuditValueError) as error:
@@ -635,9 +678,23 @@ class CairnSessions:
                 authorising, classification = self._access(
                     fetch, actor, command, now, correlation_id
                 )
-                payload = self._payload(
-                    fetch, actor, command, classification, now, correlation_id
-                )
+                # A refusal here is held until the receipt lookup under the
+                # writer lock: an exact repeat of a committed operation gets
+                # its stored result, whatever the content rules say by now.
+                refusal: MutationRejection | None = None
+                try:
+                    payload = self._payload(
+                        fetch, actor, command, classification, now, correlation_id
+                    )
+                except MutationRejection as refused:
+                    try:
+                        _check_shape(command)
+                        payload = _canonical_payload(
+                            fetch, actor, command, classification
+                        )
+                    except (CustodyValueError, TypeError, ValueError, OverflowError):
+                        raise refused from None  # Nothing stored can match it.
+                    refusal = refused
             digest = hashlib.sha256(payload).digest()
             draft = realm_draft(
                 realm_id=command.scope.realm,
@@ -661,6 +718,22 @@ class CairnSessions:
                     raise self._refuse(
                         transaction.query, actor, command, correlation_id
                     )
+                if refusal is None:
+                    return
+                # Anything but an exact repeat is refused here, before the
+                # conflict decision, so no conflict event can hold a digest
+                # of the refused content.
+                try:
+                    transaction.replay_child(
+                        principal_id=actor.principal_id,
+                        operation=action,
+                        key=idempotency_key,
+                        command_digest=digest,
+                        result_schema="cairn.session.snapshot/v1",
+                        decode=decode,
+                    )
+                except CatalogueTransactionError:
+                    raise refusal from None
 
             def mutation(transaction: _MutationTransaction) -> SessionSnapshot:
                 # Validation and state checks share the actual write transaction.

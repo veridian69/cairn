@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,7 +33,15 @@ type Client struct {
 	// tools holds the tool names the gateway advertised at connect time. Newer tools are
 	// used only when listed, so an older gateway keeps receiving exactly the calls it knows.
 	tools map[string]bool
+	// fences is true when the gateway's tools take the lease arguments: consumer_id on reads and
+	// sends, renew on heartbeats and polls. An older gateway refuses unknown arguments. It is
+	// read at connect time and cleared for good if the gateway is replaced by an older one.
+	fences atomic.Bool
 }
+
+// ErrArgumentsRefused means that the gateway refused a call's arguments before running the tool,
+// so the call did nothing and may be repeated.
+var ErrArgumentsRefused = failure("unavailable", "Garden refused the call's arguments; nothing was done")
 
 // Dial authenticates the MCP handshake. It never retries an ambiguous operation.
 func Dial(ctx context.Context, cfg ClientConfig) (*Client, error) {
@@ -76,7 +85,40 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	for _, tool := range listed.Tools {
 		tools[tool.Name] = true
 	}
-	return &Client{session: session, transport: base, tools: tools}, nil
+	c := &Client{session: session, transport: base, tools: tools}
+	c.fences.Store(listsFence(listed.Tools))
+	return c, nil
+}
+
+// listsFence reports whether the listed send_message takes consumer_id. All the lease arguments
+// came in one release, so this one stands for them.
+func listsFence(tools []*mcp.Tool) bool {
+	for _, tool := range tools {
+		if tool.Name == "send_message" {
+			schema, _ := tool.InputSchema.(map[string]any)
+			properties, _ := schema["properties"].(map[string]any)
+			_, ok := properties["consumer_id"]
+			return ok
+		}
+	}
+	return false
+}
+
+// fenceGone looks again for the lease arguments when the gateway refused a call that carried one,
+// because the gateway may have been replaced by an older one since the client connected. It
+// reports whether they are gone; later calls then leave them out.
+func (c *Client) fenceGone(ctx context.Context, err error) bool {
+	if !errors.Is(err, ErrArgumentsRefused) || !c.fences.Load() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	listed, listErr := c.session.ListTools(ctx, nil)
+	if listErr != nil || listsFence(listed.Tools) {
+		return false
+	}
+	c.fences.Store(false)
+	return true
 }
 
 // Supports reports whether the connected gateway advertises the named tool.
@@ -138,6 +180,11 @@ func (c *Client) call(ctx context.Context, name string, args, out any) error {
 	if err != nil {
 		return clientError(err)
 	}
+	// Every gateway answers a failure of the tool itself with a structured error. A bare error comes
+	// from the check of the arguments against the tool's schema, before the tool runs.
+	if result.IsError && result.StructuredContent == nil {
+		return ErrArgumentsRefused
+	}
 	raw, err := json.Marshal(result.StructuredContent)
 	if err != nil || string(raw) == "null" {
 		return failure("unavailable", "Garden returned invalid structured content")
@@ -169,16 +216,23 @@ func (c *Client) Status(ctx context.Context) (out StatusResult, err error) {
 }
 
 // Send publishes once; callers must not automatically retry uncertain outcomes. Against a
-// gateway without delivery reporting, the per-recipient outcomes are absent.
+// gateway without delivery reporting, the per-recipient outcomes are absent. After
+// ErrArgumentsRefused the caller may send again, once it has checked that it still holds the
+// lease: an older gateway does not check that.
 func (c *Client) Send(ctx context.Context, a SendArgs) (SendResult, error) {
+	if !c.fences.Load() {
+		a.ConsumerID = ""
+	}
 	if !c.Supports("heartbeat") {
 		var message Message
 		err := c.call(ctx, "send_message", a, &message)
+		c.fenceGone(ctx, err)
 		return SendResult{Message: message}, err
 	}
 	a.ReportDelivery = true
 	var out SendResult
 	err := c.call(ctx, "send_message", a, &out)
+	c.fenceGone(ctx, err)
 	return out, err
 }
 
@@ -187,7 +241,12 @@ func (c *Client) Heartbeat(ctx context.Context, a HeartbeatArgs) (out HeartbeatR
 	if !c.Supports("heartbeat") {
 		return out, failure("unavailable", "Garden gateway predates heartbeat")
 	}
+	a.Renew = a.Renew && c.fences.Load()
 	err = c.call(ctx, "heartbeat", a, &out)
+	if a.Renew && c.fenceGone(ctx, err) {
+		a.Renew = false
+		err = c.call(ctx, "heartbeat", a, &out)
+	}
 	return
 }
 
@@ -200,15 +259,25 @@ func (c *Client) Who(ctx context.Context) (out WhoResult, err error) {
 	return
 }
 
-// Read fetches a history page without advancing delivery state.
+// Read fetches a history page without advancing delivery state. The caller may repeat it after
+// ErrArgumentsRefused, as with Send.
 func (c *Client) Read(ctx context.Context, a ReadArgs) (out ReadResult, err error) {
+	if !c.fences.Load() {
+		a.ConsumerID = ""
+	}
 	err = c.call(ctx, "read_messages", a, &out)
+	c.fenceGone(ctx, err)
 	return
 }
 
 // Poll acquires or renews an adapter lease and returns pending delivery.
 func (c *Client) Poll(ctx context.Context, a PollArgs) (out PollResult, err error) {
+	a.Renew = a.Renew && c.fences.Load()
 	err = c.call(ctx, "poll_inbox", a, &out)
+	if a.Renew && c.fenceGone(ctx, err) {
+		a.Renew = false
+		err = c.call(ctx, "poll_inbox", a, &out)
+	}
 	return
 }
 

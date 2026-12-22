@@ -490,6 +490,12 @@ def test_changed_command_is_audited_idempotency_conflict(catalogue: Catalogue) -
     assert isinstance(conflict, Rejected)
     assert conflict.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
     assert conflict.audit_receipt.sequence == 2
+    # The digest covers text the custody screen has not read (I-31).
+    _, (outcome, reason, canonical) = stored_events(catalogue.store("c"))
+    assert (outcome, reason) == ("deny", "idempotency_conflict")
+    stored = parse_canonical_audit_bytes(canonical).draft
+    assert stored.command_digest is None
+    assert stored.idempotency_key == key
 
 
 def test_mutation_failure_rolls_back_domain_audit_and_idempotency(
@@ -881,7 +887,8 @@ def stored_events(store: CatalogueStore) -> list[tuple[str, str, bytes]]:
 
 def ambiguous_draft(path: str) -> AuditDraft:
     """The ERROR event the transaction layer appends for an unresolved
-    idempotent mutation: the caller's draft, today's fields."""
+    idempotent mutation: the caller's draft, today's fields. After a
+    conflict it holds no digest, as the conflict event does not."""
     return replace(
         _realm_draft(),
         principal_id=_PRINCIPAL,
@@ -889,7 +896,7 @@ def ambiguous_draft(path: str) -> AuditDraft:
         reason_code="commit_ambiguous",
         idempotency_key=_KEY,
         mutation_id=None,
-        command_digest=bytes.fromhex(("22" if path == "conflict" else "11") * 32),
+        command_digest=None if path == "conflict" else bytes.fromhex("11" * 32),
         replay_of_mutation_id=None,
         evidence_reference=None,
         evidence_digest=None,
@@ -1100,6 +1107,41 @@ def test_a_resolution_is_one_transaction(catalogue: Catalogue) -> None:
         assert connection.owned
         with pytest.raises(StoreError, match="a resolution is one transaction"):
             connection.begin()
+
+
+def test_older_denials_with_a_digest_verify_beside_new_ones(
+    catalogue: Catalogue,
+) -> None:
+    """Up to v3.1.1 a key conflict stored the refused command's digest and a
+    screened addressing field its text's. Those events still verify."""
+    _create(catalogue)
+    _add_realm_head(catalogue, "local")
+    transactions = CatalogueTransactions(
+        catalogue.store("c"),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=_uuid_sequence(),
+    )
+    conflict = replace(
+        _realm_draft(),
+        outcome=Outcome.DENY,
+        reason_code="idempotency_conflict",
+        idempotency_key=_KEY,
+    )
+    refused = replace(
+        _draft("secret_provider_token"),
+        outcome=Outcome.DENY,
+    )
+    digest = hashlib.sha256(b"refused text").digest()
+    for draft in (
+        replace(conflict, command_digest=digest),
+        conflict,
+        replace(refused, safe_request_fingerprint=digest),
+        refused,
+    ):
+        transactions.append_audit(draft)
+
+    assert catalogue.verify("c", INSTANCE_ID).event_count == 4
 
 
 _HOSTILE_REALM = "'; DROP TABLE audit_events; --‮EVIL"
@@ -1595,6 +1637,35 @@ def test_execute_compound_ambiguous_commit_fails_closed(catalogue: Catalogue) ->
         store.execute_compound(work)
 
     assert caught.value.code == "commit_outcome_unknown"
+
+
+def test_an_unknown_commit_raised_by_a_compounds_work_is_not_its_commits(
+    catalogue: Catalogue,
+) -> None:
+    """``commit_outcome_unknown`` is the loss of the compound's own commit
+    alone. One the work raises is rolled back and raised as it is, still an
+    unknown commit and never a failure that says nothing was committed."""
+    _create(catalogue)
+    commits: list[StoreWriteConnection] = []
+    store = CatalogueTransactions(
+        catalogue.store("c"),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=1),
+        uuid_factory=lambda: UUID("33333333-3333-4333-8333-333333333333"),
+        commit=commits.append,
+    )
+    raised = StoreCommitUnknown("store_commit_unknown")
+
+    def work(transaction: CompoundTransaction) -> None:
+        transaction.append(_draft("first_event"))
+        raise raised
+
+    with pytest.raises(StoreCommitUnknown) as caught:
+        store.execute_compound(work)
+
+    assert caught.value is raised
+    assert commits == []
+    assert stored_events(catalogue.store("c")) == []
 
 
 def test_writer_gate_serialises_compound_and_idempotent_mutations(

@@ -103,6 +103,9 @@ class LogEvent(StrEnum):
     # Retrieve on PostgreSQL answered without search by meaning
     # because the query could not be embedded.
     RETRIEVE_SEMANTIC_DEGRADED = "retrieve_semantic_degraded"
+    # A store failure ended a retrieve and its denial could not be recorded:
+    # ``exception_type`` is the audit write's failure, by class name alone.
+    RETRIEVE_DENIAL_UNRECORDED = "retrieve_denial_unrecorded"
     RECALL_SEMANTIC_DEGRADED = "recall_semantic_degraded"
     SEMANTIC_INDEX_REFUSED = "semantic_index_refused"
     SEMANTIC_INDEX_RETRYING = "semantic_index_retrying"
@@ -125,6 +128,10 @@ class LogEvent(StrEnum):
     PROJECTION_REPAIR_OVER_CAP = "projection_repair_over_cap"
     PROJECTION_REPAIR_UNREPAIRABLE = "projection_repair_unrepairable"
     PROJECTION_REPAIR_FAILED = "projection_repair_failed"
+    # At start, a store TLS certificate (the CA in ``sslrootcert`` or the
+    # server's) inside its expiry warning, and one that could not be read.
+    STORE_CERTIFICATE_EXPIRING = "store_certificate_expiring"
+    STORE_CERTIFICATE_UNCHECKED = "store_certificate_unchecked"
 
 
 class Operation(StrEnum):
@@ -195,8 +202,17 @@ class Transport(StrEnum):
 
 
 class OutcomeCode(StrEnum):
+    """What a request came to. Every refusal of a caller's request is named by
+    its stable failure code (I-32, amended 22 December 2026)."""
+
     SUCCESS = "success"
     INVALID_REQUEST = "invalid_request"
+    AUTHENTICATION_FAILED = "authentication_failed"
+    AUTHORISATION_DENIED = "authorisation_denied"
+    SECRET_REJECTED = "secret_rejected"
+    NOT_FOUND = "not_found"
+    IDEMPOTENCY_CONFLICT = "idempotency_conflict"
+    INSTANCE_MISMATCH = "instance_mismatch"
     INTERNAL_ERROR = "internal_error"
     UNAVAILABLE = "unavailable"
 
@@ -215,6 +231,18 @@ class RuntimeFailureCode(StrEnum):
     # A start-up refusal of the PostgreSQL store. Its closed code, such as
     # store_not_activated, reaches the log in the detail field.
     STORE_INVALID = "store_invalid"
+
+
+class StoreCertificate(StrEnum):
+    """Which certificate of the store's TLS a start-up line is about."""
+
+    CA = "ca"
+    SERVER = "server"
+
+
+_CERTIFICATE_EVENTS = frozenset(
+    {LogEvent.STORE_CERTIFICATE_EXPIRING, LogEvent.STORE_CERTIFICATE_UNCHECKED}
+)
 
 
 class BulkDemotionShape(StrEnum):
@@ -281,6 +309,9 @@ class _LogPayload:
     similarity: float | None
     canary: int | None
     drift_state: str | None
+    certificate: str | None
+    not_after: str | None
+    days_left: int | None
 
 
 # The events that may carry ``similarity`` and ``canary``: a cosine of two
@@ -347,6 +378,9 @@ class SafeLogger:
         similarity: float | None = None,
         canary: int | None = None,
         drift_state: str | None = None,
+        certificate: StoreCertificate | None = None,
+        not_after: datetime | None = None,
+        days_left: int | None = None,
     ) -> None:
         if type(event) is not LogEvent:
             raise TypeError("event must be a LogEvent")
@@ -428,6 +462,21 @@ class SafeLogger:
             or event is not LogEvent.EMBEDDING_DRIFT_HELD
         ):
             raise TypeError("drift_state is pending or confirmed, on the held event")
+        if certificate is not None and (
+            type(certificate) is not StoreCertificate
+            or event not in _CERTIFICATE_EVENTS
+        ):
+            raise TypeError("certificate is a StoreCertificate, on its events only")
+        if (not_after is None) != (days_left is None) or (
+            not_after is not None
+            and (
+                type(not_after) is not datetime
+                or not_after.tzinfo is None
+                or type(days_left) is not int
+                or event is not LogEvent.STORE_CERTIFICATE_EXPIRING
+            )
+        ):
+            raise TypeError("not_after and days_left go together, on the expiry")
 
         self._logger.log(
             level,
@@ -462,6 +511,13 @@ class SafeLogger:
                 similarity=(round(similarity, 6) if similarity is not None else None),
                 canary=canary,
                 drift_state=drift_state,
+                certificate=certificate.value if certificate is not None else None,
+                not_after=(
+                    not_after.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if not_after is not None
+                    else None
+                ),
+                days_left=days_left,
             ),
         )
 

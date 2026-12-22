@@ -155,42 +155,6 @@ class _CountingIndex:
             raise RuntimeError("index is unwell")
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
-    def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
-    ) -> tuple[UUID, ...]:
-        return ()
-
-    def clear(self, partition_keys: tuple[str, ...] | None) -> None:
-        return None
-
-
-class _BulkRecordingIndex:
-    """Records whether ``project`` or ``project_many`` ran, and sets
-    ``drained`` from whichever path fires — the loop-level check that
-    ``chunk_size`` actually reaches the bulk path (P-82)."""
-
-    def __init__(self) -> None:
-        self.single_calls = 0
-        self.bulk_calls = 0
-        self.drained = threading.Event()
-
-    def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
-        self.single_calls += 1
-        self.drained.set()
-        return FactProjected()
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk_calls += 1
-        self.drained.set()
-        return tuple(FactProjected() for _ in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -612,44 +576,6 @@ def test_a_disabled_subsystem_is_not_drained(tmp_path: Path) -> None:
     assert _depth(tmp_path, "evidence_outbox") == 1
 
 
-@pytest.mark.postgres
-def test_the_loop_forwards_chunk_size_to_the_bulk_path(tmp_path: Path) -> None:
-    """P-82: chunk_size threads from run_delivery_loop through _drain_once
-    into deliver_projection_outbox — with it above one, the bulk path
-    runs, not the per-fact one."""
-    config = _config(tmp_path)
-    _seed_instance(config)
-    _ingest(tmp_path, with_payload=False)
-    index = _BulkRecordingIndex()
-    transactions = CatalogueTransactions(
-        catalogue_store(tmp_path),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW,
-        uuid_factory=uuid4,
-    )
-
-    async def exercise() -> None:
-        async with anyio.create_task_group() as scope:
-            scope.start_soon(
-                lambda: run_delivery_loop(
-                    transactions,
-                    attic=None,
-                    index=index,
-                    interval_seconds=0.01,
-                    clock=lambda: NOW,
-                    chunk_size=2,
-                )
-            )
-            await _await_event(index.drained)
-            await anyio.sleep(0.1)
-            scope.cancel_scope.cancel()
-
-    anyio.run(exercise)
-
-    assert index.bulk_calls >= 1
-    assert index.single_calls == 0
-
-
 def test_the_loop_runs_with_both_subsystems_absent() -> None:
     """No adapters at all is a legitimate deployment — the default one —
     and the loop simply sleeps, rather than the lifecycle needing a
@@ -752,28 +678,30 @@ def test_undelivered_rows_survive_a_shutdown(tmp_path: Path) -> None:
 
 @pytest.mark.postgres
 def test_the_composed_application_forwards_configured_chunk_size(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P-82: composition.py's ``partial(run_delivery_loop, ...)`` (near
-    line 455) reads ``config.delivery.chunk_size`` — end to end through
-    the real lifespan, not just as an explicit argument to the loop
-    function, so a chunk_size above one reaches the bulk path from a
-    genuinely composed application rather than only from a hand-built
-    call."""
-    config = _config(tmp_path, chunk_size=2)
-    token = _seed_instance(config)
-    index = _BulkRecordingIndex()
-    application = _composed(config, index_adapter=index)
+    """``delivery.chunk_size`` reaches the loop of a composed application,
+    where it is the read size above 100."""
+    config = _config(tmp_path, chunk_size=200)
+    _seed_instance(config)
+    limits: list[object] = []
+    done = threading.Event()
+
+    def fake_projection(*arguments: object, **keywords: object) -> DeliveryReport:
+        limits.append(keywords["limit"])
+        done.set()
+        return DeliveryReport(delivered=0, failed=0, remaining=0)
+
+    monkeypatch.setattr(runtime_delivery, "deliver_projection_outbox", fake_projection)
+    application = _composed(config, index_adapter=_CountingIndex())
 
     async def exercise() -> None:
         async with LifespanManager(application):
-            await _ingest_over_http(application, token)
-            await _await_event(index.drained, 10.0)
+            await _await_event(done, 10.0)
 
     asyncio.run(exercise())
 
-    assert index.bulk_calls >= 1
-    assert index.single_calls == 0
+    assert limits[0] == 200
 
 
 # --- the in-memory index ------------------------------------------------------
@@ -1104,10 +1032,7 @@ def test_a_stalled_pass_still_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_the_outbox_fetch_ceiling_follows_chunk_size(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P-86: `deliver_projection_outbox`'s default `limit` of 100 capped
-    the effective chunk at min(chunk_size, 100). The loop now passes the
-    ceiling through, so a configured chunk above 100 takes effect — and
-    the historic ceiling holds for anything smaller."""
+    """A pass reads 100 rows, or ``chunk_size`` where that is larger."""
     seen: list[int] = []
     done = threading.Event()
 
@@ -1140,6 +1065,166 @@ def test_the_outbox_fetch_ceiling_follows_chunk_size(
         anyio.run(exercise)
 
         assert seen and seen[0] == expected_limit
+
+
+@pytest.mark.postgres
+def test_a_full_pass_of_failing_rows_does_not_starve_a_newer_fact(
+    tmp_path: Path,
+) -> None:
+    """More failing rows than the loop's pass of 100 at the head of the
+    queue: the loop keeps its place, so the fact behind them is reached."""
+    config = _config(tmp_path)
+    _seed_instance(config)
+    _ingest(tmp_path, with_payload=False)
+    ((poison,),) = catalogue_rows.rows(tmp_path, "SELECT fact_id FROM facts")
+    with catalogue_rows.write(tmp_path) as connection:
+        for _ in range(150):
+            connection.execute(
+                "INSERT INTO projection_outbox "
+                "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
+                "VALUES (?, 'fact-rebuild', ?, NULL, ?, 0)",
+                (str(uuid4()), poison, TS),
+            )
+    _ingest(tmp_path, with_payload=False)
+
+    class _Poisoned(_CountingIndex):
+        def project(
+            self, state: ProjectedFactState
+        ) -> FactProjected | ProjectionFailed:
+            if str(state.fact_id) == poison:
+                return ProjectionFailed(code="index_refused")
+            return super().project(state)
+
+    index = _Poisoned()
+
+    _run_loop_until(tmp_path, attic=None, index=index, until=(index,))
+
+    assert index.calls == 1
+    assert _depth(tmp_path, "projection_outbox") == 151
+
+
+class _Waits:
+    """Stands in for ``_IndexState.changed``, which the loop waits on for one
+    interval: each wait advances a virtual clock by it and returns at once."""
+
+    def __init__(self, interval: float, until: Callable[[], bool]) -> None:
+        self.now = 0.0
+        self.count = 0
+        self._interval = interval
+        self._until = until
+
+    async def wait(self) -> None:
+        if self._until():
+            raise _Drained
+        self.count += 1
+        self.now += self._interval
+
+
+class _Drained(Exception):
+    pass
+
+
+class _LimitedProvider(_CountingIndex):
+    """Serves 60 requests in each minute of the virtual clock and refuses the
+    rest; every request takes 0.2 s."""
+
+    waits: _Waits
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.served: dict[int, int] = {}
+
+    def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
+        self.calls += 1
+        minute = int(self.waits.now // 60)
+        self.waits.now += 0.2
+        if self.served.get(minute, 0) >= 60:
+            return ProjectionFailed("embedding_unavailable", "unreachable")
+        self.served[minute] = self.served.get(minute, 0) + 1
+        return FactProjected()
+
+
+def _deliver_on_virtual_time(
+    transactions: CatalogueTransactions, index: IndexAdapter, waits: _Waits
+) -> None:
+    state = runtime_delivery._IndexState(started=True)
+    state.changed = cast(anyio.Event, waits)
+
+    async def exercise() -> None:
+        with pytest.raises(_Drained):
+            await runtime_delivery._deliver(
+                transactions,
+                state,
+                attic=None,
+                index=index,
+                interval_seconds=5.0,
+                clock=lambda: NOW,
+                chunk_size=1,
+                repair_cap=0,
+                uuid_factory=uuid4,
+                metrics=None,
+                logger=None,
+                sample_held=None,
+            )
+
+    anyio.run(exercise)
+
+
+def test_a_run_the_provider_cut_short_is_followed_by_the_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when it delivered something first; the pass after the wait, with
+    the provider serving again, goes straight on to the next."""
+    reports = [
+        DeliveryReport(delivered=60, failed=3, remaining=500, stopped=True),
+        DeliveryReport(delivered=100, failed=0, remaining=400),
+        DeliveryReport(delivered=100, failed=3, remaining=300),
+        DeliveryReport(delivered=300, failed=0, remaining=0),
+    ]
+    waited_before: list[int] = []
+
+    def fake_projection(*arguments: object, **keywords: object) -> DeliveryReport:
+        waited_before.append(waits.count)
+        return reports[len(waited_before) - 1]
+
+    waits = _Waits(5.0, lambda: len(waited_before) == len(reports))
+    monkeypatch.setattr(runtime_delivery, "deliver_projection_outbox", fake_projection)
+
+    _deliver_on_virtual_time(
+        cast(CatalogueTransactions, _RaisingTransactions()),
+        cast(IndexAdapter, object()),
+        waits,
+    )
+
+    assert waited_before == [0, 1, 1, 1]
+
+
+@pytest.mark.postgres
+def test_a_rate_limit_costs_few_refused_requests_and_no_time(tmp_path: Path) -> None:
+    """200 rows at 60 a minute need four windows, so 180 s at least. At most
+    one request is refused for each 5 s waited."""
+    config = _config(tmp_path)
+    _seed_instance(config)
+    _ingest(tmp_path, with_payload=False)
+    ((fact,),) = catalogue_rows.rows(tmp_path, "SELECT fact_id FROM facts")
+    with catalogue_rows.write(tmp_path) as connection:
+        for _ in range(199):
+            connection.execute(
+                "INSERT INTO projection_outbox "
+                "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
+                "VALUES (?, 'fact-rebuild', ?, NULL, ?, 0)",
+                (str(uuid4()), fact, TS),
+            )
+    index = _LimitedProvider()
+    waits = _Waits(5.0, lambda: _depth(tmp_path, "projection_outbox") == 0)
+    index.waits = waits
+
+    _deliver_on_virtual_time(_transactions(tmp_path), index, waits)
+
+    refused = index.calls - 200
+    assert refused <= waits.count
+    assert index.calls < 250
+    assert waits.now < 200
 
 
 # --- startup repair after a host hard reset -----------------------------------
@@ -1238,7 +1323,7 @@ def test_startup_repair_runs_once_before_the_first_drain(tmp_path: Path) -> None
     _drain_all(tmp_path)
     index = _AuditingIndex()
 
-    _run_loop_with_repair(tmp_path, index, repair_cap=50, until=(index.drained,))
+    _run_loop_with_repair(tmp_path, index, repair_cap=50, until=(index.verified_true,))
 
     assert index.audits == 1
     assert index.audits_at_projection == [1]

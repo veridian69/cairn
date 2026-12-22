@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import uuid
@@ -12,8 +13,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests" / "transports" / "memory")]
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
 from memory_support import Api, Instance, serve  # noqa: E402
+from support.tls_server import tls_server  # noqa: E402
 
 from scripts.real_work_demo import actors, verify  # noqa: E402
 from scripts.real_work_demo.logs import ToolCall  # noqa: E402
@@ -892,3 +895,37 @@ def test_snapshot_keeps_a_fact_no_audit_event_names_and_puts_it_last() -> None:
         [{"mutation_id": "m1", "affected_fact_ids": [B]}], [A, B]
     ))  # fmt: skip
     assert [f["fact_id"] for f in taken["facts"]] == [B, A]
+
+
+def test_read_evidence_writes_no_key_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with tls_server(tmp_path) as server:
+        monkeypatch.setenv("SSL_CERT_FILE", str(server.cafile))
+        with pytest.raises(KeyError, match="result"):
+            verify.read_evidence(server.url, "token", {}, {"evidence"})
+        assert server.handshakes == ["http/1.1"]
+    assert not keylog.exists()
+
+
+def test_read_evidence_goes_past_a_proxy_and_writes_no_key_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The endpoint is this host's own; httpx would log an https proxy's keys."""
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    with socket.socket() as reserved, tls_server(tmp_path) as proxy:
+        reserved.bind(("127.0.0.1", 0))  # Not listening: a connection is refused.
+        monkeypatch.setenv("SSL_CERT_FILE", str(proxy.cafile))
+        for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, proxy.url)
+        endpoint = f"http://127.0.0.1:{reserved.getsockname()[1]}"
+        with pytest.raises(httpx.ConnectError):
+            verify.read_evidence(endpoint, "token", {}, {"evidence"})
+        assert proxy.handshakes == []
+    assert not keylog.exists()

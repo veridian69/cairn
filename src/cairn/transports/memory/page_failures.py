@@ -38,11 +38,11 @@ from cairn.transports.memory.models import (
     UnreadableWriteFailureBody,
     UnreadableWriteFailureEnvelope,
 )
-from cairn.transports.rest.middleware import OWNED_FAILURE_STATE_KEY
 from cairn.transports.rest.v1.errors import (
     _RETRY_AFTER_CODES,
     RETRY_AFTER_SECONDS,
     STATUS_BY_FAILURE_CODE,
+    signal_failure,
 )
 
 
@@ -99,7 +99,7 @@ def page_failure_envelope(
 
 
 def page_failure_response(value: PageRejected, *, request: Request) -> JSONResponse:
-    request.scope.setdefault("state", {})[OWNED_FAILURE_STATE_KEY] = True
+    signal_failure(request, value.failure.code)
     headers = (
         {"Retry-After": str(RETRY_AFTER_SECONDS)}
         if value.failure.code in _RETRY_AFTER_CODES
@@ -196,7 +196,7 @@ def refusal_response(
     *,
     request: Request,
 ) -> JSONResponse:
-    request.scope.setdefault("state", {})[OWNED_FAILURE_STATE_KEY] = True
+    signal_failure(request, FailureCode.INVALID_REQUEST)
     return JSONResponse(
         envelope.model_dump(mode="json"),
         status_code=STATUS_BY_FAILURE_CODE[FailureCode.INVALID_REQUEST],

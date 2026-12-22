@@ -20,11 +20,12 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import Any, NoReturn, cast
 from unittest.mock import patch
 from uuid import UUID
 
@@ -45,7 +46,8 @@ from cairn.authority.custody import (
     PromotedProvenance,
     SourceType,
 )
-from cairn.authority.gate import Actor, Fetch, fetch_from
+from cairn.authority.gate import GRANT_SELECT, Actor, Fetch, fetch_from
+from cairn.authority.grants import GrantRecord
 from cairn.authority.mutations import (
     CairnAuthority,
     ExternalEvidenceReference,
@@ -53,6 +55,7 @@ from cairn.authority.mutations import (
     InvalidateFacts,
     PromoteFacts,
     _scope_shape_failure,
+    _sorted_grants,
 )
 from cairn.authority.retrieval import (
     MAX_BUDGET_BYTES,
@@ -73,7 +76,14 @@ from cairn.catalogue.audit import (
     TrustClass,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.store import CatalogueStore, StoreError
+from cairn.catalogue.store import (
+    CatalogueStore,
+    StoreCommitUnknown,
+    StoreContention,
+    StoreError,
+    StoreFenced,
+    StoreUnavailable,
+)
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -173,11 +183,6 @@ class _ScriptedIndex:
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         raise AssertionError("the serving path must never project")
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -717,6 +722,34 @@ def test_query_bounds_are_enforced_in_bytes(
     assert len(index.calls) == 1
 
 
+def test_a_query_with_no_utf8_form_is_refused_once_the_grant_is_proven(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A lone surrogate. A caller without the grant is told of the grant."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    index = _ScriptedIndex()
+    command = _command(query="private words \ud800")
+
+    outcome = _retrieve(tmp_path, command, index=index)
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+
+    stranger = Actor(
+        principal_id=UUID("99999999-1111-4999-8999-999999999999"),
+        credential_id=UUID("99999999-2222-4999-8999-999999999999"),
+    )
+    denied = _retrieve(tmp_path, command, index=index, actor=stranger)
+    assert isinstance(denied, Rejected)
+    assert denied.failure.code is FailureCode.AUTHORISATION_DENIED
+
+    assert index.calls == []
+    assert {row[4] for row in _audit_rows(tmp_path)} == {
+        "invalid_query",
+        "retrieve_grant_not_held",
+    }
+
+
 def test_budget_bounds_are_enforced(catalogue: Catalogue, tmp_path: Path) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
@@ -760,13 +793,28 @@ def test_a_non_trust_class_filter_member_is_refused(
     ]
 
 
-def test_a_naive_as_of_is_refused(catalogue: Catalogue, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "as_of",
+    [
+        pytest.param(datetime(2026, 8, 5, 10, 0, 0), id="naive"),  # noqa: DTZ001 — the point
+        pytest.param(
+            datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=1))), id="before-utc"
+        ),
+        pytest.param(
+            datetime(9999, 12, 31, 23, 30, tzinfo=timezone(timedelta(hours=-1))),
+            id="after-utc",
+        ),
+    ],
+)
+def test_an_unusable_as_of_is_refused(
+    catalogue: Catalogue, tmp_path: Path, as_of: datetime
+) -> None:
     _seed_catalogue(tmp_path)
     _seed_agent(tmp_path)
 
     outcome = _retrieve(
         tmp_path,
-        _command(as_of=datetime(2026, 8, 5, 10, 0, 0)),  # noqa: DTZ001 — the point
+        _command(as_of=as_of),
         index=_ScriptedIndex(),
     )
 
@@ -3528,6 +3576,366 @@ def test_word_read_failure_denies_once_against_the_disclosure_grant(
     )
     assert event.affected_fact_ids == ()
     assert scopes.opened == 2 and scopes.at_write == [0]
+
+
+class _DisclosureRefused(Scopes):
+    """Refuses the second read as it is entered: the disclosure read."""
+
+    def entered(self, block: Any, *, read: bool) -> Any:
+        if read and self.opened == 1:
+            raise StoreError("injected entry")
+        return super().entered(block, read=read)
+
+
+@pytest.mark.parametrize(
+    ("fault", "grant_id"),
+    [
+        ("entry", _DATA_GRANT_ID),
+        ("grants", _DATA_GRANT_ID),
+        ("index_candidates", _SECOND_GRANT_ID),
+        ("evidence_mapping", _SECOND_GRANT_ID),
+    ],
+)
+def test_every_disclosure_store_failure_is_recorded_once_and_reaches_the_caller(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    grant_id: UUID,
+) -> None:
+    """The word read's audit record, for the read's other failures too: one
+    denial, against the disclosure read's grant once that is known and the
+    admitting grant before. The failure itself still leaves unchanged."""
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path)
+    _insert_grant(
+        tmp_path,
+        grant_id=_SECOND_GRANT_ID,
+        operations=frozenset({GrantOperation.RETRIEVE}),
+        read_clearance=Classification.RESTRICTED,
+    )
+    (fact_id,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
+    expected = f"injected {fault}"
+    if fault == "index_candidates":
+        name = catalogue.name_of(tmp_path)
+        assert name is not None
+        with catalogue.tamper(name, "data") as connection:
+            sql = "UPDATE facts SET body = ? WHERE fact_id = ?"
+            connection.execute(sql, (b"\xff", str(fact_id)))
+        expected = "store_value_unreadable"
+    elif fault == "grants":
+        calls = itertools.count(1)
+
+        def faulted_grants(
+            fetch: Fetch, principal_id: UUID, realm_id: str
+        ) -> tuple[GrantRecord, ...]:
+            if next(calls) == 2:
+                raise StoreError(expected)
+            return _sorted_grants(fetch, principal_id, realm_id)
+
+        monkeypatch.setattr(retrieval, "_sorted_grants", faulted_grants)
+    elif fault == "evidence_mapping":
+
+        def faulted_mapping(fetch: Fetch, ids: tuple[UUID, ...]) -> NoReturn:
+            raise StoreError(expected)
+
+        monkeypatch.setattr(retrieval, "_assertion_fact_ids", faulted_mapping)
+
+    scopes = _DisclosureRefused() if fault == "entry" else Scopes()
+    mapping = fault == "evidence_mapping"
+    index = _HookedIndex(() if mapping else (fact_id,), scopes=scopes)
+    index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+    before = len(_audit_rows(tmp_path))
+
+    with pytest.raises(StoreError, match=f"^{expected}$"):
+        _tracked_retrieve(
+            tmp_path,
+            scopes,
+            _command(query="quartz"),
+            index=index,
+            attic=_ScriptedAttic((evidence_id,)) if mapping else None,
+        )
+
+    assert len(_audit_rows(tmp_path)) == before + 1
+    event = _last_realm_event(tmp_path).draft
+    assert (event.outcome, event.reason_code, event.grant_id) == (
+        Outcome.DENY,
+        "catalogue_unavailable",
+        grant_id,
+    )
+    assert event.affected_fact_ids == ()
+    assert scopes.at_write == [0]
+
+
+_RECONCILE = "SELECT realm_id, scope_segments, classification, payload_digest"
+_INVALIDATIONS = "SELECT fact_id, invalidated_at FROM fact_invalidations"
+_CANDIDATES = "SELECT fact_id, realm_id, scope_segments, body"
+_ANCESTRY = "SELECT fact_id FROM facts WHERE realm_id"
+_GRANTS = GRANT_SELECT.split(" FROM ")[0]
+_MAPPING = "SELECT facts.fact_id FROM facts JOIN evidence_records"
+
+
+class _FaultedConnection:
+    def __init__(self, inner: Any, store: "_FaultedStore") -> None:
+        self._inner, self._store = inner, store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def execute(self, sql: str, parameters: Sequence[object] = (), /) -> Any:
+        self._store.statement(sql)
+        return self._inner.execute(sql, parameters)
+
+
+class _FaultedStore:
+    """Raises ``error`` at one place of the reads after admission: on
+    entering read ``at`` (a number), or at its ``nth`` statement starting
+    with ``at`` (text). Any write fails with ``write_error`` when given."""
+
+    def __init__(
+        self,
+        inner: CatalogueStore,
+        at: int | str,
+        error: Exception,
+        *,
+        nth: int = 1,
+        write_error: Exception | None = None,
+    ) -> None:
+        self.inner, self.at, self.error, self.nth = inner, at, error, nth
+        self.write_error = write_error
+        self.reads = self.writes = self.matched = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def statement(self, sql: str) -> None:
+        if self.reads > 1 and type(self.at) is str and sql.startswith(self.at):
+            self.matched += 1
+            if self.matched == self.nth:
+                raise self.error
+
+    @contextmanager
+    def read(self) -> Iterator[Any]:
+        self.reads += 1
+        if self.reads == self.at:
+            raise self.error
+        with self.inner.read() as connection:
+            yield _FaultedConnection(connection, self)
+
+    def write(self) -> Any:
+        self.writes += 1
+        if self.write_error is not None:
+            raise self.write_error
+        return self.inner.write()
+
+
+def _faulted_retrieve(
+    data_path: Path,
+    store: _FaultedStore,
+    index: IndexAdapter,
+    attic: AtticAdapter,
+    logger: SafeLogger | None = None,
+) -> RetrievalResult | Rejected:
+    faulted = cast(CatalogueStore, store)
+    seed = next(_UUID_SEEDS)
+    authority = CairnAuthority(
+        faulted,
+        CatalogueTransactions(
+            faulted,
+            writer_gate=threading.Lock(),
+            clock=lambda: _NOW,
+            uuid_factory=_uuid_seq(seed + 0x00080000),
+        ),
+        clock=lambda: _NOW,
+        uuid_factory=_uuid_seq(seed),
+        exact_evidence_enabled=True,
+        screen=SecretScreen(),
+        index=index,
+        attic=attic,
+        logger=logger,
+    )
+    return authority.retrieve(
+        _agent_actor(), _command(query="quartz"), correlation_id=_CORRELATION_ID
+    )
+
+
+# Read 1 admits, read 2 reconciles the Attic's evidence and read 3 is the
+# disclosure read, whose statements are named in the order it sends them.
+_AFTER_ADMISSION: list[tuple[int | str, int]] = [
+    (2, 1),
+    (_RECONCILE, 1),
+    (3, 1),
+    (_GRANTS, 1),
+    (_INVALIDATIONS, 1),
+    (_CANDIDATES, 1),
+    (_MAPPING, 1),
+    (_INVALIDATIONS, 2),
+    (_CANDIDATES, 2),
+    (_ANCESTRY, 1),
+    (_INVALIDATIONS, 3),
+    (_CANDIDATES, 3),
+]
+
+
+def _seed_every_source(data_path: Path) -> tuple[UUID, _ScriptedAttic]:
+    """One fact by each way in: the index, the Attic and the word scan."""
+    _seed_catalogue(data_path)
+    _seed_agent(data_path)
+    (indexed,) = _ingest_facts(data_path, bodies=("quartz",))
+    _, evidence_id = _ingest_with_evidence(data_path, bodies=("mica",))
+    _ingest_facts(data_path, bodies=("quartz vein",))
+    return indexed, _ScriptedAttic((evidence_id,))
+
+
+@pytest.mark.parametrize(("at", "nth"), _AFTER_ADMISSION)
+@pytest.mark.parametrize("kind", [StoreUnavailable, StoreFenced])
+def test_an_outage_after_admission_leaves_as_itself_and_writes_nothing(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    kind: type[Exception],
+    at: int | str,
+    nth: int,
+) -> None:
+    indexed, attic = _seed_every_source(tmp_path)
+    before = _audit_rows(tmp_path)
+    error = kind("injected outage")
+    store = _FaultedStore(catalogue_store(tmp_path), at, error, nth=nth)
+    with pytest.raises(kind) as raised:
+        _faulted_retrieve(tmp_path, store, _ScriptedIndex((indexed,)), attic)
+    assert raised.value is error
+    assert store.writes == 0
+    assert _audit_rows(tmp_path) == before
+
+
+@pytest.mark.parametrize("kind", [StoreUnavailable, StoreFenced])
+def test_an_outage_while_refusing_a_revoked_caller_writes_nothing(
+    catalogue: Catalogue, tmp_path: Path, kind: type[Exception]
+) -> None:
+    """The disclosure read's one other statement: the instance identity,
+    read only when the caller has lost its grant since admission."""
+    indexed, attic = _seed_every_source(tmp_path)
+    index = _HookedIndex((indexed,))
+    index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+    before = _audit_rows(tmp_path)
+    error = kind("injected outage")
+    store = _FaultedStore(catalogue_store(tmp_path), "SELECT instance_id", error)
+    with pytest.raises(kind) as raised:
+        _faulted_retrieve(tmp_path, store, index, attic)
+    assert raised.value is error
+    assert store.writes == 0
+    assert _audit_rows(tmp_path) == before
+
+
+@pytest.mark.parametrize("kind", [StoreUnavailable, StoreFenced])
+def test_an_outage_at_the_index_leaves_as_itself_and_writes_nothing(
+    catalogue: Catalogue, tmp_path: Path, kind: type[Exception]
+) -> None:
+    """The PostgreSQL index reads the same store: its search is read 2."""
+    _, attic = _seed_every_source(tmp_path)
+    before = _audit_rows(tmp_path)
+    error = kind("injected outage")
+    store = _FaultedStore(catalogue_store(tmp_path), 2, error)
+    index = _postgres_index(cast(CatalogueStore, store), DeterministicEmbedding())
+    try:
+        with pytest.raises(kind) as raised:
+            _faulted_retrieve(tmp_path, store, index, attic)
+    finally:
+        index.close()
+    assert raised.value is error
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert store.reads == 2 and store.writes == 0
+    assert attic.calls == []
+    assert _audit_rows(tmp_path) == before
+
+
+@pytest.mark.parametrize("at", [_RECONCILE, _GRANTS])
+@pytest.mark.parametrize(
+    ("read_error", "write_error", "attempts"),
+    [
+        (StoreError, StoreContention, 1),
+        (StoreError, StoreUnavailable, 1),
+        (StoreError, StoreCommitUnknown, 1),
+        (StoreUnavailable, StoreCommitUnknown, 0),
+        (StoreUnavailable, StoreError, 0),
+    ],
+)
+def test_the_original_failure_leaves_when_its_denial_cannot_be_written(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    at: str,
+    read_error: type[Exception],
+    write_error: type[Exception],
+    attempts: int,
+) -> None:
+    """The audit write's failure is logged by its class name alone."""
+    indexed, attic = _seed_every_source(tmp_path)
+    before = _audit_rows(tmp_path)
+    error, stream = read_error("original text"), StringIO()
+    store = _FaultedStore(
+        catalogue_store(tmp_path), at, error, write_error=write_error("audit text")
+    )
+    with pytest.raises(read_error) as raised:
+        _faulted_retrieve(
+            tmp_path,
+            store,
+            _ScriptedIndex((indexed,)),
+            attic,
+            configure_logging(stream),
+        )
+    assert raised.value is error
+    assert raised.value.__context__ is None
+    assert store.writes == attempts
+    assert _audit_rows(tmp_path) == before
+    logged = _logged(stream)
+    assert "text" not in stream.getvalue()
+    assert [
+        (line["event"], line["exception_type"], line["correlation_id"])
+        for line in logged
+    ] == [
+        ("retrieve_denial_unrecorded", write_error.__name__, str(_CORRELATION_ID))
+    ] * attempts
+
+
+def test_a_failed_log_write_does_not_replace_the_original_failure(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    indexed, attic = _seed_every_source(tmp_path)
+    error = StoreError("original")
+    store = _FaultedStore(
+        catalogue_store(tmp_path),
+        _GRANTS,
+        error,
+        write_error=StoreContention("audit"),
+    )
+    stream = _FailsOnce()
+    with pytest.raises(StoreError) as raised:
+        _faulted_retrieve(
+            tmp_path,
+            store,
+            _ScriptedIndex((indexed,)),
+            attic,
+            configure_logging(stream),
+        )
+    assert raised.value is error and stream.failed
+
+
+def test_a_reconciliation_store_failure_is_recorded_once_and_leaves_as_itself(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    indexed, attic = _seed_every_source(tmp_path)
+    before = len(_audit_rows(tmp_path))
+    error = StoreError("injected reconciliation")
+    store = _FaultedStore(catalogue_store(tmp_path), _RECONCILE, error)
+    with pytest.raises(StoreError) as raised:
+        _faulted_retrieve(tmp_path, store, _ScriptedIndex((indexed,)), attic)
+    assert raised.value is error
+    assert len(_audit_rows(tmp_path)) == before + 1
+    event = _last_realm_event(tmp_path).draft
+    assert (event.outcome, event.reason_code, event.grant_id) == (
+        Outcome.DENY,
+        "catalogue_unavailable",
+        _DATA_GRANT_ID,
+    )
 
 
 @pytest.mark.parametrize("fault", ["runner_cleanup", "representation_assertion"])

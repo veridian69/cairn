@@ -2419,6 +2419,33 @@ def test_create_principal_malformed_realm_id_is_invalid_request(
         )
 
 
+def test_a_realm_id_with_no_utf8_form_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A lone surrogate, refused and fingerprinted as any other malformed
+    realm identifier is, so that repeats still correlate."""
+    _seed_catalogue(tmp_path)
+    _seed_manager(tmp_path)
+    admin = _administration(tmp_path)
+
+    for realm_id in ("acme\ud800", "acme\ud800", "acme\udfff"):
+        outcome = admin.create_principal(
+            _manager_actor(),
+            CreatePrincipal(realm_id=realm_id, kind=PrincipalKind.HUMAN, label="x"),
+            idempotency_key=_IDEMPOTENCY_KEY,
+            correlation_id=_CORRELATION_ID,
+        )
+        assert isinstance(outcome, Rejected)
+        assert outcome.failure.code is FailureCode.INVALID_REQUEST
+
+    assert _audit_rows(tmp_path) == [("deny", "invalid_realm_id")] * 3
+    first, second, other = (
+        document["safe_request_fingerprint"]
+        for document in _canonical_event_documents(tmp_path)
+    )
+    assert first == second != other
+
+
 def test_create_principal_malformed_label_carries_no_fingerprint(
     catalogue: Catalogue,
     tmp_path: Path,

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from cairn.catalogue.audit import AuditEvent, Scope, ScopeSegment
 from cairn.catalogue.errors import CatalogueStorageError
-from cairn.catalogue.store import StoreConnection, StoreError
+from cairn.catalogue.store import UTF8_HEX, StoreConnection, StoreError
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 _PROPOSE = "memory-propose"
@@ -498,13 +498,13 @@ class _History:
             )
         )
         _require(all(fact[k] == source[k] for k in ("valid_from", "valid_to")))
-        _require(
-            self.connection.execute(
-                f"SELECT {self.connection.octets('p.body')}={self.connection.octets('s.body')} FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
-                (fact_id, p["source_fact_id"]),
-            ).fetchone()
-            == (1,)
-        )
+        # Bodies that differ because one is not valid UTF-8 are left to the
+        # stored-text check, which counts it.
+        bodies = self.connection.execute(
+            f"SELECT {self.connection.octets('p.body')}={self.connection.octets('s.body')}, encode(p.body, 'hex') ~ ?, encode(s.body, 'hex') ~ ? FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
+            (UTF8_HEX, UTF8_HEX, fact_id, p["source_fact_id"]),
+        ).fetchone()
+        _require(bodies is not None and (bodies[0] == 1 or 0 in bodies[1:]))
         _require(self.fact_creators.get(fact_id) == [event])
         _require(
             any(

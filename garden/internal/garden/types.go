@@ -18,6 +18,10 @@ type SendArgs struct {
 	// ReportDelivery asks for the per-recipient SendResult. Without it the send returns the
 	// plain Message that clients built before delivery reporting decode.
 	ReportDelivery bool `json:"report_delivery,omitempty"`
+	// ConsumerID fences a session that holds the lease: once another consumer has taken the
+	// identity over, the send is refused with inbox_busy before anything is published. A caller
+	// that holds no lease, such as the CLI, leaves it empty.
+	ConsumerID string `json:"consumer_id,omitempty" jsonschema:"only for a session that holds the inbox lease: the consumer UUID it holds the lease with"`
 }
 
 // ReadArgs selects a bounded, generation-aware history page.
@@ -27,18 +31,25 @@ type ReadArgs struct {
 	Limit      int    `json:"limit,omitempty"`
 	// Tail asks for the newest Tail messages (1..100) instead of a page after AfterSeq.
 	Tail int `json:"tail,omitempty"`
+	// ConsumerID fences a session that holds the lease, as in SendArgs.
+	ConsumerID string `json:"consumer_id,omitempty" jsonschema:"only for a session that holds the inbox lease: the consumer UUID it holds the lease with"`
 }
 
 // PollArgs identifies one adapter process and its maximum wait.
 type PollArgs struct {
 	ConsumerID  string `json:"consumer_id"`
 	WaitSeconds int    `json:"wait_seconds,omitempty"`
+	// Renew marks a poll by a consumer that already held the lease. It is refused once another
+	// consumer has taken the identity over, even if that consumer's lease has expired since.
+	Renew bool `json:"renew,omitempty"`
 }
 
 // HeartbeatArgs renews the session lease and declares whether the session can receive attention.
 type HeartbeatArgs struct {
 	ConsumerID  string `json:"consumer_id"`
 	Deliverable bool   `json:"deliverable"`
+	// Renew marks a renewal, as in PollArgs; the first heartbeat of a connection leaves it false.
+	Renew bool `json:"renew,omitempty"`
 }
 
 // HeartbeatResult reports the lease that heartbeat renewed.

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from support.tls_server import tls_server
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/pre-blind"
@@ -112,6 +113,46 @@ def test_removed_mode_configurations_are_refused_first(
     assert result.returncode == 2, result.stderr
     assert f"removed with cairn-install's {mode} mode (v3.0.0)" in result.stderr
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "configs,address,expected",
+    [
+        ("dock-attic", "", None),
+        ("dock-attic dock-garden", "192.0.2.7", "passed"),
+        ("dock-gops", "192.0.2.7", "passed"),
+        ("dock-gops", "", "failed"),
+    ],
+)
+def test_the_garden_address_is_checked_only_for_a_garden_configuration(
+    tmp_path: Path, configs: str, address: str, expected: str | None
+) -> None:
+    result = shell(
+        f"""
+PRE_BLIND_CONFIGS="{configs}"
+GARDEN_ADDRESS="{address}"
+"""
+        r"""
+run_dir=$SIM_WORK
+checks=$SIM_WORK/checks.jsonl
+state_root=$SIM_WORK/state
+revision=r run_id=i CLIENT_GUIDE=c DEPLOYMENT_GUIDE=d failed=0
+systemctl() { :; }
+docker() { :; }
+sudo() { :; }
+git() { :; }
+block() { :; }
+run_script() { cat; }
+preflight >/dev/null
+jq -r 'select(.name == "garden address resolved") | .outcome' "$checks"
+jq -r 'select(.name == "clean checkout for image provenance") | .name' "$checks"
+""",
+        tmp_path,
+    )
+    assert result.stdout.splitlines() == [
+        *([expected] if expected else []),
+        "clean checkout for image provenance",
+    ]
 
 
 @pytest.mark.parametrize("mutate,expected", [(False, "passed"), (True, "failed")])
@@ -368,3 +409,31 @@ echo "marker=$([[ -e $adapter_marker ]] && echo yes || echo no)"
         assert "step: garden-build" not in result.stdout
         # A refusal never vouches for the foreign files, so removal keeps them.
         assert "marker=no" in result.stdout
+
+
+def test_the_garden_tls_checks_write_no_key_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The script's own first lines, then its real checks of a local listener."""
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    preamble = SCRIPT.read_text().split('\ncd "$(dirname', 1)[0]
+    with tls_server(tmp_path) as server:
+        port = server.url.rsplit(":", 1)[1]
+        shutil.copy(server.cafile, tmp_path / "internal-ca.pem")
+        result = shell(
+            preamble
+            + rf"""
+state_root=$SIM_WORK/state
+mkdir -p "$state_root/sim/instance/garden/profiles"
+config_garden_host() {{ echo 127.0.0.1; }}
+config_garden_port() {{ echo {port}; }}
+config_garden_dir() {{ echo "$SIM_WORK"; }}
+record() {{ echo "$1 = $3"; }}
+verify_garden sim
+""",
+            tmp_path,
+        )
+    # The listener answers every request with 500.
+    assert "sim garden unauthenticated request = 500" in result.stdout
+    assert not keylog.exists()

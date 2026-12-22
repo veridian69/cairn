@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -36,6 +37,7 @@ from support.catalogue_fixture import (
     select_items,
     statement_log_directory,
 )
+from support.pg_catalogue import Leases
 from support.store import Unregistered, catalogue_store
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -132,6 +134,41 @@ def test_the_path_helper_gets_the_fixtures_store_before_anything_asked_for_it(
     found = catalogue_store(catalogue.path("main"))
     assert found.describe().instance_id == str(INSTANCE_ID)
     assert catalogue.store("main") is found
+
+
+def _at_once[T](ask: Callable[[], T], threads: int = 4) -> list[T]:
+    """What ``ask`` gives each of ``threads`` threads that call it together."""
+    barrier = threading.Barrier(threads)
+
+    def together() -> T:
+        barrier.wait(timeout=30)
+        return ask()
+
+    with ThreadPoolExecutor(threads) as pool:
+        asked = [pool.submit(together) for _ in range(threads)]
+        return [one.result() for one in asked]
+
+
+@pytest.mark.postgres
+def test_threads_that_ask_first_together_get_one_store(catalogue: Catalogue) -> None:
+    catalogue.create("main", INSTANCE_ID, NOW)
+    path = catalogue.path("main")
+    stores = _at_once(lambda: catalogue_store(path))
+    assert {id(store) for store in stores} == {id(catalogue.store("main"))}
+    assert stores[0].describe().instance_id == str(INSTANCE_ID)
+
+
+@pytest.mark.postgres
+def test_threads_that_ask_first_together_get_one_lease(
+    catalogue: Catalogue, postgres_leases: Leases
+) -> None:
+    """Without the store's own lock above it: ``timed`` and the rebuild ask
+    for the lease directly."""
+    catalogue.create("main", INSTANCE_ID, NOW)
+    login = catalogue.database("main").app.login()
+    leases = _at_once(lambda: postgres_leases.lease(login))
+    assert len({id(lease) for lease in leases}) == 1
+    leases[0].check()
 
 
 def test_the_path_helper_survives_a_copy(catalogue: Catalogue) -> None:
@@ -258,7 +295,7 @@ def test_the_wrapper_admits_a_blob_column_by_provenance(catalogue: Catalogue) ->
         rows = connection.execute(
             "SELECT version, name, sql_sha256 FROM schema_migrations ORDER BY version"
         ).fetchall()
-    assert len(rows) == 1 and type(rows[0][2]) is bytes
+    assert len(rows) == 2 and type(rows[0][2]) is bytes
     # The 26 binary columns exclude the seven UTF-8 text columns.
     assert len(catalogue._blobs["main"]) == 26
 
@@ -431,3 +468,79 @@ def test_the_fixture_honours_the_statement_log_variable(
     ]
     assert len(lines) == 1
     assert "catalogue_metadata" in lines[0]["text"]
+
+
+class _RecordingServer:
+    """The real server, whose drops are recorded and fail for the databases
+    in ``failing``."""
+
+    def __init__(self, server: Any) -> None:
+        self._server = server
+        self.failing: set[str] = set()
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server, name)
+
+    def drop_database(self, name: str) -> None:
+        self.asked.append(name)
+        if name in self.failing:
+            raise RuntimeError(f"cannot drop {name}")
+        self._server.drop_database(name)
+
+
+@pytest.mark.postgres
+def test_close_attempts_every_drop_and_raises_the_first_failure(
+    pytestconfig: pytest.Config, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drop that fails, or a store that does not close, leaves no other
+    database behind; what could not be dropped is dropped by a later close."""
+    from support.postgres import server_for
+
+    root = tmp_path / "catalogues"
+    root.mkdir()
+    server = _RecordingServer(server_for(pytestconfig, "catalogue"))
+    built = Catalogue(root, server=server)
+    names = ["a", "b", "c", "d"]
+    for name in names:
+        built.create(name, INSTANCE_ID, NOW)
+    databases = [built.database(name).dbname for name in names]
+    try:
+        server.failing = {databases[0], databases[2]}
+        with pytest.raises(RuntimeError) as raised:
+            built.close()
+        assert server.asked == databases
+        assert str(raised.value) == f"cannot drop {databases[0]}"
+        assert raised.value.__notes__ == [
+            f"also failed in clean-up: RuntimeError: cannot drop {databases[2]}"
+        ]
+
+        server.failing.clear()
+        server.asked.clear()
+        store = built.store("a")
+        close = store.close
+
+        def then_fails() -> None:
+            close()
+            raise RuntimeError("the store did not close")
+
+        monkeypatch.setattr(store, "close", then_fails)
+        with pytest.raises(RuntimeError, match="^the store did not close$"):
+            built.close()
+        assert server.asked == [databases[0], databases[2]]
+
+        built.create("e", INSTANCE_ID, NOW)
+        databases.append(built.database("e").dbname)
+        root.rename(tmp_path / "gone")
+        with pytest.raises(FileNotFoundError):
+            built.close()
+        assert server.asked[-1] == databases[-1]
+        root.mkdir()
+    finally:
+        server.failing.clear()
+        built.close()
+    with psycopg.connect(server.public().conninfo().reveal()) as admin:
+        left = admin.execute(
+            "SELECT datname FROM pg_database WHERE datname = ANY(%s)", (databases,)
+        ).fetchall()
+    assert left == []

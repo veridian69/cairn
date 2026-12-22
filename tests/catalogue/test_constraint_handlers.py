@@ -119,6 +119,11 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "on the same read; other store failures propagate",
         "9710c5fba8ff8ab0",
     ),
+    Site("cairn/bootstrap/procedures.py", "_insert_principal", 1): (
+        "attempt",
+        "the principal insert runs inside with transaction.attempt()",
+        "1a821b2da2e33dc7",
+    ),
     Site(PROPOSALS, "CairnProposals._mutate.mutation", 1): (
         "attempt",
         "both decision inserts run inside with tx.attempt()",
@@ -129,11 +134,36 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "the acceptance insert runs inside with tx.attempt()",
         "042f140508d65a70",
     ),
+    Site("cairn/authority/retrieval.py", "retrieve", 1): (
+        "propagates",
+        "an outage found by the index's search is re-raised; the index's read "
+        "has closed",
+        "be1b2c61dea29a9e",
+    ),
+    Site("cairn/authority/retrieval.py", "retrieve", 2): (
+        "leaves",
+        "the reconciliation read has closed when the handler runs; an outage "
+        "is re-raised, any other failure becomes a refusal that carries it",
+        "173d613737eb859b",
+    ),
     Site("cairn/authority/retrieval.py", "_disclose", 1): (
         "leaves",
-        "the handler returns a refusal from read D without another statement; "
-        "the read closes before retrieve writes the DENY",
-        "9195acba43a38c7a",
+        "read D has closed when the handler runs; an outage is re-raised, any "
+        "other failure becomes a refusal that carries it, which retrieve "
+        "raises after attempting the DENY",
+        "41812e603e704457",
+    ),
+    Site("cairn/authority/retrieval.py", "_disclose", 2): (
+        "leaves",
+        "the handler re-raises an outage, else returns a refusal from read D "
+        "without another statement; the read closes before retrieve writes "
+        "the DENY",
+        "f6f69ff1b04947f2",
+    ),
+    Site("cairn/projection/pg_index.py", "PostgresIndex.search", 1): (
+        "propagates",
+        "an outage is re-raised as itself; the search's read has closed",
+        "456ca771aca565f7",
     ),
     _catalogue("postgres_store.py", "_Connection._run"): (
         "propagates",
@@ -168,12 +198,12 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         _RECORDS,
         "7c40170c14680a55",
     ),
-    _catalogue("postgres_store.py", "PostgresStore._admit", 2): (
+    _catalogue("postgres_store.py", "PostgresStore._abandon"): (
         "leaves",
-        "the try holds only the rollback of a transaction that did not "
-        "prove ownership; a rollback that could not be sent has finished "
-        "the connection, and StoreFenced is raised after the handler either way",
-        "478f82c60686a764",
+        "the try holds only the rollback of a transaction _admit refuses; a "
+        "rollback that could not be sent has finished the connection, and "
+        "_admit raises its refusal after the call either way",
+        "bf37288a75ee361d",
     ),
     _catalogue("postgres_store.py", "_WriteConnection.still_owned"): (
         "propagates",
@@ -201,7 +231,14 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
     _catalogue("session_verification.py", "verify_sessions"): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "521ae85cc370e412",
+        "a88778fd079e115d",
+    ),
+    _catalogue("transactions.py", "CatalogueTransactions.mutate_idempotent", 3): (
+        "propagates",
+        "the try encloses the commit alone; the handler re-raises what the "
+        "store says of a commit that did not happen, and the outer handler "
+        "rolls back",
+        "3fa56a69bd3a2765",
     ),
     _catalogue("transactions.py", "CatalogueTransactions._resolve_commit_ambiguity"): (
         "leaves",
@@ -215,13 +252,13 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "propagates",
         "the try checks coverage with the configured recipe after the custody "
         "snapshot closes. The handlers raise without touching a connection",
-        "aff596bb950ecde3",
+        "3dc0623ac5516d76",
     ),
     _catalogue("verification.py", "rebuild_scope_index_store"): (
         "propagates",
         "the handler is one raise of VerificationError; the with block it "
         "encloses has already ended",
-        "561b5d5c9930b21c",
+        "85a2e44a698caeab",
     ),
     _catalogue("postgres_verifier.py", "check_engine"): (
         "propagates",
@@ -303,6 +340,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
             "_verify_outbox_unique": "78f486744daf929c",
             "_verify_copies_agree": "f92c3f24367885e8",
             "_verify_custody_held": "9e11b0506c814793",
+            "_unreadable_texts": "12ba273dd588ae25",
             "_verify_projection_outbox": "2f29196db3b709d5",
         }.items()
     },
@@ -689,7 +727,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 2, "leaves": 13, "propagates": 41, "row_decode": 2}
+    assert counts == {"attempt": 3, "leaves": 15, "propagates": 45, "row_decode": 2}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 

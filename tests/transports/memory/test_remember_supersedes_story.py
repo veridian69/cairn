@@ -232,7 +232,10 @@ async def test_one_call_replaces_a_stale_note(tmp_path: Path, transport: str) ->
             assert "detail" not in denied["failure"]
 
         key = str(uuid4())
-        body = _facts("Progress: merged and deployed.", supersedes=[stale])
+        body = {
+            **_facts("Progress: merged and deployed.", supersedes=[stale]),
+            "full_receipts": True,
+        }
         saved = await spike.call("remember", body, key=key)
         assert saved["outcome"] == "committed"
         (current,) = saved["result"]["fact_ids"]
@@ -256,7 +259,9 @@ async def test_one_call_replaces_a_stale_note(tmp_path: Path, transport: str) ->
             (stale, current)
         }
 
-        plain = await spike.remember("A note that replaces nothing.")
+        plain = await spike.remember(
+            "A note that replaces nothing.", full_receipts=True
+        )
         assert "supersessions" not in plain["result"]
 
 
@@ -280,20 +285,18 @@ async def test_upgraded_client_reads_ordinary_correct_data_at_each_rollout_stage
     query = "Quartz build uses port 8123."
     async with serve(instance) as http:
         writer = Api(http, token, write_transport)
-        plain = await writer.remember("Quartz build uses port 8124.")
+        plain = await writer.remember(
+            "Quartz build uses port 8124.", full_receipts=True
+        )
         assert plain["outcome"] == "committed"
-        # On PostgreSQL a new remember carries its advice (the contract's
-        # ``advice``): the fact was saved without questions.
+        # A plain remember does not set advise, so it carries no advice.
         assert set(plain["result"]) == {
             "assertion_id",
             "fact_ids",
+            "fact_indexes",
             "evidence_id",
-            "advice",
         }
         (old,) = plain["result"]["fact_ids"]
-        assert plain["result"]["advice"] == [
-            {"fact_id": old, "codes": ["descriptors_absent"]}
-        ]
         (replacement,) = (await writer.remember(query))["result"]["fact_ids"]
         corrected = await writer.call(
             "correct",

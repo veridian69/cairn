@@ -2,6 +2,7 @@ import asyncio
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import httpx
@@ -73,9 +74,11 @@ def test_catalogue_verification_runs_outside_the_event_loop(
     verification_threads: list[int] = []
     real_verify = verify_store
 
-    def observe(target: PostgresStore, instance_id: UUID) -> VerificationReport:
+    def observe(
+        target: PostgresStore, instance_id: UUID, **options: Any
+    ) -> VerificationReport:
         verification_threads.append(threading.get_ident())
-        return real_verify(target, instance_id)
+        return real_verify(target, instance_id, **options)
 
     monkeypatch.setattr(composition, "verify_store", observe)
     application = composition.build_application(config)

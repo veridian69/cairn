@@ -24,6 +24,7 @@ from .core import (
     open_read_context,
     read_owned,
     refuse_removed_record,
+    refuse_semantic_record,
     secure_directory,
     sync_regular_file,
 )
@@ -49,8 +50,9 @@ def _archive_tools() -> ModuleType:
 
 
 def _check(ctx: Context) -> None:
-    # Refuse a removed mode before open_context, as that would refuse it too.
+    # Refuse a removed record before open_context, as that would refuse it too.
     refuse_removed_record(ctx.state)
+    refuse_semantic_record(ctx.state)
     if ctx.mode != "docker":
         raise InstallError("Garden backup needs docker mode", "invalid_arguments")
     garden = ctx.state.get("garden")
@@ -90,13 +92,9 @@ def _label(name: str) -> str:
 
 
 def _generations(ctx: Context, adapter: GardenAdapter) -> dict[str, str]:
-    from . import garden
+    from . import workflow
 
-    try:
-        adapter.garden_open_endpoint()
-        garden.verify(ctx)
-    finally:
-        adapter.garden_close_endpoint()
+    workflow._check_garden_endpoint(ctx, adapter)
     verified = ctx.state["garden"].get("verification", {})
     generations = {name: status.get("generation") for name, status in verified.items()}
     if not generations or any(
@@ -389,10 +387,10 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
     name = _required(
         args.name, "--name", "Installation name: ", non_interactive=args.non_interactive
     )
-    with open_read_context(state_root, name) as ctx:
+    with open_read_context(state_root, name, purpose="change") as ctx:
         warn_recorded_cidrs(ctx.state)
         _check(ctx)
-    with open_context(state_root, name) as ctx:
+    with open_context(state_root, name, purpose="change") as ctx:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         _check(ctx)

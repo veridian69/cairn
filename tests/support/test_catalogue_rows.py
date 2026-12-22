@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ElementTree
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 import pytest
@@ -591,13 +591,34 @@ def test_an_inner_run_has_a_run_identity_of_its_own(
     assert (present, kept) == (False, True)
 
 
+class Counts(NamedTuple):
+    """The counts of one inner run's JUnit report. A case that fails and
+    then errors in its teardown counts as two tests. One that passes and
+    then errors counts as one, as an error in set-up does: the error's own
+    text, "failed on teardown", tells the two apart."""
+
+    tests: int
+    failures: int
+    errors: int
+    skipped: int = 0
+
+
+PASSED = Counts(tests=1, failures=0, errors=0)
+ONE_ERROR = Counts(tests=1, failures=0, errors=1)
+SKIPPED = Counts(tests=1, failures=0, errors=0, skipped=1)
+SKIPPED_AND_ERROR = Counts(tests=1, failures=0, errors=1, skipped=1)
+FAILED_AND_ERROR = Counts(tests=2, failures=1, errors=1)
+
+
 def _inner(
     node: str, tmp_path: Path, extra: dict[str, str]
-) -> tuple[subprocess.CompletedProcess[str], str]:
+) -> tuple[subprocess.CompletedProcess[str], Counts, str]:
     """One inner pytest run of ``node`` with ``support.backend_faults``
     loaded, as the suite loads its plugins, and its PostgreSQL server of
-    its own, in ``_inner_environment(extra)``. Returns the run and the
-    text of every failure and error it reports."""
+    its own, in ``_inner_environment(extra)``. Returns the run, its counts
+    and the text of every failure and error it reports, both from its JUnit
+    report: the summary line also counts warnings, a dependency's among
+    them."""
     report = tmp_path / "report.xml"
     environment = _inner_environment(extra)
     completed = subprocess.run(
@@ -625,13 +646,15 @@ def _inner(
         timeout=300,
         check=False,
     )
+    (suite,) = ElementTree.parse(report).getroot().iter("testsuite")
+    counts = Counts(**{name: int(suite.attrib[name]) for name in Counts._fields})
     reported = " ".join(
         f"{child.get('message', '')} {child.text or ''}"
-        for case in ElementTree.parse(report).getroot().iter("testcase")
+        for case in suite.iter("testcase")
         for child in case
         if child.tag in ("failure", "error", "skipped")
     )
-    return completed, reported
+    return completed, counts, reported
 
 
 # The PostgreSQL server fixture is asked for so that this test skips, or
@@ -639,43 +662,98 @@ def _inner(
 # missing; the inner run starts a server of its own.
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    ("fault", "summary", "said", "unsaid"),
+    ("fault", "expected_counts", "said", "unsaid"),
     [
-        (None, "1 passed", [], []),
+        (None, PASSED, [], []),
         (
             "fallback",
-            "1 failed, 1 error",
+            FAILED_AND_ERROR,
             ["outside every active PostgreSQL fixture", "sent nothing"],
             [],
         ),
         (
             "skip-body",
-            "1 passed, 1 error",
+            ONE_ERROR,
             ["failed on teardown", "sent nothing through the store it was handed"],
             [],
         ),
+        (
+            "skip-late",
+            SKIPPED_AND_ERROR,
+            ["failed on teardown", "it was handed a PostgreSQL catalogue and skipped"],
+            ["sent nothing"],
+        ),
+        (
+            "xfail-late",
+            SKIPPED_AND_ERROR,
+            ["failed on teardown", "it was handed a PostgreSQL catalogue and skipped"],
+            ["sent nothing"],
+        ),
+        (
+            "xfail-mark-late",
+            SKIPPED_AND_ERROR,
+            ["failed on teardown", "it was handed a PostgreSQL catalogue and skipped"],
+            ["sent nothing"],
+        ),
+        (
+            "skip-setup",
+            SKIPPED_AND_ERROR,
+            ["failed on teardown", "it was handed a PostgreSQL catalogue and skipped"],
+            ["sent nothing"],
+        ),
+    ],
+    ids=[
+        "no fault",
+        "fallback",
+        "skip-body",
+        "skip-late",
+        "xfail-late",
+        "xfail-mark-late",
+        "skip-setup",
     ],
 )
 def test_the_fixture_fails_a_converted_test_that_falls_back_or_sends_nothing(
     postgres_server: object,
     tmp_path: Path,
     fault: str | None,
-    summary: str,
+    expected_counts: Counts,
     said: list[str],
     unsaid: list[str],
 ) -> None:
     """Exercise the actual fixture, an unregistered path, and an unused store."""
-    completed, reported = _inner(
+    completed, counts, reported = _inner(
         CONVERTED, tmp_path, {} if fault is None else {backend_faults.FAULT_ENV: fault}
     )
     output = completed.stdout + completed.stderr
     expected = pytest.ExitCode.OK if fault is None else pytest.ExitCode.TESTS_FAILED
     assert completed.returncode == expected, output
-    assert summary in completed.stdout, output
+    assert counts == expected_counts, output
     assert all(text in reported for text in said), reported
     assert not any(text in reported for text in unsaid), reported
     if fault is None:
         assert reported == "", reported
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["free", "required"])
+def test_a_converted_test_without_docker_skips_and_is_not_judged(
+    tmp_path: Path, required: bool
+) -> None:
+    """Without a server the fixture itself skips, before it hands anything
+    over: the rule against a skip does not reach that case. Where PostgreSQL
+    is required the fixture fails instead."""
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text("#!/bin/sh\nexit 1\n")
+    docker.chmod(0o700)
+    extra = {"PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}"}
+    completed, counts, reported = _inner(
+        CONVERTED, tmp_path, extra | ({REQUIRE_ENV: "1"} if required else {})
+    )
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == (1 if required else 0), output
+    assert counts == (ONE_ERROR if required else SKIPPED), output
+    assert "unavailable: docker_unavailable" in reported
+    assert "was handed" not in reported and "on teardown" not in reported
 
 
 # One converted conformance scenario, its PostgreSQL case on one transport:
@@ -688,18 +766,18 @@ SERVED = (
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    ("fault", "summary", "said", "unsaid"),
+    ("fault", "expected_counts", "said", "unsaid"),
     [
-        (None, "1 passed", [], []),
+        (None, PASSED, [], []),
         (
             "unserved",
-            "1 failed, 1 error",
+            FAILED_AND_ERROR,
             ["under a guarded directory"],
             [],
         ),
         (
             "undriven",
-            "1 passed, 1 error",
+            ONE_ERROR,
             [
                 "failed on teardown",
                 "entered no block of its PostgreSQL store on the test's behalf",
@@ -707,25 +785,24 @@ SERVED = (
             [],
         ),
     ],
+    ids=["no fault", "unserved", "undriven"],
 )
 def test_the_fixture_fails_a_served_test_that_opens_data_or_is_not_driven(
     postgres_server: object,
     tmp_path: Path,
     fault: str | None,
-    summary: str,
+    expected_counts: Counts,
     said: list[str],
     unsaid: list[str],
 ) -> None:
     """Exercise the serving data-path check and application admission check."""
-    completed, reported = _inner(
+    completed, counts, reported = _inner(
         SERVED, tmp_path, {} if fault is None else {backend_faults.FAULT_ENV: fault}
     )
     output = completed.stdout + completed.stderr
     expected = pytest.ExitCode.OK if fault is None else pytest.ExitCode.TESTS_FAILED
     assert completed.returncode == expected, output
-    # Part by part: the inner run's summary also counts a warning of a
-    # dependency's.
-    assert all(part in completed.stdout for part in summary.split(", ")), output
+    assert counts == expected_counts, output
     assert all(text in reported for text in said), reported
     assert not any(text in reported for text in unsaid), reported
     if fault is None:
@@ -767,7 +844,7 @@ def test_a_test_relabelled_store_free_cannot_acquire_postgres(
             for line in lines
         ]
     inventory.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    completed, reported = _inner(
+    completed, counts, reported = _inner(
         CONVERTED, tmp_path, {backend_faults.INVENTORY_ENV: str(inventory)}
     )
     expected = pytest.ExitCode.TESTS_FAILED if relabelled else pytest.ExitCode.OK
@@ -775,4 +852,4 @@ def test_a_test_relabelled_store_free_cannot_acquire_postgres(
     if relabelled:
         assert "store use is refused by the store-free inventory entry" in reported
     else:
-        assert "1 passed" in completed.stdout and reported == ""
+        assert counts == PASSED and reported == ""

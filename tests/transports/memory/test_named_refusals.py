@@ -6,7 +6,9 @@ gave an agent nothing to act on. Each is now a failure packet of its own,
 the same on REST and MCP; every other refusal keeps the shared envelope.
 """
 
+import json
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -190,3 +192,121 @@ async def test_a_body_of_one_private_use_glyph_is_text_and_an_empty_one_is_the_w
         )
         assert empty["failure"]["code"] == "invalid_request"
         assert empty["failure"].get("detail", {}).get("reason") is None
+
+
+BEYOND_UTC = [
+    pytest.param("0001-01-01T00:30:00+01:00", id="before"),
+    pytest.param("9999-12-31T23:30:00-01:00", id="after"),
+]
+TIMES = ["observed_at", "valid_from", "valid_to"]
+
+
+def _write_with(field: str, value: str) -> dict[str, Any]:
+    fact: dict[str, Any] = {"body": "The audit is booked."}
+    request: dict[str, Any] = {
+        "scope": SCOPE,
+        "classification": "internal",
+        "facts": [{"body": "The hall is free."}, fact],
+    }
+    (request if field == "observed_at" else fact)[field] = value
+    return request
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("field", TIMES)
+@pytest.mark.parametrize("value", BEYOND_UTC)
+async def test_a_time_utc_cannot_represent_is_invalid_validity(
+    tmp_path: Path, transport: str, field: str, value: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    _, reader = instance.add_actor(operations=["retrieve"])
+    async with serve(instance) as http:
+        request = _write_with(field, value)
+        _named(
+            await Api(http, token, transport).call(
+                "remember", request, key=str(uuid4())
+            ),
+            "invalid_validity",
+        )
+        # Named only once the write grant is proven, as every data refusal is.
+        denied = await Api(http, reader, transport).call(
+            "remember", request, key=str(uuid4())
+        )
+        assert denied["failure"]["code"] == "authorisation_denied"
+    assert instance.rows("SELECT COUNT(*) FROM facts") == [(0,)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("field", TIMES)
+@pytest.mark.parametrize("value", BEYOND_UTC)
+async def test_v1_ingest_answers_such_a_time_with_the_bare_refusal(
+    tmp_path: Path, transport: str, field: str, value: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    body = {**_write_with(field, value), "source_type": "agent-claim"}
+    key = str(uuid4())
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    async with serve(instance) as http:
+        if transport == "rest":
+            response = await http.post(
+                "/v1/ingest", json=body, headers={**headers, "Idempotency-Key": key}
+            )
+            assert response.status_code == 400
+            failure = response.json()["failure"]
+        else:
+            response = await http.post(
+                "/v1/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ingest",
+                        "arguments": {**body, "idempotency_key": key},
+                    },
+                },
+            )
+            text = response.json()["result"]["content"][0]["text"]
+            failure = json.loads(text)["failure"]
+    assert (failure["code"], failure["retry"]) == ("invalid_request", "never")
+    assert "detail" not in failure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("field", TIMES)
+@pytest.mark.parametrize("value", BEYOND_UTC)
+async def test_a_prepared_turn_refuses_such_a_time_too(
+    tmp_path: Path, transport: str, field: str, value: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    turn = {"turn_id": str(uuid4()), "attempt_id": str(uuid4())}
+    context = {
+        "scope": SCOPE,
+        "session_id": str(uuid4()),
+        "expected_instance_id": str(instance.config.instance_id),
+    }
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        await api.call(
+            "session-open", {**context, "classification": "internal"}, key=str(uuid4())
+        )
+        begun = await api.call("turn-begin", {**context, **turn}, key=str(uuid4()))
+        assert begun["outcome"] == "committed"
+        refused = await api.call(
+            "turn-prepare",
+            {
+                **context,
+                **turn,
+                "response": "Booked.",
+                "observations": [{"body": "The audit is booked.", field: value}],
+            },
+            key=str(uuid4()),
+        )
+        assert refused["failure"]["code"] == "invalid_request"

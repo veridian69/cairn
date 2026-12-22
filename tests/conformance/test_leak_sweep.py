@@ -4,9 +4,9 @@ Every corpus positive is driven through every screened field of every
 `/v1` operation — the custody fields I-74 names per command and the
 boundary addressing fields P-27 walks — on the run's transport, against
 one dedicated instance with the Attic enabled. Afterwards the sweep
-checks that no positive's content appears in committed catalogue rows
-(including the outbox tables and the Attic), captured safe logs or
-rendered metrics.
+checks that no positive's content, and no SHA-256 of it, appears in
+committed catalogue rows (including the outbox tables and the Attic),
+captured safe logs or rendered metrics.
 
 No corpus content may appear in a test name, a parametrisation ID or an
 assertion message: the sweep therefore runs as one test that accumulates
@@ -18,6 +18,7 @@ Every slot, the decoded evidence payload included, is judged by the same
 same rules (I-107), so every positive is driven through every slot.
 """
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -375,6 +376,17 @@ async def _sweep(
             ):
                 if token_text in text:
                     leaks.append((entry["rule"], sink))
+        # A digest of refused text confirms a guess of it (I-31).
+        digest = hashlib.sha256(entry["content"].encode("utf-8"))
+        if stored.find(digest.digest(), digest.hexdigest()):
+            leaks.append((entry["rule"], "catalogue-digest"))
+        for sink, text in (
+            ("stdout-digest", captured.out),
+            ("stderr-digest", captured.err),
+            ("metrics-digest", metrics_text),
+        ):
+            if digest.hexdigest() in text:
+                leaks.append((entry["rule"], sink))
     assert not leaks, f"corpus content found in {sorted(set(leaks))}"
     # The sweep's only committed write is the benign control: the outbox
     # tables hold nothing carrying swept content.

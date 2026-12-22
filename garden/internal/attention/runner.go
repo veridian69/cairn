@@ -13,6 +13,10 @@ type Pending struct {
 	Generation string
 }
 
+// errNotDeliverable is a poll that never reached the inbox, because the session cannot receive
+// messages at present. Unlike an empty answer, it says nothing about a message in delivery.
+var errNotDeliverable = errors.New("session is not deliverable")
+
 type Inbox interface {
 	Poll(context.Context, string) (*Pending, error)
 	Ack(context.Context, string, string) error
@@ -83,7 +87,7 @@ func (r Runner) Run(ctx context.Context) error {
 			return nil
 		}
 		pending, err := r.Inbox.Poll(idle, r.ConsumerID)
-		if err != nil {
+		if err != nil && !errors.Is(err, errNotDeliverable) {
 			if idle.Err() != nil {
 				return nil
 			}
@@ -153,6 +157,12 @@ func (r Runner) deliver(ctx context.Context, pending Pending) error {
 			return ErrUncertain
 		case <-tick.C:
 			current, err := r.Inbox.Poll(ctx, r.ConsumerID)
+			if (errors.Is(err, ErrUnavailable) || errors.Is(err, errNotDeliverable)) && ctx.Err() == nil {
+				// No answer says nothing about the lease or the message. The next renewal finds out,
+				// or the acknowledgement does if the host accepts first. A session that stopped being
+				// deliverable has a failed host call, whose result is read next.
+				continue
+			}
 			if err != nil || current == nil || current.Receipt != pending.Receipt || current.Generation != pending.Generation || current.Event.ID != pending.Event.ID {
 				return ErrUncertain
 			}

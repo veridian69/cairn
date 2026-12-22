@@ -2,7 +2,9 @@
 
 **Installing for the first time?** Start with the
 [guided installer quick install](../install.md#quick-install-with-the-guided-installer)
-for a fresh Attic-only Docker installation. For an existing PostgreSQL
+for a fresh Attic-only Docker installation, or
+[set up your own Compose deployment](compose-deployment.md) for semantic
+search. For an existing PostgreSQL
 catalogue, see the [upgrade guide](../install.md#upgrade-from-cairn-v2).
 The former manual native and Compose installation procedures used SQLite
 and were removed in v3.0.0.
@@ -20,7 +22,7 @@ configure REST or MCP callers.
 
 ## Image and contract boundary
 
-`deploy/images.lock` currently sets `CAIRN_IMAGE=cairn:v3.1.1`. This is a
+`deploy/images.lock` currently sets `CAIRN_IMAGE=cairn:v3.2.0`. This is a
 local build tag, not evidence of a published or registry-verified image. Build
 from a trusted checkout or supply an operator-controlled immutable image
 reference. Record the image digest with the instance. Do
@@ -47,8 +49,9 @@ networking is an adequate isolation boundary.
 
 The [guided installer](guided-installation.md) renders one Compose project
 per instance, a `cairn` service and its `postgres` service, provisions the
-database, bootstraps, verifies and leaves the instance running. The
-reference Compose files are described in
+database, bootstraps, verifies and leaves the instance running. To run
+the reference Compose files yourself, follow
+[Set up your own Compose deployment](compose-deployment.md); they are described in
 [deploy/compose](../../deploy/compose/README.md). Export backups to storage
 outside the Compose project.
 
@@ -63,14 +66,14 @@ For the v2.0.x PostgreSQL transition, follow the
 
 Three different operations go by these names:
 
-- **Schema migration.** Take and export a
-  [PostgreSQL backup](backup-restore.md#postgresql-backup-and-restore)
-  first. Schema upgrades are applied in place by `cairn store migrate` while
-  Cairn is stopped ([schema versions](postgres-store.md#schema-versions));
-  Do not downgrade a catalogue in place. The only exception is the
-  [conditional same-volume return from v3.0.0 to v2.0.x](../install.md#return-to-v2)
-  on the unchanged PostgreSQL baseline. After a forward schema migration,
-  use a compatible backup to return to the previous release.
+- **Schema migration.** `cairn store migrate` applies it in place while Cairn
+  is stopped, after a backup. Follow
+  [Upgrading across a schema version](postgres-store.md#upgrading-across-a-schema-version),
+  which also covers going back: a migrated catalogue is never downgraded in
+  place, so that means restoring the pre-upgrade backup with the old release.
+  The only same-volume return is the
+  [conditional one from v3 to v2.0.x](../install.md#return-to-v2), on a
+  catalogue still at schema version 1.
 - **The installer's `rollback`.** It stops Cairn and preserves its data,
   the database included
   ([rollback](guided-installation.md#rollback--stop-cairn-and-preserve-its-data)).

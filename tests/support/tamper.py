@@ -234,6 +234,14 @@ class _Postgres:
 
     def open(self) -> None:
         self._raw = connect(self.conninfo)
+        try:
+            self._set_up()
+        except BaseException:
+            # No block is entered, so ``close`` is never called.
+            self._raw.close()
+            raise
+
+    def _set_up(self) -> None:
         self._raw.execute(f"SET LOCAL search_path = {SEARCH_PATH}")
         self._digest = self._definition()
         if self.mode == "ordinary":

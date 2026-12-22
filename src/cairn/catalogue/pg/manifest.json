@@ -8,12 +8,28 @@
       "definition_digest": "b0842806bd4d2cecefed4a06be7e5707b93ff803240d19a776a2cd2286a47831"
     }
   ],
+  "steps": [
+    {
+      "version": 2,
+      "name": "drop_projection_caches",
+      "resource": "0002_drop_projection_caches.sql",
+      "sha256": "3172790e9b4d5f1b814774ba3f1be36242e2093fae7c3117522ecf8a1edfa727",
+      "definition_digest": "09aaac4729111aeefcc08741195fc75bceb9212794c5945f7eb02091561aeeee",
+      "tables": {
+        "dropped": [
+          "cairn.projection_extraction_cache",
+          "cairn.projection_embedding_cache"
+        ],
+        "created": []
+      }
+    }
+  ],
   "roles": {
     "owner": "cairn_owner",
     "app": "cairn_app",
     "backup": "cairn_backup"
   },
-  "definition_digest": "b0842806bd4d2cecefed4a06be7e5707b93ff803240d19a776a2cd2286a47831",
+  "definition_digest": "09aaac4729111aeefcc08741195fc75bceb9212794c5945f7eb02091561aeeee",
   "triggers": [
     {
       "name": "trg_assertions_no_delete",
@@ -1151,33 +1167,6 @@
               "SELECT"
             ]
           },
-          "cairn.projection_embedding_cache": {
-            "privileges": [
-              "INSERT",
-              "SELECT"
-            ],
-            "columns": {
-              "UPDATE": [
-                "created_at",
-                "payload"
-              ]
-            },
-            "reasons": {
-              "INSERT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
-              "SELECT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
-              "UPDATE": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it"
-            }
-          },
-          "cairn.projection_extraction_cache": {
-            "privileges": [
-              "INSERT",
-              "SELECT"
-            ],
-            "reasons": {
-              "INSERT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it",
-              "SELECT": "kept with the table in the baseline when Graphiti, its only writer, was removed in v3.0.0; no statement uses it"
-            }
-          },
           "cairn.projection_outbox": {
             "privileges": [
               "DELETE",
@@ -1466,16 +1455,6 @@
             ]
           },
           "cairn.principals": {
-            "privileges": [
-              "SELECT"
-            ]
-          },
-          "cairn.projection_embedding_cache": {
-            "privileges": [
-              "SELECT"
-            ]
-          },
-          "cairn.projection_extraction_cache": {
             "privileges": [
               "SELECT"
             ]

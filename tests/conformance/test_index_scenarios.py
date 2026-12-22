@@ -67,11 +67,6 @@ class HostileIndex:
         self.projected.append(state.fact_id)
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:

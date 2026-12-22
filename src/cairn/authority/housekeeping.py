@@ -91,6 +91,7 @@ def suggest(
                 memory._screen_text(
                     fetch,
                     actor,
+                    "observation",
                     command.observation,
                     correlation_id,
                     ACTION,

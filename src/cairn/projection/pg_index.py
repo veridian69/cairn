@@ -76,6 +76,7 @@ from cairn.catalogue.store import (
     StoreContention,
     StoreError,
     StoreFenced,
+    StoreUnavailable,
 )
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
@@ -85,9 +86,11 @@ from cairn.catalogue.transactions import (
 )
 from cairn.projection.adapter import (
     CoverageAudit,
+    EmbeddingDriftState,
     FactProjected,
     ProjectedFactState,
     ProjectionFailed,
+    ProviderFault,
     QueryEmbeddingError,
 )
 from cairn.projection.embedding import (
@@ -1008,9 +1011,31 @@ class PostgresIndex:
         """Whether semantic search is refused for drift: a hold, or a start
         held while its own mismatch is unresolved. A mismatch awaiting its
         confirmation while serving refuses nothing."""
-        return self._hold is not None or (
-            self.refusal in RETRYABLE_STARTUP_REFUSALS and self._suspect is not None
-        )
+        return self.drift_state().status == "held"
+
+    def drift_state(self) -> EmbeddingDriftState:
+        """``drift_hold`` and the row behind it, for ``diagnose``: from
+        memory alone, on any thread, with no read, provider call or lock.
+        Each attribute is read once, in the reverse of the order in which
+        ``_judge`` writes them, so that a mismatch turning into confirmed
+        drift meanwhile shows ``held`` throughout. A mismatch open at a
+        refused start is held as pending whatever the reason (the next start
+        holds its row too), except when the stored rows do not read back."""
+        if self._recipe is None:
+            return EmbeddingDriftState("no_check")
+        refusal = self.refusal
+        suspect = self._suspect
+        hold = self._hold
+        if hold is not None:
+            state: Literal["pending", "confirmed"] = (
+                "confirmed" if hold[0] == "confirmed" else "pending"
+            )
+            return EmbeddingDriftState("held", state, *hold[1:])
+        if refusal not in (None, REBUILD_REQUIRED) and suspect is not None:
+            return EmbeddingDriftState("held", "pending", *suspect)
+        if refusal is not None or self._reconciled is None:
+            return EmbeddingDriftState("undetermined")
+        return EmbeddingDriftState("not_held")
 
     @property
     def drift_retry_due(self) -> bool:
@@ -1111,13 +1136,13 @@ class PostgresIndex:
                     return DriftCheck("held")
                 return DriftCheck("unconfirmed", similarity, canary)
             similarity, canary = confirmed, worst
-        self._suspect = None
         self._hold = (
             "confirmed",
             canonical_timestamp(self._clock()),
             similarity,
             canary,
         )
+        self._suspect = None  # After the hold: ``drift_state`` reads the hold last.
         self._written.add(self._hold)
         self.refusal = EMBEDDING_DRIFT
         self._confirmations.append((similarity, canary))
@@ -1221,16 +1246,17 @@ class PostgresIndex:
         held = self._whole(fact_id, fingerprint, slots)
         if not held.body:
             code: str | None = None
+            fault: ProviderFault | None = None
             try:
                 values = run_embedding(embed_local(state.body, self._projection))
             except _Shutdown:
                 code = "index_shutdown"
             except EmbeddingError as error:
-                code = error.code
+                code, fault = error.code, error.fault
             except FactVectorError:
                 code = "vector_invalid"
             if code is not None:
-                return ProjectionFailed(code)
+                return ProjectionFailed(code, fault)
             if len(values.vectors) != slots:
                 return ProjectionFailed("vector_invalid")
             if self._closing.is_set():
@@ -1274,16 +1300,17 @@ class PostgresIndex:
         if self._closing.is_set():
             return ProjectionFailed("index_shutdown")
         code: str | None = None
+        fault: ProviderFault | None = None
         try:
             vectors = run_embedding(self._embed_questions(questions))
         except _Shutdown:
             code = "index_shutdown"
         except EmbeddingError as error:
-            code = error.code
+            code, fault = error.code, error.fault
         except FactVectorError:
             code = "vector_invalid"
         if code is not None:
-            return ProjectionFailed(code)
+            return ProjectionFailed(code, fault)
         if len(vectors) != len(questions):
             return ProjectionFailed("vector_invalid")
         if self._closing.is_set():
@@ -1315,11 +1342,6 @@ class PostgresIndex:
         limit at least 512."""
         texts = [question.replace("\n", " ") for question in questions]
         return [vector async for vector in self._projection.embed_chunks(texts)]
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def _whole(self, fact_id: str, fingerprint: str, slots: int) -> "_Held":
         """The reuse check, all reads in one snapshot: a state row of this
@@ -1623,7 +1645,8 @@ class PostgresIndex:
         """Retrieve's plain search over pooled vectors: per partition the
         facts scoring strictly above the recipe's floor, best first, ``fact_id`` on ties,
         cut at ``limit``, then deduplicated in partition order. Blank asks
-        nothing and returns nothing."""
+        nothing and returns nothing. A store that is unreachable or fenced
+        raises as itself, so that the caller can tell an outage."""
         size = _utf8_length(query) if type(query) is str else None
         if size is None:
             raise PostgresIndexError("invalid_query")
@@ -1664,6 +1687,8 @@ class PostgresIndex:
                         *score,
                     ),
                 ).fetchall()
+        except (StoreUnavailable, StoreFenced):
+            raise
         except _SEAM_FAILURES:
             failed = True
         if failed:

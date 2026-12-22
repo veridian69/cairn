@@ -1,8 +1,11 @@
 """Session operations exercise real PostgreSQL custody boundaries, never model calls."""
 
+import hashlib
 import importlib
 import json
+import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,7 +22,9 @@ from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
 from test_ingest_composed_guard import _revoke, _seed
 
+from cairn.authority import mutations, sessions
 from cairn.authority.credentials import GrantOperation
+from cairn.authority.gate import fetch_from
 from cairn.authority.mutations import CairnAuthority, validate_ingest_payload
 from cairn.authority.session_codec import future_ingest
 from cairn.authority.sessions import CairnSessions
@@ -30,7 +35,7 @@ from cairn.catalogue.transactions import (
     Rejected,
     Replayed,
 )
-from cairn.screening import SecretScreen
+from cairn.screening import SecretFinding, SecretScreen
 
 
 def test_session_authority_exists() -> None:
@@ -866,3 +871,192 @@ def test_original_invalid_dst_fold_window_is_not_repaired_by_normalisation(
     assert f._rows(tmp_path, "SELECT count(*) FROM memory_session_preparations") == [
         (0,)
     ]
+
+
+class NewerScreen(SecretScreen):
+    """A later release's screen, which also refuses the word "legacy"."""
+
+    def screen(self, field_path: str, text: str) -> tuple[SecretFinding, ...]:
+        if "legacy" in text:
+            return (SecretFinding("cairn.secret/v2/synthetic", field_path),)
+        return super().screen(field_path, text)
+
+
+def _tighten(service: CairnSessions) -> CairnSessions:
+    service._screen = service._authority._screen = NewerScreen()
+    return service
+
+
+def _stored(path: Path) -> list[Any]:
+    return [
+        f._rows(path, f"SELECT count(*) FROM {table}")
+        for table in (
+            "idempotency_records",
+            "memory_session_operations",
+            "memory_session_turns",
+            "memory_session_preparations",
+            "memory_session_abandonments",
+            "memory_session_visits",
+            "memory_session_acknowledgements",
+            "facts",
+        )
+    ]
+
+
+def _events(path: Path) -> str:
+    return repr(f._rows(path, "SELECT canonical_event FROM audit_events"))
+
+
+def _digest(path: Path, command: Any) -> str:
+    """The digest a session operation would keep of ``command``."""
+    with catalogue_store(path).read() as connection:
+        payload = sessions._canonical_payload(
+            fetch_from(connection), f._agent_actor(), command, Classification.INTERNAL
+        )
+    return hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize("case", ["response", "body", "control", "reason"])
+def test_repeat_of_committed_content_outlives_a_stricter_rule(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    api: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    service, sid, tid, attempt = _start(tmp_path, api)
+    prepare = api.PrepareTurn(f._SCOPE, sid, tid, attempt, "ready", ())
+    method, command, refused, clean, code = {
+        "response": (
+            "prepare",
+            replace(prepare, response="legacy one"),
+            replace(prepare, response="legacy two"),
+            prepare,
+            "secret_rejected",
+        ),
+        "body": (
+            "prepare",
+            replace(prepare, observations=(api.DurableObservation("legacy one"),)),
+            replace(prepare, observations=(api.DurableObservation("legacy two"),)),
+            prepare,
+            "secret_rejected",
+        ),
+        "control": (
+            "prepare",
+            replace(prepare, observations=(api.DurableObservation("bell\x07 one"),)),
+            replace(prepare, observations=(api.DurableObservation("bell\x07 two"),)),
+            prepare,
+            "invalid_request",
+        ),
+        "reason": (
+            "abandon",
+            api.AbandonTurn(f._SCOPE, sid, tid, "legacy one"),
+            api.AbandonTurn(f._SCOPE, sid, tid, "legacy two"),
+            api.AbandonTurn(f._SCOPE, sid, tid, "interrupted"),
+            "secret_rejected",
+        ),
+    }[case]
+    key = uuid4()
+    with monkeypatch.context() as older:
+        older.setattr(mutations, "_UNREADABLE", re.compile("(?!)"))
+        first = _call(service, method, command, key)
+    assert isinstance(first, Committed)
+    before = _stored(tmp_path)
+
+    newer = _tighten(_service(tmp_path))
+    again = _call(newer, method, command, key)
+    assert isinstance(again, Replayed)
+    assert again.value == first.value
+    assert again.mutation_receipt == first.mutation_receipt
+
+    # Content the rules now refuse is refused under any key, the used one
+    # included, and its digest is kept nowhere. A clean change conflicts.
+    for retry, changed in ((uuid4(), command), (uuid4(), refused), (key, refused)):
+        denied = _call(newer, method, changed, retry)
+        assert isinstance(denied, Rejected) and denied.failure.code == code
+    conflict = _call(newer, method, clean, key)
+    assert isinstance(conflict, Rejected)
+    assert conflict.failure.code == "idempotency_conflict"
+    events = _events(tmp_path)
+    assert _digest(tmp_path, command) in events
+    assert _digest(tmp_path, refused) not in events
+    assert "legacy" not in events
+
+    _revoke(tmp_path, f._SECOND_GRANT_ID)
+    for changed in (command, refused, clean):
+        denied = _call(newer, method, changed, key)
+        assert isinstance(denied, Rejected)
+        assert denied.failure.code == "authorisation_denied"
+    assert _stored(tmp_path) == before
+
+
+def test_operations_without_content_repeat_under_a_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
+    service, sid, _, _ = _start(tmp_path, api)
+    visit = _call(service, "issue_visit", api.IssueVisit(f._SCOPE, sid))
+    calls = [
+        (method, command, uuid4())
+        for method, command in (
+            ("open", api.OpenSession(f._SCOPE, uuid4(), Classification.INTERNAL)),
+            ("begin", api.BeginTurn(f._SCOPE, sid, uuid4(), uuid4())),
+            ("issue_visit", api.IssueVisit(f._SCOPE, sid)),
+            (
+                "acknowledge_visit",
+                api.AcknowledgeVisit(f._SCOPE, sid, visit.value.visit_id),
+            ),
+        )
+    ]
+    first = [_call(service, *call) for call in calls]
+    assert all(isinstance(outcome, Committed) for outcome in first)
+    before = _stored(tmp_path)
+    newer = _tighten(_service(tmp_path))
+    again = [_call(newer, *call) for call in calls]
+    assert all(isinstance(outcome, Replayed) for outcome in again)
+    assert [o.value for o in again] == [o.value for o in first]
+    assert _stored(tmp_path) == before
+
+
+def test_repeat_of_a_refused_preparation_is_checked_afresh(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
+    """A refusal reserves nothing, so the rule of the day decides."""
+    _, sid, tid, attempt = _start(tmp_path, api)
+    command = api.PrepareTurn(f._SCOPE, sid, tid, attempt, "legacy output", ())
+    key, newer = uuid4(), _tighten(_service(tmp_path))
+    for _ in range(2):
+        refused = _call(newer, "prepare", command, key)
+        assert isinstance(refused, Rejected)
+        assert refused.failure.code == "secret_rejected"
+    assert _digest(tmp_path, command) not in _events(tmp_path)
+    assert isinstance(_call(_service(tmp_path), "prepare", command, key), Committed)
+
+
+@pytest.mark.parametrize("case", ["list", "naive"])
+def test_repeat_with_another_shape_is_refused_not_replayed(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    api: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Both changed commands have the stored command's canonical bytes."""
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        service, sid, tid, attempt = _start(tmp_path, api)
+        observation = api.DurableObservation("safe", observed_at=f._NOW)
+        command = api.PrepareTurn(f._SCOPE, sid, tid, attempt, "ok", (observation,))
+        key = uuid4()
+        assert isinstance(_call(service, "prepare", command, key), Committed)
+        naive = replace(observation, observed_at=f._NOW.replace(tzinfo=None))
+        changed = replace(
+            command, observations=[observation] if case == "list" else (naive,)
+        )
+        assert _digest(tmp_path, changed) == _digest(tmp_path, command)
+        refused = _call(service, "prepare", changed, key)
+        assert isinstance(refused, Rejected)
+        assert refused.failure.code == "invalid_request"
+    finally:
+        monkeypatch.undo()
+        time.tzset()

@@ -26,6 +26,7 @@ from cairn.authority.gate import INVALID_REQUEST_MESSAGE
 from cairn.catalogue.audit import ChainKind
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import FailureCode, RetryClass, StableFailure
+from cairn.runtime.logging import OutcomeCode
 
 # The closed wire-validation rule vocabulary. ``WIRE_RULES`` pins the full
 # set the same way P-25's parity constant pins the detector inventory: a
@@ -187,6 +188,28 @@ class FailureBody(WireModel):
     retry: str = Field(json_schema_extra=vocabulary(RetryClass))
     correlation_id: str
     detail: InvalidRequestDetail | SecretRejectedDetail | None = None
+
+
+# The label a failure has in the safe log and in the metrics, on both
+# transports. A refusal keeps its own code, so that the log can tell a secret
+# refusal from a denied grant. A failure of the service is ``unavailable``,
+# ``internal_error`` included: ``OutcomeCode.INTERNAL_ERROR`` is the
+# middleware's own label for a response that it could not complete.
+OUTCOME_BY_FAILURE_CODE: dict[FailureCode, OutcomeCode] = {
+    FailureCode.INVALID_REQUEST: OutcomeCode.INVALID_REQUEST,
+    FailureCode.AUTHENTICATION_FAILED: OutcomeCode.AUTHENTICATION_FAILED,
+    FailureCode.AUTHORISATION_DENIED: OutcomeCode.AUTHORISATION_DENIED,
+    FailureCode.SECRET_REJECTED: OutcomeCode.SECRET_REJECTED,
+    FailureCode.NOT_FOUND: OutcomeCode.NOT_FOUND,
+    FailureCode.IDEMPOTENCY_CONFLICT: OutcomeCode.IDEMPOTENCY_CONFLICT,
+    FailureCode.EVIDENCE_PENDING: OutcomeCode.UNAVAILABLE,
+    FailureCode.EVIDENCE_CORRUPT: OutcomeCode.UNAVAILABLE,
+    FailureCode.INDEX_PENDING: OutcomeCode.UNAVAILABLE,
+    FailureCode.STALE_INDEX: OutcomeCode.UNAVAILABLE,
+    FailureCode.DEPENDENCY_UNAVAILABLE: OutcomeCode.UNAVAILABLE,
+    FailureCode.INSTANCE_MISMATCH: OutcomeCode.INSTANCE_MISMATCH,
+    FailureCode.INTERNAL_ERROR: OutcomeCode.UNAVAILABLE,
+}
 
 
 class FailureEnvelope(WireModel):

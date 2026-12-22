@@ -27,27 +27,60 @@ type fakeGarden struct {
 	// holder is the consumer that owns the lease; a different live consumer is refused.
 	holder  string
 	pollErr error
+	// heartbeatErr fails every heartbeat, as an unreachable gateway does.
+	heartbeatErr error
+	sends, reads int
+	lastRead     garden.ReadArgs
+	// onSend and onRead run while a call is in flight and may fail it; onStatus only runs.
+	onSend, onRead func() error
+	onStatus       func()
+	ackErr         error
+	whos           int
 }
 
 func (f *fakeGarden) Supports(tool string) bool { return f.supported[tool] }
 
-func (f *fakeGarden) Status(context.Context) (garden.StatusResult, error) { return f.status, nil }
+func (f *fakeGarden) Status(context.Context) (garden.StatusResult, error) {
+	if f.onStatus != nil {
+		f.onStatus()
+	}
+	return f.status, nil
+}
 func (f *fakeGarden) Send(_ context.Context, a garden.SendArgs) (garden.SendResult, error) {
 	f.sent = a
+	f.sends++
+	if f.onSend != nil {
+		if err := f.onSend(); err != nil {
+			return garden.SendResult{}, err
+		}
+	}
 	return garden.SendResult{Message: garden.Message{ID: "reply", Binding: f.status.Binding}}, nil
 }
 func (f *fakeGarden) Heartbeat(_ context.Context, a garden.HeartbeatArgs) (garden.HeartbeatResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.heartbeats = append(f.heartbeats, a)
+	if f.heartbeatErr != nil {
+		return garden.HeartbeatResult{}, f.heartbeatErr
+	}
 	if f.holder != "" && f.holder != a.ConsumerID {
 		return garden.HeartbeatResult{}, &garden.Error{Code: "inbox_busy", Message: "another adapter owns this inbox lease"}
 	}
 	f.holder = a.ConsumerID
 	return garden.HeartbeatResult{Deliverable: a.Deliverable}, nil
 }
-func (f *fakeGarden) Who(context.Context) (garden.WhoResult, error) { return f.who, nil }
-func (f *fakeGarden) Read(context.Context, garden.ReadArgs) (garden.ReadResult, error) {
+func (f *fakeGarden) Who(context.Context) (garden.WhoResult, error) {
+	f.whos++
+	return f.who, nil
+}
+func (f *fakeGarden) Read(_ context.Context, a garden.ReadArgs) (garden.ReadResult, error) {
+	f.lastRead = a
+	f.reads++
+	if f.onRead != nil {
+		if err := f.onRead(); err != nil {
+			return garden.ReadResult{}, err
+		}
+	}
 	return garden.ReadResult{Messages: []garden.Message{}}, nil
 }
 func (f *fakeGarden) Poll(context.Context, garden.PollArgs) (garden.PollResult, error) {
@@ -59,7 +92,10 @@ func (f *fakeGarden) Poll(context.Context, garden.PollArgs) (garden.PollResult, 
 	}
 	return f.poll, nil
 }
-func (f *fakeGarden) Acknowledge(context.Context, garden.AckArgs) error { f.acks++; return nil }
+func (f *fakeGarden) Acknowledge(context.Context, garden.AckArgs) error {
+	f.acks++
+	return f.ackErr
+}
 
 func TestRemoteToolsPreserveExplicitRecipientsAndCannotOverrideIdentity(t *testing.T) {
 	p := Profile{InstanceID: "instance", Scope: gardenauth.Scope{Realm: "r", Segments: []gardenauth.Segment{}}, Classification: "internal", Participant: "Val"}

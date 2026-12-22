@@ -15,7 +15,12 @@ from cairn.authority.custody import MAX_BATCH_FACTS, CustodyValueError, validate
 from cairn.authority.evidence_window import DEFAULT_BUDGET as WINDOW_BUDGET
 from cairn.authority.evidence_window import MAX_QUERY_BYTES as WINDOW_QUERY_BYTES
 from cairn.authority.evidence_window import MAX_START_BYTE
-from cairn.authority.memory_types import MAX_HIT_BYTES, MIN_HIT_BYTES, RECALL_INTENTS
+from cairn.authority.memory_types import (
+    MAX_HIT_BYTES,
+    MIN_HIT_BYTES,
+    RECALL_DETAILS,
+    RECALL_INTENTS,
+)
 from cairn.authority.retrieval import MAX_BUDGET_BYTES, MAX_QUERY_BYTES
 from cairn.catalogue.audit import Classification, Scope
 from cairn.catalogue.timestamps import canonical_timestamp
@@ -143,7 +148,8 @@ _SMALL_RESPONSE_LIMIT = 16384
 
 def _maximum_remember_lists() -> int:
     """The bytes a legal remember result can add to the receipt envelope
-    the small limit already covers: at most MAX_BATCH_FACTS new fact IDs,
+    the small limit already covers: at most MAX_BATCH_FACTS new fact IDs
+    and their indexes,
     a supersession for each (the call's MAX_BATCH_FACTS targets spread one
     per fact, the most entries), and an advice entry for each. Measured
     with spaced separators, the larger rendering."""
@@ -152,6 +158,7 @@ def _maximum_remember_lists() -> int:
         json.dumps(
             {
                 "fact_ids": [identity] * MAX_BATCH_FACTS,
+                "fact_indexes": [None] * MAX_BATCH_FACTS,
                 "supersessions": [{"fact_id": identity, "supersedes": [identity]}]
                 * MAX_BATCH_FACTS,
                 "advice": [{"fact_id": identity, "codes": ["descriptors_absent"]}]
@@ -182,6 +189,21 @@ async def _bounded_remember_response(response: httpx.Response) -> httpx.Response
             raise ValueError("invalid_response")
         body.extend(chunk)
     return httpx.Response(response.status_code, content=bytes(body))
+
+
+def _refuses_full_receipts(response: httpx.Response) -> bool:
+    """A server from before ``full_receipts`` refusing it as unknown."""
+    if response.status_code != 400:
+        return False
+    try:
+        document = _document(response)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    failure = document.get("failure") if type(document) is dict else None
+    return type(failure) is dict and failure.get("detail") == {
+        "field_path": "full_receipts",
+        "rule": "unknown_field",
+    }
 
 
 def _invalid_response(status_code: int | None = 200) -> FailureMetadata:
@@ -553,12 +575,18 @@ class MemoryClient:
         expected_instance_id: UUID | None = None,
         expected_contract_digest: str | None = None,
         expected_mcp_contract_digest: str | None = None,
+        include_embedding_drift: bool = False,
     ) -> ConnectionDiagnostics:
         """Check memory identity and a current exact-scope grant snapshot.
 
         READY means a valid authenticated memory handshake with some applicable
         authority, not write readiness. Screening and re-authorisation still apply.
+
+        ``include_embedding_drift`` also asks whether semantic search is held
+        for embedding drift. A server before v3.2.0 refuses that question.
         """
+        if type(include_embedding_drift) is not bool:
+            raise TypeError("include_embedding_drift must be a bool")
         if expected_instance_id is not None and type(expected_instance_id) is not UUID:
             raise TypeError("expected_instance_id must be UUID or None")
         for name, value in (
@@ -583,6 +611,11 @@ class MemoryClient:
                 json={
                     "scope": self._scope_json,
                     "classification": self._classification.value,
+                    **(
+                        {"include_embedding_drift": True}
+                        if include_embedding_drift
+                        else {}
+                    ),
                 },
                 headers={"Accept-Encoding": "identity"},
                 follow_redirects=False,
@@ -601,6 +634,7 @@ class MemoryClient:
             scope=self._scope,
             scope_json=self._scope_json,
             classification=self._classification,
+            include_embedding_drift=include_embedding_drift,
         )
         return check_expectations(
             result,
@@ -661,9 +695,11 @@ class MemoryClient:
         max_hit_bytes: int | None = None,
         intent: str | None = None,
         as_given: bool = False,
+        detail: str | None = None,
     ) -> RecalledMemory:
-        """Plain recall. ``max_hit_bytes`` and ``intent`` are sent only when
-        given, ``as_given`` only when true; the decoded packet keeps
+        """Plain recall. ``max_hit_bytes``, ``intent`` and ``detail`` are sent
+        only when given; ``detail`` "brief" returns short hits and needs a
+        server from v3.2.0, ``as_given`` only when true; the decoded packet keeps
         ``omitted`` and any hit's ``excerpt`` and ``body_bytes`` as the server
         sent them. A question-shaped query without ``as_given`` raises
         ``RecallFailure`` with code invalid_request and detail reason
@@ -684,6 +720,12 @@ class MemoryClient:
         ):
             raise RecallFailure(
                 "recall", _local_failure("invalid_intent", "Recall intent is invalid.")
+            )
+        if detail is not None and (
+            type(detail) is not str or detail not in RECALL_DETAILS
+        ):
+            raise RecallFailure(
+                "recall", _local_failure("invalid_detail", "Recall detail is invalid.")
             )
         if type(relevant_only) is not bool:
             raise RecallFailure(
@@ -730,6 +772,8 @@ class MemoryClient:
             request["max_hit_bytes"] = max_hit_bytes
         if intent is not None:
             request["intent"] = intent
+        if detail is not None:
+            request["detail"] = detail
         if as_given:
             request["as_given"] = True
         status_code: int | None = None
@@ -746,7 +790,11 @@ class MemoryClient:
                     response, budget=budget, page_failures=True
                 )
             decoded = validate_recall(
-                document, budget=budget, max_hit_bytes=max_hit_bytes, intent=intent
+                document,
+                budget=budget,
+                max_hit_bytes=max_hit_bytes,
+                intent=intent,
+                detail=detail,
             )
             return RecalledMemory(freeze_object(decoded))
         except httpx.HTTPError:
@@ -1169,6 +1217,8 @@ class MemoryClient:
         request: dict[str, object] = {
             "scope": self._scope_json,
             "classification": self._classification.value,
+            # The receipt this returns carries both full receipts.
+            "full_receipts": True,
             "facts": [
                 {
                     "body": item.body,
@@ -1190,7 +1240,8 @@ class MemoryClient:
             request["evidence_payload"] = evidence_payload
         if metadata is not None:
             request["metadata"] = metadata
-        try:
+
+        async def send() -> httpx.Response:
             async with self._http.stream(
                 "POST",
                 self._base_url.join("/memory/v2/remember"),
@@ -1201,7 +1252,15 @@ class MemoryClient:
                 },
                 follow_redirects=False,
             ) as streamed:
-                response = await _bounded_remember_response(streamed)
+                return await _bounded_remember_response(streamed)
+
+        try:
+            response = await send()
+            if _refuses_full_receipts(response):
+                # Refused before anything was saved or the key was used, and
+                # that server always returns the full receipts.
+                del request["full_receipts"]
+                response = await send()
         except UnicodeError:
             raise RememberFailure(
                 "remember",

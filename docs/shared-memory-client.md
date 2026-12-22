@@ -44,6 +44,7 @@ await MemoryClient.diagnose(
     expected_instance_id: UUID | None = None,
     expected_contract_digest: str | None = None,
     expected_mcp_contract_digest: str | None = None,
+    include_embedding_drift: bool = False,
 ) -> ConnectionDiagnostics
 
 MemorySession(client: MemoryClient, *, session_id: UUID)
@@ -120,6 +121,32 @@ principal label supplied by a model is never the authenticated identity. The
 result does not enumerate access to other scopes or contain a credential;
 failure messages do not copy server prose into host status displays.
 
+### Embedding drift state
+
+`diagnose(include_embedding_drift=True)`, the memory tool with
+`include_embedding_drift` true, or `cairn-memory --profile PATH check
+--embedding-drift` also asks whether semantic search is held for embedding
+drift. `ConnectionDiagnostics.embedding_drift` then has a `status`:
+
+- `held`: semantic search is refused for drift. `recall` and `suggest` answer by
+  words with `semantic_degraded` true, and new facts wait to be indexed, until
+  an operator runs `rebuild-index`. A `pending` drift that a start still being
+  retried found itself also ends when a retry finds none. `drift_state`,
+  `detected_at`, `similarity` and `canary` say what was found.
+- `not_held`: the index does not refuse semantic search. One request can still
+  be degraded, for example when the provider does not answer its query.
+- `undetermined`: semantic search is refused for another reason, such as a
+  provider or database that did not answer at start. Nothing is known about
+  drift until a start succeeds.
+- `no_check`: the instance has no drift check.
+
+Not asked for, `embedding_drift` is `None`. A server before v3.2.0 refuses the
+question and the result is `invalid_response` with the failure code
+`invalid_request`; ask without it. The state belongs to the instance, whatever
+the client's scope. See the
+[PostgreSQL store guide](operations/postgres-store.md#in-diagnose) for what
+each field means to an operator.
+
 `RecalledMemory.data` is the complete recursively frozen JSON result from
 `/memory/v2/recall` or `/memory/v2/history`. It retains fact provenance, source
 principal, source type, trust, disagreements, resolutions and policy fields. Its `source` is
@@ -169,23 +196,28 @@ with `evidence_disabled`. Omitting it still permits a fact save. Cairn captures
 no transcript on its own. Leave secrets out of all arguments and refer to
 them by safe labels.
 
-A committed or replayed `remember` with `mutation_receipt` and
-`audit_receipt` confirms candidate custody. Searchability remains
-unconfirmed. `evidence_id` identifies the supporting source. Advice
-`descriptors_absent` means the fact was saved without optional search
-questions. Descriptors are separate from the fact body and appear in
+A committed or replayed `remember` confirms candidate custody. Searchability
+remains unconfirmed. The reply is short by default: the outcome, the fact IDs
+with their indexes and `audit_sequence`, which leads to the audit event. Set
+`full_receipts` for `mutation_receipt`, `audit_receipt`, `assertion_id` and
+`supersessions`; the Python client always does. [Short `remember`
+receipts](clients.md#short-remember-receipts) has the details.
+`evidence_id` identifies the supporting source. With
+`advise` set, advice `descriptors_absent` means the fact was saved without
+optional search questions. Descriptors are separate from the fact body and appear in
 `history`. The [memory contract](specs/cairn-v0.1-contract.md)
 details the write refusals and descriptor limits.
 
-Prefer one fact per call if an exact ID matters. Batch `fact_ids` are
-unordered. Use `history` to match each ID to its body before reporting
-the mapping or using the ID in a correction. If the match cannot be
-verified, report it as unverified and keep the original receipt.
+`fact_ids[i]` was saved from `facts[fact_indexes[i]]`, on a replay too. A
+null index means the request held identical facts and either could be the
+one: report that mapping as unverified. A server from before `fact_indexes`
+returns `fact_ids` unordered; there, use `history` to match each ID to its
+body.
 
 Preserve all still-valid details before choosing how to replace a fact.
 Use `supersedes` on a new fact to replace live facts at the same scope in
-one transaction. A refusal leaves the batch unsaved. The result's
-`supersessions` gives the new-to-old ID mapping directly. For a separate
+one transaction. A refusal leaves the batch unsaved. With `full_receipts`
+the result's `supersessions` gives the new-to-old ID mapping directly. For a separate
 `correct`, read the old fact and verify the replacement ID and body in
 `history` before naming it in `superseded_by`. Reserve omitting the field or
 sending null for a deliberate withdrawal. Verify the replacement link at
@@ -210,11 +242,15 @@ count. `omitted.not_returned` counts eligible facts left out, including
 folded near duplicates and facts skipped to fit the budget.
 `omitted.skipped_higher_ranked` means the positions of returned hits do
 not represent their original ranks. `omitted.best_skipped_score` is the
-highest `relevance_score` among the hits skipped to fit the budget, null
-when none was. It tells you how strong the best hit you did not see is,
-compared with those you did: page on if it is close to your last hit's
-score. It is not a probability and does not say whether an answer was
-skipped. A miss leaves existence unknown.
+highest `relevance_score` among the hits skipped to fit the budget or
+counted in `omitted.excerpt_skipped`, null when none was. It tells you how
+strong the best hit you did not see is, compared with those you did: page
+on if it is close to your last hit's score. It is not a probability and does
+not say whether an answer was skipped. `omitted.excerpt_skipped`, absent when
+there are none, counts hits left out because one recall with
+`max_hit_bytes` searches at most 4,194,304 body bytes for excerpts. Read
+them with `recall-page`: neither a larger budget nor dropping
+`max_hit_bytes` brings them back. A miss leaves existence unknown.
 
 Recall and history budgets count UTF-8 bytes of canonical JSON records,
 including attribution and charged relationship context. Envelope
@@ -223,7 +259,11 @@ its best content-word window as `excerpt` and its full length as
 `body_bytes`. Excerpt metadata can offset the bytes saved, so a smaller
 body cap can change how many hits fit in either direction. For the full
 fact, call `history` with a budget comfortably above `body_bytes` and
-retry with more bytes if needed. The [memory contract](specs/cairn-v0.1-contract.md)
+retry with more bytes if needed. `detail: "brief"` returns only the ID, body
+and trust of each hit, and a marker when the fact is restricted, disputed,
+replaced or limited in time. The same hits take about half the bytes. An answer
+that the budget cuts short holds more hits instead: lower `budget` to save
+context. The [memory contract](specs/cairn-v0.1-contract.md)
 specifies ranking, eligibility, excerpt selection and folding.
 
 ## Ordered recall (`recall-page`)
@@ -512,6 +552,7 @@ import httpx
 
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.client import DurableObservation, MemoryClient, MemorySession, ModelTurn
+from cairn.tls import client_context
 
 
 async def invoke_model(turn_input):
@@ -528,6 +569,8 @@ scope = Scope("cairn", (ScopeSegment("project", "example"),))
 async with httpx.AsyncClient(
     base_url="https://cairn.example",
     headers={"Authorization": "Bearer <host-provided credential>"},
+    verify=client_context(),
+    trust_env=False,
 ) as http:
     session = MemorySession(
         MemoryClient(

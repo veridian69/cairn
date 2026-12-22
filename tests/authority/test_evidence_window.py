@@ -384,7 +384,7 @@ def test_secret_query_is_refused_before_attic(
     assert isinstance(result, Rejected)
     assert result.failure.code is FailureCode.SECRET_REJECTED
     assert attic.fetches == []
-    _assert_denied(tmp_path, "memory_secret_rejected")
+    _assert_denied(tmp_path, "secret_private_key")
 
 
 @pytest.mark.parametrize(
@@ -555,7 +555,7 @@ def test_an_evidence_window_reads_through_the_same_boundary(
     assert isinstance(refused, Rejected)
     assert refused.failure.code is FailureCode.SECRET_REJECTED
     assert attic.fetched == [] and scopes.at_write == [0]
-    _assert_denied(tmp_path, "memory_secret_rejected")
+    _assert_denied(tmp_path, "secret_private_key")
     result = authority.evidence_window(
         _agent_actor(),
         EvidenceWindow(_SCOPE, evidence, query="TEST"),

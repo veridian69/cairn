@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from .core import MAX_OUTPUT, NAME, InstallError, installation_realm, recorded_store
+from .garden import split_endpoint
 from .output import features_label
 
 _MODES = frozenset({"disposable", "native", "docker", "kubernetes", "garden-server"})
@@ -163,16 +164,12 @@ def _valid_garden(value: object) -> bool:
     options = value.get("options")
     if not isinstance(options, dict):
         return False
-    endpoint = options.get("endpoint")
+    try:
+        split_endpoint(options.get("endpoint"))
+    except ValueError:
+        return False
     port = options.get("port")
-    return (
-        isinstance(endpoint, str)
-        and endpoint.startswith("https://")
-        and endpoint.endswith("/mcp")
-        and not any(ord(char) < 32 or char.isspace() for char in endpoint)
-        and type(port) is int
-        and 1024 <= port <= 65535
-    )
+    return type(port) is int and 1024 <= port <= 65535
 
 
 def _row(value: dict[str, Any], name: str) -> dict[str, object]:

@@ -270,47 +270,278 @@ func TestSecondConsumerOnSameIdentityGetsStatusOnlySession(t *testing.T) {
 	}
 }
 
-func TestLeaseLossStopsPollingAndRecoversWhenFree(t *testing.T) {
-	f, r := harnessRemote(t, "heartbeat")
-	r.heartbeat = 5 * time.Millisecond
-	if err := r.takeLease(context.Background()); err != nil {
-		t.Fatal(err)
+var errTaken = &garden.Error{Code: "inbox_busy", Message: "another adapter has taken over this identity"}
+
+// requireStatusOnly checks that the session refuses every tool but status, without a gateway
+// call, and that the refusal says what happened and how to reconnect.
+func requireStatusOnly(t *testing.T, f *fakeGarden, r *Remote) {
+	t.Helper()
+	sends, reads := f.sends, f.reads
+	for name, args := range map[string]string{"send_message": `{"content":"hi"}`, "read_messages": `{}`, "who": `{}`} {
+		_, err := r.Call(context.Background(), name, json.RawMessage(args))
+		var safe *SafeError
+		if !errors.As(err, &safe) || !strings.Contains(safe.Message, "Spike was taken over") || !strings.Contains(safe.Message, "To reconnect") {
+			t.Fatalf("%s after a takeover = %v, want a refusal that says how to reconnect", name, err)
+		}
 	}
+	if f.sends != sends || f.reads != reads {
+		t.Fatal("a refused call reached the gateway")
+	}
+	out, err := r.Call(context.Background(), "status", json.RawMessage(`{}`))
+	report, ok := out.(statusReport)
+	if err != nil || !ok || report.Delivery != "lease_lost" || !strings.Contains(report.Note, "To reconnect") {
+		t.Fatalf("status after a takeover = %+v, %v", out, err)
+	}
+}
+
+func TestTakeoverMakesTheSessionStatusOnlyUntilItReconnects(t *testing.T) {
+	f, r := harnessRemote(t, "heartbeat", "who")
+	r.heartbeat = 5 * time.Millisecond
 	r.markDeliverable()
-	// Another session takes the lease; the gateway refuses our next poll.
 	f.mu.Lock()
 	f.holder = uuid.NewString()
-	f.pollErr = &garden.Error{Code: "inbox_busy", Message: "another adapter owns this inbox lease"}
 	f.mu.Unlock()
-	if _, err := r.Poll(context.Background(), r.consumer); !errors.Is(err, ErrBusy) {
-		t.Fatalf("poll after takeover = %v, want ErrBusy", err)
-	}
-	if state, _ := r.deliveryStatus(); state != "lease_lost" {
-		t.Fatalf("state after takeover = %q, want lease_lost", state)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go r.keepLease(ctx)
-	waitFor(t, func() bool { return !r.isHeld() }, "heartbeat did not report the lost lease")
-	f.mu.Lock()
-	f.pollErr = nil
-	polls := f.polls
-	f.mu.Unlock()
-	shortCtx, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancelShort()
-	if pending, err := r.Poll(shortCtx, r.consumer); pending != nil || err != nil {
-		t.Fatalf("poll while lease lost = %+v, %v", pending, err)
+	ended := make(chan struct{})
+	go func() { r.keepLease(ctx); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the heartbeat goes on after the takeover")
 	}
+	requireStatusOnly(t, f, r)
+	// The other session is gone, but only a new connection may take the identity back.
 	f.mu.Lock()
-	gatewayPolls := f.polls
 	f.holder = ""
 	f.mu.Unlock()
-	if gatewayPolls != polls {
-		t.Fatal("session polled the gateway while the lease was lost")
+	r.renewLease(ctx)
+	r.leaseGranted(r.consumer) // an answer that was still on its way
+	if _, err := r.Poll(ctx, r.consumer); err == nil || errors.Is(err, ErrBusy) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("poll after a takeover = %v, want an error the runner does not retry", err)
 	}
-	waitFor(t, r.isHeld, "lease was not regained once free")
-	if state, _ := r.deliveryStatus(); state != "deliverable" {
-		t.Fatalf("state after regaining lease = %q", state)
+	if f.polls != 0 || f.holder != "" {
+		t.Fatalf("status-only session polled %d times, lease holder %q", f.polls, f.holder)
+	}
+	requireStatusOnly(t, f, r)
+}
+
+// The gateway knows of a takeover before the next heartbeat does, so its refusal of any one call
+// has the same effect.
+func TestGatewayRefusalOfAReadSendOrPollMakesTheSessionStatusOnly(t *testing.T) {
+	refuse := func() error { return errTaken }
+	for name, call := range map[string]func(*fakeGarden, *Remote) error{
+		"send": func(f *fakeGarden, r *Remote) error {
+			f.onSend = refuse
+			_, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`))
+			if f.sent.ConsumerID != r.consumer {
+				t.Fatalf("send names consumer %q, want %q", f.sent.ConsumerID, r.consumer)
+			}
+			return err
+		},
+		"read": func(f *fakeGarden, r *Remote) error {
+			f.onRead = refuse
+			_, err := r.Call(context.Background(), "read_messages", json.RawMessage(`{}`))
+			if f.lastRead.ConsumerID != r.consumer {
+				t.Fatalf("read names consumer %q, want %q", f.lastRead.ConsumerID, r.consumer)
+			}
+			return err
+		},
+		"poll": func(f *fakeGarden, r *Remote) error {
+			r.markDeliverable()
+			f.pollErr = errTaken
+			_, err := r.Poll(context.Background(), r.consumer)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, r := harnessRemote(t, "heartbeat", "who")
+			var safe *SafeError
+			if err := call(f, r); !errors.As(err, &safe) || !strings.Contains(safe.Message, "taken over") {
+				t.Fatalf("refused %s = %v, want the takeover message", name, err)
+			}
+			requireStatusOnly(t, f, r)
+		})
+	}
+}
+
+// A heartbeat may be refused while a call waits for its own status check. The call must then be
+// refused too: without a consumer it would pass the gateway as a call by the CLI.
+func TestTakeoverDuringTheStatusCheckRefusesTheCall(t *testing.T) {
+	for name, args := range map[string]string{"send_message": `{"content":"hi","recipients":["val"]}`, "read_messages": `{}`, "who": `{}`} {
+		t.Run(name, func(t *testing.T) {
+			f, r := harnessRemote(t, "heartbeat", "who")
+			f.holder = uuid.NewString()
+			f.onStatus = func() { r.renewLease(context.Background()) }
+			_, err := r.Call(context.Background(), name, json.RawMessage(args))
+			if f.sends+f.reads+f.whos != 0 {
+				t.Fatalf("%s reached the gateway after the takeover, naming consumer %q%q", name, f.sent.ConsumerID, f.lastRead.ConsumerID)
+			}
+			var safe *SafeError
+			if !errors.As(err, &safe) || !strings.Contains(safe.Message, "taken over") {
+				t.Fatalf("%s = %v, want the takeover message", name, err)
+			}
+		})
+	}
+	t.Run("poll", func(t *testing.T) {
+		f, r := harnessRemote(t, "heartbeat")
+		r.legacy = true // polls at once, without the wait for deliverability
+		f.onStatus = func() { r.leaseRefused() }
+		if _, err := r.Poll(context.Background(), r.consumer); err == nil || f.polls != 0 {
+			t.Fatalf("poll = %v after %d gateway polls, want a refusal without one", err, f.polls)
+		}
+	})
+}
+
+func TestMissedRenewalsWithoutATakeoverRecover(t *testing.T) {
+	f, r := harnessRemote(t, "heartbeat", "who")
+	f.heartbeatErr = &garden.Error{Code: "unavailable", Message: "gateway unreachable"}
+	r.renewLease(context.Background())
+	if _, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`)); err != nil {
+		t.Fatalf("send after a missed renewal = %v", err)
+	}
+	f.heartbeatErr = nil
+	r.renewLease(context.Background())
+	if f.holder != r.consumer || r.isTaken() {
+		t.Fatalf("lease not renewed after the outage: holder %q, taken %v", f.holder, r.isTaken())
+	}
+}
+
+func TestSendInFlightAtTakeoverIsReportedTruthfully(t *testing.T) {
+	f, r := harnessRemote(t, "heartbeat", "who")
+	// Accepted by the gateway just before the takeover, which the session learns of first.
+	f.onSend = func() error { r.leaseRefused(); return nil }
+	if out, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`)); err != nil || out.(garden.SendResult).ID != "reply" {
+		t.Fatalf("accepted send = %+v, %v; want its result", out, err)
+	}
+	requireStatusOnly(t, f, r)
+
+	f, r = harnessRemote(t, "heartbeat", "who")
+	f.onSend = func() error {
+		r.leaseRefused()
+		return &garden.Error{Code: "unavailable", Message: "outcome uncertain"}
+	}
+	_, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`))
+	var safe *SafeError
+	if !errors.As(err, &safe) || !strings.Contains(safe.Message, "may or may not have been posted") {
+		t.Fatalf("unanswered send = %v, want an uncertain outcome", err)
+	}
+}
+
+// A --profile session has no heartbeat: it holds the lease from its first accepted poll.
+func TestProfileSessionIsFencedOnlyOnceItHeldTheLease(t *testing.T) {
+	f, harness := harnessRemote(t)
+	r := &Remote{api: f, profile: harness.profile}
+	send := func() error {
+		_, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`))
+		return err
+	}
+	f.pollErr = errTaken
+	if _, err := r.Poll(context.Background(), "consumer"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("poll while waiting for the lease = %v, want ErrBusy, which the runner retries", err)
+	}
+	if err := send(); err != nil || f.sent.ConsumerID != "" {
+		t.Fatalf("send without a lease = %v, consumer %q; want it unfenced", err, f.sent.ConsumerID)
+	}
+	f.pollErr = nil
+	if _, err := r.Poll(context.Background(), "consumer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); err != nil || f.sent.ConsumerID != "consumer" {
+		t.Fatalf("send with the lease = %v, consumer %q", err, f.sent.ConsumerID)
+	}
+	f.pollErr = errTaken
+	// The runner ends with the takeover message; StandDown then keeps the server up for status.
+	ctx, cancel := context.WithCancel(context.Background())
+	stood := make(chan error, 1)
+	go func() {
+		runner := Runner{Inbox: r, Host: deliveryFunc(func(context.Context, Event) error { return nil }), ConsumerID: "consumer"}
+		stood <- r.StandDown(ctx, runner.Run(ctx), nil)
+	}()
+	waitFor(t, r.isTaken, "the profile session did not see the takeover")
+	requireStatusOnly(t, f, r)
+	select {
+	case err := <-stood:
+		t.Fatalf("the status-only session ended with %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	if err := <-stood; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// After a takeover the first refused call may be an acknowledgement, which does not say why. The
+// server must then stay up for status; without a takeover the refusal ends delivery.
+func TestRefusedAcknowledgementAfterATakeoverKeepsTheSessionUp(t *testing.T) {
+	refusal := &garden.Error{Code: "invalid_receipt", Message: "receipt does not belong to this active adapter"}
+	for _, harness := range []bool{true, false} {
+		t.Run(fmt.Sprintf("harness=%v", harness), func(t *testing.T) {
+			f, r := harnessRemote(t, "heartbeat")
+			r.harness = harness // false is a --profile session that has already polled
+			f.ackErr = refusal
+			if err := r.Ack(context.Background(), r.consumer, "receipt"); !errors.Is(err, ErrRejected) {
+				t.Fatalf("refused acknowledgement with the lease held = %v, want ErrRejected", err)
+			}
+			if err := r.StandDown(context.Background(), ErrRejected, nil); !errors.Is(err, ErrRejected) {
+				t.Fatalf("stand down with the lease held = %v, want the delivery error", err)
+			}
+			f.holder, f.pollErr = uuid.NewString(), errTaken
+			err := r.Ack(context.Background(), r.consumer, "receipt")
+			// attend has no tools: it ends with the takeover message.
+			if ended := r.DeliveryEnded(err); ended == nil || !strings.Contains(ended.Error(), "To reconnect") {
+				t.Fatalf("attend ends with %v, want the takeover message", ended)
+			}
+			if ended := r.DeliveryEnded(ErrUncertain); !strings.Contains(ended.Error(), "uncertain") || !strings.Contains(ended.Error(), "To reconnect") {
+				t.Fatalf("attend ends an uncertain delivery with %v, want both facts", ended)
+			}
+			stop := make(chan struct{})
+			close(stop)
+			if err := r.StandDown(context.Background(), err, stop); err != nil {
+				t.Fatalf("stand down after a takeover = %v", err)
+			}
+			requireStatusOnly(t, f, r)
+		})
+	}
+}
+
+// A read or send that an older gateway refused for its arguments is repeated once, but not when
+// the identity was taken over meanwhile: the older gateway would not refuse the repeat.
+func TestRefusedArgumentsAreRepeatedOnlyWithTheLease(t *testing.T) {
+	for name, args := range map[string]string{"send_message": `{"content":"hi"}`, "read_messages": `{}`} {
+		for _, taken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/taken=%v", name, taken), func(t *testing.T) {
+				f, r := harnessRemote(t, "heartbeat")
+				refuseOnce := func() error {
+					if f.sends+f.reads > 1 {
+						return nil
+					}
+					if taken {
+						r.leaseRefused()
+					}
+					return garden.ErrArgumentsRefused
+				}
+				f.onSend, f.onRead = refuseOnce, refuseOnce
+				_, err := r.Call(context.Background(), name, json.RawMessage(args))
+				if taken {
+					if err == nil || !strings.Contains(err.Error(), "taken over") || f.sends+f.reads != 1 {
+						t.Fatalf("call = %v after %d attempts, want one and the takeover message", err, f.sends+f.reads)
+					}
+				} else if err != nil || f.sends+f.reads != 2 {
+					t.Fatalf("call = %v after %d attempts, want success on the second", err, f.sends+f.reads)
+				}
+			})
+		}
+	}
+}
+
+func TestSendRefusedBeforePostingIsNotReportedAsUncertain(t *testing.T) {
+	f, r := harnessRemote(t, "heartbeat")
+	f.onSend = func() error { return garden.ErrArgumentsRefused }
+	_, err := r.Call(context.Background(), "send_message", json.RawMessage(`{"content":"hi"}`))
+	var safe *SafeError
+	if !errors.As(err, &safe) || !strings.Contains(safe.Message, "nothing was sent") {
+		t.Fatalf("send = %v, want a certain refusal", err)
 	}
 }
 
@@ -322,24 +553,6 @@ func waitFor(t *testing.T, cond func() bool, message string) {
 			t.Fatal(message)
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-func TestLostLeaseAfterDeliverabilityWaitsInsteadOfSpinning(t *testing.T) {
-	f, r := harnessRemote(t, "heartbeat", "who")
-	r.markDeliverable()
-	r.setHeld(false)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if pending, err := r.Poll(ctx, r.consumer); pending != nil || err != nil {
-		t.Fatalf("lease-lost poll = %+v, %v; want nothing", pending, err)
-	}
-	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
-		t.Fatalf("lease-lost poll returned after %v; want it to wait, not spin", elapsed)
-	}
-	if f.polls != 0 {
-		t.Fatalf("lease-lost session polled the gateway %d times", f.polls)
 	}
 }
 

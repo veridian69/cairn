@@ -42,6 +42,7 @@ from mcp.types import (
     CancelledNotification,
     InitializedNotification,
     InitializeRequest,
+    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     ListToolsRequest,
@@ -70,9 +71,9 @@ from cairn.catalogue.transactions import (
     FailureCode,
     MutationOutcome,
     Rejected,
-    RetryClass,
     StableFailure,
     contention_failure,
+    internal_error_retry,
     unavailable_failure,
 )
 from cairn.runtime.logging import Operation, OutcomeCode
@@ -83,7 +84,11 @@ from cairn.transports.rest.middleware import (
 )
 from cairn.transports.v1.auth import screen_addressing
 from cairn.transports.v1.operations import OPERATIONS, OperationEntry
-from cairn.transports.v1.parsing import WireRejection, validation_rejection
+from cairn.transports.v1.parsing import (
+    WireRejection,
+    encodable,
+    validation_rejection,
+)
 from cairn.transports.v1.requests import (
     CreateGrantRequest,
     CreatePrincipalRequest,
@@ -131,6 +136,7 @@ from cairn.transports.v1.translation import (
 )
 from cairn.transports.v1.wire import (
     CONTRACT_IDENTITY,
+    OUTCOME_BY_FAILURE_CODE,
     RULE_BODY_NOT_OBJECT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
@@ -298,8 +304,8 @@ ADMITTED_METHODS: frozenset[str] = frozenset(
 )
 
 # A frame Cairn will consider at all: a Request or a Notification. The
-# SDK's own models, so the validation this performs and the validation the
-# SDK performs on the same bytes cannot disagree.
+# SDK's own models; ``screen_frame`` also refuses a frame that the SDK's
+# wider union reads as something else.
 #
 # Narrower than the SDK's ``JSONRPCMessage`` by one deliberate step: a
 # Response or an Error frame is refused here, where the SDK would answer
@@ -343,6 +349,16 @@ _NOTIFICATION_MODEL_BY_METHOD: dict[str, type[BaseModel]] = {
 }
 
 
+# How many objects and arrays may sit inside one another in a frame, the
+# frame itself counted. The SDK serialises an admitted frame again before it
+# validates it, and Pydantic stops at 256 containers (measured with mcp
+# 1.30.0 and pydantic 2.14.4 / pydantic-core 2.50.5, for lists and objects;
+# a test holds it): the SDK then answers for itself and logs a notification
+# in full. This is half that. The deepest arguments Cairn accepts are a
+# write's with metadata at custody's limit of 8: a frame 11 deep.
+MAX_FRAME_DEPTH = 128
+
+
 def frame_request_id(document: dict[str, object]) -> str | int | None:
     """The identifier a refusal echoes, or ``None`` where JSON-RPC 2.0 §5
     requires null.
@@ -355,11 +371,51 @@ def frame_request_id(document: dict[str, object]) -> str | int | None:
     ``JSONRPCError`` model types ``id`` as ``str | int``
     (``mcp/types.py``), so an error object carrying ``id: null`` in reply
     to an identified request fails the client's own frame validation.
+
+    An identifier holding a lone surrogate is null too: no response can
+    carry it.
     """
     try:
-        return _REQUEST_FRAME.validate_python(document).id
+        request_id = _REQUEST_FRAME.validate_python(document).id
     except ValidationError:
         return None
+    if type(request_id) is str and not encodable(request_id):
+        return None
+    return request_id
+
+
+def _keys_encodable(value: object) -> bool:
+    """Whether every object key inside a parsed JSON value has a UTF-8 form.
+    Iterative, because the value may nest as deeply as the parser allows."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is dict:
+            if not all(encodable(key) for key in item):
+                return False
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+    return True
+
+
+def _nests_beyond(value: dict[str, object], limit: int) -> bool:
+    """Whether containers nest more than ``limit`` deep in a parsed JSON
+    object, itself counted. One level at a time and never past the limit,
+    because the value may nest as deeply as the parser allows."""
+    level: list[object] = [value]
+    for _ in range(limit):
+        level = [
+            child
+            for item in level
+            for child in (
+                item.values() if type(item) is dict else cast(list[object], item)
+            )
+            if type(child) in (dict, list)
+        ]
+        if not level:
+            return False
+    return True
 
 
 def screen_frame(
@@ -392,10 +448,49 @@ def screen_frame(
     such frame is refused here with a rule identity and a field path and
     nothing of the caller's content.
     """
+    # Each refusal is raised outside its handler: the validation error holds
+    # the submitted values, and ``from None`` would keep it as the context.
+    # Nor may this frame go on naming it: that is a cycle, which would keep
+    # the document alive until the cyclic collector runs.
+    refusal: WireRejection | None = None
     try:
         frame = _CLIENT_FRAME.validate_python(document)
     except ValidationError as error:
-        raise validation_rejection(error) from None
+        refusal = validation_rejection(error)
+    if refusal is not None:
+        try:
+            raise refusal
+        finally:
+            del refusal
+
+    # The SDK reads the frame with the Response and Error models beside these
+    # two. One that is also an answer could be an Error there: no call ran,
+    # and its text was logged. ``type() is`` closes any difference between the
+    # unions; the names refuse the answers the SDK would read as a call.
+    if (
+        type(JSONRPCMessage.model_validate(document).root) is not type(frame)
+        or "result" in document
+        or "error" in document
+    ):
+        raise WireRejection(400, RULE_INVALID_VALUE, "body")
+
+    # Before any tool can run: the SDK repeats the identifier in its answer,
+    # and one with no UTF-8 form failed there, after the write had committed.
+    # A key with none fails the SDK's own re-validation, outside this mapping.
+    if (
+        isinstance(frame, JSONRPCRequest)
+        and type(frame.id) is str
+        and not encodable(frame.id)
+    ):
+        raise WireRejection(400, RULE_INVALID_VALUE, "id")
+    # A frame nested beyond the limit fails the same way, and the SDK logs it.
+    for field, member in document.items():
+        if _nests_beyond({field: member}, MAX_FRAME_DEPTH) or not _keys_encodable(
+            member
+        ):
+            raise WireRejection(
+                400, RULE_INVALID_VALUE, "params" if field == "params" else "body"
+            )
 
     method = frame.method
     if method not in ADMITTED_METHODS:
@@ -456,7 +551,12 @@ def screen_frame(
     try:
         model.model_validate(document)
     except ValidationError:
-        raise WireRejection(400, RULE_INVALID_VALUE, "params") from None
+        refusal = WireRejection(400, RULE_INVALID_VALUE, "params")
+    if refusal is not None:
+        try:
+            raise refusal
+        finally:
+            del refusal
 
 
 # The I-71 admission rules ``admit_body`` raises, by fault class. The
@@ -588,44 +688,6 @@ def forbid_idempotency_key(arguments: dict[str, object]) -> None:
         )
 
 
-# P-57's outcome dimension, for a transport whose status line cannot
-# carry it. An identified tool answers HTTP 200 whatever it decided
-# (I-88), so the middleware's status reading would file every MCP failure
-# — an authorisation denial, a secret rejection, an internal error — in
-# the success series. This table is what the adapter signals instead.
-#
-# It must agree with REST's answer for every code, and
-# ``test_the_two_transports_label_one_failure_code_alike`` asserts exactly
-# that against ``STATUS_BY_FAILURE_CODE``, one code at a time. The table
-# is not imported from REST and does not consult it: I-88 keeps the I-73
-# status table REST's alone, and P-50 rejects the cross-transport import.
-# Two mappings that must agree, with a test that fails when they stop, is
-# the shape this constraint allows.
-#
-# ``internal_error`` maps to ``unavailable`` rather than to the
-# identically named ``OutcomeCode.INTERNAL_ERROR``, which reads wrong
-# until you see why: REST reaches it through a 500, and 500 is
-# ``unavailable`` in the coarse observability vocabulary. Splitting one
-# failure across two series by transport is the confusion this dimension
-# exists to prevent. ``OutcomeCode.INTERNAL_ERROR`` stays what it already
-# was — the middleware's own label for a response it could not complete.
-OUTCOME_BY_FAILURE_CODE: dict[FailureCode, OutcomeCode] = {
-    FailureCode.INVALID_REQUEST: OutcomeCode.INVALID_REQUEST,
-    FailureCode.AUTHENTICATION_FAILED: OutcomeCode.INVALID_REQUEST,
-    FailureCode.AUTHORISATION_DENIED: OutcomeCode.INVALID_REQUEST,
-    FailureCode.SECRET_REJECTED: OutcomeCode.INVALID_REQUEST,
-    FailureCode.NOT_FOUND: OutcomeCode.INVALID_REQUEST,
-    FailureCode.IDEMPOTENCY_CONFLICT: OutcomeCode.INVALID_REQUEST,
-    FailureCode.EVIDENCE_PENDING: OutcomeCode.UNAVAILABLE,
-    FailureCode.EVIDENCE_CORRUPT: OutcomeCode.UNAVAILABLE,
-    FailureCode.INDEX_PENDING: OutcomeCode.UNAVAILABLE,
-    FailureCode.STALE_INDEX: OutcomeCode.UNAVAILABLE,
-    FailureCode.DEPENDENCY_UNAVAILABLE: OutcomeCode.UNAVAILABLE,
-    FailureCode.INSTANCE_MISMATCH: OutcomeCode.INVALID_REQUEST,
-    FailureCode.INTERNAL_ERROR: OutcomeCode.UNAVAILABLE,
-}
-
-
 def outcome_of(result: CallToolResult) -> OutcomeCode:
     """The observability label for a finished tool call.
 
@@ -725,6 +787,8 @@ def internal_error_result(correlation_id: UUID) -> CallToolResult:
     exception becomes ``_make_error_result(str(e))``, an I-32 leak from
     any exception whose text quotes a scope path, a fact body or a query.
     Nothing escapes, so nothing is stringified.
+
+    The retry class is REST's (``internal_error_retry``).
     """
     return failure_result(
         failure_envelope(
@@ -732,7 +796,7 @@ def internal_error_result(correlation_id: UUID) -> CallToolResult:
                 code=FailureCode.INTERNAL_ERROR,
                 safe_message=INTERNAL_ERROR_MESSAGE,
                 correlation_id=correlation_id,
-                retry=RetryClass.NEVER,
+                retry=internal_error_retry(),
             )
         )
     )

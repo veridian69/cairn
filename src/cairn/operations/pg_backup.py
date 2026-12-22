@@ -40,7 +40,7 @@ from cairn.catalogue.pg_migration import (
 )
 from cairn.catalogue.postgres_verifier import STORE_MARKER
 from cairn.catalogue.timestamps import canonical_timestamp
-from cairn.operations import pg_tools
+from cairn.operations import pg_tables, pg_tools
 from cairn.operations.backup_common import (
     MANIFEST_FILENAME,
     AuditChainHead,
@@ -49,7 +49,7 @@ from cairn.operations.backup_common import (
     _create_bundle_directory,
     _fsync_directory,
 )
-from cairn.operations.pg_tables import TARGET_TABLES
+from cairn.operations.pg_tables import TargetTable
 from cairn.runtime.config import CairnConfig, ConfigError
 from cairn.runtime.ownership import build_login
 
@@ -61,18 +61,6 @@ _CHUNK_SIZE = 1 << 20
 _INSPECTION_LIMIT = 4 << 20
 _SCHEMAS = frozenset({b"cairn", b"cairn_index"})
 _LOCAL_TABLES = frozenset({b"instance_gate", b"store_activation"})
-_TABLES = frozenset((schema.encode(), name.encode()) for schema, name in TARGET_TABLES)
-_DATA_TABLES = frozenset(
-    (schema, name)
-    for schema, name in _TABLES
-    if schema == b"cairn" and name not in _LOCAL_TABLES
-)
-_SEQUENCES = frozenset(
-    {
-        (b"cairn", b"attic_payloads_id_seq"),
-        (b"cairn", b"projection_outbox_sequence_seq"),
-    }
-)
 
 _EXTENSION_MEMBER = """
 SELECT EXISTS (
@@ -107,6 +95,7 @@ type BackupCode = (
         "catalogue_definition_mismatch",
         "catalogue_history_mismatch",
         "catalogue_identity_mismatch",
+        "catalogue_schema_behind",
         "client_encoding_not_utf8",
         "credentials_unavailable",
         "data_unavailable",
@@ -322,6 +311,10 @@ def _read_snapshot(
 
     digest = definition_digest(control)
     if digest != baseline.definition_digest:
+        # Backup is head-only: a catalogue at an earlier packaged version is
+        # backed up with the release that serves it, before it is migrated.
+        if digest in baseline.digests[:-1]:
+            raise PgBackupError("catalogue_schema_behind")
         raise PgBackupError("catalogue_definition_mismatch")
     history = tuple(
         control.execute(
@@ -498,8 +491,18 @@ _FUNCTION = _NAME + rb"\(.*\)"
 _ENCODING = re.compile(rb"^SET client_encoding = '([^'\r\n]+)';$", re.MULTILINE)
 
 
-def _check_archive(archive: BinaryIO, *, scrub: _Scrub | None = None) -> None:
-    _check_toc(_inspection(archive, "-l", scrub=scrub))
+def _check_archive(
+    archive: BinaryIO,
+    *,
+    scrub: _Scrub | None = None,
+    tables: frozenset[TargetTable] | None = None,
+) -> None:
+    """The archive's table of contents holds exactly ``tables`` (the head's,
+    ``pg_tables.TARGET_TABLES``, when None) and the sequences they own, and
+    its schema script is UTF-8."""
+    if tables is None:
+        tables = frozenset(pg_tables.TARGET_TABLES)
+    _check_toc(_inspection(archive, "-l", scrub=scrub), tables)
     first = _ENCODING.search(_inspection(archive, "-s", scrub=scrub))
     if first is None or first[1] != b"UTF8":
         raise PgBackupError("archive_invalid")
@@ -523,13 +526,23 @@ def _read_inspection(reader: BinaryIO) -> bytes:
     return content
 
 
-def _check_toc(listing: bytes) -> None:
+def _check_toc(listing: bytes, tables: frozenset[TargetTable]) -> None:
+    encoded = {(schema.encode(), name.encode()) for schema, name in tables}
+    sequences = {
+        (schema.encode(), name.encode())
+        for schema, name in pg_tables.sequences_of(tables)
+    }
     required = {
         b"SCHEMA": {(b"-", schema) for schema in _SCHEMAS},
-        b"TABLE": set(_TABLES),
-        b"TABLE DATA": set(_DATA_TABLES),
-        b"SEQUENCE": set(_SEQUENCES),
-        b"SEQUENCE SET": set(_SEQUENCES),
+        b"TABLE": encoded,
+        b"TABLE DATA": {
+            (schema, name)
+            for schema, name in encoded
+            if schema == b"cairn" and name not in _LOCAL_TABLES
+        },
+        b"SEQUENCE": sequences,
+        # The dump leaves out cairn_index's data, sequence values included.
+        b"SEQUENCE SET": {key for key in sequences if key[0] == b"cairn"},
     }
     ids = set()
     for line in listing.split(b"\n"):

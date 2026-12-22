@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from typing import Any, cast
 import pytest
 import yaml
 
-from cairn_install import docker, garden, garden_upgrade, workflow
+from cairn_install import cli, docker, garden, garden_upgrade, workflow
 from cairn_install.core import Context, InstallError, open_context
 from cairn_install.docker import Backend
 from cairn_install.docker_assets import render_compose
@@ -183,6 +184,127 @@ def test_garden_recreates_namespace_after_cairn_replacement(
     with pytest.raises(InstallError, match="foreign"):
         backend.garden_start()
     assert not any("up" in command for command, _, _ in ctx.commands[before:])
+
+
+@pytest.mark.parametrize(
+    ("states", "crashed"),
+    [
+        (["restarting 9"], True),
+        (["exited 0"], True),
+        (["running 0", "running 1"], True),
+        (["running 0"] * 2, False),
+        # One old crash of a container that has stayed up since is no reason.
+        (["running 1"] * 2, False),
+    ],
+)
+@pytest.mark.parametrize("compose_fails", [False, True])
+def test_a_stopping_garden_reports_its_own_last_log_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    states: list[str],
+    crashed: bool,
+    compose_fails: bool,
+) -> None:
+    class Crashing(GardenLifecycleContext):
+        def redact(self, text: str) -> str:
+            return text.replace("token-value", "[REDACTED]")
+
+        def command(self, argv: Any, **kwargs: Any) -> str:
+            if "{{.State.Status}} {{.RestartCount}}" in argv:
+                return observed.pop(0) + "\n"
+            if argv[0] == "sh":
+                assert argv[-1] == self.central
+                return (
+                    "starting\n\x1b[31mopening\x1b[0m\x07 stream: "
+                    "token-value\x00 differs\r\n\x1b[0m\n"
+                )
+            if compose_fails and "--wait" in argv:
+                raise InstallError("Command failed", "some_code")
+            return super().command(argv, **kwargs)
+
+    observed = list(states)
+    sleeps: list[float] = []
+    monkeypatch.setattr("cairn_install.docker.time.sleep", sleeps.append)
+    backend = Backend(cast(Context, Crashing(tmp_path)))
+    reason = "Garden's container keeps stopping: opening stream: [REDACTED] differs"
+    if compose_fails:
+        with pytest.raises(InstallError) as error:
+            backend.garden_start()
+        assert error.value.code == "some_code"
+        assert str(error.value) == (
+            f"{reason}. The check that failed reported: Command failed"
+            if crashed
+            else "Command failed"
+        )
+    else:
+        backend.garden_start()
+        assert backend.garden_crash() == (reason if crashed else None)
+    assert observed == []
+    # Only between looks: a sleep after the last would delay a real failure.
+    assert len(sleeps) == len(states) - 1
+
+
+@pytest.mark.parametrize("stream", ["present", "absent", "damaged", "unreadable"])
+def test_kept_stream_settings_are_read_from_the_data_volume(
+    tmp_path: Path, stream: str
+) -> None:
+    data = tmp_path / "volume"
+    directory = data / "data/jetstream/$G/streams/GARDEN"
+    if stream != "absent":
+        directory.mkdir(parents=True)
+    if stream == "present":
+        (directory / "meta.inf").write_text(
+            '{"Created":"2026-01-01T00:00:00Z","name":"GARDEN",'
+            '"max_bytes":-1,"max_age":604800000000000}'
+        )
+    # As a restore made as root leaves it: Garden's user may not look inside.
+    closed = directory.parent if stream == "unreadable" else None
+
+    class Kept(GardenLifecycleContext):
+        volumes = ["kept"]
+        labels = OWNER_LABELS
+
+        def command(self, argv: Any, **kwargs: Any) -> str:
+            if argv[:3] == ["docker", "volume", "ls"]:
+                return "\n".join(self.volumes)
+            if argv[:3] == ["docker", "volume", "inspect"]:
+                return json.dumps(self.labels)
+            if argv[:2] == ["docker", "run"]:
+                assert "cairn-install-alpha_garden-data:/src:ro" in argv
+                code = argv[-1].replace("/src/", f"{data}/")
+                if closed is not None:
+                    closed.chmod(0)
+                try:
+                    run = subprocess.run(
+                        [sys.executable, "-c", code], capture_output=True, text=True
+                    )
+                finally:
+                    if closed is not None:
+                        closed.chmod(0o700)
+                if run.returncode:
+                    raise InstallError("Command failed", "some_code")
+                return run.stdout
+            return super().command(argv, **kwargs)
+
+    ctx = Kept(tmp_path)
+    # Garden may be gone from the record while its data is kept.
+    del ctx.state["garden"]
+    ctx.state["resources"]["docker"]["image"]["id"] = "sha256:image"
+    backend = Backend(cast(Context, ctx))
+    backend._blitz_image_id = lambda **kwargs: "sha256:image"  # type: ignore[method-assign]
+    if stream in ("damaged", "unreadable"):
+        with pytest.raises(InstallError, match="nothing was changed") as error:
+            backend.garden_kept_retention()
+        assert error.value.code == "some_code"
+    else:
+        assert backend.garden_kept_retention() == (
+            {"max_age": "168h", "max_bytes": 0} if stream == "present" else None
+        )
+    ctx.labels = OWNER_LABELS | {"io.cairn.install.instance": "foreign"}
+    with pytest.raises(InstallError, match="foreign|own"):
+        backend.garden_kept_retention()
+    ctx.volumes = []
+    assert backend.garden_kept_retention() is None
 
 
 def test_blitz_validates_both_images_before_deleting_and_removes_garden_first(
@@ -510,6 +632,7 @@ class DockerSim:
         if command[1:3] == ["container", "ls"]:
             project = _filter_value(command, "label=com.docker.compose.project=")
             ancestor = _filter_value(command, "ancestor=")
+            name = (_filter_value(command, "name=") or "").strip("^/$")
             return "\n".join(
                 cid
                 for cid, c in self.containers.items()
@@ -518,6 +641,7 @@ class DockerSim:
                     or c["labels"].get("com.docker.compose.project") == project
                 )
                 and (ancestor is None or ancestor in (c["image_id"], c["image_ref"]))
+                and (not name or c.get("name") == name)
             )
         if command[1:3] == ["container", "inspect"]:
             container = self._container(command[-1])
@@ -1478,6 +1602,8 @@ def _assert_volume_argv(
     assert command[:3] == ["docker", "run", "--rm"]
     for option, value in (
         ("--network", "none"),
+        # The capture streams the volume on stdout; no daemon log may keep it.
+        ("--log-driver", "none"),
         ("--user", "65532:65532"),
         ("--cap-drop", "ALL"),
         ("--security-opt", "no-new-privileges:true"),
@@ -1485,6 +1611,8 @@ def _assert_volume_argv(
         ("-v", f"{backend.project}_garden-data:/src:{'rw' if writable else 'ro'}"),
     ):
         assert command[command.index(option) + 1] == value
+        # After the image, an option would reach the container, not Docker.
+        assert command.index(option) < command.index(backend.image)
     assert "--read-only" in command and "--privileged" not in command
     assert {command[i + 1] for i, arg in enumerate(command) if arg == "--label"} == {
         f"{key}={value}" for key, value in backend._owner_labels.items()
@@ -2529,3 +2657,232 @@ def test_readd_after_upgrade_uses_live_image_as_the_next_previous_receipt(
         backend.garden_swap(backend.garden_stage(ctx.source))
         assert backend._docker["garden_images"]["previous"] == live
         assert live["id"] in hook_daemon.sim.images
+
+
+def _keep_data(root: Path, daemon: SimpleNamespace, *, delete_data: bool) -> str:
+    """Upgrade Garden, then remove it; returns the removed image's reference."""
+    with _open(root) as ctx:
+        backend = _bind(ctx, daemon.sim)
+        artefact = backend.garden_stage(ctx.source)
+        backend.garden_swap(artefact)
+        ctx.state["garden"]["source"] = {"artefact": artefact}
+        backend.garden_detach(delete_data=delete_data)
+        del ctx.state["garden"]
+        ctx.state["status"] = "verified"
+        ctx.save()
+    return artefact["image"]
+
+
+def _run_garden_add(
+    root: Path, daemon: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, str]:
+    """garden-add through the command line, up to the first installer stage."""
+    (root / "source/src/cairn").mkdir(parents=True, exist_ok=True)
+    patch = daemon.monkeypatch
+    patch.setattr(Context, "command", lambda _, argv, **kw: daemon.sim.command(argv))
+    patch.setattr(cli, "_assert_cairn_source", lambda ctx, source: None)
+    patch.setattr(
+        garden,
+        "load_options",
+        lambda path, mode: {
+            "port": GARDEN_PORT,
+            "endpoint": "https://garden.example/mcp",
+            "participants": {"val": "codex"},
+            "scope": {"realm": "local", "segments": []},
+            "classification": "internal",
+            "expires_at": "2099-01-01T00:00:00.000000Z",
+        },
+    )
+    patch.setattr(workflow, "run_install", lambda ctx: {"status": "verified"})
+    code = cli.main(
+        ["garden-add", "--name", "alpha", "--state-root", str(_state_root(root))]
+        + ["--garden-config", "/unused/garden.json", "--yes", "--non-interactive"]
+    )
+    return code, capsys.readouterr().err
+
+
+def test_add_refuses_missing_kept_data_before_recording_and_names_a_way_on(
+    tmp_path: Path, hook_daemon: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _keep_data(tmp_path, hook_daemon, delete_data=False)
+    sim = hook_daemon.sim
+    [name] = [volume for volume in sim.volumes if volume.endswith("_garden-data")]
+    owned = sim.volumes.pop(name)
+    record = _state_root(tmp_path) / "alpha/state.json"
+    before = record.read_bytes()
+
+    code, error = _run_garden_add(tmp_path, hook_daemon, capsys)
+    assert code == 2
+    assert "recorded Docker volume is missing" in error
+    assert record.read_bytes() == before
+
+    # The command the refusal prints makes a volume every later check accepts.
+    [line] = [text for text in error.splitlines() if "docker volume create" in text]
+    command = shlex.split(line[line.index("docker volume create") :])
+    assert command[-1] == name
+    labels = [command[i + 1] for i, word in enumerate(command) if word == "--label"]
+    sim.volumes[name] = dict(label.split("=", 1) for label in labels)
+    assert owned.items() <= sim.volumes[name].items()
+    code, error = _run_garden_add(tmp_path, hook_daemon, capsys)
+    assert code == 0, error
+    with _open(tmp_path) as ctx:
+        assert ctx.state["garden"]["options"]["stream"] == garden.ADD_RETENTION
+        _bind(ctx, sim).validate_ownership()
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["kept", "deleted"])
+def test_add_continues_when_the_garden_data_is_as_recorded(
+    tmp_path: Path,
+    hook_daemon: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    kept: bool,
+) -> None:
+    _keep_data(tmp_path, hook_daemon, delete_data=not kept)
+    code, error = _run_garden_add(tmp_path, hook_daemon, capsys)
+    assert code == 0, error
+    assert _docker_record(tmp_path).get("retained_garden_data", {}) == (
+        {"volume": "cairn-install-alpha_garden-data"} if kept else {}
+    )
+
+
+def test_blitz_accepts_missing_kept_data(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    _keep_data(tmp_path, hook_daemon, delete_data=False)
+    sim = hook_daemon.sim
+    del sim.volumes["cairn-install-alpha_garden-data"]
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        backend.prove_blitz()
+        backend.blitz()
+    assert not sim.volumes and not sim.containers
+
+
+@pytest.mark.parametrize("image", ["gone", "ours", "foreign"])
+@pytest.mark.parametrize("delete_data", [False, True])
+def test_blitz_after_an_unattached_re_add_of_an_upgraded_garden(
+    tmp_path: Path, hook_daemon: SimpleNamespace, delete_data: bool, image: str
+) -> None:
+    sim = hook_daemon.sim
+    cairn_images = set(sim.images)
+    reference = _keep_data(tmp_path, hook_daemon, delete_data=delete_data)
+    if image != "gone":
+        # Loaded again under the removed name: ours by content, or someone else's.
+        removed = _docker_record(tmp_path)["garden_image"]["id"]
+        with _open(tmp_path) as ctx:
+            labels = dict(_bind(ctx, sim)._owner_labels)
+        sim.images[removed if image == "ours" else f"sha256:{'f' * 64}"] = {
+            "labels": labels if image == "ours" else {},
+            "refs": {reference},
+        }
+    with _open(tmp_path) as ctx:
+        # The add stopped after it was recorded and before Garden was attached.
+        _record_garden(ctx)
+        backend = _bind(ctx, sim)
+        assert backend._docker["garden_image"]["status"] == "removed"
+        assert backend._docker["garden_image"]["reference"] == reference
+        if image == "foreign":
+            before = copy.deepcopy((ctx.state, sim.volumes, sim.containers, sim.images))
+            with pytest.raises(InstallError, match="Refusing foreign Docker image"):
+                backend.prove_blitz()
+            assert before == (ctx.state, sim.volumes, sim.containers, sim.images)
+            return
+        backend.prove_blitz()
+        backend.blitz()
+        assert backend._docker["blitz"] == "complete"
+    assert not sim.volumes and not sim.containers
+    # Only the pulled PostgreSQL image, which is not ours, is left.
+    assert set(sim.images) <= cairn_images
+    assert not any(
+        ref.startswith("cairn-install-")
+        for i in sim.images.values()
+        for ref in i["refs"]
+    )
+
+
+@pytest.mark.parametrize(
+    "reference", ["someone-else:latest", "cairn-install-beta-garden:g-" + "0" * 22]
+)
+def test_blitz_refuses_a_removed_receipt_outside_this_installation(
+    tmp_path: Path, hook_daemon: SimpleNamespace, reference: str
+) -> None:
+    _keep_data(tmp_path, hook_daemon, delete_data=False)
+    with _open(tmp_path) as ctx:
+        _record_garden(ctx)
+        backend = _bind(ctx, hook_daemon.sim)
+        backend._docker["garden_image"]["reference"] = reference
+        with pytest.raises(InstallError, match="malformed"):
+            backend.check_blitz()
+
+
+def _create_printed_volumes(sim: DockerSim, error: str) -> list[str]:
+    """Run the docker volume create commands a refusal prints."""
+    names = []
+    for line in error.splitlines():
+        if not line.startswith("docker volume create "):
+            continue
+        command = shlex.split(line)
+        labels = [command[i + 1] for i, word in enumerate(command) if word == "--label"]
+        sim.volumes[command[-1]] = dict(label.split("=", 1) for label in labels)
+        names.append(command[-1].removeprefix("cairn-install-alpha_"))
+    return names
+
+
+@pytest.mark.parametrize(
+    "gone", [["garden-data"], ["garden-tls"], ["garden-data", "garden-tls"]]
+)
+def test_a_missing_attached_garden_volume_names_a_way_on(
+    tmp_path: Path, hook_daemon: SimpleNamespace, gone: list[str]
+) -> None:
+    sim = hook_daemon.sim
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim).validate_ownership()
+    owned = {
+        name: sim.volumes.pop(f"cairn-install-alpha_{name}") for name in sorted(gone)
+    }
+    record = _state_root(tmp_path) / "alpha/state.json"
+    before = _docker_record(tmp_path)["volumes"]
+    with _open(tmp_path) as ctx:
+        with pytest.raises(InstallError, match="volume is missing") as refused:
+            _bind(ctx, sim).validate_ownership()
+    assert json.loads(record.read_text())["resources"]["docker"]["volumes"] == before
+    error = str(refused.value)
+    assert "DOCKER_HOST" in error
+    assert ("messages are lost" in error) == ("garden-data" in gone)
+    assert _create_printed_volumes(sim, error) == gone
+    for name, labels in owned.items():
+        assert labels.items() <= sim.volumes[f"cairn-install-alpha_{name}"].items()
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim).validate_ownership()
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["attached", "kept"])
+def test_another_docker_host_is_never_told_to_replace_garden_data(
+    tmp_path: Path, hook_daemon: SimpleNamespace, removed: bool
+) -> None:
+    """Every volume is absent there, so the data is not known to be gone."""
+    sim = hook_daemon.sim
+    if removed:
+        _keep_data(tmp_path, hook_daemon, delete_data=False)
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim).validate_ownership()
+    sim.volumes.clear()
+    sim.containers.clear()
+    for call in ("validate_ownership", "garden_kept_retention"):
+        with _open(tmp_path) as ctx:
+            with pytest.raises(InstallError, match="volume is missing") as refused:
+                getattr(_bind(ctx, sim), call)()
+        assert "DOCKER_HOST" in str(refused.value)
+        assert "docker volume create" not in str(refused.value)
+
+
+def test_a_recorded_volume_that_is_gone_is_not_an_absent_stream(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    sim = hook_daemon.sim
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim).validate_ownership()
+    del sim.volumes["cairn-install-alpha_garden-data"]
+    with _open(tmp_path) as ctx:
+        with pytest.raises(InstallError, match="volume is missing"):
+            _bind(ctx, sim).garden_kept_retention()

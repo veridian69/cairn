@@ -117,6 +117,7 @@ from cairn.client.profiles import (
     load_credential,
     load_profile,
 )
+from cairn.tls import client_context
 
 
 async def main() -> int:
@@ -136,6 +137,7 @@ async def main() -> int:
             "Authorization": f"Bearer {token}",
             **access,
         },
+        verify=client_context(),
         trust_env=False,
         follow_redirects=False,
         timeout=10,

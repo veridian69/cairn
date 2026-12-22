@@ -26,10 +26,14 @@ from cairn.catalogue.transactions import (
     contention_failure,
     unavailable_failure,
 )
-from cairn.transports.rest.middleware import OWNED_FAILURE_STATE_KEY
+from cairn.transports.rest.middleware import (
+    OUTCOME_STATE_KEY,
+    OWNED_FAILURE_STATE_KEY,
+)
 from cairn.transports.v1.parsing import WireRejection
 from cairn.transports.v1.paths import MCP_MOUNT_PATH
 from cairn.transports.v1.wire import (
+    OUTCOME_BY_FAILURE_CODE,
     RULE_METHOD_NOT_ALLOWED,
     FailureEnvelope,
     failure_envelope,
@@ -180,6 +184,15 @@ def _is_v1_path(request: Request) -> bool:
     )
 
 
+def signal_failure(request: Request, code: FailureCode) -> None:
+    """Tell the foundation middleware that this response is an owned failure
+    and which outcome to log: the status cannot, since a secret refusal and an
+    invalid request are both 400."""
+    state = request.scope.setdefault("state", {})
+    state[OWNED_FAILURE_STATE_KEY] = True
+    state[OUTCOME_STATE_KEY] = OUTCOME_BY_FAILURE_CODE[code]
+
+
 def failure_response(
     failure: StableFailure,
     *,
@@ -194,14 +207,14 @@ def failure_response(
     the I-73 status and that table's headers, which do not cross over.
 
     When ``request``  is given, the render marks the request's ASGI scope
-    state as carrying an owned failure, which is what lets an I-73 5xx —
+    state as carrying an owned failure and its outcome, which is what lets an I-73 5xx —
     503 with ``Retry-After``, 421, an adapter-rendered 500 — pass the
     foundation middleware instead of being replaced by the generic
     internal failure. The marker is server-side state a caller cannot
     reach; route handlers pass ``request`` for exactly this reason.
     """
     if request is not None:
-        request.scope.setdefault("state", {})[OWNED_FAILURE_STATE_KEY] = True
+        signal_failure(request, failure.code)
     return _render(
         status=STATUS_BY_FAILURE_CODE[failure.code],
         code=failure.code,

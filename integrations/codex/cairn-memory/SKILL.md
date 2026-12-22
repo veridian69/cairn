@@ -67,10 +67,12 @@ automatically mutate facts.
 
 Keep independently changeable observations separate. A capacity change must not
 withdraw the schedule, venue, welcome proposal or unfinished projector check.
-For batches, receipt `fact_ids` are an unordered set, not a parallel array to
-observations. Before attaching a description to an ID, read `history` for that
-ID and use the returned fact object's `fact_id` and `body` together. If read-back
-is missing or partial, report the mapping as unverified; never guess from order
+For batches, `fact_indexes` in a direct `remember` reply gives, for each entry of
+`fact_ids`, the index of the submitted fact it was saved from. Where it is null
+or missing, as in a CLI turn result or a reply from an older server, `fact_ids`
+are an unordered set, not a parallel array to observations: read `history` for
+that ID and use the returned fact object's `fact_id` and `body` together. If
+read-back is missing or partial, report the mapping as unverified; never guess
 or re-save the content to get a more convenient ID.
 
 Before replacing a statement, read the exact old body. If it is compound,
@@ -125,11 +127,12 @@ content and stop on mismatch. Follow each served tool's schema and workflow
 description. The identity/read-back and replacement rules above apply equally.
 
 Direct MCP `remember` accepts `facts` and `evidence_payload`, unlike the CLI's
-completed-turn input. Prefer one fact per call when reporting individual IDs.
+completed-turn input.
 For every conversational save, include the relevant bounded source excerpt in
 `evidence_payload`; do not invent evidence or claim automatic transcript capture.
-A direct `remember` response with `outcome: committed` or `replayed`,
-`mutation_receipt`, `audit_receipt` and fact IDs confirms candidate fact custody.
+A direct `remember` response with `outcome: committed` or `replayed` and fact IDs
+confirms candidate fact custody. Set `full_receipts` to true only if you need
+`mutation_receipt` and `audit_receipt`.
 There is no separate `custody_receipt` field in this envelope. `evidence_id`
 concerns supporting evidence, not whether the facts were saved; projection and
 searchability remain separate. If evidence was omitted, say that no Attic text

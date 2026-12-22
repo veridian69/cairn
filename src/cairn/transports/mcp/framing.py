@@ -48,9 +48,11 @@ from cairn.transports.mcp.server import (
     jsonrpc_error,
     screen_frame,
 )
+from cairn.transports.rest.middleware import OUTCOME_STATE_KEY
 from cairn.transports.v1.auth import authenticate_request
 from cairn.transports.v1.parsing import WireRejection, admit_body
 from cairn.transports.v1.wire import (
+    OUTCOME_BY_FAILURE_CODE,
     RULE_METHOD_NOT_ALLOWED,
     FailureEnvelope,
     failure_envelope,
@@ -302,6 +304,9 @@ class FrameAdmission:
         # narrows only the positive arm of ``type() is``, and both arms of
         # this closed two-member union are consumed.
         if isinstance(outcome, Rejected):
+            scope["state"][OUTCOME_STATE_KEY] = OUTCOME_BY_FAILURE_CODE[
+                outcome.failure.code
+            ]
             return authentication_denial_response(outcome.failure)
         # The SDK threads the Starlette request through to a tool handler,
         # so the ``Actor`` travels in the request's own scope state rather

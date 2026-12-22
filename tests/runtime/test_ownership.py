@@ -8,16 +8,19 @@ import os
 import select
 import signal
 import socket
+import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -25,11 +28,13 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from cryptography import x509
 from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from support.postgres import PostgresDatabase
+from support.served import lease_free
 
-from cairn.catalogue import pg_lease, postgres_store
+from cairn.catalogue import pg_lease, pg_secrets, postgres_store
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import PgLogin, initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
@@ -1604,12 +1609,15 @@ def _app_sessions(admin: psycopg.Connection[Any], user: str) -> int:
 
 
 def _free(database: PostgresDatabase) -> None:
-    """Another lease can be taken at once: nobody holds it."""
+    """Once the last owner's session has ended nobody holds the lease:
+    another can be taken at once, and it too has ended on return."""
+    lease_free(database)
     rival = PostgresLease(database.app.login(), run_id=uuid4())
     try:
         rival.acquire()
     finally:
         rival.release()
+    lease_free(database)
 
 
 @pytest.mark.postgres
@@ -1758,6 +1766,7 @@ def test_verification_and_the_rebuild_take_the_factorys_store(
     before, _ = _gate(admin)
     report = verify_catalogue(pg_config)
     assert report.instance_id == INSTANCE
+    lease_free(database)
     assert _rebuild_scope_index(pg_config).instance_id == INSTANCE
     assert _gate(admin)[0] == before + 2
     assert _app_sessions(admin, database.app.user) == 0
@@ -1799,6 +1808,7 @@ def test_bootstrap_and_recover_run_on_the_factorys_store(
         uuid_factory=uuid4,
         entropy=secrets.token_bytes,
     )
+    lease_free(database)
     recovered = recover_realm(
         pg_config,
         realm_id="cairn",
@@ -1840,6 +1850,7 @@ def test_no_command_publishes_to_another_instances_database(
     own = open_owner(pg_config)
     own.acquire()
     own.release()
+    lease_free(database)
     before = _gate(admin)
     other = pg_config.model_copy(update={"instance_id": uuid4()})
 
@@ -1848,9 +1859,11 @@ def test_no_command_publishes_to_another_instances_database(
     assert (refused.value.code, refused.value.detail) == ("instance_mismatch", None)
     assert refused.value.__cause__ is None and refused.value.__context__ is None
     for command in (verify_catalogue, _rebuild_scope_index):
+        lease_free(database)
         with pytest.raises(VerificationError) as unverified:
             command(other)
         assert unverified.value.code == "instance_mismatch"
+    lease_free(database)
     with pytest.raises(BootstrapError) as unbooted:
         bootstrap_realm(
             other,
@@ -1861,6 +1874,7 @@ def test_no_command_publishes_to_another_instances_database(
             entropy=secrets.token_bytes,
         )
     assert unbooted.value.code == "instance_mismatch"
+    lease_free(database)
     with pytest.raises(BootstrapError) as unrecovered:
         recover_realm(
             other,
@@ -2023,3 +2037,176 @@ def test_an_interrupt_at_the_entry_of_each_end_leaves_it_for_release(
     assert len(calls) == 2
     assert _app_sessions(admin, database.app.user) == 0
     _free(database)
+
+
+# --- The store's TLS certificates at start ----------------------------------------
+
+
+def _tls_directory(tmp_path: Path, made: datetime, name: str = "tls") -> Path:
+    directory = tmp_path / name
+    directory.mkdir(mode=0o700)
+    pg_secrets.prepare_tls(directory, now=made)
+    return directory
+
+
+def _certificate(directory: Path, name: str) -> x509.Certificate:
+    return x509.load_pem_x509_certificate((directory / name).read_bytes())
+
+
+@contextmanager
+def _tls_store(directory: Path, *, accept: bool = True) -> Iterator[dict[str, Any]]:
+    """A listener that answers PostgreSQL's SSLRequest as the server does
+    and presents ``directory``'s server certificate, then records whether
+    the client closed TLS cleanly."""
+    seen: dict[str, Any] = {}
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "server.crt", directory / "server.key")
+    listener = socket.create_server(("127.0.0.1", 0))
+    seen["port"] = listener.getsockname()[1]
+
+    def serve() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(10)
+            seen["request"] = connection.recv(8)
+            if not accept:
+                connection.sendall(b"N")
+                return
+            connection.sendall(b"S")
+            try:
+                with context.wrap_socket(
+                    connection, server_side=True, suppress_ragged_eofs=False
+                ) as tls:
+                    seen["after"] = tls.recv(1)
+                    tls.unwrap()
+            except (OSError, ssl.SSLError) as error:
+                seen["error"] = type(error).__name__
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield seen
+    finally:
+        thread.join(10)
+        listener.close()
+
+
+def _tls_login(tmp_path: Path, port: int, root: Path, sslmode: str) -> PgLogin:
+    return build_login(
+        _store(tmp_path, port=port, sslmode=sslmode, sslrootcert=root),
+    )
+
+
+@pytest.mark.parametrize("sslmode", ["verify-full", "verify-ca"])
+def test_the_store_certificate_is_read_by_one_handshake_closed_cleanly(
+    tmp_path: Path, sslmode: str
+) -> None:
+    directory = _tls_directory(tmp_path, datetime.now(UTC))
+    with _tls_store(directory) as seen:
+        login = _tls_login(tmp_path, seen["port"], directory / "ca.crt", sslmode)
+        certificate = ownership.server_certificate(login, 5.0)
+    assert seen["request"] == struct.pack("!ii", 8, 80877103)
+    # The client's close_notify reaches the server as an empty read.
+    assert (seen.get("after"), seen.get("error")) == (b"", None)
+    assert certificate == _certificate(directory, "server.crt")
+
+
+def test_the_store_certificate_probe_writes_no_tls_key_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SSLKEYLOGFILE in the service environment must not make the probe
+    write TLS secrets; the store's own connections disable key logging."""
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    directory = _tls_directory(tmp_path, datetime.now(UTC))
+    with _tls_store(directory) as seen:
+        login = _tls_login(tmp_path, seen["port"], directory / "ca.crt", "verify-full")
+        assert ownership.server_certificate(login, 5.0) is not None
+    assert not keylog.exists()
+
+
+def test_a_store_certificate_from_another_ca_is_not_read(tmp_path: Path) -> None:
+    directory = _tls_directory(tmp_path, datetime.now(UTC))
+    foreign = _tls_directory(tmp_path, datetime.now(UTC), "foreign")
+    with _tls_store(directory) as seen:
+        login = _tls_login(tmp_path, seen["port"], foreign / "ca.crt", "verify-full")
+        with pytest.raises(ssl.SSLCertVerificationError):
+            ownership.server_certificate(login, 5.0)
+        assert ownership.store_certificate_warnings(
+            login, datetime.now(UTC), probe=lambda *_: None
+        ) == [("server", None)]
+
+
+def test_a_store_that_declines_tls_is_unchecked(tmp_path: Path) -> None:
+    directory = _tls_directory(tmp_path, datetime.now(UTC))
+    with _tls_store(directory, accept=False) as seen:
+        login = _tls_login(tmp_path, seen["port"], directory / "ca.crt", "verify-ca")
+        warnings = ownership.store_certificate_warnings(login, datetime.now(UTC))
+    assert warnings == [("server", None)]
+
+
+def test_the_start_warns_of_each_certificate_inside_its_warning_only(
+    tmp_path: Path,
+) -> None:
+    directory = _tls_directory(tmp_path, NOW)
+    leaf = _certificate(directory, "server.crt")
+    ca = _certificate(directory, "ca.crt")
+    login = _tls_login(tmp_path, 5432, directory / "ca.crt", "verify-full")
+    probed: list[float] = []
+
+    def probe(given: PgLogin, timeout: float) -> x509.Certificate:
+        assert given is login
+        probed.append(timeout)
+        return leaf
+
+    def warnings(now: datetime) -> list[tuple[str, x509.Certificate | None]]:
+        return ownership.store_certificate_warnings(login, now, probe=probe)
+
+    warning = pg_secrets.EXPIRY_WARNING
+    second = timedelta(seconds=1)
+    assert warnings(NOW) == []
+    assert warnings(leaf.not_valid_after_utc - warning) == []
+    assert warnings(leaf.not_valid_after_utc - warning + second) == [("server", leaf)]
+    ca_limit = ca.not_valid_after_utc - warning - timedelta(days=30)
+    assert warnings(ca_limit) == [("server", leaf)]
+    assert warnings(ca_limit + second) == [("server", leaf), ("ca", ca)]
+    assert probed and set(probed) == {ownership.STORE_CERTIFICATE_TIMEOUT_S}
+
+
+def test_the_start_judges_only_the_ca_that_issued_the_store_certificate(
+    tmp_path: Path,
+) -> None:
+    directory = _tls_directory(tmp_path, NOW)
+    other = _tls_directory(tmp_path, NOW - timedelta(days=800), "other")
+    bundle = tmp_path / "roots.crt"
+    bundle.write_bytes(
+        (other / "ca.crt").read_bytes() + (directory / "ca.crt").read_bytes()
+    )
+    login = _tls_login(tmp_path, 5432, bundle, "verify-full")
+    leaf = _certificate(directory, "server.crt")
+    assert ownership.store_certificate_warnings(login, NOW, probe=lambda *_: leaf) == []
+    # Unread, the server's certificate names no issuer, so every CA is judged.
+    assert ownership.store_certificate_warnings(login, NOW, probe=lambda *_: None) == [
+        ("server", None),
+        ("ca", _certificate(other, "ca.crt")),
+    ]
+
+
+def test_the_start_check_never_raises(tmp_path: Path) -> None:
+    def broken(*_: object) -> x509.Certificate:
+        raise RuntimeError("probe")
+
+    login = _tls_login(tmp_path, 5432, tmp_path / "missing.crt", "verify-full")
+    assert ownership.store_certificate_warnings(login, NOW, probe=broken) == [
+        ("server", None),
+        ("ca", None),
+    ]
+
+
+@pytest.mark.parametrize("sslmode", ["disable", "require"])
+def test_the_start_check_needs_a_verified_mode(tmp_path: Path, sslmode: str) -> None:
+    def probe(*_: object) -> x509.Certificate:
+        raise AssertionError("no probe without a root certificate")
+
+    login = build_login(_store(tmp_path, sslmode=sslmode))
+    assert ownership.store_certificate_warnings(login, NOW, probe=probe) == []

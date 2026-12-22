@@ -11,6 +11,15 @@ A lost load reply with both schemas present gives load_outcome_unknown
 after settlement. Only an acknowledged load enters post-load verification.
 A matching owner session blocks retries with load_outcome_unknown, so check
 pg_stat_activity for a cairn-restore- session on the target database.
+
+A bundle records its schema version as its migration history, which must be
+a prefix of this release's packaged history, and its definition digest,
+which must be that version's pin; a later or unknown version is
+bundle_incompatible. The archive's tables are checked against that
+version's table set. A bundle behind the head is loaded at its own version,
+and the pending steps run in the post-load owner transaction, after the
+loaded state is checked and the gate seeded, before the grants: one commit,
+settled like any other, holds the steps, the grants and the gate together.
 """
 
 from __future__ import annotations
@@ -32,12 +41,12 @@ from io import FileIO
 from pathlib import Path
 from tempfile import TemporaryFile, mkdtemp
 from threading import current_thread, main_thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Literal, cast, get_args
 from uuid import UUID, uuid4
 
 import psycopg
-from psycopg import sql
+from psycopg import sql, waiting
 from psycopg.abc import PQGen
 
 from cairn.catalogue import pg_migration
@@ -54,9 +63,11 @@ from cairn.catalogue.pg_migration import (
     EXTENSION_STATE,
     EXTENSION_VERSION,
     MIGRATION_WRITE_PINS,
+    WRITE_TRANSACTION_TIMEOUT_MIN,
     PgLogin,
     PgMigrationError,
     PgMigrationSet,
+    apply_steps_held,
     clear_error_frames,
     discard_restore_driver_errors,
     first_foreign_access_method,
@@ -92,7 +103,12 @@ from cairn.catalogue.pg_startup import (
 from cairn.catalogue.postgres_store import DEFAULT_TIMEOUT_MS
 from cairn.catalogue.postgres_verifier import STORE_MARKER
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
-from cairn.catalogue.verification import VerificationError, verify_store
+from cairn.catalogue.verification import (
+    UnreadableTextError,
+    UnreadableTexts,
+    VerificationError,
+    verify_store,
+)
 from cairn.operations import pg_tools
 from cairn.operations.backup_common import (
     MANIFEST_FILENAME,
@@ -109,7 +125,7 @@ from cairn.operations.pg_backup import (
     _check_archive,
     _write_all,
 )
-from cairn.operations.pg_tables import TARGET_TABLES
+from cairn.operations.pg_tables import TargetTable, tables_at
 from cairn.operations.restore_common import (
     RestoreError,
     _hex_digest,
@@ -146,6 +162,12 @@ _MANIFEST_FIELDS = {
 _HEAD_FIELDS = {"chain_kind", "chain_identity", "sequence", "head_digest"}
 _READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 _LOAD_OPTIONS = ("--single-transaction", "--no-owner", "--no-acl", "--exit-on-error")
+# pg_restore sets its own server timeouts to 0, so only the runner can bound
+# the load, for example a commit waiting on an unavailable synchronous
+# standby. The owner's own write-transaction limit, plus one second for every
+# 256 KiB of archive: a 17 MB archive's whole restore was measured at 17 s.
+_LOAD_BASE_S = WRITE_TRANSACTION_TIMEOUT_MIN * 60.0
+_LOAD_BYTES_PER_S = 256 << 10
 _LOAD_APP_PREFIX = "cairn-restore-"
 _LOAD_APP_PATTERN = rf"^{_LOAD_APP_PREFIX}[0-9a-f]{{32}}$"
 _PREPARE_APP_PREFIX = "cairn-restore-prepare-"
@@ -154,6 +176,15 @@ _ACTIVATION_EVIDENCE = re.compile(
     r"run_id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
     r" archive_sha256=[0-9a-f]{64}"
 )
+# An event trigger in the target can run code inside the load, as cairn_owner
+# or, for a SECURITY DEFINER function, as that function's owner. Restore
+# refuses any, disabled ones included, and names each (Operator's decision on the
+# empty-target check, 21 December 2026). Only a superuser can create one.
+_EVENT_TRIGGERS = (
+    "SELECT pg_catalog.quote_ident(e.evtname) "
+    "FROM pg_catalog.pg_event_trigger e ORDER BY e.evtname"
+)
+_EVENT_TRIGGER_DETAIL = "event_triggers="
 _ACTIVATION_ROWS = "SELECT run_id, archive_sha256 FROM cairn.store_activation"
 _WRITER_XID = "SELECT pg_catalog.pg_current_xact_id()::text"
 _XACT_STATUS = "SELECT pg_catalog.pg_xact_status(%s::pg_catalog.xid8)"
@@ -162,11 +193,18 @@ _XACT_STATUS = "SELECT pg_catalog.pg_xact_status(%s::pg_catalog.xid8)"
 # local. A COMMIT that has not answered in 30 seconds is treated as a lost
 # reply and settled by the transaction-status probe, so Ctrl-C is never held
 # for the ten-minute write-transaction limit (Operator's ruling 5, 2 December 2026).
-# Known limit: the driver's native wait restarts when a signal arrives, so a
-# stream of repeated interrupts can stretch these waits. The verdict is
-# unaffected.
+# Repeated interrupts cannot stretch these waits: see _RestoreConnection.wait.
 _COMMIT_TIMEOUT_S = 30.0
 _PROBE_TIMEOUT_S = DEFAULT_TIMEOUT_MS / 1000
+# The server ends a session, and frees its lock, only some time after the
+# close here has returned. Each phase waits this long for the sessions of the
+# one before it, and then refuses as for anybody else's.
+_OWN_SESSIONS_END_S = 5.0
+_OWN_SESSIONS_POLL_S = 0.05
+_SESSION_LIVES = """
+SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
+               WHERE pid = %s AND virtualtransaction = %s)
+"""
 _OTHER_SESSIONS = """
 SELECT EXISTS (
     SELECT FROM pg_catalog.pg_stat_activity
@@ -177,11 +215,17 @@ SELECT EXISTS (
       AND pid IS DISTINCT FROM %s
 )
 """
-_LOCAL_TABLES = tuple(
-    (schema, table)
-    for schema, table in TARGET_TABLES
-    if schema == "cairn_index" or table in {"instance_gate", "store_activation"}
-)
+
+
+def _local_tables(tables: frozenset[TargetTable]) -> tuple[TargetTable, ...]:
+    """The tables a bundle carries no data for, which must be empty once
+    loaded: every ``cairn_index`` table, the gate and the receipt."""
+    return tuple(
+        (schema, table)
+        for schema, table in sorted(tables)
+        if schema == "cairn_index" or table in {"instance_gate", "store_activation"}
+    )
+
 
 _CONTROL = """
 SELECT pg_catalog.current_setting('server_encoding'),
@@ -240,6 +284,7 @@ type RestoreCode = (
         "store_role_invalid",
         "store_role_mismatch",
         "store_value_invalid",
+        "stored_text_unreadable",
         "target_not_empty",
         "target_in_use",
         "target_privileges_invalid",
@@ -254,15 +299,24 @@ _RESTORE_CODES = _TOOL_CODES.union(
 
 
 class PgRestoreError(Exception):
-    """A closed refusal, with evidence for an unknown activation outcome."""
+    """A closed refusal, with evidence for an unknown activation outcome,
+    and with the affected facts for ``stored_text_unreadable``."""
 
-    def __init__(self, code: RestoreCode, detail: str = "") -> None:
+    def __init__(
+        self,
+        code: RestoreCode,
+        detail: str = "",
+        *,
+        unreadable: UnreadableTexts | None = None,
+    ) -> None:
         if type(cast(object, code)) is not str or code not in _RESTORE_CODES:
             code = "data_unavailable"
         self.code = code
+        self.unreadable = unreadable if code == "stored_text_unreadable" else None
         self.detail = (
             detail
             if code == "postgres_version_unsupported"
+            or (code == "target_not_empty" and detail.startswith(_EVENT_TRIGGER_DETAIL))
             or (
                 code == "activation_outcome_unknown"
                 and _ACTIVATION_EVIDENCE.fullmatch(detail)
@@ -288,6 +342,8 @@ class _Manifest:
 class PgRestoreResult:
     run_id: UUID
     pending_projection: int
+    # Set when restore was told to accept them, though there be none.
+    unreadable_texts: UnreadableTexts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,17 +367,23 @@ def restore_pg_bundle(
     *,
     owner_password_file: Path,
     attest_trusted_source: bool,
+    accept_unreadable_texts: bool = False,
 ) -> PgRestoreResult:
     """Restore to a dedicated empty PostgreSQL database.
+
+    A bundle with a fact body or invalidation reason that is not valid UTF-8
+    is refused as ``stored_text_unreadable``, once loaded and before
+    activation. ``accept_unreadable_texts`` accepts that finding and no
+    other: everything is restored and the result counts them.
 
     Refuse with restore_called_while_handling_error if called during exception
     handling, before using any arguments.
 
     Ctrl-C during commit settlement is held until a verdict is recorded, about
-    40 seconds at most (repeated Ctrl-C can extend that by up to a third). A
-    COMMIT still unanswered after 30 seconds is reported as outcome unknown and
-    may still commit afterwards; kill -9 stops at once, and either way the next
-    store start-up reads the activation receipt.
+    40 seconds at most, however often it is pressed. A COMMIT still
+    unanswered after 30 seconds is reported as outcome unknown and may still
+    commit afterwards; kill -9 stops at once, and either way the next store
+    start-up reads the activation receipt.
     """
     call = result = None
     try:
@@ -334,6 +396,7 @@ def restore_pg_bundle(
                     owner_password_file,
                     attest_trusted_source,
                     call=call,
+                    accept_unreadable=accept_unreadable_texts,
                 )
             assert result is not None
             return result
@@ -349,7 +412,7 @@ def restore_pg_bundle(
         refusal = PgRestoreError("restore_called_while_handling_error")
     finally:
         del config, bundle_path, owner_password_file, attest_trusted_source
-        del call, result
+        del accept_unreadable_texts, call, result
     try:
         raise refusal from None
     except BaseException:
@@ -401,7 +464,7 @@ def _refusal(error: BaseException) -> BaseException:
     if not isinstance(error, Exception):
         return KeyboardInterrupt()
     if isinstance(error, PgRestoreError):
-        return PgRestoreError(error.code, error.detail)
+        return PgRestoreError(error.code, error.detail, unreadable=error.unreadable)
     if isinstance(error, pg_tools.ToolError) and error.code in _TOOL_CODES:
         return PgRestoreError(error.code, error.detail)
     if isinstance(error, (PgMigrationError, PgPrivilegeError, PackagingError)):
@@ -415,6 +478,8 @@ def _refusal(error: BaseException) -> BaseException:
             return PgRestoreError("instance_mismatch")
         if error.detail in STARTUP_CODES:
             return PgRestoreError(cast(PgStartupCode, error.detail))
+    if isinstance(error, UnreadableTextError):
+        return PgRestoreError("stored_text_unreadable", unreadable=error.unreadable)
     if isinstance(error, VerificationError):
         if error.code == "catalogue_unavailable":
             return PgRestoreError("data_unavailable")
@@ -437,6 +502,7 @@ def _load_bundle(
     attested: bool,
     *,
     call: _RestoreCall | None = None,
+    accept_unreadable: bool = False,
 ) -> PgRestoreResult | None:
     manifest = _read_manifest(bundle)
     if manifest.instance_id != config.instance_id:
@@ -444,7 +510,7 @@ def _load_bundle(
     if attested is not True:
         raise PgRestoreError("provenance_unattested")
     baseline = load_pg_migration_set()
-    _check_baseline(manifest, baseline)
+    tables = tables_at(baseline, _bundle_version(manifest, baseline))
     owner, app = _logins(config.store, password_file, baseline)
     # The plan puts this read-only vector check before archive verification to
     # refuse a wrong target before staging a large archive.
@@ -455,7 +521,7 @@ def _load_bundle(
         attempted = False
         try:
             with _staged_archive(bundle, manifest.member) as archive:
-                _inspect_archive(archive)
+                _inspect_archive(archive, tables)
                 _target_preflight(owner, app, manifest, baseline)
                 run_id = uuid4()
                 lease = tenure.enter_context(_owner_lease(owner, run_id))
@@ -466,7 +532,7 @@ def _load_bundle(
                 lease.check()
                 archive.seek(0)
                 attempted = True
-                _load_archive(owner, run_id, archive)
+                _load_archive(owner, run_id, archive, manifest.member.byte_count)
                 lease.check()
         except OSError:
             if attempted:
@@ -483,8 +549,10 @@ def _load_bundle(
             failed="post_load_failed",
         )
         lease.check()
-    gate, pending = _verify_loaded(config, app, manifest)
-    result = PgRestoreResult(run_id, pending)
+        holder = lease.holder
+    _await_lease_end(owner, holder)
+    gate, pending, unreadable = _verify_loaded(config, app, manifest, accept_unreadable)
+    result = PgRestoreResult(run_id, pending, unreadable)
     _activate(owner, app, baseline, manifest, gate, run_id, pending, call)
     return result
 
@@ -492,9 +560,11 @@ def _load_bundle(
 def _prepare_loaded(
     holder: LeaseHolder, manifest: _Manifest, baseline: PgMigrationSet, raw: Connection
 ) -> None:
+    # The manifest's history was checked to be this version's packaged prefix.
+    version = len(manifest.history)
     require_holder(raw, holder)
     _guard_relations(raw, baseline.roles.owner)
-    if definition_digest(raw) != baseline.definition_digest:
+    if definition_digest(raw) != baseline.digests[version - 1]:
         raise PgRestoreError("catalogue_definition_mismatch")
     if (
         tuple(
@@ -512,22 +582,45 @@ def _prepare_loaded(
         (STORE_MARKER,)
     ]:
         raise PgRestoreError("catalogue_identity_mismatch")
-    for schema, table in _LOCAL_TABLES:
+    for schema, table in _local_tables(tables_at(baseline, version)):
         if raw.execute(
             sql.SQL("SELECT EXISTS (SELECT FROM {})").format(
                 sql.Identifier(schema, table)
             )
         ).fetchone() != (False,):
             raise PgRestoreError("target_not_empty")
+    # The runner holds the gate row while it applies steps, so it is seeded
+    # first; the grants describe the head, so they follow the steps.
+    raw.execute(
+        "INSERT INTO cairn.instance_gate (singleton, epoch, run_id) VALUES (1, 0, NULL)"
+    )
+    if version < baseline.head:
+        _apply_pending_steps(raw, holder, version, baseline)
     try:
         apply_privileges_held(raw, holder)
     except PgPrivilegeError as error:
         raise PgRestoreError("target_privileges_invalid") from error
-    raw.execute(
-        "INSERT INTO cairn.instance_gate (singleton, epoch, run_id) VALUES (1, 0, NULL)"
-    )
     require_holder(raw, holder)
-    _require_dedicated_target(raw, holder[0])
+    _require_dedicated_target(raw, holder[0], settle=_OWN_SESSIONS_END_S)
+
+
+def _apply_pending_steps(
+    raw: Connection, holder: LeaseHolder, version: int, baseline: PgMigrationSet
+) -> None:
+    """The packaged steps after ``version``, in this owner transaction and
+    under the held lease, as ``cairn store migrate`` applies them: each
+    confirmed and compared with its pin, its history row recorded. The
+    runner works in a savepoint, but any refusal here ends restore and the
+    whole post-load transaction rolls back, leaving the target as loaded, at
+    the bundle's version: ``post_load_failed``, ``restore_target_dirty``.
+    The runner pins the session again, which restarts the transaction's
+    write limit once; the commit and its settlement keep their deadlines."""
+    try:
+        result = apply_steps_held(raw, holder, version, partial(datetime.now, UTC))
+    except PgMigrationError as error:
+        raise PgRestoreError("post_load_failed") from error
+    if result.version != baseline.head:
+        raise PgRestoreError("post_load_failed")
 
 
 def _guard_relations(raw: Connection, role: str) -> None:
@@ -537,20 +630,56 @@ def _guard_relations(raw: Connection, role: str) -> None:
         raise PgRestoreError("catalogue_definition_mismatch")
 
 
-def _require_dedicated_target(raw: Connection, holder_pid: int | None = None) -> None:
+def _await_lease_end(owner: PgLogin, holder: LeaseHolder) -> None:
+    """Waits for the server to end the lease transaction restore has closed.
+    Past the bound it returns: the next owner then meets the lease itself."""
+    pid, vxid, _ = holder
+    deadline = monotonic() + _OWN_SESSIONS_END_S
+    with _control(owner) as control:
+        while control.execute(_SESSION_LIVES, (pid, vxid)).fetchone() != (False,):
+            if monotonic() >= deadline:
+                return
+            sleep(_OWN_SESSIONS_POLL_S)
+
+
+def _take_free_lease(raw: Connection) -> None:
+    """The migration lease, once verification's own sessions have ended."""
+    deadline = monotonic() + _OWN_SESSIONS_END_S
+    while True:
+        try:
+            pg_migration._take_lease(raw)
+            return
+        except PgMigrationError as error:
+            if error.code != "catalogue_in_use" or monotonic() >= deadline:
+                raise
+        sleep(_OWN_SESSIONS_POLL_S)
+
+
+def _require_dedicated_target(
+    raw: Connection, holder_pid: int | None = None, *, settle: float = 0.0
+) -> None:
+    """``settle`` is how long restore's own closed sessions may take to go."""
     # Resample visible user sessions in the target database on every check.
     # Restore detects what it can see. The operator must freeze the target
     # until activation commits, including role membership and privilege
     # changes issued from any database in the cluster.
-    raw.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
-    if raw.execute(_OTHER_SESSIONS, (holder_pid,)).fetchone() != (False,):
-        raise PgRestoreError("target_in_use")
+    deadline = monotonic() + settle
+    while True:
+        raw.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        if raw.execute(_OTHER_SESSIONS, (holder_pid,)).fetchone() == (False,):
+            return
+        if monotonic() >= deadline:
+            raise PgRestoreError("target_in_use")
+        sleep(_OWN_SESSIONS_POLL_S)
 
 
 @quiet_postgres_driver(include_workers=True)
 def _verify_loaded(
-    config: CairnConfig, app: PgLogin, manifest: _Manifest
-) -> tuple[tuple[int, str], int]:
+    config: CairnConfig,
+    app: PgLogin,
+    manifest: _Manifest,
+    accept_unreadable: bool = False,
+) -> tuple[tuple[int, str], int, UnreadableTexts | None]:
     owner = open_owner(
         config,
         login=app,
@@ -565,9 +694,16 @@ def _verify_loaded(
                 raise VerificationError("audit_boundary_mismatch")
 
         report = verify_store(
-            owned.store, manifest.instance_id, check_audit_heads=check_heads
+            owned.store,
+            manifest.instance_id,
+            check_audit_heads=check_heads,
+            stored_text="report" if accept_unreadable else "refuse",
         )
-        return owned.postgres_generation, report.projection_outbox_depth
+        return (
+            owned.postgres_generation,
+            report.projection_outbox_depth,
+            report.unreadable_texts,
+        )
     finally:
         owner.release()
 
@@ -609,7 +745,7 @@ def _write_activation(
     _check_control(raw, roles.owner)
     try:
         _lock_migrations(raw)
-        pg_migration._take_lease(raw)
+        _take_free_lease(raw)
     except PgPrivilegeError as error:
         raise PgRestoreError("target_privileges_invalid") from error
     except PgMigrationError as error:
@@ -617,7 +753,7 @@ def _write_activation(
     _guard_relations(raw, roles.owner)
     if raw.execute(READ_GATE + " FOR UPDATE").fetchall() != [verified_gate]:
         raise PgRestoreError("verification_superseded")
-    _require_dedicated_target(raw)
+    _require_dedicated_target(raw, settle=_OWN_SESSIONS_END_S)
     # Keep receipt writers and changes to the verified rows out until COMMIT.
     raw.execute("LOCK TABLE cairn.store_activation IN SHARE ROW EXCLUSIVE MODE")
     if raw.execute(_ACTIVATION_ROWS).fetchall():
@@ -720,10 +856,16 @@ class _RestoreConnection(psycopg.Connection[Any]):
         self, gen: PQGen[T], interval: float = 0.1, timeout: float | None = None
     ) -> T:
         # A server-side timeout cannot bound waiting for a lost network reply.
-        if self.deadline is not None:
-            remaining = max(0.0, self.deadline - monotonic())
-            timeout = remaining if timeout is None else min(timeout, remaining)
-        return super().wait(gen, interval, timeout)
+        if self.deadline is None:
+            return super().wait(gen, interval, timeout)
+        remaining = max(0.0, self.deadline - monotonic())
+        timeout = remaining if timeout is None else min(timeout, remaining)
+        # The driver's native wait restarts its slice whenever a signal
+        # arrives, so a stream of Ctrl-C could hold it past the deadline.
+        # Python's poll resumes with the time left, and the deadline is
+        # rechecked after every slice. Interrupts are deferred here, so the
+        # driver's cancel-on-interrupt path is not needed.
+        return waiting.wait_poll(gen, self.pgconn.socket, interval, timeout)
 
 
 def _commit_phase(
@@ -874,9 +1016,9 @@ def _settle_phase(
         yield outcome
 
 
-def _inspect_archive(archive: FileIO) -> None:
+def _inspect_archive(archive: FileIO, tables: frozenset[TargetTable]) -> None:
     try:
-        _check_archive(archive, scrub=clear_error_frames)
+        _check_archive(archive, scrub=clear_error_frames, tables=tables)
     except PgBackupError as error:
         if error.code == "archive_invalid" or error.code in _TOOL_CODES:
             raise PgRestoreError(cast(RestoreCode, error.code), error.detail) from None
@@ -994,15 +1136,22 @@ def _parse_history(entries: object) -> MigrationHistory:
     return tuple(history)
 
 
-def _check_baseline(manifest: _Manifest, baseline: PgMigrationSet) -> None:
+def _bundle_version(manifest: _Manifest, baseline: PgMigrationSet) -> int:
+    """The packaged schema version the bundle was taken at: its history is
+    exactly this release's packaged prefix up to that version, and its
+    definition digest that version's pin. A bundle from a later release, or
+    with any other history or digest, is ``bundle_incompatible``."""
+    packaged = tuple((m.version, m.name, m.sha256) for m in baseline.migrations)
+    version = len(manifest.history)
     if (
-        manifest.definition_digest != baseline.definition_digest
-        or manifest.history
-        != tuple((m.version, m.name, m.sha256) for m in baseline.migrations)
+        not 1 <= version <= baseline.head
+        or manifest.history != packaged[:version]
+        or manifest.definition_digest != baseline.digests[version - 1]
         or manifest.server_version_num // 10000 != 17
         or manifest.pgvector_version != EXTENSION_VERSION
     ):
         raise PgRestoreError("bundle_incompatible")
+    return version
 
 
 def _logins(
@@ -1183,6 +1332,10 @@ def _check_provisioning(control: Connection, owner: str, app: str, backup: str) 
 def _require_empty(control: Connection) -> None:
     if control.execute(_PRESENT, {"schemas": list(SCHEMAS)}).fetchone() != (0,):
         raise PgRestoreError("target_not_empty")
+    if triggers := [row[0] for row in control.execute(_EVENT_TRIGGERS).fetchall()]:
+        raise PgRestoreError(
+            "target_not_empty", _EVENT_TRIGGER_DETAIL + ", ".join(triggers)
+        )
 
 
 def _load_active(control: Connection) -> bool:
@@ -1205,14 +1358,22 @@ def _owner_lease(login: PgLogin, run_id: UUID) -> Iterator[PostgresLease]:
             lease.release()
 
 
-def _load_archive(owner: PgLogin, run_id: UUID, archive: FileIO) -> None:
+def _load_budget(size: int) -> float:
+    return _LOAD_BASE_S + size / _LOAD_BYTES_PER_S
+
+
+def _load_archive(owner: PgLogin, run_id: UUID, archive: FileIO, size: int) -> None:
     # Only this child uses the name. The same owner can see it on a fresh
     # connection, even if the network has cut off the child's commit reply.
     name = f"{_LOAD_APP_PREFIX}{run_id.hex}"
     login = replace(owner, parameters=(*owner.parameters, ("application_name", name)))
     try:
         # The runner adds --no-password and loads from the private descriptor.
-        pg_tools.restore(archive, login=login, options=_LOAD_OPTIONS)
+        # When the budget runs out it kills the child, and the load is
+        # settled like any other failed one.
+        pg_tools.restore(
+            archive, login=login, options=_LOAD_OPTIONS, timeout=_load_budget(size)
+        )
     except pg_tools.ToolError as error:
         if error.code not in {"tool_failed", "tool_timeout"}:
             raise

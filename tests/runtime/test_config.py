@@ -103,6 +103,60 @@ def test_deeply_nested_yaml_is_a_safe_config_error(tmp_path: Path) -> None:
     assert_safe_exception_graph(raised.value)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Each raises another exception inside the YAML constructor.
+        "!!int PROBECANARY",
+        "!!float PROBECANARY",
+        "!!timestamp PROBECANARY",
+        "!!bool PROBECANARY",
+        "!!map [PROBECANARY]",
+        '!!int ""',
+        "!!timestamp 2026-99-99",
+        # And these need no tag.
+        "2026-99-99",
+        '"\\U00110000 PROBECANARY"',
+        "9" * 5000,
+    ],
+)
+@pytest.mark.parametrize("place", ["store", "value", "key"])
+def test_a_value_yaml_cannot_construct_is_a_safe_config_error(
+    tmp_path: Path, place: str, value: str
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    if place == "store":
+        contents = f"{STORELESS}store: {value}\n"
+    elif place == "value":
+        contents = CONFIG.replace("port: 8000", f"port: {value}")
+    else:
+        contents = f"{CONFIG}? {value}\n: 1\n"
+    write_config(config_path, contents)
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(config_path)
+
+    assert raised.value.code == "invalid_yaml"
+    assert raised.value.field is None
+    assert "PROBECANARY" not in str(raised.value)
+    assert_safe_exception_graph(raised.value)
+    assert_cairn_traceback_omits(raised.value, "PROBECANARY")
+
+
+def test_a_repeated_integer_key_too_long_to_print_is_a_safe_config_error(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    key = "0x" + "f" * 5000
+    write_config(config_path, f"{CONFIG}{key}: 1\n{key}: 2\n")
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(config_path)
+
+    assert raised.value.code == "invalid_yaml"
+    assert_safe_exception_graph(raised.value)
+
+
 def test_rejects_string_port_without_retaining_validation_error(
     tmp_path: Path,
 ) -> None:

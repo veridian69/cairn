@@ -43,12 +43,14 @@ from cairn.catalogue.transactions import (
     RetryClass,
     StableFailure,
 )
+from cairn.projection.adapter import EmbeddingDriftState
 
 
 @dataclass(frozen=True, slots=True)
 class Diagnose:
     scope: Scope
     classification: Classification
+    include_embedding_drift: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +77,8 @@ class DiagnosticSnapshot:
     classification: Classification
     permissions: Permissions
     evaluated_at: datetime
+    # The instance's semantic index, not the scope: ``None`` unless asked for.
+    embedding_drift: EmbeddingDriftState | None = None
 
 
 class CairnDiagnostics:
@@ -83,10 +87,18 @@ class CairnDiagnostics:
         store: CatalogueStore,
         transactions: CatalogueTransactions,
         clock: Callable[[], datetime],
+        *,
+        embedding_drift: Callable[[], EmbeddingDriftState] | None = None,
     ) -> None:
+        """``embedding_drift`` is the index's own in-memory state
+        (``PostgresIndex.drift_state``); ``None`` where there is no such
+        index."""
         self._store = store
         self._transactions = transactions
         self._clock = clock
+        self._embedding_drift = embedding_drift or (
+            lambda: EmbeddingDriftState("no_check")
+        )
 
     def diagnose(
         self, actor: Actor, command: Diagnose, *, correlation_id: UUID
@@ -209,6 +221,7 @@ class CairnDiagnostics:
                 command.classification,
                 permissions,
                 now,
+                self._embedding_drift() if command.include_embedding_drift else None,
             )
         self._transactions.append_audit(draft)
         return result

@@ -32,9 +32,8 @@ the script turns into a failure without reading the status.
     (``grep -r`` does not follow links below the directory).
 
     The component is never an argument or in the environment of any process,
-    and this helper never writes it to a file on the host (a bash older than
-    5.1 passes the caller's here-string through a temporary file of its own,
-    mode 0600, removed at once). In the container it exists in
+    and this helper never writes it to a file on the host; the caller sends
+    it through a pipe. In the container it exists in
     the scanner's pattern file, in a mode 0700 directory the scanner has
     proved is tmpfs and removes before it reports completion.
 
@@ -218,7 +217,7 @@ class Verdict:
 
 def read_component(stream: BinaryIO) -> bytes:
     """The one secret component on ``stream``: one line ending in a
-    newline, as a here-string supplies it. Refuses anything else."""
+    newline, as the script supplies it. Refuses anything else."""
     raw = stream.read(MAX_COMPONENT_BYTES + 2)
     if len(raw) > MAX_COMPONENT_BYTES + 1:
         raise ValueError(f"the secret component is over {MAX_COMPONENT_BYTES} bytes")

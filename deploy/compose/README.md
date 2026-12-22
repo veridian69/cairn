@@ -1,7 +1,10 @@
 # The Compose project
 
-Cairn v3 runs one way: Docker Compose with its catalogue in PostgreSQL,
-installed by the guided installer. From the checkout root, one command builds
+Cairn v3 runs one way: Docker Compose with its catalogue in PostgreSQL. There
+are two routes to it. To operate these files yourself, with semantic search if
+you want it, follow
+[Set up your own Compose deployment](../../docs/operations/compose-deployment.md).
+Otherwise use the guided installer. From the checkout root, one command builds
 the image, materialises a private Compose project, bootstraps, verifies and
 leaves the instance running:
 
@@ -21,8 +24,8 @@ still on SQLite moves to PostgreSQL with `cairn store-move` while on v2.0.x
 
 ## The files
 
-The installer renders its own project in the same shape; these files are the
-reviewed reference it is tested against.
+Your own deployment runs these files as they are. The installer renders its own
+project in the same shape and is tested against them.
 
 - `compose.yaml`: the `cairn` service, published on 127.0.0.1 only, with a
   read-only root, no capabilities, its configuration and adapter credentials
@@ -40,7 +43,7 @@ reviewed reference it is tested against.
   configuration without `store:`.
 - `.env.example`: one instance's parameters. The image pins live in
   `../images.lock` alone, passed as the first `--env-file`. The Cairn and edge
-  tags name local builds of the [v3.1.1 source release](../../docs/releases/v3.1.1.md).
+  tags name local builds of the [v3.2.0 source release](../../docs/releases/v3.2.0.md).
 
 `tests/deploy/test_compose_project.py` and
 `tests/deploy/test_compose_postgres.py` hold the files' posture.
@@ -54,6 +57,8 @@ and does not recover the token. Use a retained credential if one exists.
 
 If access is genuinely lost, `cairn recover --label` adds a new human principal
 with that label, one credential for it and one realm-root `grant-manage` grant.
+A label that a principal in any realm already has is refused with `label_exists`
+and nothing is written: choose another.
 It restores nothing of the lost credential and revokes nothing. It takes the
 same catalogue lease as bootstrap, so the `cairn` service must be stopped while
 it runs. [`scripts/recover-admin-token`](../../scripts/recover-admin-token)

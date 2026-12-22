@@ -31,7 +31,9 @@ are replaced in one transaction.
 
 Semantic search is eventually consistent and never switched off by a fact:
 a fact without rows, or whose rows belong to another embedding identity, is
-simply not scored until delivery writes them.
+simply not scored until delivery writes them. A fact that cannot be indexed is
+retried in turn with the others and does not hold up newer facts; while new
+facts arrive faster than they are delivered, its retries wait.
 
 ## Graded memory recall
 
@@ -85,7 +87,9 @@ and final ranking/budget accounting. Scores are advice, not authority.
 Enabled source/envelope/coverage failure discards all semantic advice, drops
 the body-vectors list, appends `semantic-unavailable` to the policy and sets
 `semantic_degraded: true`. There is no legacy-search/provider retry. Healthy
-empty evidence is not degraded. Existing byte budgets and whole-body disclosure
+empty evidence is not degraded. To see whether embedding drift is the cause, ask
+`diagnose` with `include_embedding_drift` true
+([In diagnose](postgres-store.md#in-diagnose)). Existing byte budgets and whole-body disclosure
 remain unchanged; this policy is not a quality or capacity guarantee.
 The client checks `suggest` policies against a closed set, so an older client
 refuses `fused/v2`. Upgrade in the order the
@@ -185,7 +189,8 @@ the configuration file validates it when it is present and refuses an
 invalid one; `cairn store secrets` and `cairn store bootstrap` load no
 configuration file and do not. Only this command uses the block.
 It must offer the OpenAI-compatible `POST {base_url}/chat/completions` with
-a JSON-schema `response_format`, and nothing beyond that. The rules are the
+a JSON-schema `response_format`, and nothing beyond that. It is reached
+directly: proxy variables have no effect on it. The rules are the
 `semantic:` block's: `https` (plain `http` only to a loopback address, with
 neither file), and both files are names in the credentials directory. The
 credential must not be the store's password, nor, unless both providers are

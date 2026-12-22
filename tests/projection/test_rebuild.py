@@ -10,7 +10,6 @@ incremental delivery produced.
 import json
 import threading
 from datetime import UTC, datetime, timedelta
-from io import StringIO
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -39,9 +38,8 @@ from cairn.projection.adapter import (
 )
 from cairn.projection.delivery import DeliveryReport, deliver_projection_outbox
 from cairn.projection.memory import MemoryIndex
-from cairn.projection.partition import canonical_segments_json
 from cairn.projection.rebuild import stage_rebuild
-from cairn.runtime.logging import LogEvent, SafeLogger, configure_logging
+from cairn.runtime.logging import SafeLogger
 from cairn.screening import SecretScreen
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -74,11 +72,6 @@ class _RefusingIndex:
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return ProjectionFailed(code="index_refused")
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -190,7 +183,6 @@ def _stage_and_deliver(
     index: IndexAdapter,
     *,
     limit: int = 100,
-    chunk_size: int = 1,
     logger: SafeLogger | None = None,
 ) -> DeliveryReport:
     stage_rebuild(store, transactions, index, uuid_factory=uuid4)
@@ -199,7 +191,6 @@ def _stage_and_deliver(
         index,
         clock=lambda: NOW,
         limit=limit,
-        chunk_size=chunk_size,
         logger=logger,
     )
 
@@ -500,275 +491,6 @@ def test_the_rebuild_pages_through_a_batch_boundary(tmp_path: Path) -> None:
         (1, 0),
     ]
     assert len(index._facts) == 5
-
-
-# --- chunking through project_many (P-82) --------------------------------------
-
-
-class BulkRecordingIndex:
-    """A local copy of the Task 4 delivery-test fake, standalone so this
-    file reads without importing ``test_projection_delivery.py``. Records
-    every call so tests can assert which path ran."""
-
-    def __init__(self) -> None:
-        self.single: list[ProjectedFactState] = []
-        self.bulk: list[tuple[ProjectedFactState, ...]] = []
-
-    def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
-        self.single.append(state)
-        return FactProjected()
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk.append(states)
-        return tuple(FactProjected() for _ in states)
-
-    def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
-    ) -> tuple[UUID, ...]:
-        return ()
-
-    def clear(self, partition_keys: tuple[str, ...] | None) -> None:
-        return None
-
-
-class BulkBrokenIndex(BulkRecordingIndex):
-    """Bulk always breaks; per-fact works — the demotion case."""
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk.append(states)
-        raise RuntimeError("bulk path down")
-
-
-def _insert_fact(
-    tmp_path: Path,
-    *,
-    fact_id: UUID,
-    body: str,
-    scope_segments: str,
-    based_on: UUID,
-    recorded_at: str,
-) -> None:
-    """A raw second fact sharing ``based_on``'s assertion, trust and
-    classification but its own scope — the same technique
-    ``test_an_unreadable_fact_keeps_its_rebuild_row`` uses to plant a row
-    Staging reads directly from the catalogue, here with a valid
-    scope so the fact projects rather than failing to parse."""
-    with catalogue_rows.write(tmp_path) as connection:
-        connection.execute(
-            "INSERT INTO facts (fact_id, realm_id, scope_segments, body, trust, "
-            "classification, assertion_id, recorded_at) "
-            # The body is bytea holding UTF-8 on PostgreSQL; this form is
-            # not one ``utf8()`` may bind, so the text is encoded in SQL.
-            "SELECT ?, realm_id, ?, convert_to(?, 'UTF8'), trust, classification, "
-            "assertion_id, ? FROM facts WHERE fact_id = ?",
-            (str(fact_id), scope_segments, body, recorded_at, str(based_on)),
-        )
-
-
-@pytest.mark.postgres
-def test_a_chunked_rebuild_projects_through_project_many_and_discharges(
-    tmp_path: Path,
-) -> None:
-    _seed(tmp_path)
-    for offset in range(5):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-    index = BulkRecordingIndex()
-
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        index,
-        chunk_size=2,
-    )
-
-    assert report.delivered == 5
-    assert report.failed == 0
-    assert _depth(tmp_path) == 0
-    assert [len(states) for states in index.bulk] == [2, 2, 1]
-    assert index.single == []
-
-
-@pytest.mark.postgres
-def test_a_broken_bulk_rebuild_demotes_to_the_per_fact_loop(tmp_path: Path) -> None:
-    _seed(tmp_path)
-    for offset in range(3):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-    index = BulkBrokenIndex()
-
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        index,
-        chunk_size=3,
-    )
-
-    assert report.delivered == 3
-    assert report.failed == 0
-    assert _depth(tmp_path) == 0
-    assert len(index.single) == 3
-
-
-@pytest.mark.postgres
-def test_a_broken_bulk_rebuild_emits_the_bulk_demoted_event(tmp_path: Path) -> None:
-    """P-82 gate-4 ruling (25 August 2026): the rebuild loop's demotion is
-    the same silent slowness as delivery's and emits the same event."""
-    _seed(tmp_path)
-    for offset in range(3):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-    stream = StringIO()
-    logger = configure_logging(stream)
-
-    _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        BulkBrokenIndex(),
-        chunk_size=3,
-        logger=logger,
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    assert demoted[0]["chunk_size"] == 3
-    assert demoted[0]["exception_type"] == "RuntimeError"
-    assert demoted[0]["failure_shape"] == "adapter_raised"
-
-
-@pytest.mark.postgres
-def test_a_malformed_rebuild_answer_names_its_failure_shape(tmp_path: Path) -> None:
-    """P-82 gate-4 ruling: the rebuild loop's demotion carries the same
-    partition-free failure shape as delivery's. The rebuild path reaches
-    the malformed branch with no exception at all, so the shape is the
-    only thing distinguishing it from a size and nothing else."""
-    _seed(tmp_path)
-    for offset in range(3):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-
-    class ShortIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return (FactProjected(),)
-
-    stream = StringIO()
-    logger = configure_logging(stream)
-
-    _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        ShortIndex(),
-        chunk_size=3,
-        logger=logger,
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    assert demoted[0]["chunk_size"] == 3
-    assert demoted[0].get("exception_type") is None
-    assert demoted[0]["failure_shape"] == "answer_length_mismatch"
-
-
-@pytest.mark.postgres
-def test_an_invalid_rebuild_result_element_demotes_to_the_per_fact_loop(
-    tmp_path: Path,
-) -> None:
-    """An aligned tuple carrying a non-explicit element is no per-state
-    answer: the buffer demotes to the per-fact loop instead of counting
-    the invalid element as a failure."""
-    _seed(tmp_path)
-    for offset in range(3):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-
-    class LyingIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return tuple(cast(FactProjected, None) for _ in states)
-
-    index = LyingIndex()
-
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        index,
-        chunk_size=3,
-    )
-
-    assert report.delivered == 3
-    assert report.failed == 0
-    assert _depth(tmp_path) == 0
-    assert len(index.bulk) == 1 and len(index.single) == 3
-
-
-@pytest.mark.postgres
-def test_the_default_rebuild_path_never_calls_project_many(tmp_path: Path) -> None:
-    _seed(tmp_path)
-    for offset in range(3):
-        _ingest(tmp_path, f"fact {offset}", now=NOW + timedelta(minutes=offset))
-    index = BulkRecordingIndex()
-
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path), _transactions(tmp_path), index
-    )
-
-    assert report.delivered == 3
-    assert index.bulk == []
-    assert len(index.single) == 3
-
-
-@pytest.mark.postgres
-def test_rebuild_chunks_never_mix_partitions(tmp_path: Path) -> None:
-    _seed(tmp_path)
-    base = _ingest(tmp_path, "base fact", now=NOW)
-    job_two = ScopeSegment(kind="job", identifier="job-2")
-    scope_a = canonical_segments_json((JOB,))
-    scope_b = canonical_segments_json((job_two,))
-    for offset in range(3):
-        _insert_fact(
-            tmp_path,
-            fact_id=uuid4(),
-            body=f"partition a {offset}",
-            scope_segments=scope_a,
-            based_on=base,
-            recorded_at=canonical_timestamp(NOW + timedelta(minutes=offset + 1)),
-        )
-    for offset in range(3):
-        _insert_fact(
-            tmp_path,
-            fact_id=uuid4(),
-            body=f"partition b {offset}",
-            scope_segments=scope_b,
-            based_on=base,
-            recorded_at=canonical_timestamp(NOW + timedelta(minutes=offset + 10)),
-        )
-    index = BulkRecordingIndex()
-
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path),
-        _transactions(tmp_path),
-        index,
-        chunk_size=100,
-    )
-
-    assert report.delivered == 7
-    assert index.bulk != []
-    for states in index.bulk:
-        assert len({state.partition_key for state in states}) == 1
 
 
 # --- the CLI command ----------------------------------------------------------

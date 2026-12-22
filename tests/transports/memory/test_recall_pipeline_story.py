@@ -377,6 +377,7 @@ async def test_the_client_accepts_an_older_packet_and_refuses_impossible_ones(
         lambda p: p["hits"][0].update(superseded_by=p["hits"][1]["fact_id"]),
         lambda p: p["omitted"].update(folded=[], subject_capped=0),
         lambda p: p["omitted"].update(best_skipped_score=None),
+        lambda p: p["omitted"].update(excerpt_skipped=1),
     ):
         with pytest.raises(ValueError, match="^object_fields$"):
             validate_recall(changed(edit, older), budget=16384)

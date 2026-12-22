@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from support import catalogue_rows, catalogue_scan, tamper
@@ -57,6 +57,7 @@ from cairn.catalogue.transactions import (
     _GuardedTransaction,
     _MutationTransaction,
 )
+from cairn.catalogue.verification import verify_store
 from cairn.screening import POLICY_VERSION, SecretFinding, SecretScreen, first_finding
 
 _INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -5088,6 +5089,102 @@ def test_superseded_by_unknown_and_in_another_realm_are_publicly_identical(
     assert missing_event["reason_code"] == "superseded_by_unknown"
     assert foreign_event["reason_code"] == "superseded_by_unknown"
     assert missing_event == foreign_event
+
+
+# --- a fact recorded after the request's evaluation time ---------------------
+
+
+def _seed_later_fact(data_path: Path, *, present: bool) -> UUID:
+    """An agent holding ``ingest`` and ``invalidate``, and the identity of a
+    fact it ingested an hour after ``_NOW``, or of none if not ``present``."""
+    _seed_catalogue(data_path)
+    _seed_invalidator(data_path)
+    _insert_grant(
+        data_path,
+        grant_id=_INGEST_GRANT_ID,
+        segments=(),
+        operations=frozenset({GrantOperation.INGEST}),
+        write_classifications=_ALL_CLASSIFICATIONS,
+    )
+    if not present:
+        return _SECOND_FACT_ID
+    later = _NOW + timedelta(hours=1)
+    ingested = _ingest(
+        _authority(
+            data_path,
+            now=later,
+            transactions=CatalogueTransactions(
+                catalogue_store(data_path),
+                writer_gate=threading.Lock(),
+                clock=lambda: later,
+                uuid_factory=uuid4,
+            ),
+        ),
+        _command(scope=_SOURCE_SCOPE),
+        idempotency_key=uuid4(),
+    )
+    assert isinstance(ingested, Committed)
+    return cast(UUID, ingested.value.fact_ids[0])
+
+
+def test_a_fact_recorded_after_the_request_is_refused_as_an_unknown_one(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """An invalidation dated before its fact was recorded is one catalogue
+    verification refuses (custody_temporal_invalid)."""
+    results = []
+    for name in ("later", "unknown"):
+        path = tmp_path / name
+        path.mkdir()
+        fact_id = _seed_later_fact(path, present=name == "later")
+        result = _invalidate(_authority(path), _invalidate_command(fact_ids=(fact_id,)))
+        assert isinstance(result, Rejected)
+        assert result.failure.code is FailureCode.AUTHORISATION_DENIED
+        # The ingest's own event, if any, is on the realm chain.
+        assert _audit_rows(path)[0] == (
+            "instance",
+            "data",
+            "invalidate",
+            "deny",
+            "fact_unknown",
+        )
+        report = verify_store(catalogue_store(path), _INSTANCE_ID)
+        assert report.invalidation_count == 0
+        results.append(
+            (
+                result.failure,
+                result.audit_receipt.chain_kind,
+                result.audit_receipt.chain_identity,
+            )
+        )
+    assert results[0] == results[1]
+
+
+def test_a_replacement_recorded_after_the_request_is_refused_as_an_unknown_one(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    results = []
+    for name in ("later", "unknown"):
+        path = tmp_path / name
+        path.mkdir()
+        replacement = _seed_later_fact(path, present=name == "later")
+        _insert_assertion_row(path)
+        _insert_fact_row(path)
+        result = _invalidate(
+            _authority(path), _invalidate_command(superseded_by=replacement)
+        )
+        assert isinstance(result, Rejected)
+        assert result.failure.code is FailureCode.AUTHORISATION_DENIED
+        assert _audit_rows(path)[-1][-1] == "superseded_by_unknown"
+        assert _rows(path, "SELECT fact_id FROM fact_invalidations") == []
+        results.append(
+            (
+                result.failure,
+                result.audit_receipt.chain_kind,
+                result.audit_receipt.chain_identity,
+            )
+        )
+    assert results[0] == results[1]
 
 
 # --- fact_already_invalidated: a data precondition, checked once -------------

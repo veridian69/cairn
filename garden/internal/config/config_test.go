@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/veridian69/cairn/garden/internal/transport"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -280,7 +282,12 @@ func TestStreamMaxAgeDuration(t *testing.T) {
 	}{
 		{value: "", want: 0},
 		{value: "0", want: 0},
+		{value: "0s", want: 0},
 		{value: "90m", want: 90 * time.Minute},
+		{value: "5m", want: 5 * time.Minute},
+		{value: "4m59.999s", wantErr: true},
+		{value: "1s", wantErr: true},
+		{value: "-1h", wantErr: true},
 		{value: "definitely-not-a-duration", wantErr: true},
 	}
 
@@ -298,6 +305,30 @@ func TestStreamMaxAgeDuration(t *testing.T) {
 		if got != tt.want {
 			t.Fatalf("MaxAgeDuration(%q) = %v, want %v", tt.value, got, tt.want)
 		}
+	}
+}
+
+// The smallest max_age is NATS's own limit for the stream Garden creates.
+func TestMinStreamMaxAgeIsTheShortestNATSAccepts(t *testing.T) {
+	for age, accepted := range map[time.Duration]bool{
+		MinStreamMaxAge:                   true,
+		MinStreamMaxAge - time.Nanosecond: false,
+	} {
+		srv, err := transport.NewServer(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := transport.NewManagedStream(srv.ClientURL(), transport.StreamOptions{MaxAge: age})
+		if (err == nil) != accepted {
+			t.Errorf("NATS with max_age %s: %v", age, err)
+		}
+		if !accepted && (err == nil || !strings.Contains(err.Error(), "duplicates window")) {
+			t.Errorf("max_age %s was refused for another reason: %v", age, err)
+		}
+		if stream != nil {
+			stream.Close()
+		}
+		srv.Stop()
 	}
 }
 

@@ -124,7 +124,7 @@ async def test_i27_public_keys_refuse_safely_and_v5_replays(
                     ).fetchone()[0]
                 )
             assert event["outcome"] == "deny"
-            assert len(event["safe_request_fingerprint"]) == 64
+            assert event["safe_request_fingerprint"] is None
             assert event["action_code"] == f"memory-{operation}"
             assert event["idempotency_key"] is None and event["mutation_id"] is None
             assert key not in json.dumps(event)

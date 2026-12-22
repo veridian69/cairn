@@ -171,6 +171,30 @@ def case_recall_budget_cut(path: Path) -> dict[str, bytes]:
     return {"": _bytes(cut)}
 
 
+def case_recall_excerpts(path: Path) -> dict[str, bytes]:
+    """Recorded from the code before the bound on excerpt searching: below the
+    bound the whole packet is the same. In ``leftover`` the room left holds a
+    record but no window."""
+    support._seed_catalogue(path)
+    support._seed_agent(path, segments=())
+    for minutes, word in enumerate(("lathe", "kiln", "crane", "press")):
+        support._ingest_facts(
+            path,
+            bodies=(f"{word} log. " * 40 + "quartz calibration " + f"{word} é. " * 60,),
+            now=support._NOW + timedelta(minutes=minutes),
+        )
+    support._ingest_facts(path, bodies=("quartz note",), now=_AT)
+    service = _service(path, now=_AT)
+    parts = {}
+    for name, budget in (("all", 16384), ("some", 2600), ("leftover", 800)):
+        result = _recall(
+            service,
+            Recall(support._SCOPE, "quartz calibration", budget, max_hit_bytes=256),
+        )
+        parts[name] = _bytes(result)
+    return parts
+
+
 def _graded(path: Path, monkeypatch: pytest.MonkeyPatch, *, tie: bool) -> bytes:
     api = required_module("cairn.projection.semantic_evidence")
     old, recent, _ = seed_state(path, monkeypatch, "unknown")
@@ -283,6 +307,7 @@ _PLAIN: dict[str, Callable[[Path], dict[str, bytes]]] = {
     "recall_lexical": case_recall_lexical,
     "recall_relevant_only": case_recall_relevant_only,
     "recall_budget_cut": case_recall_budget_cut,
+    "recall_excerpts": case_recall_excerpts,
     "recall_page": case_recall_page_continued,
     "recall_page_single": case_recall_page_single,
 }

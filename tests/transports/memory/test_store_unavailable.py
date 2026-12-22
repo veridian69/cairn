@@ -11,6 +11,7 @@ and the same failure as a tool result on MCP. A damaged store or a
 constraint violation stays ``internal_error``/``never``.
 """
 
+import itertools
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -21,15 +22,18 @@ import pytest
 from httpx import AsyncClient
 from memory_support import REPO, SCOPE, Api, Instance, serve
 
+from cairn.authority import retrieval
 from cairn.authority.memory import CairnMemory
 from cairn.authority.mutations import CairnAuthority
 from cairn.catalogue import postgres_store
 from cairn.catalogue.store import (
     StoreConstraintViolation,
+    StoreContention,
     StoreError,
     StoreFenced,
     StoreUnavailable,
 )
+from cairn.catalogue.transactions import CatalogueTransactions
 
 DRIVER_TEXT = "FATAL: terminating connection 10.0.0.7 /secret/scope body"
 
@@ -284,3 +288,62 @@ async def test_v1_read_and_mutation_answer_retryable(
             assert result.get("structuredContent") is None, frame
             _assert_unavailable(json.loads(result["content"][0]["text"]))
         assert _audit_count(instance) == before
+
+
+class _NoCandidates:
+    def search(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> tuple[()]:
+        return ()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("outage", [True, False], ids=["outage", "damage"])
+async def test_a_retrieve_failing_in_its_disclosure_read_answers_that_failure(
+    tmp_path: Path, transport: str, outage: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An outage is retryable and attempts no denial. Damage stays internal
+    and never retried, although the denial it attempts meets contention,
+    which alone would be retryable."""
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    retrieve, sorted_grants = CairnAuthority.retrieve, retrieval._sorted_grants  # type: ignore[attr-defined]
+    reads, attempted = itertools.count(1), []
+
+    def indexed(self: Any, *args: Any, **kwargs: Any) -> Any:
+        self._index = _NoCandidates()
+        return retrieve(self, *args, **kwargs)
+
+    def failing(*args: Any) -> Any:
+        if next(reads) == 2:
+            raise StoreUnavailable("store_lost") if outage else StoreError(DRIVER_TEXT)
+        return sorted_grants(*args)
+
+    def contended(self: Any, draft: Any) -> Any:
+        attempted.append(draft.reason_code)
+        raise StoreContention("store_busy")
+
+    monkeypatch.setattr(CairnAuthority, "retrieve", indexed)
+    monkeypatch.setattr(retrieval, "_sorted_grants", failing)
+    monkeypatch.setattr(CatalogueTransactions, "append_audit", contended)
+    body = {"scope": V1_INGEST["scope"], "query": "kaniko", "budget": 4096}
+    async with serve(instance) as http:
+        if transport == "rest":
+            response = await http.post(
+                "/v1/retrieve", json=body, headers={"Authorization": f"Bearer {token}"}
+            )
+            assert response.status_code == (503 if outage else 500), response.text
+            result = response.json()
+        else:
+            _, frame = await _mcp_tool(http, token, "/v1/mcp", "retrieve", body)
+            assert frame["result"]["isError"] is True, frame
+            result = json.loads(frame["result"]["content"][0]["text"])
+    if outage:
+        _assert_unavailable(result)
+        assert attempted == []
+    else:
+        failure = result["failure"]
+        assert (failure["code"], failure["retry"]) == ("internal_error", "never")
+        assert "terminating" not in str(result) and "store_" not in str(result)
+        assert attempted == ["catalogue_unavailable"]

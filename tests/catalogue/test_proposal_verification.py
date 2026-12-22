@@ -226,11 +226,6 @@ def test_superseding_remember_preserves_proposal_integrity(
             "UPDATE facts SET trust='candidate' WHERE derived_from IS NOT NULL",
             (),
         ),
-        (
-            "accepted",
-            "UPDATE facts SET promoted_by='cccccccc-cccc-4ccc-8ccc-cccccccccccc' WHERE derived_from IS NOT NULL",
-            (),
-        ),
     ],
 )
 def test_fk_valid_semantic_damage_is_refused(
@@ -741,6 +736,22 @@ def test_historical_wall_clock_can_move_backwards(catalogue: Catalogue) -> None:
     catalogue.verify("c", f.INSTANCE_ID)
 
 
+def test_a_changed_promoter_is_refused(catalogue: Catalogue) -> None:
+    _seed(catalogue, "accepted")
+    catalogue.verify("c", f.INSTANCE_ID)
+    with catalogue.tamper("c", "data") as c:
+        c.execute(
+            "UPDATE facts SET promoted_by='cccccccc-cccc-4ccc-8ccc-cccccccccccc' WHERE derived_from IS NOT NULL"
+        )
+    # Custody refuses a promoter the audited promotion does not name before
+    # the proposal phase runs, so the proposal check is isolated here.
+    with catalogue.store("c").read() as connection:
+        with pytest.raises(ProposalVerificationError):
+            verify_proposals(connection, f.INSTANCE_ID, _events(connection))
+    with pytest.raises(VerificationError, match="custody_fact_unaccounted"):
+        catalogue.verify("c", f.INSTANCE_ID)
+
+
 def test_unaudited_extra_publication_cannot_hide_beside_a_valid_acceptance(
     catalogue: Catalogue,
 ) -> None:
@@ -755,7 +766,12 @@ def test_unaudited_extra_publication_cannot_hide_beside_a_valid_acceptance(
             f"SELECT ?,{columns} FROM facts WHERE derived_from IS NOT NULL",
             (str(uuid4()),),
         )
-    with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
+    # Custody refuses a fact no audited write names before the proposal
+    # phase runs, so the proposal check is isolated here.
+    with catalogue.store("c").read() as c:
+        with pytest.raises(ProposalVerificationError):
+            verify_proposals(c, f.INSTANCE_ID, _events(c))
+    with pytest.raises(VerificationError, match="custody_fact_unaccounted"):
         catalogue.verify("c", f.INSTANCE_ID)
 
 
@@ -821,7 +837,12 @@ def test_rejection_cannot_conceal_an_unaudited_source_invalidation(
                 tamper.utf8("Rejected proposal"),
             ),
         )
-    with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
+    # Custody refuses a row no audited invalidate names before the proposal
+    # phase runs, so the proposal check is isolated here.
+    with catalogue.store("c").read() as c:
+        with pytest.raises(ProposalVerificationError):
+            verify_proposals(c, f.INSTANCE_ID, _events(c))
+    with pytest.raises(VerificationError, match="custody_invalidation_unaccounted"):
         catalogue.verify("c", f.INSTANCE_ID)
 
 

@@ -7,7 +7,20 @@ translates driver failures into store errors.
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
+
+# What a verification connection gives for a fact body, a reason or another
+# text kept as octets that is not valid UTF-8. Any other connection refuses
+# the read.
+UNDECODABLE_TEXT: Final = object()
+
+# Strict UTF-8 as ``bytes.decode`` judges it, over two hexadecimal digits an
+# octet. PostgreSQL's own ``convert_from`` would refuse U+0000, which a body
+# may hold, and its error would end the verification's transaction.
+UTF8_HEX: Final = (
+    "^([0-7].|(c[2-9a-f]|d.)[89ab].|e0[ab].[89ab].|(e[1-9a-c]|e[ef])[89ab].[89ab]."
+    "|ed[89].[89ab].|f0[9ab].([89ab].){2}|f[1-3]([89ab].){3}|f48.([89ab].){2})*$"
+)
 
 
 class StoreError(Exception):
@@ -128,7 +141,10 @@ class StoreWriteConnection(StoreConnection, Protocol):
         self, sql: str, parameters: Sequence[Sequence[object]], /
     ) -> StoreResult: ...
 
-    def commit(self) -> None: ...
+    def commit(self) -> None:
+        """``StoreError``, ``StoreContention`` and ``StoreFenced`` prove that
+        nothing was committed; anything else raised here does not."""
+        ...
 
     def rollback(self) -> None: ...
 

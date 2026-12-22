@@ -21,7 +21,7 @@ from support import catalogue_rows
 from support.catalogue_fixture import Catalogue
 from test_ingest_composed_guard import _revoke
 from test_mutations import _tampered
-from test_sessions import _call, _one_write, _revoking, _service, _start
+from test_sessions import _call, _one_write, _revoking, _service, _start, _tighten
 
 from cairn.authority import session_types as api
 from cairn.authority.custody import FactDraft, SourceType
@@ -815,3 +815,72 @@ def test_loss_of_terminal_acknowledgement_replays_exact_recorded_snapshot(
     assert replay.mutation_receipt == captured[0].mutation_receipt
     assert _read(_service(tmp_path), sid, tid) == replay.value
     assert len(_facts(tmp_path)) == 2
+
+
+def _legacy_prepared(path: Path) -> tuple[UUID, UUID]:
+    """A turn prepared before the screen refused its observation."""
+    service, sid, tid, attempt = _start(path, api)
+    command = api.PrepareTurn(
+        f._SCOPE, sid, tid, attempt, "ready", (api.DurableObservation("legacy fact"),)
+    )
+    assert isinstance(_call(service, "prepare", command), Committed)
+    return sid, tid
+
+
+def test_repeat_of_a_commit_outlives_a_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    sid, tid = _legacy_prepared(tmp_path)
+    key = uuid4()
+    first = _commit(_service(tmp_path), sid, tid, key)
+    assert isinstance(first, Committed)
+    before = _facts(tmp_path), _custody_rows(tmp_path)
+    newer = _tighten(_service(tmp_path))
+    again = _commit(newer, sid, tid, key)
+    assert isinstance(again, Replayed) and again.value == first.value
+    _revoke(tmp_path, f._SECOND_GRANT_ID)
+    denied = _commit(newer, sid, tid, key)
+    assert isinstance(denied, Rejected)
+    assert denied.failure.code is FailureCode.AUTHORISATION_DENIED
+    assert (_facts(tmp_path), _custody_rows(tmp_path)) == before
+
+
+def test_commit_stopped_after_its_ingest_finishes_under_a_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, tid = _legacy_prepared(tmp_path)
+    service, key = _service(tmp_path), uuid4()
+    actual = service._authority.ingest
+
+    def crash(*args: Any, **kwargs: Any) -> Any:
+        assert isinstance(actual(*args, **kwargs), Committed)
+        raise RuntimeError("injected stop")
+
+    monkeypatch.setattr(service._authority, "ingest", crash)
+    with pytest.raises(RuntimeError, match="injected stop"):
+        _commit(service, sid, tid, key)
+    before = _facts(tmp_path)
+    assert len(before) == 1
+    finished = _commit(_tighten(_service(tmp_path)), sid, tid, key)
+    assert isinstance(finished, Committed) and finished.value.state == "committed"
+    assert _facts(tmp_path) == before
+
+
+def test_turn_prepared_but_not_committed_is_checked_by_the_stricter_rule(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Its facts are new content. The turn rests as prepared: it cannot be
+    committed or abandoned, and later turns are unaffected."""
+    sid, tid = _legacy_prepared(tmp_path)
+    newer, key = _tighten(_service(tmp_path)), uuid4()
+    for retry in (key, key, uuid4()):
+        refused = _commit(newer, sid, tid, retry)
+        assert isinstance(refused, Rejected)
+        assert refused.failure.code is FailureCode.SECRET_REJECTED
+    abandoned = _call(newer, "abandon", api.AbandonTurn(f._SCOPE, sid, tid, "stuck"))
+    assert isinstance(abandoned, Rejected)
+    assert abandoned.failure.code is FailureCode.IDEMPOTENCY_CONFLICT
+    assert _read(newer, sid, tid).state == "prepared"
+    assert _facts(tmp_path) == [] and _custody_rows(tmp_path) == (0, 0)
+    later = _commit(newer, sid, _another_prepared(newer, sid))
+    assert isinstance(later, Committed) and later.value.state == "committed"

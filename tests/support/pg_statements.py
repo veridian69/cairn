@@ -304,6 +304,12 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/catalogue/verification.py::_verify_custody_held#1": (
         "check 5, an exact-custody record with neither copy"
     ),
+    "src/cairn/catalogue/verification.py::_body_page#1": (
+        "a page of fact keys, each with whether its body is valid UTF-8"
+    ),
+    "src/cairn/catalogue/verification.py::_reason_page#1": (
+        "a page of invalidation keys, each with whether its reason is valid UTF-8"
+    ),
     # Search repair after custody.
     "src/cairn/evidence/pg_attic.py::PostgresAttic._candidates#1": (
         "R1a, the first page of payloads with no search row"
@@ -1558,6 +1564,9 @@ CALLED_FUNCTIONS: dict[str, str] = {
         "bytea = bytea: comparing caller bytes and octets"
     ),
     "pg_catalog.count()": ("count(*)"),
+    "pg_catalog.encode(bytea,text)": (
+        "a body or reason in hexadecimal, for the verifier's UTF-8 check"
+    ),
     "pg_catalog.int4eq(integer,integer)": (
         "integer = integer: a constant comparison such as the empty-list 1 = 1"
     ),
@@ -1614,6 +1623,9 @@ CALLED_FUNCTIONS: dict[str, str] = {
     "pg_catalog.text_le(text,text)": ("text <= text, under collation C"),
     "pg_catalog.texteq(text,text)": ("text = text, and an IN list over text"),
     "pg_catalog.textne(text,text)": ("text <> text, and NOT IN over text"),
+    "pg_catalog.textregexeq(text,text)": (
+        "text ~ text: the verifier's UTF-8 check, its pattern one parameter"
+    ),
     TO_TSVECTOR: (
         "the search vector of a payload's folded text under pg_catalog.simple, "
         "a constant configuration and one bare text parameter (decision 19)"
@@ -1774,8 +1786,23 @@ SUPPORT_ROUTINES: dict[str, str] = {
 }
 
 # Shapes allowed an operator or sort over text whose input collation is
-# not C, each with its reason. None today.
-COLLATION_EXCEPTIONS: dict[str, str] = {}
+# not C, each with its reason.
+COLLATION_EXCEPTIONS: dict[str, str] = {
+    json.dumps([text], ensure_ascii=False): (
+        "encode()'s result has the database's collation; it is hexadecimal "
+        "digits, and the pattern's ranges are of ASCII digits and letters, "
+        "which the server compares by code point under any collation"
+    )
+    for text in (
+        "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts "
+        "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations "
+        "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        "SELECT cairn.octets(p.body)=cairn.octets(s.body), "
+        "encode(p.body, 'hex') ~ ?, encode(s.body, 'hex') ~ ? "
+        "FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
+    )
+}
 # Shapes allowed an expression in an assigned position, each with its
 # reason (round 1 answer 4). The four below assign an integer literal to a
 # bigint column: the parser types the literal integer and wraps it in the

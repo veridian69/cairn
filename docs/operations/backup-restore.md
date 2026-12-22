@@ -74,8 +74,9 @@ installer restores it as a new installation that takes the bundle's
 instance ID: `./cairn-install install --name NAME --restore-from BUNDLE
 --attest-trusted-source`, described under
 [Restore from a backup](guided-installation.md#restore-from-a-backup).
-Guided restore recovers catalogue custody and Attic, and requires the
-matching baseline and pgvector 0.8.7 in `public`.
+Guided restore recovers catalogue custody and Attic, and requires a
+bundle whose schema version the installing release packages (an earlier one is
+migrated) and pgvector 0.8.7 in `public`.
 The installer recovers its administrator in the bundle's sole realm. For a
 bundle with multiple realms, add `--restore-realm NAME` and choose a realm
 from the bundle. Guided restore requires at least one realm.
@@ -138,7 +139,9 @@ when it is no longer needed:
 ### In the reference Compose project
 
 This is the project of `deploy/compose`, with its own secrets directory and
-instance env file, not a guided installation (above). The commands run in a
+instance env file, not a guided installation (above). An instance made with
+[Set up your own Compose deployment](compose-deployment.md) has shorter
+commands of its own there, for backup and for restore. The commands here run in a
 one-off Cairn container, as UID 65532, with the project's `compose.yaml` and
 `compose.postgres.yaml`. That container's root
 file system is read-only. The configuration comes from the project's own
@@ -262,10 +265,13 @@ instance identity, the catalogue definition and the migration history in
 that snapshot; `pg_dump` then dumps the same snapshot. Writes that commit
 meanwhile are not in the bundle, and the bundle's audit boundary is the
 snapshot's. The backup is refused before anything is written if the
-configured `instance_id` is not the database's (`instance_mismatch`) or if
-the database's definition or migration history is not the one this release
-ships (`catalogue_definition_mismatch`, `catalogue_history_mismatch`), so
-take backups with the release that serves the database.
+configured `instance_id` is not the database's (`instance_mismatch`), if
+the database is at an earlier schema version of this release
+(`catalogue_schema_behind`: back it up with the release that serves it,
+before `cairn store migrate`), or if its definition or migration history is
+otherwise not the one this release ships (`catalogue_definition_mismatch`,
+`catalogue_history_mismatch`), so take backups with the release that serves
+the database.
 
 On success it prints one JSON line on standard output, for example:
 
@@ -333,7 +339,9 @@ cairn-backup-<instance_id>-<UTC-timestamp>/
 The manifest records the instance identity, the creation time, the server
 version, pgvector's version and schema, the catalogue definition digest,
 the migration history, the audit boundary, and the archive's byte count and
-SHA-256. The archive holds every table definition of both schemas and the
+SHA-256. The migration history and the definition digest identify the
+bundle's schema version (see "Bundles from an earlier schema version"
+below). The archive holds every table definition of both schemas and the
 data of every `cairn` table, the Attic's payloads (`cairn.attic_payloads`)
 included.
 
@@ -362,10 +370,15 @@ before it reads anything but the manifest.
 
 ### The target: a dedicated empty database
 
-Restore loads only into a database that holds no Cairn schema, never into
-the database that is serving. It checks only that the `cairn` and
-`cairn_index` schemas are absent, not that the database holds nothing else,
-so create a new database for every restore and use it for nothing else.
+Restore loads only into a database that holds no Cairn schema and no event
+trigger, never into the database that is serving. An event trigger can run
+code inside the load, as `cairn_owner` or, for a `SECURITY DEFINER` function,
+as that function's owner. Restore therefore refuses any event trigger,
+disabled ones included, with `target_not_empty` and names each in `detail`;
+drop them, or use another database, and run restore again. Restore checks only that the
+`cairn` and `cairn_index` schemas and every event trigger are absent, not
+that the database holds nothing else, so create a new database for every
+restore and use it for nothing else.
 
 The database administrator prepares it as for a new installation
 ([Provision a team PostgreSQL database for Cairn](postgres-dba.md)), with
@@ -435,10 +448,14 @@ the target's `cairn_owner` role's; the configuration's `password_file` is
 its `cairn_app` role's. Restore copies the archive once into a private
 temporary directory (under `TMPDIR`, which needs room for it), checks it,
 loads it in one transaction as `cairn_owner`, checks the loaded definition,
-history, identity and empty local tables, applies the grants, verifies
+history, identity and empty local tables, applies any pending migration
+steps (below), applies the grants, verifies
 custody as `cairn_app` (every Attic payload's digest and length included,
 and the audit heads against the manifest), and then writes the activation
-receipt. Restore itself makes no embedding call. Until the receipt is
+receipt. Restore itself makes no embedding call. The load may take ten
+minutes plus one second for every 256 KiB of archive; past that, restore
+stops `pg_restore` and reports `load_failed` or `load_outcome_unknown`, as
+for any failed load. Until the receipt is
 written, an otherwise sound target is refused at start: `serve` prints
 `{"code": "data_unavailable", "detail": "store_not_activated", "status": "error"}`
 and `verify` prints
@@ -451,7 +468,42 @@ On success it prints one JSON line on standard output:
 {"bundle": "/var/backups/cairn/cairn-backup-<instance_id>-<UTC-timestamp>", "instance_id": "<instance_id>", "operation": "restore", "pending_projection": 3, "run_id": "<run_id>", "status": "ok", "store": "postgres"}
 ```
 
-`run_id` is the activation receipt's. `pending_projection` is the number of
+`run_id` is the activation receipt's.
+
+### Bundles from an earlier schema version
+
+A bundle records the schema version it was taken at as its migration
+history and definition digest; the format stays `cairn.backup/v2`. Restore
+accepts a bundle whose history is exactly this release's packaged history
+up to some version and whose definition digest is that version's pin. It
+checks the archive's tables against that version's table set, loads the
+archive at that version, and then, in the same owner transaction that
+checks the loaded state, seeds the gate and applies the grants, applies
+every pending step as `cairn store migrate` would, under the lease restore
+already holds. The steps' history rows carry the restore's time. The
+grants, verification and activation then see the head, as for a bundle at
+the head. A bundle at the head applies no step.
+
+Restore refuses, as `bundle_incompatible` and before it stages the archive,
+a bundle from a later release (a history past this release's head), a
+history that is not this release's packaged prefix, and a definition digest
+that is not its version's pin. An archive whose tables are not its
+version's set is `archive_invalid`, before the lease. Neither changes the
+target (`fix_and_retry`). To restore a later release's bundle, use that
+release.
+
+The load and the steps are two transactions. A step that fails, or whose
+result differs from its pin, rolls back the whole post-load transaction:
+restore reports `post_load_failed` (`restore_target_dirty`), and the target
+holds the loaded bundle at its own version, with no gate row, no grants and
+no activation receipt; start-up refuses it (`catalogue_schema_behind`).
+Do not run `cairn store migrate` on it: drop it, create it again empty,
+and restore again, with this release once the cause is fixed or with the
+release that took the bundle. A lost reply to that transaction's commit is
+settled as for any post-load commit (`post_load_outcome_unknown` or, once
+known committed, restore continues), and an interrupt is held for the
+settlement as described above; the steps commit with the grants and the
+gate or not at all. `pending_projection` is the number of
 projection rows the source still had queued when the backup was taken. If
 the target was activated but this line could not be written, the command
 prints
@@ -483,7 +535,9 @@ is in an unknown state, and the owner checks below decide it.
 
 An engine refusal prints one line on standard error, with sorted keys:
 `{"code": "<code>", "recovery": "<recovery>", "status": "error"}`, and
-`detail` for `postgres_version_unsupported` (the versions found) and for an
+`detail` for `postgres_version_unsupported` (the versions found), for
+`target_not_empty` caused by event triggers (`event_triggers=` and their
+names, quoted as identifiers where needed, separated by `, `) and for an
 unknown activation outcome (`run_id=<run_id> archive_sha256=<digest>`).
 
 **The `recovery` the command prints is authoritative.** When restore
@@ -519,7 +573,7 @@ The `recovery` values:
 |---|---|---|
 | `archive_invalid`, `bundle_incompatible`, `bundle_unreadable`, `credentials_unavailable`, `digest_mismatch`, `load_failed`, `manifest_invalid`, `postgres_version_unsupported`, `provenance_unattested`, `restore_called_while_handling_error`, `stage_failed`, and the `tool_` codes except the two below | 4 | `fix_and_retry` |
 | `tool_failed`, `tool_timeout` | 3 | `fix_and_retry` |
-| `activation_failed`, `audit_boundary_mismatch`, `catalogue_definition_mismatch`, `catalogue_history_mismatch`, `catalogue_identity_mismatch`, `catalogue_not_migrated`, `catalogue_schema_ahead`, `catalogue_schema_behind`, `post_load_failed`, `store_default_privileges`, `store_durability_invalid`, `store_not_activated`, `store_public_create`, `store_role_defaults`, `target_in_use`, `verification_failed`, `verification_superseded` | 4 | `restore_target_dirty` |
+| `activation_failed`, `audit_boundary_mismatch`, `catalogue_definition_mismatch`, `catalogue_history_mismatch`, `catalogue_identity_mismatch`, `catalogue_not_migrated`, `catalogue_schema_ahead`, `catalogue_schema_behind`, `post_load_failed`, `store_default_privileges`, `store_durability_invalid`, `store_not_activated`, `store_public_create`, `store_role_defaults`, `stored_text_unreadable`, `target_in_use`, `verification_failed`, `verification_superseded` | 4 | `restore_target_dirty` |
 | `post_load_outcome_unknown` | 3 | `restore_target_dirty` |
 | `activation_receipt_conflict` | 4 | `preserve_target` |
 | `restore_report_failed` | 3 | `preserve_target` |
@@ -528,7 +582,8 @@ The `recovery` values:
 | `restore_interrupted`, `internal_error` | 3 | `owner_check_required`, or `fix_and_retry` when the interrupt or failure came before restore started |
 
 `target_not_empty` usually means the configuration names a database that
-already holds a Cairn catalogue. Restore never loads into such a database:
+already holds a Cairn catalogue. With `detail`, it means the database has
+the event triggers named there. Restore never loads into such a database:
 it refuses before the load. Whatever any output says, never drop a
 database you did not create empty for this restore.
 
@@ -620,10 +675,46 @@ Keep the original database, untouched, until the replacement has passed
 rollback point. To roll back, stop and fence Cairn on the restored database
 before starting the original again.
 
-In v3.0.0, invalid UTF-8 in a fact body or invalidation reason
-surfaces as `store_value_unreadable` when the value is read, even after a
-successful `cairn verify`. See the
-[verification limits](postgres-store.md#refusals-as-the-operator-sees-them).
+### A bundle with texts that cannot be read
+
+From v3.2.0, restore refuses a bundle in which a fact body or an
+invalidation reason is not valid UTF-8, as `stored_text_unreadable`:
+
+```json
+{"code": "stored_text_unreadable", "recovery": "restore_target_dirty", "status": "error", "unreadable_texts": {"bodies": 1, "fact_ids": ["<fact_id>"], "facts": 1, "reasons": 0}}
+```
+
+`bodies` and `reasons` count the texts, `facts` the facts they belong to,
+and `fact_ids` names the first 100 of those. The texts themselves are never
+shown. PostgreSQL can only judge them once the bundle is loaded, so the
+target then holds the data without an activation receipt and restore cannot
+continue on it: drop the database you created empty for this restore and
+create it again empty.
+
+If you have a bundle from before the damage, prefer it. Otherwise run the
+same command again on the new empty database with
+`--accept-unreadable-texts`. Restore then loads everything, the damaged
+texts as they are, activates the target, and reports how many cannot be read
+under `unreadable_texts` in its success line; keep that line, because the
+activation receipt has no room for it. The option accepts this finding
+and no other. Afterwards Cairn starts, and `cairn verify` keeps refusing the
+catalogue unless it is given the same option. A bundle taken from the
+restored catalogue needs the option again.
+
+Expect more than failed reads of the affected facts. While a fact body
+cannot be read, `recall` answers `internal_error` to every query whose scope
+covers that fact, which for a fact at the realm's root is every query in the
+realm, and projection delivery stops when it reaches a queued entry of that
+fact. An invalidation reason that cannot be read fails only a `history` that
+includes its fact.
+
+An earlier release is not a way round the refusal: a release that does not
+package the bundle's schema version refuses it as `bundle_incompatible`.
+
+[Refusals as the operator sees them](postgres-store.md#refusals-as-the-operator-sees-them)
+describes the check and lists every affected fact when there are more than
+100. For a guided installation see
+[When restore stops](guided-installation.md#when-restore-stops).
 
 ### Spend after a restore
 

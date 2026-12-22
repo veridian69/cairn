@@ -600,11 +600,21 @@ def read_evidence(
 
     import httpx
 
+    from cairn.tls import client_context, environment_context
+
     payloads: dict[str, str] = {}
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     deadline = time.monotonic() + wait_s
     pending = set(ids)
-    with httpx.Client(base_url=endpoint, headers=headers, timeout=10) as http:
+    context = environment_context() or client_context()
+    # No proxies: the endpoint is this host's own.
+    with httpx.Client(
+        base_url=endpoint,
+        headers=headers,
+        timeout=10,
+        verify=context,
+        trust_env=False,
+    ) as http:
         while pending and time.monotonic() < deadline:
             for evidence_id in sorted(pending):
                 frame = http.post("/v1/mcp", json={

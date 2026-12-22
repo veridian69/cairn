@@ -43,6 +43,7 @@ from openai import (
     OpenAIError,
 )
 
+from cairn.projection.adapter import ProviderFault
 from cairn.projection.models import (
     EMBEDDING_DIMENSION,
     EMBEDDING_ENDPOINT,
@@ -51,6 +52,7 @@ from cairn.projection.models import (
 )
 from cairn.runtime.config import OPENAI_API_KEY_FILE, SemanticConfig
 from cairn.runtime.logging import contain_dependency_loggers
+from cairn.tls import environment_context
 
 # Well above the slowest query seen against the real provider.
 QUERY_SECONDS = 3.0
@@ -96,6 +98,7 @@ EmbeddingCode = Literal[
 
 class EmbeddingError(Exception):
     """A closed code, and for a refused environment the variable's name only.
+    ``fault`` says what the failure means for the next request, where known.
 
     Raised outside the ``except`` block that handled the SDK's or the
     transport's exception, so that exception is never its cause or context.
@@ -103,10 +106,34 @@ class EmbeddingError(Exception):
     ``__context__``.
     """
 
-    def __init__(self, code: EmbeddingCode, variable: str | None = None) -> None:
+    def __init__(
+        self,
+        code: EmbeddingCode,
+        variable: str | None = None,
+        *,
+        fault: ProviderFault | None = None,
+    ) -> None:
         self.code: EmbeddingCode = code
         self.variable = variable
+        self.fault: ProviderFault | None = fault
         super().__init__(code if variable is None else f"{code}: {variable}")
+
+
+def _status_fault(status: int) -> ProviderFault | None:
+    """``None`` for what can be either, or is about the key, the account or
+    the endpoint, as 401, 402 and 404 are."""
+    if status in (429, 503):
+        return "unreachable"
+    if status in (400, 413, 422):
+        return "content"
+    return None
+
+
+def _transport_fault(error: BaseException | None) -> ProviderFault | None:
+    """A connection that was never made cannot be about the content."""
+    if isinstance(error, (httpx2.ConnectError, httpx2.ConnectTimeout)):
+        return "unreachable"
+    return None
 
 
 class EmbedderIdentity(Protocol):
@@ -203,8 +230,10 @@ def _transport() -> httpx2.BaseTransport:
     non-empty ``all_proxy`` one, the names matched without regard to case as
     the standard library matches them, the lowercase spelling first when
     several are set; no bypass variable can remove it. Directly when none
-    is set. ``trust_env`` keeps ``SSL_CERT_FILE`` and
-    ``SSL_CERT_DIR`` choosing the trust roots."""
+    is set. ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` still choose the trust
+    roots, of the origin and of an https proxy; given either, httpx2's own
+    context would also honour ``SSLKEYLOGFILE``."""
+    context = environment_context() or httpx2.create_ssl_context(trust_env=False)
     proxy = next(
         (
             value
@@ -216,9 +245,12 @@ def _transport() -> httpx2.BaseTransport:
         ),
         None,
     )
-    if proxy is not None and "://" not in proxy:
-        proxy = f"http://{proxy}"
-    return httpx2.HTTPTransport(proxy=proxy, trust_env=True)
+    if proxy is None:
+        return httpx2.HTTPTransport(verify=context)
+    route = httpx2.Proxy(proxy if "://" in proxy else f"http://{proxy}")
+    if route.url.scheme == "https":
+        route.ssl_context = context
+    return httpx2.HTTPTransport(verify=context, proxy=route)
 
 
 def _timeout(seconds: float) -> httpx2.Timeout:
@@ -243,6 +275,7 @@ class OpenAIBatchEmbedder:
 
     async def create_batch(self, input_data_list: list[str], /) -> list[list[float]]:
         code: EmbeddingCode = "embedding_invalid"
+        fault: ProviderFault | None = None
         try:
             # No dimensions and no encoding_format: the SDK requests base64
             # and decodes float32, and the leading dimensions are kept.
@@ -252,14 +285,16 @@ class OpenAIBatchEmbedder:
             vectors = _checked_vectors(response, len(input_data_list))
         except _Refused as refused:
             code = refused.code
-        except (APIConnectionError, APIStatusError):
-            code = "embedding_unavailable"
+        except APIStatusError as error:
+            code, fault = "embedding_unavailable", _status_fault(error.status_code)
+        except APIConnectionError as error:
+            code, fault = "embedding_unavailable", _transport_fault(error.__cause__)
         except Exception:
             pass
         else:
             if vectors is not None:
                 return vectors
-        raise EmbeddingError(code)
+        raise EmbeddingError(code, fault=fault)
 
 
 def _checked_vectors(response: object, count: int) -> list[list[float]] | None:
@@ -515,12 +550,12 @@ class CompatibleBatchEmbedder:
 
     def _request(
         self, batch: list[str]
-    ) -> tuple[EmbeddingCode | None, list[list[float]]]:
+    ) -> tuple[EmbeddingError | None, list[list[float]]]:
         headers = {}
         if self._token_file is not None:
             token = _compatible_token(self._credentials, self._token_file)
             if token is None:
-                return "embedding_key_refused", []
+                return EmbeddingError("embedding_key_refused"), []
             headers["Authorization"] = f"Bearer {token}"
         assert self.recipe.endpoint is not None
         try:
@@ -535,14 +570,15 @@ class CompatibleBatchEmbedder:
             # or induce any redirect handling between batches.
             with closing(self._transport.handle_request(request)) as response:
                 if response.status_code in (401, 403):
-                    return "embedding_key_refused", []
+                    return EmbeddingError("embedding_key_refused"), []
                 if not response.is_success:
-                    return "embedding_unavailable", []
+                    fault = _status_fault(response.status_code)
+                    return EmbeddingError("embedding_unavailable", fault=fault), []
                 vectors = _checked_compatible_vectors(
                     response.read(), self.recipe, len(batch)
                 )
         except _Refused as refusal:
-            return refusal.code, []
+            return EmbeddingError(refusal.code), []
         except httpx2.ConnectError as error:
             # httpcore2 can leave the handshake failure as implicit context.
             cause: BaseException | None = error
@@ -552,20 +588,25 @@ class CompatibleBatchEmbedder:
                 if isinstance(cause, ssl.SSLError) and not isinstance(
                     cause, (ssl.SSLEOFError, ssl.SSLZeroReturnError)
                 ):
-                    return "embedding_tls_refused", []
+                    refused = EmbeddingError(
+                        "embedding_tls_refused", fault="unreachable"
+                    )
+                    return refused, []
                 cause = cause.__cause__ or cause.__context__
-            return "embedding_unavailable", []
-        except httpx2.HTTPError:
-            return "embedding_unavailable", []
+            fault = _transport_fault(error)
+            return EmbeddingError("embedding_unavailable", fault=fault), []
+        except httpx2.HTTPError as error:
+            fault = _transport_fault(error)
+            return EmbeddingError("embedding_unavailable", fault=fault), []
         except (ValueError, RecursionError):
-            return "embedding_invalid", []
+            return EmbeddingError("embedding_invalid"), []
         if vectors is None:
-            return "embedding_invalid", []
+            return EmbeddingError("embedding_invalid"), []
         return None, vectors
 
     def _embed(
         self, inputs: list[str]
-    ) -> tuple[EmbeddingCode | None, list[list[float]]]:
+    ) -> tuple[EmbeddingError | None, list[list[float]]]:
         prepared: list[tuple[str, int]] = []
         try:
             for text in inputs:
@@ -573,16 +614,16 @@ class CompatibleBatchEmbedder:
                     type(text) is not str
                     or not 1 <= len(text) <= self.recipe.max_input_bytes
                 ):
-                    return "embedding_input_refused", []
+                    return EmbeddingError("embedding_input_refused"), []
                 prefixed = self._prefix + text
                 size = len(prefixed.encode("utf-8"))
                 if size > self.recipe.max_input_bytes:
-                    return "embedding_input_refused", []
+                    return EmbeddingError("embedding_input_refused"), []
                 prepared.append((prefixed, size))
         except UnicodeError:
-            return "embedding_input_refused", []
+            return EmbeddingError("embedding_input_refused"), []
         if not prepared:
-            return "embedding_input_refused", []
+            return EmbeddingError("embedding_input_refused"), []
         batch: list[str] = []
         vectors: list[list[float]] = []
         size = 0
@@ -590,24 +631,24 @@ class CompatibleBatchEmbedder:
             if batch and (
                 len(batch) == self.batch_texts or size + length > self.batch_bytes
             ):
-                code, result = self._request(batch)
-                if code is not None:
-                    return code, []
+                failure, result = self._request(batch)
+                if failure is not None:
+                    return failure, []
                 vectors.extend(result)
                 batch, size = [], 0
             batch.append(text)
             size += length
-        code, result = self._request(batch)
-        if code is not None:
-            return code, []
+        failure, result = self._request(batch)
+        if failure is not None:
+            return failure, []
         vectors.extend(result)
         return None, vectors
 
     async def create_batch(self, input_data_list: list[str], /) -> list[list[float]]:
-        code, vectors = self._embed(input_data_list)
+        failure, vectors = self._embed(input_data_list)
         del input_data_list
-        if code is not None:
-            raise EmbeddingError(code)
+        if failure is not None:
+            raise failure
         return vectors
 
 

@@ -49,7 +49,7 @@ from cairn.evidence.adapter import AtticAdapter, SearchRepairing
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.operations.metrics import Metrics
 from cairn.projection.adapter import IndexAdapter
-from cairn.projection.delivery import deliver_projection_outbox
+from cairn.projection.delivery import DeliveryPosition, deliver_projection_outbox
 from cairn.projection.repair import coverage_auditor, repair_index, rows_remain
 from cairn.runtime.logging import LogEvent, SafeLogger
 
@@ -152,8 +152,10 @@ async def run_delivery_loop(
     rolls straight into the next pass; the interval paces only an idle
     queue — or a stalled one, because remaining rows with *nothing*
     delivered is an adapter outage, and continuing immediately would
-    hammer a dead adapter in a hot loop. A change the watcher finds ends
-    the wait at once.
+    hammer a dead adapter in a hot loop. A projection run that the
+    embedding provider cut short counts as stalled whatever it delivered
+    first: a rate limit lets a few requests through and refuses the rest. A
+    change the watcher finds ends the wait at once.
 
     I-99: an index that can audit its own coverage gets one
     targeted repair of at most ``repair_cap`` facts before the first
@@ -239,6 +241,7 @@ async def _deliver(
     auditor = coverage_auditor(index) if index is not None else None
     audited = auditor is None or repair_cap <= 0
     affected: frozenset[str] | None = None
+    position = DeliveryPosition()
     while True:
         changed = state.changed
         if state.refused:
@@ -272,6 +275,7 @@ async def _deliver(
             chunk_size=chunk_size,
             metrics=metrics,
             logger=logger,
+            position=position,
         )
         if state.held and index is not None and sample_held is not None:
             await _guarded(sample_held, LogEvent.PROJECTION_DELIVERY_FAILED, logger)
@@ -299,6 +303,7 @@ async def _drain_once(
     chunk_size: int = 1,
     metrics: Metrics | None,
     logger: SafeLogger | None,
+    position: DeliveryPosition | None = None,
 ) -> tuple[int, int]:
     """One pass over both queues. Evidence first: exact evidence is custody
     the catalogue has already promised, where a projection row only affects
@@ -312,8 +317,11 @@ async def _drain_once(
     remaining (decision 11).
 
     Returns the pass's total ``(delivered, remaining)`` across both queues
-    so the loop can pace itself; a drain that raised contributes nothing to
-    either, which reads as a stall and keeps the interval in force.
+    so the loop can pace itself; a drain that raised, or a projection run
+    that ended early because the embedding provider stopped serving,
+    contributes nothing to either, which reads as a stall and keeps the
+    interval in force.
+    ``position`` is where projection resumes (I-78 as amended).
     """
     delivered = 0
     remaining = 0
@@ -347,19 +355,16 @@ async def _drain_once(
                 transactions,
                 index,
                 clock=clock,
-                # P-86: the deliverer's own default fetch ceiling of 100
-                # capped the effective chunk at min(chunk_size, 100); a
-                # configured chunk above it now takes effect, and the
-                # historic ceiling holds for anything smaller.
+                # ``chunk_size`` is only a read size, and at least 100.
                 limit=max(100, chunk_size),
-                chunk_size=chunk_size,
                 metrics=metrics,
                 logger=logger,
+                position=position,
             ),
             LogEvent.PROJECTION_DELIVERY_FAILED,
             logger,
         )
-        if projection_report is not None:
+        if projection_report is not None and not projection_report.stopped:
             delivered += projection_report.delivered
             remaining += projection_report.remaining
     return delivered, remaining

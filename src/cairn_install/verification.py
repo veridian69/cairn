@@ -5,11 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import ssl
 import time
 import tomllib
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 from uuid import UUID, uuid4
 
 from cairn_install.core import (
@@ -61,8 +68,11 @@ def request(
         headers["Content-Type"] = "application/json"
     if key:
         headers["Idempotency-Key"] = key
+    # The request is plain HTTP on loopback. Without a context of its own,
+    # urllib's unused HTTPS handler would open the SSLKEYLOGFILE file.
+    https = HTTPSHandler(context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
     try:
-        with build_opener(ProxyHandler({}), NoRedirect()).open(
+        with build_opener(ProxyHandler({}), NoRedirect(), https).open(
             Request(url, data=data, headers=headers), timeout=10
         ) as response:
             raw = response.read(MAX_OUTPUT + 1)

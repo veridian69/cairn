@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -302,17 +302,20 @@ async def test_the_denial_fingerprints_what_was_presented(
     presentations of one bad token hash alike, and the token itself never
     enters the event. Inherited from ``authenticate_request``, asserted
     here because "inherited" is a claim about wiring."""
-    presented = "Bearer not-a-token"
+    unknown = mint_token(uuid4(), lambda count: bytes(range(count))).text
+    presented = f"Bearer {unknown}"
 
     config = make_config(tmp_path)
     async with running(build_application(config)) as client:
-        for _ in range(2):
-            await post(client, content=json.dumps(PING), authorization=(presented,))
+        for header in (presented, presented, "Bearer not-a-token"):
+            await post(client, content=json.dumps(PING), authorization=(header,))
 
-    first, second = audit_events(config.paths.data)
+    first, second, malformed = audit_events(config.paths.data)
     expected = hashlib.sha256(presented.encode()).hexdigest()
     assert first["safe_request_fingerprint"] == expected
     assert second["safe_request_fingerprint"] == expected
+    # A value that is no token of Cairn's may be a password.
+    assert malformed["safe_request_fingerprint"] is None
 
 
 @pytest.mark.anyio

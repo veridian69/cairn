@@ -17,6 +17,8 @@ import pytest
 from cairn_install import cli, garden, garden_backup, garden_upgrade, workflow
 from cairn_install.core import Context, InstallError, open_context
 
+from .record_support import garden_options, journal, release
+
 
 class World:
     def __init__(self) -> None:
@@ -44,6 +46,9 @@ class World:
     def garden_start(self) -> None:
         self.running = True
         self.hit("start")
+
+    def garden_crash(self) -> str | None:
+        return None
 
     def garden_open_endpoint(self) -> None:
         self.hit("open")
@@ -138,7 +143,7 @@ class Env:
             },
         ) as ctx:
             ctx.state["status"] = "verified"
-            ctx.state["garden"] = {"source": {"version": "0.8.0"}}
+            ctx.state["garden"] = {"options": garden_options(), "source": release()}
             for path, content in {
                 ctx.root / "garden/host.json": self.world.host.decode(),
                 ctx.root / "garden/tls/server.crt": "fixture cert",
@@ -198,10 +203,10 @@ def test_archive_is_accepted_and_tampering_rejected(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = Env(tmp_path, monkeypatch)
-    options = {
-        "kubernetes_service_type": "LoadBalancer" if explicit else "ClusterIP",
-        "allowed_cidrs": ["192.0.2.0/24"] if explicit else [],
-    }
+    options = garden_options(
+        kubernetes_service_type="LoadBalancer" if explicit else "ClusterIP",
+        allowed_cidrs=["192.0.2.0/24"] if explicit else [],
+    )
     env.update(lambda state: state["garden"].update(options=options))
     result = env.run()
     archive = Path(result["archive"])
@@ -430,7 +435,7 @@ def test_version_refusal_has_no_mutations(
 ) -> None:
     env = Env(tmp_path, monkeypatch)
     if recorded:
-        env.update(lambda state: state["garden"].update(source={"version": version}))
+        env.update(lambda state: state["garden"].update(source=release(version)))
     else:
         # Installed with Cairn: the version comes from the proven back-fill.
         env.update(lambda state: state["garden"].pop("source"))
@@ -720,7 +725,16 @@ def test_history_retains_ten_receipts_without_deleting_archives(
     env = Env(tmp_path, monkeypatch)
     env.update(
         lambda state: state["garden"].update(
-            backups=[{"id": str(index), "archive": str(index)} for index in range(12)]
+            backups=[
+                {
+                    "id": str(index),
+                    "archive": str(index),
+                    "sha256": "a" * 64,
+                    "at": "2026-12-22T00:00:00.000000Z",
+                    "snapshot_id": f"snapshot-{index}",
+                }
+                for index in range(12)
+            ]
         )
     )
     result = env.run()
@@ -739,7 +753,7 @@ def test_pending_other_operation_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     env = Env(tmp_path, monkeypatch)
-    env.update(lambda state: state["garden"].update({operation: {"phase": "recorded"}}))
+    env.update(lambda state: state["garden"].update({operation: journal(operation)}))
     before = env.state()
     with pytest.raises(InstallError, match="in progress"):
         env.run()

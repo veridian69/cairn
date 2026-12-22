@@ -29,6 +29,8 @@ from cairn.catalogue import pg_secrets
 from cairn.catalogue.migration_common import Created, Current, Migrated
 from cairn.catalogue.pg_definition import SCHEMAS
 from cairn.catalogue.pg_migration import (
+    _OTHERS_CHANGE,
+    _RUN_AGAIN,
     EXTENSION_STATE,
     EXTENSION_VERSION,
     LEASE_KEY,
@@ -82,8 +84,8 @@ class PgProvisionError(ProvisionError):
     ) -> None:
         super().__init__(code, exit_code)
         self.missing_usage = missing_usage
-        # The runner's own remedy text for catalogue_schema_ahead, built from
-        # two version numbers and fixed text: never a server message.
+        # The runner's own remedy text: fixed, or for catalogue_schema_ahead
+        # built from two version numbers. Never a server message.
         self.hint = hint
 
 
@@ -139,12 +141,15 @@ def _provisioning_failure(error: BaseException) -> BaseException:
         status = (
             3 if error.code.endswith(("_connection_failed", "_outcome_unknown")) else 4
         )
-        hint = (
-            error.detail
-            if isinstance(error, PgMigrationError)
-            and error.code == "catalogue_schema_ahead"
-            else None
-        )
+        hint = None
+        if isinstance(error, PgMigrationError):
+            if error.code == "catalogue_schema_ahead":
+                hint = error.detail
+            elif (
+                error.code == "migration_leaves_schemas"
+                and error.detail in _OTHERS_CHANGE
+            ):
+                hint = _RUN_AGAIN
         return PgProvisionError(error.code, status, hint=hint)
     if isinstance(error, (ConfigError, LeaseError)):
         return PgProvisionError(error.code, 3)

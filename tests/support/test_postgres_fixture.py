@@ -946,13 +946,13 @@ def test_the_template_is_built_by_the_runner_as_the_owner_role(
             "WHERE nspname IN ('cairn', 'cairn_index')"
         ).fetchall()
         recorded = connection.execute(
-            "SELECT version, name FROM cairn.schema_migrations"
+            "SELECT version, name FROM cairn.schema_migrations ORDER BY version"
         ).fetchall()
         metadata = connection.execute(
             "SELECT count(*) FROM cairn.catalogue_metadata"
         ).fetchone()
     assert owners == [(pg_catalogue.OWNER,)]
-    assert recorded == [(1, "baseline")]
+    assert recorded == [(1, "baseline"), (2, "drop_projection_caches")]
     assert metadata == (0,)
 
 
@@ -1407,7 +1407,7 @@ class FakeDocker(pg.Docker):
         self.removed: list[str] = []
 
     def labelled(self, *labels: str) -> list[tuple[str, str, str]]:
-        assert labels == (pg.TOOL_LABEL,)
+        assert labels == pg.SWEEP_LABELS
         return self.rows
 
     def remove(self, identifiers: list[str]) -> None:
@@ -1506,13 +1506,56 @@ class InspectingDocker(pg.Docker):
         self.removed.extend(identifiers)
 
 
+def _swept() -> dict[str, str]:
+    """The labels of a container this user started with this tool."""
+    return dict(label.split("=", 1) for label in pg.SWEEP_LABELS)
+
+
+def test_the_sweep_takes_only_this_users_containers_of_this_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Against a fake inventory in which every owner is gone: another tool
+    value or user, or a container without one of the labels, is never
+    removed."""
+    fake = _fake_client(tmp_path)
+    for name, value in fake.environment.items():
+        monkeypatch.setenv(name, value)
+    ours = {**_swept(), pg.OWNER_LABEL: _owner(pid=5001)}
+    inventory = {"ours": ours}
+    for key in (pg.TOOL_LABEL, pg.UID_LABEL):
+        inventory[f"other-{key}"] = {**ours, key: ours[key] + "0"}
+        inventory[f"without-{key}"] = {k: v for k, v in ours.items() if k != key}
+    for name, labels in inventory.items():
+        identifier = secrets.token_hex(32)
+        (fake.state / "containers" / f"{identifier}.json").write_text(
+            json.dumps(
+                {"Id": identifier, "Name": f"/{name}", "Config": {"Labels": labels}}
+            )
+        )
+    docker = pg.find_docker()
+    assert isinstance(docker, pg.Docker), docker
+    assert Path(docker.binary).is_relative_to(tmp_path)
+    said: list[str] = []
+    no_state: dict[int, pg.ProcessState] = {}
+    pg.sweep(
+        docker,
+        ME,
+        said.append,
+        kill=_kill_for({5001: ProcessLookupError}),
+        stat=no_state.get,
+    )
+    left = {container["Name"].removeprefix("/") for container in fake.containers()}
+    assert left == set(inventory) - {"ours"}
+    assert said == ["removed ours: its owner has gone"]
+
+
 def test_a_label_cannot_forge_a_container_for_the_sweep() -> None:
     stale, victim = "a" * 64, "b" * 64
     forged = f"x\n{victim}\tvictim\t{_owner(pid=5001)}"
     document = {
         "Id": stale,
         "Name": "/cairn-test-forged",
-        "Config": {"Labels": {pg.TOOL_LABEL: "1", pg.OWNER_LABEL: forged}},
+        "Config": {"Labels": {**_swept(), pg.OWNER_LABEL: forged}},
     }
     fake = InspectingDocker(stale + "\n", json.dumps([document]))
     said: list[str] = []
@@ -1637,8 +1680,7 @@ def test_the_sweep_keeps_a_container_while_its_owner_lives_then_removes_it(
             "never",
             "--name",
             stale,
-            "--label",
-            f"{pg.TOOL_LABEL}=1",
+            *(part for each in pg.SWEEP_LABELS for part in ("--label", each)),
             "--label",
             f"{pg.OWNER_LABEL}={label}",
             pg.IMAGE,
@@ -1851,6 +1893,208 @@ def test_the_gate_refuses_a_selection_without_postgres_tests(
     assert "the selection holds no test marked postgres" in _output(result)
     if workers:
         assert "1 passed" in result.stdout, _output(result)
+
+
+# Docker is unavailable to the inner runs below unless they fake it.
+_GATE_TESTS = """\
+import pytest
+from support import postgres as pg
+
+def test_plain():
+    pass
+
+@pytest.mark.postgres
+def test_marked_only():
+    pass
+
+@pytest.mark.postgres
+def test_marked_only_fails():
+    assert False
+
+@pytest.mark.postgres
+def test_skips_itself():
+    pytest.skip("not here")
+
+@pytest.mark.postgres
+@pytest.mark.skipif(True, reason="not here")
+def test_skipped_by_mark():
+    pass
+
+def test_served(postgres_server):
+    pass
+
+def test_served_then_fails(postgres_server):
+    assert False
+
+def test_served_then_skips(postgres_server):
+    pytest.skip("not here")
+
+def test_served_then_xfails(postgres_server):
+    pytest.xfail("known")
+
+@pytest.mark.postgres
+def test_served_at_run_time(request):
+    request.getfixturevalue("postgres_server")
+
+@pytest.fixture(scope="session")
+def for_session(pytestconfig):
+    return pg.server_for(pytestconfig, "for_session")
+
+@pytest.fixture(scope="module")
+def for_module(for_session):
+    return for_session
+
+@pytest.fixture(scope="module")
+def asks_at_run_time(request):
+    return request.getfixturevalue("for_session")
+
+@pytest.fixture(scope="module")
+def innocent():
+    return None
+
+@pytest.mark.postgres
+def test_earlier_skips(for_module, innocent):
+    pytest.skip("not here")
+
+@pytest.mark.postgres
+def test_dynamic_skips(asks_at_run_time):
+    pytest.skip("not here")
+
+@pytest.mark.postgres
+def test_dynamic_passes(asks_at_run_time):
+    pass
+
+@pytest.mark.postgres
+def test_later_passes(for_module):
+    pass
+
+@pytest.mark.postgres
+def test_later_asks_at_run_time(request):
+    request.getfixturevalue("for_module")
+
+@pytest.mark.postgres
+def test_later_innocent(innocent):
+    pass
+
+@pytest.mark.postgres
+def test_own_server():
+    assert isinstance(pg.find_docker(), pg.Docker)
+
+@pytest.mark.postgres
+def test_announces_its_own_server():
+    pg.own_server()
+"""
+
+# A server that is there to be handed out, though nothing answers on it.
+_FAKE_SERVER = """\
+from support import postgres as pg
+
+pg.Controller.start = lambda self: pg.Address("127.0.0.1", 1, "p" * 48, "x")
+pg.Server.ready = lambda self: None
+"""
+
+_NOT_RUN = "no test marked postgres ran on a server"
+# One worker gets a whole file, so that its tests share their scoped fixtures.
+_BOTH_WAYS = pytest.mark.parametrize(
+    "workers", [(), ("-n", "2", "--dist", "loadfile")], ids=["serial", "xdist"]
+)
+
+
+def _exactly(*names: str) -> tuple[str, ...]:
+    return tuple(f"test_inner.py::test_{name}" for name in names)
+
+
+@_BOTH_WAYS
+@pytest.mark.parametrize(
+    ("selected", "status", "refused"),
+    [
+        (["skips_itself"], 4, True),
+        (["skipped_by_mark"], 4, True),
+        (["plain", "skips_itself", "skipped_by_mark"], 4, True),
+        # The mark alone is no evidence, not beside a served test that skipped
+        # and not beside one that shares a fixture with it.
+        (["marked_only"], 4, True),
+        (["served_then_skips"], 4, True),
+        (["served_then_xfails"], 4, True),
+        (["marked_only", "served_then_skips"], 4, True),
+        (["earlier_skips", "later_innocent"], 4, True),
+        (["served"], 0, False),
+        (["served_at_run_time"], 0, False),
+        (["announces_its_own_server"], 0, False),
+        (["marked_only", "served", "skips_itself"], 0, False),
+        # The module's and the session's fixtures were given the server for
+        # the first test, which skips.
+        (["earlier_skips"], 4, True),
+        (["earlier_skips", "later_passes"], 0, False),
+        (["earlier_skips", "later_asks_at_run_time"], 0, False),
+        # Nothing in the test that passes names the fixture that was given the
+        # server, whether that one was set up inside its own or before it.
+        (["dynamic_skips", "dynamic_passes"], 0, False),
+        (["earlier_skips", "dynamic_skips", "dynamic_passes"], 0, False),
+        # A failure is a run, and the exit status is the failure's own.
+        (["served_then_fails", "skips_itself"], 1, False),
+        (["marked_only_fails"], 1, False),
+    ],
+    ids=lambda value: "+".join(value) if isinstance(value, list) else None,
+)
+def test_the_gate_requires_a_test_that_ran_on_a_server(
+    tmp_path: Path,
+    recording: tuple[dict[str, str], Path],
+    workers: tuple[str, ...],
+    selected: list[str],
+    status: int,
+    refused: bool,
+) -> None:
+    """Without the variable the same selections pass, but for a test that
+    itself fails."""
+    extra, _ = recording
+    inner = _project(tmp_path, _GATE_TESTS, conftest=_FAKE_SERVER)
+    nodes = _exactly(*selected)
+    gated = _run(inner, *nodes, *workers, extra={**extra, pg.REQUIRE_ENV: "1"})
+    assert gated.returncode == status, _output(gated)
+    assert (_NOT_RUN in _output(gated)) == refused, _output(gated)
+    free = _run(inner, *nodes, *workers, extra=extra)
+    assert free.returncode == (1 if status == 1 else 0), _output(free)
+    assert _NOT_RUN not in _output(free), _output(free)
+
+
+@_BOTH_WAYS
+@pytest.mark.parametrize("available", [False, True], ids=["no docker", "docker"])
+def test_a_test_with_a_server_of_its_own_satisfies_the_gate(
+    tmp_path: Path, workers: tuple[str, ...], available: bool
+) -> None:
+    """One that finds Docker itself, as the Compose tests do, asks no fixture
+    of this plugin for a server."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "docker", f"#!/bin/sh\nexit {int(not available)}\n")
+    extra = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        pg.REQUIRE_ENV: "1",
+    }
+    inner = _project(tmp_path, _GATE_TESTS, conftest=_FAKE_SERVER)
+    result = _run(inner, *_exactly("own_server"), *workers, extra=extra)
+    assert result.returncode == (0 if available else 1), _output(result)
+    assert _NOT_RUN not in _output(result), _output(result)
+
+
+@_BOTH_WAYS
+def test_the_gate_leaves_a_run_that_ran_no_tests_its_own_status(
+    tmp_path: Path, recording: tuple[dict[str, str], Path], workers: tuple[str, ...]
+) -> None:
+    """Listing tests or fixtures runs none, and a collection error stops the
+    run: the gate judges neither."""
+    extra = {**recording[0], pg.REQUIRE_ENV: "1"}
+    inner = _project(tmp_path, _GATE_TESTS)
+    for listing in ("--collect-only", "--fixtures"):
+        listed = _run(inner, listing, "-k", "skips_itself", *workers, extra=extra)
+        assert listed.returncode == 0, _output(listed)
+        assert _NOT_RUN not in _output(listed), _output(listed)
+    (inner.root / "test_broken.py").write_text("raise RuntimeError('broken')\n")
+    broken = _run(inner, "-k", "skips_itself", *workers, extra=extra)
+    assert broken.returncode in (1, 2), _output(broken)
+    assert "RuntimeError: broken" in _output(broken)
+    assert _NOT_RUN not in _output(broken), _output(broken)
 
 
 def test_no_password_in_the_server_repr_or_any_refusal() -> None:

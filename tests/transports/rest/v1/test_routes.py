@@ -395,6 +395,8 @@ class _CountingAuthority(CairnAuthority):
         supersedes: tuple[Supersede | None, ...] = (),
         descriptors: tuple[Descriptors | None, ...] = (),
         advise: bool = False,
+        index_facts: bool = False,
+        hide_realm: bool = False,
     ) -> MutationOutcome[AssertionIngested]:
         cls = type(self)
         with cls.lock:
@@ -412,6 +414,8 @@ class _CountingAuthority(CairnAuthority):
                 supersedes=supersedes,
                 descriptors=descriptors,
                 advise=advise,
+                index_facts=index_facts,
+                hide_realm=hide_realm,
             )
         finally:
             with cls.lock:

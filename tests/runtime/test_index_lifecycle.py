@@ -100,11 +100,6 @@ class RecordingIndex:
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:

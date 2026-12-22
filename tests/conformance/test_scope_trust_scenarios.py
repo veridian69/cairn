@@ -6,6 +6,7 @@ TRUST-01–03) live in ``test_retrieval_scenarios.py``, which slice 6 made
 applicable.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from support.catalogue_fixture import Catalogue
 # synthetic positive that trips cairn.secret/v2/provider-token (see
 # tests/transports/v1/test_auth.py), never a real credential.
 AWS_EXAMPLE_KEY = "AKIATTD4UVLFC705B0VV"
+_AUDIT_INSERT = re.compile(r"insert\s+into\s+(?:cairn\.)?audit_events\b", re.IGNORECASE)
 
 
 @scenario("SCOPE-06")
@@ -205,12 +207,14 @@ async def test_trust_06_suspected_secret_is_rejected_not_classified(
 ) -> None:
     """Suspected secret material is rejected rather than classified: the
     custody screen refuses the fact, nothing reaches custody, and the
-    denial names the rule without the content."""
+    denial names the rule without the content. The recording runs inside
+    the started server, around the ingest alone, and must hold the
+    request's own denial: the audit insert that carries its reason code."""
     instance = Instance(tmp_path, "TRUST-06", catalogue=catalogue)
     token = instance.add_actor(segments=[REPO], operations=["ingest"])
 
-    with catalogue_scan.recording(instance.data_path) as sent:
-        async with serve(instance, transport) as running:
+    async with serve(instance, transport) as running:
+        with catalogue_scan.recording(instance.data_path) as sent:
             outcome = await running.client.ingest(
                 ingest_body(facts=[{"body": f"the key is {AWS_EXAMPLE_KEY}"}]),
                 credential=token,
@@ -227,6 +231,12 @@ async def test_trust_06_suspected_secret_is_rejected_not_classified(
     deny = instance.events("realm")[-1]
     assert deny["outcome"] == "deny"
     assert deny["reason_code"] == "secret_provider_token"
+    # The request's own traffic was heard: its denial's audit insert.
+    assert [
+        text
+        for text in sent.carrying(b"secret_provider_token")
+        if _AUDIT_INSERT.search(text)
+    ]
     # Nothing reached custody: check committed rows, statement text and
     # bound values sent by the server's store.
     instance.assert_absent(AWS_EXAMPLE_KEY.encode())

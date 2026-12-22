@@ -350,17 +350,24 @@ class CairnMemoryPages:
                         fetch, actor, cid, "invalid_query", command.scope
                     )
                 memory._screen_text(
-                    fetch, actor, command.query, cid, ACTION, scope=command.scope
+                    fetch,
+                    actor,
+                    "query",
+                    command.query,
+                    cid,
+                    ACTION,
+                    scope=command.scope,
                 )
             on_invalid = memory._semantic_failure(cid)
             semantic = memory._semantic(command.query, command.scope, on_invalid)
+            too_small: _Detailed | None = None
             for connection, disclosed, held in memory._disclosures(
                 semantic,
                 lambda fetch: memory._access(
                     fetch, actor, command.scope, now, cid, ACTION
                 ),
             ):
-                semantic = disclosed
+                semantic, too_small = disclosed, None
                 fetch = fetch_from(connection)
                 grants, ceiling = memory._access(
                     fetch, actor, command.scope, now, cid, ACTION
@@ -424,12 +431,15 @@ class CairnMemoryPages:
                     command.trust_filters,
                 )
                 if isinstance(page, PageBudgetTooSmall):
-                    raise _Detailed(
+                    # Raised only after the loop: the size is a record's, so
+                    # the authority re-check must pass before it is told.
+                    too_small = _Detailed(
                         self._invalid(
                             fetch, actor, cid, "page_budget_too_small", command.scope
                         ),
                         page,
                     )
+                    continue
                 binding = Binding(
                     instance_id(fetch),
                     actor.principal_id,
@@ -445,7 +455,9 @@ class CairnMemoryPages:
                     selection_complete,
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
-            assert not isinstance(page, PageBudgetTooSmall)  # raised in the loop
+            if too_small is not None:
+                raise too_small
+            assert not isinstance(page, PageBudgetTooSmall)  # raised above
             # R4: a snapshot exists only when there is somewhere to continue to.
             snapshot: Snapshot | None = None
             token: str | None = None

@@ -28,6 +28,7 @@ from cairn.client.profiles import (
     load_profile,
 )
 from cairn.client.turn_receipts import ReceiptJournal
+from cairn.tls import client_context
 
 DESCRIPTIONS = {
     "check": "Inspect the configured instance/principal and exact scope before content. No endpoint discovery.",
@@ -184,6 +185,7 @@ async def serve(
             **load_access_headers(profile),
         },
         timeout=httpx.Timeout(10),
+        verify=client_context(),
         trust_env=False,
         follow_redirects=False,
     ) as http:

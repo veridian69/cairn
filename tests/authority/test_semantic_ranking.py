@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -723,17 +724,20 @@ def test_shared_v5_source_envelope_is_accepted() -> None:
     assert ranking.validate(document, QUERY, PARTITIONS) is document
 
 
-def test_full_grade_bounds_and_int64_counts_do_not_impose_a_candidate_union_cap() -> (
-    None
-):
+@pytest.mark.parametrize("postgres_recall", [False, True])
+def test_candidates_are_bounded_at_a_full_pooled_and_graded_set_per_partition(
+    postgres_recall: bool,
+) -> None:
+    """The index binds 256 pooled hits and 256 graded facts per partition at
+    most, so with none in both, 512 per partition is the most it returns."""
     api = required_module("cairn.projection.semantic_evidence")
     ranking = required_module("cairn.authority.semantic_ranking")
     partitions = tuple(f"acme\npartition-{i}" for i in range(17))
-    candidate_ids = tuple(UUID(int=i + 1, version=4) for i in range(9000))
+    candidate_ids = tuple(UUID(int=i + 1, version=4) for i in range(17 * 512))
     document = api.SemanticEvidence(
         api.query_sha256(QUERY),
         api.local_representation_sha256(),
-        api.SEARCH_POLICY,
+        api.PG_RECALL_SEARCH_POLICY if postgres_recall else api.SEARCH_POLICY,
         candidate_ids,
         tuple(
             api.PartitionGrades(
@@ -748,7 +752,15 @@ def test_full_grade_bounds_and_int64_counts_do_not_impose_a_candidate_union_cap(
             for p, key in enumerate(partitions)
         ),
     )
-    assert ranking.validate(document, QUERY, partitions) is document
+    validate = partial(ranking.validate, postgres_recall=postgres_recall)
+    assert validate(document, QUERY, partitions) is document
+    for extra in (UUID(int=9999, version=4), candidate_ids[0]):
+        with pytest.raises(api.SemanticEvidenceError):
+            validate(
+                replace(document, candidate_ids=(*candidate_ids, extra)),
+                QUERY,
+                partitions,
+            )
     with pytest.raises(FrozenInstanceError):
         document.search_policy = "changed"
     with pytest.raises(FrozenInstanceError):
@@ -758,7 +770,7 @@ def test_full_grade_bounds_and_int64_counts_do_not_impose_a_candidate_union_cap(
         grades=document.partitions[0].grades + (document.partitions[1].grades[0],),
     )
     with pytest.raises(api.SemanticEvidenceError):
-        ranking.validate(
+        validate(
             replace(document, partitions=(overflow, *document.partitions[1:])),
             QUERY,
             partitions,
@@ -1136,6 +1148,35 @@ def test_ungraded_members_rank_after_graded_and_a_legacy_index_ranks_members_ali
     assert previous.policy == _LEGACY_INDEX_POLICY and not previous.semantic_degraded
     assert [hit.fact.fact_id for hit in previous.hits] == [recent, old]
     assert len(index.calls) == 1
+
+
+def test_a_repeated_candidate_takes_one_membership_place(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One id listed 256 times leaves the partition's other 255 places: the
+    ungraded member listed after it is returned and scored as it is when
+    each id is listed once."""
+    api = required_module("cairn.projection.semantic_evidence")
+    old, recent, _ = seed_state(tmp_path, monkeypatch, "unknown")
+    document = packet(api, old, recent)
+    graded = replace(
+        document.partitions[1],
+        eligible_count=1,
+        grades=(document.partitions[1].grades[0],),
+    )
+    document = replace(document, partitions=(document.partitions[0], graded))
+    for candidates in ((old, recent), (*(old,) * 256, recent)):
+        source = EvidenceSource(replace(document, candidate_ids=candidates))
+        result = graded_memory(tmp_path, source).recall(
+            support._agent_actor(),
+            Recall(support._SCOPE, QUERY, relevant_only=True),
+            correlation_id=support._CORRELATION_ID,
+        )
+        assert isinstance(result, RecallResult) and not result.semantic_degraded
+        assert [(hit.fact.fact_id, hit.relevance_score) for hit in result.hits] == [
+            (old, 0.5),
+            (recent, 0.491935),
+        ]
 
 
 def test_trust_excluded_stale_grade_is_not_bound_or_degraded(

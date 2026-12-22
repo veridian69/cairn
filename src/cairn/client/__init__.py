@@ -31,6 +31,7 @@ from cairn.client.session_types import (
 from cairn.client.types import (
     ConnectionDiagnostics,
     ConnectionStatus,
+    DiagnosticEmbeddingDrift,
     DiagnosticPermissions,
     DurableObservation,
     FrozenJSON,
@@ -51,6 +52,7 @@ __all__ = [
     "ConnectionDiagnostics",
     "ConnectionStatus",
     "CurrentFactSummary",
+    "DiagnosticEmbeddingDrift",
     "DiagnosticPermissions",
     "DurableObservation",
     "DurableMemorySession",

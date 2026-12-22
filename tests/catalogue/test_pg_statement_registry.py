@@ -913,10 +913,9 @@ def test_an_upsert_is_refused(resolver: tool.Resolver) -> None:
     """No statement Cairn sends has had an ON CONFLICT clause since the
     extraction cache was removed (v3.0.0), so the policy admits none."""
     upsert = (
-        "INSERT INTO projection_embedding_cache (cache_key, payload, created_at) "
-        "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
-        "payload = excluded.payload, created_at = excluded.created_at "
-        "WHERE projection_embedding_cache.payload = ?"
+        "INSERT INTO realms (realm_id, created_at) "
+        "VALUES (?, ?) ON CONFLICT(realm_id) DO UPDATE SET "
+        "created_at = excluded.created_at WHERE realms.created_at = ?"
     )
     assert _rule(resolver, upsert) == "node_kind"
 
@@ -1596,7 +1595,7 @@ def _line_of(source: str) -> Iterator[int]:
 
 # The producer sites above the seam: execute and executemany calls whose
 # SQL is their own.
-PRODUCER_SITES = 162
+PRODUCER_SITES = 163
 
 _INDEX = "src/cairn/projection/pg_index.py::PostgresIndex."
 # Each vector statement at its one producer site.
@@ -1655,6 +1654,16 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
             "SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id > ? AND fact_id <= ? ORDER BY fact_id"
         ]
     ): ["src/cairn/catalogue/verification.py::_descriptor_range#2"],
+    json.dumps(
+        [
+            "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
+        ]
+    ): ["src/cairn/catalogue/verification.py::_body_page#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
+        ]
+    ): ["src/cairn/catalogue/verification.py::_reason_page#1"],
     json.dumps(
         [
             "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, descriptor, recorded_at) VALUES (?, ?, ?, ?, ?)"
@@ -2403,8 +2412,8 @@ def test_whole_row_excluded_outside_its_own_target_list_is_refused(
     resolver: tool.Resolver, where: str
 ) -> None:
     sql = (
-        "INSERT INTO projection_embedding_cache (cache_key, payload, created_at) "
-        "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET payload = ? "
+        "INSERT INTO realms (realm_id, created_at) "
+        "VALUES (?, ?) ON CONFLICT(realm_id) DO UPDATE SET created_at = ? "
         f"WHERE {where}"
     )
     # Refused at the ON CONFLICT clause itself, before its whole-row
@@ -2953,8 +2962,11 @@ def test_the_static_check_uses_the_production_lookup() -> None:
     """A pair is registered only as the PostgreSQL store would find it: its
     text looked up gives that shape, and the entry names the site."""
     text = "SELECT 1 FROM evidence_outbox WHERE evidence_id = ? LIMIT 1"
-    site = "src/cairn/authority/evidence_read.py::_read_verified#1"
     shape = normalise(text)[0]
+    # The site as the packaged file names it, whichever function holds the
+    # statement now; the lookup under test has to find the same one.
+    (entry,) = _entries(lambda e: e["text"] == list(shape.segments))
+    site = entry["sites"][0]
     assert tool.unregistered_listed(REGISTRY, {shape: {site}}) == []
     assert tool.unregistered_listed(REGISTRY, {shape: {f"{_M}::good#1"}}) == [
         f"{_M}::good#1: {json.dumps([text])}"

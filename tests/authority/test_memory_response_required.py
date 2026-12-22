@@ -40,7 +40,7 @@ from cairn.client.validation import (
     validate_recall_page,
 )
 from cairn.transports.memory.contracts import openapi_document
-from cairn.transports.memory.models import DiagnoseBody
+from cairn.transports.memory.models import DiagnoseBody, EmbeddingDriftBody
 from cairn.transports.memory.session_models import SessionSnapshotBody
 from cairn.transports.memory.suggestion_translation import suggestion_result
 from cairn.transports.memory.translation import (
@@ -87,7 +87,8 @@ def test_each_response_schema_requires_what_the_client_requires() -> None:
         "ResolutionBody": set(validation._RESOLUTION_FIELDS),
         "SuggestionResultBody": set(suggestion_validation._RESULT_FIELDS),
         "SuggestionBody": set(suggestion_validation._ITEM_FIELDS),
-        "DiagnoseBody": set(DiagnoseBody.model_fields),
+        "DiagnoseBody": set(DiagnoseBody.model_fields) - {"embedding_drift"},
+        "EmbeddingDriftBody": set(EmbeddingDriftBody.model_fields),
         "SessionSnapshotBody": set(SessionSnapshotBody.model_fields),
         "SessionObservationRecordBody": set(session_validation._OBSERVATION_FIELDS),
     }
@@ -96,11 +97,14 @@ def test_each_response_schema_requires_what_the_client_requires() -> None:
     # What stays optional is what the server leaves out when empty or not
     # applicable, and what the client accepts either way.
     optional = {
+        "OmittedBody": set(validation._OMITTED_EXCERPT),
         "RecallFactBody": _RECALL_HIT_OPTIONAL,
         "RecallExcerptHitBody": _RECALL_HIT_OPTIONAL,
         "MemoryFactBody": _FACT_OPTIONAL,
         "PagedMemoryFactBody": _FACT_OPTIONAL,
         "HistoryBody": {"descriptors"},
+        # Present exactly when the request asked for it.
+        "DiagnoseBody": {"embedding_drift"},
     }
     for name in expected:
         assert _optional(name) == optional.get(name, set()), name

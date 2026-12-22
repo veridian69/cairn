@@ -9,8 +9,8 @@ transaction is sufficient — nothing else can be writing to the catalogue
 while ownership is held. The one acquired store serves the identity read
 and the writes.
 
-Refusals decided here (unknown/existing realm, unknown principal, a
-non-current catalogue, an instance-mismatched catalogue) are local command
+Refusals decided here (unknown/existing realm, unknown principal, a label
+another principal already has (``label_exists``), a non-current catalogue, an instance-mismatched catalogue) are local command
 failures, not administration denials: they carry no audit trail of their
 own, and any partial work is rolled back by ``execute_compound`` with no
 residue.
@@ -24,9 +24,11 @@ current.
 On ``CommitAmbiguity``, ``execute_compound`` itself fails closed with
 ``CatalogueTransactionError("commit_outcome_unknown")``, which is left to
 propagate unwrapped. The operator re-runs the command: if the realm now
-exists, ``bootstrap`` refuses with ``realm_exists``; ``recover`` always
-mints a fresh replacement grant (and, on the ``--label`` path, a fresh
-credential) rather than trusting the ambiguous prior attempt.
+exists, ``bootstrap`` refuses with ``realm_exists``; ``recover
+--principal`` always mints a fresh replacement grant rather than trusting
+the ambiguous prior attempt; ``recover --label`` refuses with
+``label_exists`` if that attempt committed, its token lost, and needs a new
+label.
 """
 
 import json
@@ -38,7 +40,7 @@ from uuid import UUID
 
 from cairn.authority.credentials import DATA_OPERATIONS, GrantOperation, PrincipalKind
 from cairn.authority.credentials import mint_token as _mint_token
-from cairn.authority.gate import validate_label, validate_realm_id
+from cairn.authority.gate import label_exists, validate_label, validate_realm_id
 from cairn.catalogue.audit import (
     ZERO_HASH,
     ActionKind,
@@ -49,7 +51,7 @@ from cairn.catalogue.audit import (
     Scope,
 )
 from cairn.catalogue.errors import CatalogueStorageError
-from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.store import CatalogueStore, StoreConstraintViolation
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.runtime.config import CairnConfig
@@ -139,15 +141,8 @@ def bootstrap_realm(
                     correlation_id=uuid_factory(),
                 )
             )
-            transaction.execute(
-                "INSERT INTO principals (principal_id, kind, label, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (
-                    str(principal_id),
-                    PrincipalKind.HUMAN.value,
-                    label,
-                    canonical_timestamp(now),
-                ),
+            _insert_principal(
+                transaction, principal_id=principal_id, label=label, now=now
             )
             transaction.execute(
                 "INSERT INTO credentials "
@@ -255,15 +250,11 @@ def recover_realm(
                 new_credential_id = uuid_factory()
                 minted = _mint_token(new_credential_id, entropy)
                 token = minted.text
-                transaction.execute(
-                    "INSERT INTO principals "
-                    "(principal_id, kind, label, created_at) VALUES (?, ?, ?, ?)",
-                    (
-                        str(target_principal_id),
-                        PrincipalKind.HUMAN.value,
-                        label,
-                        canonical_timestamp(now),
-                    ),
+                _insert_principal(
+                    transaction,
+                    principal_id=target_principal_id,
+                    label=label,
+                    now=now,
                 )
                 transaction.execute(
                     "INSERT INTO credentials "
@@ -346,6 +337,34 @@ def _transactions(
         clock=clock,
         uuid_factory=uuid_factory,
     )
+
+
+def _insert_principal(
+    transaction: CompoundTransaction,
+    *,
+    principal_id: UUID,
+    label: str,
+    now: datetime,
+) -> None:
+    """The new human principal. The label's unique constraint decides: only
+    once it has refused the insert is the label looked up, to tell a taken
+    label (``label_exists``) from any other violation, which propagates."""
+    try:
+        with transaction.attempt():
+            transaction.execute(
+                "INSERT INTO principals (principal_id, kind, label, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    str(principal_id),
+                    PrincipalKind.HUMAN.value,
+                    label,
+                    canonical_timestamp(now),
+                ),
+            )
+    except StoreConstraintViolation:
+        if label_exists(transaction.query, label):
+            raise BootstrapError("label_exists") from None
+        raise
 
 
 def _insert_root_grant(

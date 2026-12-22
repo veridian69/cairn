@@ -121,6 +121,7 @@ def _remember(
         supersedes=tuple(
             None if ids is None else Supersede(ids, reason) for ids in supersedes
         ),
+        hide_realm=True,
     )
 
 
@@ -432,6 +433,7 @@ class _Transition(Enum):
     INVALIDATE_EXPIRED = auto()
     INVALIDATE_REVOKED = auto()
     INVALIDATE_REPLACED = auto()
+    INVALIDATE_AND_RETRIEVE_REVOKED = auto()
     REPLACEMENT_HIDDEN = auto()
     INGEST_REVOKED = auto()
 
@@ -439,6 +441,9 @@ class _Transition(Enum):
 class _ClockStep(Enum):
     BACK_VISIBLE = auto()
     BACK_ACROSS_REPLACEMENT = auto()
+    # The clock was wound back before the request, and stays there.
+    BACK_BEFORE_ADMISSION = auto()
+    BACK_BEFORE_PREDECESSOR = auto()
     FORWARD_ACROSS_REPLACEMENT = auto()
 
 
@@ -446,12 +451,14 @@ _INVALIDATE_TRANSITIONS = {
     _Transition.INVALIDATE_EXPIRED,
     _Transition.INVALIDATE_REVOKED,
     _Transition.INVALIDATE_REPLACED,
+    _Transition.INVALIDATE_AND_RETRIEVE_REVOKED,
 }
 _EXPIRY_TRANSITIONS = {_Transition.INVALIDATE_EXPIRED, _Transition.RETRIEVE_EXPIRED}
 _LOCKED_GRANT_TRANSITIONS = {
     _Transition.RETRIEVE_LOCKED,
     _Transition.INVALIDATE_REVOKED,
     _Transition.INVALIDATE_REPLACED,
+    _Transition.INVALIDATE_AND_RETRIEVE_REVOKED,
     _Transition.REPLACEMENT_HIDDEN,
     _Transition.INGEST_REVOKED,
 }
@@ -585,7 +592,13 @@ def _correct(
 
 
 def _change_grant(path: Path, transition: _Transition) -> None:
-    if transition in {_Transition.INVALIDATE_REVOKED, _Transition.INVALIDATE_REPLACED}:
+    if transition is _Transition.INVALIDATE_AND_RETRIEVE_REVOKED:
+        h._revoke_grant_row(path, h._INVALIDATE_GRANT_ID)
+        h._revoke_grant_row(path, h._RETRIEVE_GRANT_ID)
+    elif transition in {
+        _Transition.INVALIDATE_REVOKED,
+        _Transition.INVALIDATE_REPLACED,
+    }:
         h._revoke_grant_row(path, h._INVALIDATE_GRANT_ID)
     elif transition is _Transition.INGEST_REVOKED:
         h._revoke_grant_row(path, h._INGEST_GRANT_ID)
@@ -693,6 +706,11 @@ def _equivalence_twin(
             original_time = h._NOW + timedelta(minutes=5)
             admission = original_time + timedelta(seconds=1)
             locked = original_time - timedelta(seconds=1)
+        case _ClockStep.BACK_BEFORE_ADMISSION:
+            original_time = h._NOW + timedelta(minutes=5)
+            admission = locked = original_time - timedelta(seconds=1)
+        case _ClockStep.BACK_BEFORE_PREDECESSOR:
+            admission = locked = parse_timestamp(h._TS) - timedelta(seconds=1)
         case _ClockStep.FORWARD_ACROSS_REPLACEMENT:
             original_time = h._NOW + timedelta(minutes=5)
             admission = original_time - timedelta(seconds=1)
@@ -807,7 +825,11 @@ def _equivalence_twin(
         reason = "A changed correction reason" if case.changed_body else _REASON
         if via_correct:
             return _correct(authority, (target,), replacement, key=key, reason=reason)
-        change_reason = case.clock_step is _ClockStep.BACK_ACROSS_REPLACEMENT
+        change_reason = case.clock_step in {
+            _ClockStep.BACK_ACROSS_REPLACEMENT,
+            _ClockStep.BACK_BEFORE_ADMISSION,
+            _ClockStep.BACK_BEFORE_PREDECESSOR,
+        }
         request_bodies = (
             ("A changed replacement body",)
             if case.changed_body and not change_reason
@@ -981,6 +1003,102 @@ def test_accepted_clock_step_difference_from_correct(
     assert _equivalence_twin(
         catalogue, tmp_path / "remember", remember, via_correct=False
     ) != _equivalence_twin(catalogue, tmp_path / "correct", correct, via_correct=True)
+
+
+_SCOPED_DENIAL_ON_THE_INSTANCE_CHAIN = (
+    "instance",
+    str(h._INSTANCE_ID),
+    "deny",
+    "scoped_correction_denied",
+)
+
+
+def test_a_changed_reason_after_a_rewind_conflicts_but_correct_is_refused(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # Contract: with the clock wound back, before admission, to a time at
+    # which the saved replacement is in the future, a remember retry with a
+    # changed reason returns idempotency_conflict, while scoped correct is
+    # refused at admission. Every grant and the predecessor stay visible.
+    case = replace(
+        _SCOPED_DENIAL,
+        seed="invalidate",
+        history="stored-child",
+        clock_step=_ClockStep.BACK_BEFORE_ADMISSION,
+        changed_body=True,
+    )
+    remember = replace(
+        case, code=FailureCode.IDEMPOTENCY_CONFLICT, reason="idempotency_conflict"
+    )
+    # The twin checks where each stopped, by its readings of the clock.
+    remembered = _equivalence_twin(
+        catalogue, tmp_path / "remember", remember, via_correct=False
+    )
+    corrected = _equivalence_twin(
+        catalogue,
+        tmp_path / "correct",
+        replace(case, stops_at_admission=True),
+        via_correct=True,
+    )
+    assert remembered is not None
+    assert corrected is not None
+    assert remembered[:4] == (
+        "realm",
+        _SOURCE.realm,
+        "deny",
+        "idempotency_conflict",
+    )
+    assert corrected[:4] == _SCOPED_DENIAL_ON_THE_INSTANCE_CHAIN
+
+
+def test_a_rewind_past_the_predecessor_denies_remember_before_any_conflict(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # Contract: live grants alone do not keep a predecessor visible. The same
+    # changed retry, with the clock wound back past the predecessor's own
+    # recording time, is denied at admission instead of conflicting.
+    case = replace(
+        _SCOPED_DENIAL,
+        seed="invalidate",
+        history="stored-child",
+        clock_step=_ClockStep.BACK_BEFORE_PREDECESSOR,
+        changed_body=True,
+        stops_at_admission=True,
+    )
+    remembered = _equivalence_twin(
+        catalogue, tmp_path / "remember", case, via_correct=False
+    )
+    corrected = _equivalence_twin(
+        catalogue, tmp_path / "correct", case, via_correct=True
+    )
+    assert remembered is not None
+    assert remembered[:4] == _SCOPED_DENIAL_ON_THE_INSTANCE_CHAIN
+    assert remembered == corrected
+
+
+def test_retrieve_and_invalidate_lost_in_a_rewind_are_both_denied_on_the_instance_chain(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # Contract: the replacement becomes future at the lock and the admitted
+    # invalidate grant is lost in the same window. With retrieve standing
+    # kept, remember records invalidate_grant_not_held on the realm chain
+    # (test_accepted_clock_step_difference_from_correct); with it lost too,
+    # both denials are recorded on the instance chain.
+    case = replace(
+        _SCOPED_DENIAL,
+        history="stored-child",
+        clock_step=_ClockStep.BACK_ACROSS_REPLACEMENT,
+        transition=_Transition.INVALIDATE_AND_RETRIEVE_REVOKED,
+    )
+    remembered = _equivalence_twin(
+        catalogue, tmp_path / "remember", case, via_correct=False
+    )
+    corrected = _equivalence_twin(
+        catalogue, tmp_path / "correct", case, via_correct=True
+    )
+    assert remembered is not None
+    assert remembered[:4] == _SCOPED_DENIAL_ON_THE_INSTANCE_CHAIN
+    assert remembered == corrected
 
 
 @pytest.mark.parametrize(
@@ -1311,7 +1429,7 @@ def test_verifier_rejects_child_time_moved_in_receipt_and_rows(
             FailureCode.AUTHORISATION_DENIED,
             "scoped_correction_denied",
         ),
-        ("unknown-realm", FailureCode.NOT_FOUND, "realm_not_found"),
+        ("unknown-realm", FailureCode.AUTHORISATION_DENIED, "realm_not_found"),
         ("no-ingest", FailureCode.AUTHORISATION_DENIED, "ingest_grant_not_held"),
     ],
 )

@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -99,6 +100,96 @@ func TestManagedStreamRejectsChangedRetentionWithoutMutatingExistingStream(t *te
 	after, err := stream.Position(context.Background())
 	if err != nil || !after.Created.Equal(position.Created) {
 		t.Fatalf("rejected change altered generation: %v", err)
+	}
+}
+
+// The guided installer once re-added Garden with new retention over kept data.
+// The kept stream must open under its own settings and refuse any others.
+func TestManagedStreamKeepsRetainedMessagesAcrossRefusedSettings(t *testing.T) {
+	dir := t.TempDir()
+	kept := StreamOptions{}
+	other := StreamOptions{MaxAge: 168 * time.Hour, MaxBytes: 1 << 30}
+	message := model.NewMessage(model.Participant{ID: "local", Name: "local"}, "keep this", nil)
+	var first Position
+	for round, options := range []StreamOptions{kept, kept, other, kept, kept} {
+		srv, err := NewServer(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := NewManagedStream(srv.ClientURL(), options)
+		if options != kept {
+			if err == nil {
+				stream.Close()
+			}
+			srv.Stop()
+			want := "saved max_age 0s max_bytes -1, configured max_age 168h0m0s max_bytes 1073741824"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("other settings: got %v, want an error naming %q", err, want)
+			}
+			continue
+		}
+		if err != nil {
+			srv.Stop()
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if round == 0 {
+			if err = stream.Publish(context.Background(), message); err != nil {
+				t.Fatal(err)
+			}
+		}
+		position, err := stream.Position(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, err := stream.Replay(context.Background(), 0, 10)
+		stream.Close()
+		srv.Stop()
+		if err != nil || len(messages) != 1 || messages[0].ID != message.ID {
+			t.Fatalf("round %d: retained messages %v, error %v", round, messages, err)
+		}
+		if round == 0 {
+			first = position
+		}
+		if !position.Created.Equal(first.Created) || position.Last != first.Last {
+			t.Fatalf("round %d: position %+v, want %+v", round, position, first)
+		}
+	}
+}
+
+// The guided installer reads a kept stream's retention from this file, because
+// it must know it while Garden is removed. A NATS upgrade that moves or changes
+// it has to change _GARDEN_STREAM_CODE in src/cairn_install/docker.py too.
+func TestStreamSettingsAreReadableOnDisk(t *testing.T) {
+	for options, want := range map[StreamOptions][2]int64{
+		{}: {0, -1},
+		{MaxAge: 168 * time.Hour, MaxBytes: 1 << 30}: {int64(168 * time.Hour), 1 << 30},
+	} {
+		dir := t.TempDir()
+		srv, err := NewServer(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := NewManagedStream(srv.ClientURL(), options)
+		if err != nil {
+			srv.Stop()
+			t.Fatal(err)
+		}
+		stream.Close()
+		srv.Stop()
+		raw, err := os.ReadFile(filepath.Join(dir, "jetstream", "$G", "streams", StreamName, "meta.inf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			MaxAge   *int64 `json:"max_age"`
+			MaxBytes *int64 `json:"max_bytes"`
+		}
+		if err = json.Unmarshal(raw, &saved); err != nil {
+			t.Fatal(err)
+		}
+		if saved.MaxAge == nil || saved.MaxBytes == nil || *saved.MaxAge != want[0] || *saved.MaxBytes != want[1] {
+			t.Fatalf("options %+v saved as %s", options, raw)
+		}
 	}
 }
 

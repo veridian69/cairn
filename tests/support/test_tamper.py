@@ -628,6 +628,33 @@ def test_a_check_left_not_valid_without_the_forgery_is_postgres_integrity_failed
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("error", [psycopg.errors.QueryCanceled, KeyboardInterrupt])
+def test_a_failed_set_up_closes_its_session(
+    catalogue: Catalogue,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException],
+) -> None:
+    """A set-up query cancelled after the connect, by the server or by an
+    interrupt: no block was entered, so nothing else would close it."""
+    catalogue.create("main", INSTANCE_ID, NOW)
+    opened: list[psycopg.Connection[Any]] = []
+    connect = tamper.connect
+
+    def recorded(conninfo: Any) -> psycopg.Connection[Any]:
+        opened.append(connect(conninfo))
+        return opened[-1]
+
+    def cancelled(block: object) -> str:
+        raise error
+
+    monkeypatch.setattr(tamper, "connect", recorded)
+    monkeypatch.setattr(tamper._Postgres, "_definition", cancelled)
+    with pytest.raises(error), catalogue.tamper("main", "data"):
+        pytest.fail("the block was entered")
+    assert [connection.closed for connection in opened] == [True]
+
+
+@pytest.mark.postgres
 def test_no_failure_of_a_block_shows_a_password(catalogue: Catalogue) -> None:
     """The security review's cases, with every frame's locals as ``-l``
     prints them: a statement that fails in a ``data`` block, the fixture's

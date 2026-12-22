@@ -66,10 +66,12 @@ The order, first failure wins, each a closed ``PgStartupError.code``:
 7. ``store_extension_invalid``: the proof, under the store's own path.
    ``vector``, ``cosine_distance(vector,vector)`` and
    ``vector_dims(vector)`` resolve to members of the extension; the
-   application role holds USAGE on the type and EXECUTE on the two
-   functions and the type's input; and one statement, two texts of 1024
-   components bound as text in binary format as the store binds them,
-   cast through the type's input and compared, gives a score of 1 and,
+   application role holds EXECUTE on the two functions and the type's
+   input (USAGE on the type is needed only to create an object that
+   depends on it, the owner's work at migration); and one statement,
+   two texts of 1024 components bound as text in binary format as the
+   store binds them, cast through the type's input and compared, gives a
+   score of 1 and,
    for the first, a width of 1024. These are the pgvector routines the
    store's statements name (the registry's ``vector:`` entries); a static
    test holds the two lists equal. A SQL error here, the connection still open and its
@@ -254,8 +256,8 @@ def _vector_names() -> str:
     )
     oids = ", ".join(f"r.f{n}::pg_catalog.oid" for n in range(count))
     executes = "".join(
-        "AND pg_catalog.has_function_privilege(%(app)s::pg_catalog.text, "
-        f"r.f{n}::pg_catalog.oid, 'EXECUTE'::pg_catalog.text) "
+        "pg_catalog.has_function_privilege(%(app)s::pg_catalog.text, "
+        f"r.f{n}::pg_catalog.oid, 'EXECUTE'::pg_catalog.text) AND "
         for n in range(count)
     )
     return (
@@ -273,10 +275,8 @@ def _vector_names() -> str:
         "OR (d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass "
         f"AND d.objid OPERATOR(pg_catalog.=) ANY (ARRAY[{oids}])))) "
         f"OPERATOR(pg_catalog.=) {count + 1}, "
-        "pg_catalog.has_type_privilege(%(app)s::pg_catalog.text, r.t::pg_catalog.oid, "
-        "'USAGE'::pg_catalog.text) "
         f"{executes}"
-        "AND pg_catalog.has_function_privilege(%(app)s::pg_catalog.text, "
+        "pg_catalog.has_function_privilege(%(app)s::pg_catalog.text, "
         "(SELECT y.typinput::pg_catalog.oid FROM pg_catalog.pg_type y "
         "WHERE y.oid OPERATOR(pg_catalog.=) r.t::pg_catalog.oid), "
         "'EXECUTE'::pg_catalog.text) FROM r"

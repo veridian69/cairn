@@ -48,13 +48,33 @@ async def test_empty_descriptor_lists_are_plain_and_a_bad_shape_precedes_standin
             _facts("The kiln is in hall B.", questions=[], identifiers=[]),
             key=str(uuid4()),
         )
+        advised = await api.call(
+            "remember",
+            {**_facts("The furnace has two doors.", questions=[]), "advise": True},
+            key=str(uuid4()),
+        )
+        described = await api.call(
+            "remember",
+            {
+                **_facts("The furnace vents north.", questions=["Where does it vent?"]),
+                "advise": True,
+            },
+            key=str(uuid4()),
+        )
+        # Advice is opt-in: without advise the result has no advice field.
         for remembered in (plain, empty):
             assert remembered["outcome"] == "committed"
             result = remembered["result"]
-            assert set(result) == {"assertion_id", "fact_ids", "evidence_id", "advice"}
-            assert result["advice"] == [
-                {"fact_id": result["fact_ids"][0], "codes": ["descriptors_absent"]}
-            ]
+            assert set(result) == {"fact_ids", "fact_indexes"}
+        assert advised["outcome"] == "committed"
+        assert advised["result"]["advice"] == [
+            {
+                "fact_id": advised["result"]["fact_ids"][0],
+                "codes": ["descriptors_absent"],
+            }
+        ]
+        assert described["outcome"] == "committed"
+        assert described["result"]["advice"] == []
 
         for caller in (api, Api(http, stranger, transport)):
             bad = await caller.call(
@@ -70,8 +90,38 @@ async def test_empty_descriptor_lists_are_plain_and_a_bad_shape_precedes_standin
         recalled = await api.call("recall", {"scope": SCOPE, "query": "kiln"})
         assert [hit["body"] for hit in recalled["hits"]] == ["The kiln is in hall B."]
 
-    assert instance.rows("SELECT count(*) FROM fact_descriptors") == [(0,)]
-    assert instance.rows("SELECT count(*) FROM facts") == [(2,)]
+    assert instance.rows("SELECT count(*) FROM fact_descriptors") == [(1,)]
+    assert instance.rows("SELECT count(*) FROM facts") == [(4,)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ({"advise": True}, {}),
+        ({"advise": True}, {"advise": False}),
+        ({}, {"advise": True}),
+    ],
+)
+async def test_a_retry_with_another_advise_replays_the_stored_result(
+    tmp_path: Path, transport: str, first: dict[str, bool], retry: dict[str, bool]
+) -> None:
+    """advise is outside the idempotency digest: changing it on a retry is
+    neither a conflict nor a second write, and the first result stands."""
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor(operations=["ingest"], label="writer")
+    body = _facts("The quartz oven runs at 450 degrees.")
+    key = str(uuid4())
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        saved = await api.call("remember", {**body, **first}, key=key)
+        again = await api.call("remember", {**body, **retry}, key=key)
+    assert saved["outcome"] == "committed"
+    assert ("advice" in saved["result"]) is bool(first)
+    assert again["outcome"] == "replayed"
+    assert again["result"] == saved["result"]
+    assert instance.rows("SELECT count(*) FROM facts") == [(1,)]
 
 
 @pytest.mark.anyio

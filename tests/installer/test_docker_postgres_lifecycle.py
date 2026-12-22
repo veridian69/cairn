@@ -103,10 +103,13 @@ class PgSim(DockerSim):
             assert "-v" not in rest and "--volumes" not in rest
             services = document["services"]
             for identifier, container in list(self.containers.items()):
+                if container.get("name") == MINT:
+                    continue  # Compose leaves a running one-off alone.
                 wanted = services.get(container["service"], {}).get("profiles")
                 if not wanted or set(wanted) & profiles:
                     del self.containers[identifier]
-            self.networks.pop(f"{project}_default", None)
+            if all(c["labels"] == {} for c in self.containers.values()):
+                self.networks.pop(f"{project}_default", None)
             return ""
         if verb == "run":
             return self._lifecycle(command, rest[1:], project, document)
@@ -119,8 +122,9 @@ class PgSim(DockerSim):
         project: str,
         document: dict[str, Any],
     ) -> str:
-        assert arguments[:2] == ["--rm", "cairn"], "postgres needs Compose deps"
-        operation = arguments[2]
+        arguments = _service_arguments(arguments)
+        assert arguments[0] == "cairn", "postgres needs Compose deps"
+        operation = arguments[1]
         if "postgres" in document["services"]:
             # Without --no-deps Compose starts the healthy dependency first.
             self._up(document, project, set(), ["postgres"])
@@ -207,11 +211,28 @@ def _compose_document(command: list[str]) -> dict[str, Any]:
 def _compose_invocation(command: list[str]) -> tuple[set[str], list[str]]:
     rest = command[command.index("-p") + 2 :]
     profiles: set[str] = set()
+    overrides: list[str] = []
     while rest and rest[0] in {"-f", "--profile"}:
         if rest[0] == "--profile":
             profiles.add(rest[1])
+        else:
+            overrides.append(rest[1])
         rest = rest[2:]
+    # Only the two one-offs that print a token run without Docker logging. The
+    # override on anything else would silence a long-running service.
+    minting = rest[0] == "run" and _service_arguments(rest[1:])[1] in {
+        "bootstrap",
+        "recover",
+    }
+    override = Path(command[command.index("-f") + 1]).with_name("compose.mint.yaml")
+    assert overrides == ([str(override)] if minting else []), command
     return profiles, rest
+
+
+def _service_arguments(arguments: list[str]) -> list[str]:
+    """What follows the options of `compose run`: the service and its command."""
+    assert arguments[0] == "--rm", arguments
+    return arguments[3:] if arguments[1] == "--name" else arguments[1:]
 
 
 def _make_source(root: Path) -> None:
@@ -288,7 +309,7 @@ def _summary(command: list[str]) -> str | None:
     _, rest = _compose_invocation(command)
     verb = rest[0]
     if verb == "run":
-        return "run " + rest[3]
+        return "run " + _service_arguments(rest[1:])[1]
     if verb == "up":
         target = [a for a in rest[1:] if not a.startswith("-")]
         return "up " + (target[-1] if target else "all")
@@ -492,6 +513,63 @@ def test_preflight_refuses_rootless_and_remapped_docker(
             assert "PostgreSQL is the only store" in str(refused.value)
             assert "sqlite" not in str(refused.value).lower()
             assert "postgres_image" not in ctx.state["resources"]["docker"]
+
+
+@pytest.mark.parametrize("refusal", ["rootless", "work-tree", "machine", "daemon"])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_a_refusal_resume_cannot_pass_replaces_the_resume_advice(
+    tmp_path: Path,
+    sim: PgSim,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    refusal: str,
+    prepared: bool,
+) -> None:
+    if refusal == "rootless":
+        sim.security = '["name=rootless"]'
+    elif refusal == "work-tree":
+        (tmp_path / ".git").mkdir()
+    elif refusal == "machine":
+        monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    with _open(tmp_path, create=True) as ctx:
+        backend = _bind(ctx, sim)
+        if refusal == "daemon":
+            command = backend._command
+            monkeypatch.setattr(
+                backend,
+                "_command",
+                lambda argv, **options: (
+                    "linux aarch64"
+                    if "{{.OSType}} {{.Architecture}}" in argv
+                    else command(argv, **options)
+                ),
+            )
+        monkeypatch.setattr(workflow, "backend", lambda ctx: backend)
+        if prepared:
+            # A later run may hold data, so blitz must never be the advice.
+            ctx.state["steps"]["prepare"] = "complete"
+        with pytest.raises(InstallError):
+            workflow.run_install(ctx)
+        output = capsys.readouterr().out
+        assert ("Use resume with the same name" in output) == prepared
+        assert ("cairn-install blitz --name alpha --state-root" in output) != prepared
+        if not prepared:
+            # The advice works: nothing exists yet, so blitz removes the record.
+            assert workflow.blitz_install(ctx)["status"] == "deleted"
+            assert not ctx.directory.exists()
+
+
+def test_a_refusal_resume_can_pass_keeps_the_resume_advice(
+    tmp_path: Path, sim: PgSim, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with _open(tmp_path, create=True) as ctx:
+        (ctx.source / "Dockerfile").unlink()
+        _bind(ctx, sim)
+        with pytest.raises(InstallError, match="no Dockerfile"):
+            workflow.run_install(ctx)
+    output = capsys.readouterr().out
+    assert "Use resume with the same name" in output
+    assert "blitz" not in output
 
 
 def test_preflight_refuses_a_state_root_inside_a_git_work_tree(
@@ -807,3 +885,210 @@ def test_store_is_only_valid_with_install_or_resume(
     )
     assert code == 2
     assert "--store is only valid with install or resume" in capsys.readouterr().err
+
+
+MINT = "cairn-install-alpha-mint"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_resume_settles_a_leftover_minting_one_off_before_it_counts(
+    tmp_path: Path, sim: PgSim, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    """The installer was killed; its one-off may still be running."""
+    monkeypatch.setattr("cairn_install.bootstrap.MINT_FINISH_SECONDS", 0)
+    _prepare_and_provision(tmp_path, sim)
+    sim.interrupt = (
+        lambda command: _summary(command) == "run bootstrap",
+        "after" if committed else "before",
+    )
+    with _open(tmp_path) as ctx:
+        ctx.state["steps"]["store"] = "complete"
+        with pytest.raises(Interrupted):
+            bootstrap(ctx, _bind(ctx, sim))
+        cairn = next(c for c in sim.containers.values() if c["service"] == "cairn")
+        sim.containers["left"] = cairn | {"id": "left", "name": MINT, "running": True}
+    sim.log.clear()
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        if committed:
+            with pytest.raises(InstallError) as refused:
+                bootstrap(ctx, backend)
+            assert refused.value.code == "needs_credential_recovery"
+        else:
+            bootstrap(ctx, backend)
+    assert "left" not in sim.containers
+    removal = sim.log.index(["docker", "container", "rm", "--force", "left"])
+    verify = next(i for i, c in enumerate(sim.log) if _summary(c) == "run verify")
+    assert removal < verify
+    assert sim.realms == 1
+
+
+def test_a_foreign_container_under_the_minting_name_is_refused(
+    tmp_path: Path, sim: PgSim
+) -> None:
+    _prepare_and_provision(tmp_path, sim)
+    cairn = next(c for c in sim.containers.values() if c["service"] == "cairn")
+    sim.containers["other"] = cairn | {"id": "other", "name": MINT, "labels": {}}
+    with _open(tmp_path) as ctx:
+        with pytest.raises(InstallError, match="Refusing foreign Docker container"):
+            # At once: there is nothing of ours to wait for.
+            _bind(ctx, sim).settle_mint(30)
+        _bind(ctx, sim).rollback()
+    assert list(sim.containers) == ["other"]
+
+
+def test_a_one_off_docker_cannot_remove_is_named(
+    tmp_path: Path, sim: PgSim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_and_provision(tmp_path, sim)
+    cairn = next(c for c in sim.containers.values() if c["service"] == "cairn")
+    sim.containers["left"] = cairn | {"id": "left", "name": MINT}
+    clock = iter(range(0, 1000, 4))
+    monkeypatch.setattr("cairn_install.docker.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("cairn_install.docker.time.sleep", lambda seconds: None)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+
+        def stuck(argv: Sequence[str], **kwargs: Any) -> str:
+            if list(argv[1:3]) == ["container", "rm"]:
+                raise InstallError("daemon busy")
+            return sim.command(argv, **kwargs)
+
+        ctx.command = stuck  # type: ignore[method-assign]
+        with pytest.raises(InstallError, match=f"docker rm --force {MINT}"):
+            backend.settle_mint(0)
+
+
+def test_only_minting_one_offs_carry_the_no_logging_override(
+    tmp_path: Path, sim: PgSim
+) -> None:
+    with _open(tmp_path, create=True) as ctx:
+        backend = _bind(ctx, sim)
+        for operation in ("bootstrap", "recover"):
+            assert _summary(backend.lifecycle_argv(operation)) == f"run {operation}"
+        plain = [
+            backend.lifecycle_argv("check-config"),
+            backend.lifecycle_argv("verify"),
+            [*backend._all_compose, "up", "--detach"],
+        ]
+        for command in plain:
+            assert not any("compose.mint.yaml" in word for word in command)
+            assert _summary(command) is not None
+            # The simulator would refuse one that did.
+            at = command.index("-p") + 2
+            override = ["-f", str(ctx.root / "compose.mint.yaml")]
+            with pytest.raises(AssertionError):
+                _summary([*command[:at], *override, *command[at:]])
+
+
+def _leave_one_off(sim: PgSim) -> None:
+    cairn = next(c for c in sim.containers.values() if c["service"] == "cairn")
+    sim.containers["left"] = cairn | {"id": "left", "name": MINT, "running": True}
+
+
+@pytest.mark.parametrize("failing", ["ls", "rm"])
+def test_a_docker_call_that_times_out_still_names_the_one_off(
+    tmp_path: Path, sim: PgSim, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    _prepare_and_provision(tmp_path, sim)
+    _leave_one_off(sim)
+    clock = iter(range(0, 1000, 4))
+    monkeypatch.setattr("cairn_install.docker.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("cairn_install.docker.time.sleep", lambda seconds: None)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+
+        def stuck(argv: Sequence[str], **kwargs: Any) -> str:
+            if list(argv[1:3]) == ["container", failing]:
+                raise InstallError("Command interrupted or timed out", "interrupted")
+            return sim.command(argv, **kwargs)
+
+        ctx.command = stuck  # type: ignore[method-assign]
+        with pytest.raises(InstallError, match=f"docker rm --force {MINT}") as left:
+            backend.settle_mint(0)
+        assert left.value.code == "interrupted"
+
+
+@pytest.mark.parametrize("caller", ["resume", "rollback"])
+def test_an_interrupt_while_settling_still_removes_the_one_off(
+    tmp_path: Path,
+    sim: PgSim,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caller: str,
+) -> None:
+    _prepare_and_provision(tmp_path, sim)
+    _leave_one_off(sim)
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("cairn_install.docker.time.sleep", sleep)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        ctx.state["steps"]["store"] = "complete"
+        ctx.state["bootstrap_intent"] = str(ctx.root / "credentials/bootstrap.json")
+        with pytest.raises(KeyboardInterrupt):
+            if caller == "resume":
+                bootstrap(ctx, backend)
+            else:
+                backend.rollback()
+    assert "left" not in sim.containers
+    assert f"Waiting up to 30 seconds for {MINT}" in capsys.readouterr().out
+
+
+def test_rollback_and_blitz_remove_a_living_one_off(
+    tmp_path: Path, sim: PgSim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docker, "MINT_FINISH_SECONDS", 0)
+    _prepare_and_provision(tmp_path, sim)
+    _leave_one_off(sim)
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim).rollback()
+        assert not sim.containers and not sim.networks
+    _prepare_and_provision(tmp_path, sim)
+    _leave_one_off(sim)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        backend.prove_blitz()
+        backend.blitz()
+    assert not sim.containers and not sim.networks and not sim.volumes
+
+
+@pytest.mark.parametrize("during", ["ls", "inspect", "rm"])
+@pytest.mark.parametrize("removed", [False, True])
+def test_an_interrupted_docker_call_stops_the_caller_after_the_removal(
+    tmp_path: Path,
+    sim: PgSim,
+    monkeypatch: pytest.MonkeyPatch,
+    during: str,
+    removed: bool,
+) -> None:
+    """Docker may have done the work before the interrupt was reported."""
+    _prepare_and_provision(tmp_path, sim)
+    _leave_one_off(sim)
+    clock = iter(range(0, 1000, 20))
+    monkeypatch.setattr("cairn_install.docker.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("cairn_install.docker.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(docker, "_MINT_REMOVAL_SECONDS", 200)
+    armed = [True]
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+
+        def interrupted(argv: Sequence[str], **kwargs: Any) -> str:
+            if list(argv[1:3]) == ["container", during] and armed:
+                armed.clear()
+                if removed:
+                    del sim.containers["left"]
+                raise InstallError("Command interrupted", "interrupted")
+            return sim.command(argv, **kwargs)
+
+        ctx.command = interrupted  # type: ignore[method-assign]
+        with pytest.raises(InstallError) as stopped:
+            backend.settle_mint(30)
+        assert stopped.value.code == "interrupted"
+        assert "may still be running" not in str(stopped.value)
+    assert "left" not in sim.containers

@@ -2,9 +2,12 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -883,3 +886,164 @@ def test_vanished_group_counts_as_stopped(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(os, "killpg", vanished)
     core._signal_command_group(2**22, signal.SIGTERM)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"mode": "kubernetes"}, "mode_removed"),
+        ({"store": "sqlite"}, "store_removed"),
+        ({"semantic": True}, "semantic_removed"),
+        ({"run_id": 7}, "installation_failed"),
+        ({"resources": 7}, "installation_failed"),
+    ],
+)
+def test_a_refused_blitz_journal_leaves_no_directory_behind(
+    tmp_path: Path, change: dict[str, Any], code: str
+) -> None:
+    with create(tmp_path) as ctx:
+        journal = {
+            **ctx.state,
+            "status": "blitzing",
+            "blitz_phase": "resources_removed",
+        }
+    shutil.rmtree(ctx.directory)
+    path = tmp_path / "state" / ".demo.blitz.json"
+    path.write_text(json.dumps(journal | change))
+    path.chmod(0o600)
+    before = path.read_bytes()
+
+    with pytest.raises(InstallError) as refused:
+        open_context(tmp_path / "state", "demo", purpose="blitz")
+
+    assert refused.value.code == code
+    assert [entry.name for entry in (tmp_path / "state").iterdir()] == [path.name]
+    assert path.read_bytes() == before
+
+    # A journal this installer can finish still gets its directory back.
+    path.write_text(json.dumps(journal))
+    with open_context(tmp_path / "state", "demo", purpose="blitz") as ctx:
+        assert ctx.directory.is_dir()
+
+
+FINISHING = (
+    "import sys,time; from pathlib import Path; Path(sys.argv[1]).touch(); "
+    "time.sleep(float(sys.argv[2])); print('result')"
+)
+
+
+@pytest.mark.parametrize(
+    ("needs", "grace", "signals", "captured"),
+    [
+        (1.0, 20, 1, "result\n"),
+        # The bound, and a second signal, each end the wait.
+        (60.0, 0.5, 1, ""),
+        (60.0, 60, 2, ""),
+        (60.0, 0, 1, ""),
+    ],
+)
+def test_an_interrupted_command_may_finish_within_a_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    needs: float,
+    grace: float,
+    signals: int,
+    captured: str,
+) -> None:
+    note = Context.note
+
+    def closed_pipe(self: Context, message: str, **kwargs: Any) -> None:
+        # `cairn-install | tee`: the same Ctrl-C ended tee.
+        if "Interrupted" in message:
+            raise BrokenPipeError
+        note(self, message, **kwargs)
+
+    monkeypatch.setattr(Context, "note", closed_pipe)
+    started = tmp_path / "started"
+
+    def interrupt() -> None:
+        while not started.exists():
+            time.sleep(0.02)
+        for _ in range(signals):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.5)
+
+    with create(tmp_path) as ctx:
+        capture = ctx.root / "capture.json"
+        sender = threading.Thread(target=interrupt)
+        sender.start()
+        before = time.monotonic()
+        with pytest.raises(InstallError) as stopped:
+            ctx.command(
+                [sys.executable, "-c", FINISHING, str(started), str(needs)],
+                private=True,
+                stdout_path=capture,
+                finish_seconds=grace,
+            )
+        sender.join()
+        assert stopped.value.code == "interrupted"
+        assert capture.read_text() == captured
+        assert time.monotonic() - before < 15
+
+
+def test_losing_the_output_alone_does_not_stop_the_installer(tmp_path: Path) -> None:
+    program = """
+import sys
+from pathlib import Path
+from cairn_install.core import open_context
+with open_context(Path(sys.argv[1]), "demo", create={
+    "mode": "docker", "store": "postgres", "port": 18000, "semantic": False,
+    "source": sys.argv[1], "source_fingerprint": "test",
+}) as ctx:
+    for word in ("one", "two"):
+        ctx.note(word)
+        ctx.command([sys.executable, "-c", f"print({word!r} + ' ran')"])
+    ctx.state["status"] = "reached the end"
+    ctx.save()
+"""
+    reader, writer = os.pipe()
+    os.close(reader)
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path / "state")],
+        env=os.environ | {"PYTHONPATH": str(Path(core.__file__).parents[1])},
+        stdout=writer,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    os.close(writer)
+    # Not 120 either, which is Python failing to flush at exit.
+    assert (result.returncode, result.stderr) == (0, "")
+    root = tmp_path / "state" / "demo"
+    assert json.loads((root / "state.json").read_text())["status"] == "reached the end"
+    log = (root / "commands.log").read_text()
+    assert "one ran" in log and "two ran" in log
+
+
+def _ls(state_root: Path, stdout: int) -> subprocess.CompletedProcess[str]:
+    source = Path(core.__file__).parents[1]
+    return subprocess.run(
+        [sys.executable, "-m", "cairn_install.cli", "ls", "--verbose"]
+        + ["--state-root", str(state_root)],
+        env=os.environ | {"PYTHONPATH": str(source)},
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_output_lost_to_a_full_disk_fails_but_a_closed_pipe_does_not(
+    tmp_path: Path,
+) -> None:
+    with create(tmp_path):
+        pass
+    with open("/dev/full", "w") as full:
+        result = _ls(tmp_path / "state", full.fileno())
+    assert result.returncode == 1
+    assert "[output_failed]: could not write all output: No space" in result.stderr
+    assert "The operation itself finished" in result.stderr
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    result = _ls(tmp_path / "state", writer)
+    os.close(writer)
+    assert (result.returncode, result.stderr) == (0, "")

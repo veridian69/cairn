@@ -14,6 +14,7 @@ import pytest
 from memory_support import SCOPE, Api, Instance, serve
 from pydantic import ValidationError
 
+from cairn.authority import memory
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.client.errors import RecallFailure
 from cairn.client.memory import MemoryClient
@@ -284,6 +285,61 @@ async def test_client_checks_omitted_against_the_packet(tmp_path: Path) -> None:
                 },
                 budget=2000,
             )
+
+
+@pytest.mark.anyio
+async def test_client_checks_excerpt_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Facts left out at the server's bound on excerpt searching pass the
+    client's checks, and a report the server cannot send does not."""
+    monkeypatch.setattr(memory, "MAX_EXCERPT_SEARCH_BYTES", 0)
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with serve(instance) as http:
+        api = Api(http, token)
+        for body in (_LONG, _SHORT):
+            await api.remember(body)
+        packet = await api.call("recall", _query(max_hit_bytes=256))
+        http.headers["Authorization"] = f"Bearer {token}"
+        client = _client(http, instance)
+        data: Any = (
+            await client.recall("harbour crane ledger", max_hit_bytes=256)
+        ).data
+    assert [hit["body"] for hit in packet["hits"]] == [_SHORT]
+    best = packet["omitted"]["best_skipped_score"]
+    assert data["omitted"]["excerpt_skipped"] == 1
+    assert packet["omitted"] == {
+        **_omitted(1, 0, True),
+        "folded": [],
+        "subject_capped": 0,
+        "best_skipped_score": best,
+        "excerpt_skipped": 1,
+    }
+    assert best > packet["hits"][0]["relevance_score"]
+    assert packet["budget_exhausted"] is False
+
+    def check(cap: int | None = 256, **changes: Any) -> None:
+        validate_recall(
+            {**packet, "omitted": {**packet["omitted"], **changes}},
+            budget=16384,
+            max_hit_bytes=cap,
+        )
+
+    check()
+    for changes in (
+        {"excerpt_skipped": 2},  # More than were not returned.
+        {"excerpt_skipped": -1},
+        {"excerpt_skipped": True},
+        {"excerpt_skipped": None},
+        {"excerpt_skipped": 0},  # A best score and a rank gap with no skip.
+        {"best_skipped_score": None},
+    ):
+        with pytest.raises(ValueError, match="^invalid_omitted$"):
+            check(**changes)
+    # Only a request with max_hit_bytes can have any.
+    with pytest.raises(ValueError, match="^invalid_omitted$"):
+        check(cap=None)
 
 
 def _accounted(packet: dict[str, Any]) -> dict[str, Any]:

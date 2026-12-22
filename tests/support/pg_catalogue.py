@@ -24,8 +24,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import threading
 from datetime import UTC, datetime
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -62,14 +64,62 @@ def baseline_sql() -> str:
     return files("cairn.catalogue.pg").joinpath(BASELINE).read_text(encoding="utf-8")
 
 
+def head_sql() -> str:
+    """The baseline and every packaged step, in order, as one script."""
+    entries = manifest()
+    return "\n".join(
+        files("cairn.catalogue.pg")
+        .joinpath(entry["resource"])
+        .read_text(encoding="utf-8")
+        for entry in entries["baseline"] + entries.get("steps", [])
+    )
+
+
 def manifest() -> dict[str, Any]:
-    """The baseline's ``manifest.json``: the file and its digest, the roles,
-    the definition digest, every trigger, ``utf8_bytes_columns`` and the
-    privileges."""
+    """The packaged ``manifest.json``: each resource and its digest, the
+    roles, the head's definition digest, every trigger,
+    ``utf8_bytes_columns`` and the privileges."""
     loaded: dict[str, Any] = json.loads(
         files("cairn.catalogue.pg").joinpath(MANIFEST).read_text(encoding="utf-8")
     )
     return loaded
+
+
+# What version 1 granted on the two tables step 2 drops; the packaged
+# privileges describe the head alone.
+_VERSION_1_GRANTS: dict[str, dict[str, dict[str, Any]]] = {
+    "cairn_app": {
+        "cairn.projection_embedding_cache": {
+            "privileges": ["INSERT", "SELECT"],
+            "columns": {"UPDATE": ["created_at", "payload"]},
+        },
+        "cairn.projection_extraction_cache": {"privileges": ["INSERT", "SELECT"]},
+    },
+    "cairn_backup": {
+        "cairn.projection_embedding_cache": {"privileges": ["SELECT"]},
+        "cairn.projection_extraction_cache": {"privileges": ["SELECT"]},
+    },
+}
+
+
+def version_1_manifest() -> dict[str, Any]:
+    """The manifest of a release whose head is version 1: the baseline, no
+    step, and version 1's grants."""
+    release = manifest()
+    release.pop("steps", None)
+    release["definition_digest"] = release["baseline"][-1]["definition_digest"]
+    for role, tables in _VERSION_1_GRANTS.items():
+        release["privileges"]["roles"][role]["tables"].update(tables)
+    return release
+
+
+def write_version_1(root: Path) -> Path:
+    """``version_1_manifest`` and the baseline, as a migration set in
+    ``root``."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / BASELINE).write_text(baseline_sql(), encoding="utf-8")
+    (root / MANIFEST).write_text(json.dumps(version_1_manifest()), encoding="utf-8")
+    return root
 
 
 # The manifest names the columns that store UTF-8 text as bytea to admit U+0000.
@@ -177,10 +227,12 @@ class Leases:
     on a database shares that database's lease, as a process's stores do.
     ``release`` gives one up, which a test must do before it copies or
     drops the database or hands it to another owner; the next ``lease``
-    for it takes a new one, with a later epoch."""
+    for it takes a new one, with a later epoch. Threads may ask together:
+    the first takes the lease and the others wait for it."""
 
     def __init__(self) -> None:
         self._held: dict[tuple[str, int, str], PostgresLease] = {}
+        self._lock = threading.Lock()
 
     @staticmethod
     def _key(login: PgLogin) -> tuple[str, int, str]:
@@ -188,32 +240,35 @@ class Leases:
 
     def lease(self, login: PgLogin) -> PostgresLease:
         key = self._key(login)
-        held = self._held.get(key)
-        if held is None:
-            held = PostgresLease(login, run_id=uuid4())
-            held.acquire()
-            held.publish()
-            self._held[key] = held
-        return held
+        with self._lock:
+            held = self._held.get(key)
+            if held is None:
+                held = PostgresLease(login, run_id=uuid4())
+                held.acquire()
+                held.publish()
+                self._held[key] = held
+            return held
 
     def release(self, login: PgLogin) -> None:
-        held = self._held.pop(self._key(login), None)
-        if held is not None:
-            held.release()
+        with self._lock:
+            held = self._held.pop(self._key(login), None)
+            if held is not None:
+                held.release()
 
     def close(self) -> None:
-        for held in self._held.values():
-            held.release()
-        self._held.clear()
+        with self._lock:
+            for held in self._held.values():
+                held.release()
+            self._held.clear()
 
 
 # --- The template ------------------------------------------------------------------
 
 
 @template_step
-def load_baseline(template: PostgresDatabase) -> None:
-    """The baseline through the runner, as ``cairn_owner``, which opens,
-    commits and closes its own connection."""
+def load_head(template: PostgresDatabase) -> None:
+    """The baseline and every step through the runner, as ``cairn_owner``,
+    which opens, commits and closes its own connection."""
     apply_baseline(template.owner.login(), lambda: datetime.now(UTC))
 
 

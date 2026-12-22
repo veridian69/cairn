@@ -14,6 +14,7 @@ from cairn.authority import proposal_codec as stored
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
 from cairn.authority.custody import CustodyValueError, validate_reason
 from cairn.authority.gate import (
+    SECRET_REJECTED_MESSAGE,
     Actor,
     Fetch,
     fetch_from,
@@ -21,6 +22,7 @@ from cairn.authority.gate import (
     instance_id,
     realm_draft,
     realm_exists,
+    secret_detail,
 )
 from cairn.authority.grants import GrantRecord, find_authorising_grant, is_scope_prefix
 from cairn.authority.mutations import (
@@ -75,7 +77,7 @@ from cairn.catalogue.transactions import (
     _GuardedTransaction,
     _MutationTransaction,
 )
-from cairn.screening import SecretScreen, first_finding
+from cairn.screening import SecretScreen, audit_reason_code, first_finding
 
 __all__ = [
     "AcceptProposal",
@@ -158,7 +160,7 @@ class CairnProposals:
             FailureCode.AUTHORISATION_DENIED: "The requested operation is not authorised.",
             FailureCode.INVALID_REQUEST: "The request is invalid.",
             FailureCode.IDEMPOTENCY_CONFLICT: "The request conflicts with an existing operation.",
-            FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
+            FailureCode.SECRET_REJECTED: SECRET_REJECTED_MESSAGE,
         }
         return MutationRejection(
             StableFailure(
@@ -335,6 +337,41 @@ class CairnProposals:
                 grant = target
             return source, p, grant
 
+    def _is_committed(
+        self,
+        fetch: Fetch,
+        actor: Actor,
+        command: ProposeMemory | RejectProposal,
+        proposal: _Proposal | None,
+        key: UUID,
+        correlation_id: UUID,
+    ) -> bool:
+        """Whether this is an exact repeat of a committed operation.
+
+        A repeat is answered from its record, whatever the content rules say
+        by now, so the caller skips ``_screen_command`` for it. Anything else
+        is screened before its digest reaches an event. A proposal and its
+        decision are immutable, so a match outside the writer still holds
+        inside it, where ``_binding`` checks it again.
+        """
+        bound: _Proposal | stored.StoredDecision | None = proposal
+        if isinstance(command, RejectProposal):
+            with self._stored_values(fetch, actor, command, correlation_id):
+                bound = _load_decision(fetch, command.proposal_id)
+        if bound is None or type(command.reason) is not str:
+            return False
+        try:
+            command_digest = digest(command)
+        except ValueError:
+            return False  # No UTF-8 form; ``_screen_command`` refuses it.
+        binding = bound.binding
+        return (
+            binding.principal_id,
+            binding.operation,
+            binding.idempotency_key,
+            binding.command_digest,
+        ) == (actor.principal_id, _ACTIONS[type(command)], key, command_digest)
+
     def _screen_command(
         self,
         fetch: Fetch,
@@ -356,22 +393,26 @@ class CairnProposals:
         fields = [("reason", command.reason)]
         # Scopes enter durable custody and authoritative audit, too.
         scopes = (
-            (command.scope, command.target_scope)
+            (("scope", command.scope), ("target_scope", command.target_scope))
             if isinstance(command, ProposeMemory)
-            else (command.scope,)
+            else (("scope", command.scope),)
         )
-        for scope in scopes:
-            fields.append(("realm", scope.realm))
-            fields.extend(("scope", segment.identifier) for segment in scope.segments)
-            fields.extend(("kind", segment.kind) for segment in scope.segments)
-        if first_finding(self._screen, fields) is not None:
+        for name, scope in scopes:
+            fields.append((f"{name}.realm", scope.realm))
+            for index, segment in enumerate(scope.segments):
+                path = f"{name}.segments[{index}]"
+                fields.append((f"{path}.kind", segment.kind))
+                fields.append((f"{path}.identifier", segment.identifier))
+        finding = first_finding(self._screen, fields)
+        if finding is not None:
             raise self._refuse(
                 fetch,
                 actor,
                 command,
                 correlation_id,
                 FailureCode.SECRET_REJECTED,
-                "secret_rejected",
+                audit_reason_code(finding.rule),
+                secret_detail(finding),
             )
 
     def _binding(
@@ -440,10 +481,13 @@ class CairnProposals:
                         FailureCode.INVALID_REQUEST,
                         "invalid_idempotency_key",
                     )
-                source, _, grant = self._access(
+                source, proposal, grant = self._access(
                     fetch, actor, command, now, correlation_id
                 )
-                self._screen_command(fetch, actor, command, correlation_id)
+                if not self._is_committed(
+                    fetch, actor, command, proposal, key, correlation_id
+                ):
+                    self._screen_command(fetch, actor, command, correlation_id)
             command_digest = digest(command)
             action = _ACTIONS[type(command)]
             draft = realm_draft(

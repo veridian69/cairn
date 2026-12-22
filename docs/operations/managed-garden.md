@@ -238,6 +238,72 @@ restarts Cairn to attach Garden; the command announces the outage and asks for
 confirmation (`--yes` confirms without a prompt). The result prints the
 participant bundle directory, as a fresh install does.
 
+The optional `stream` setting, `{"max_age": "168h", "max_bytes": 1073741824}`,
+limits how long and how much Garden keeps. `max_age` is `"0"`, which sets no
+limit, or at least `5m`: Garden cannot start with a shorter one, so the
+installer refuses it. Without `stream`, `install` sets no limit and
+`garden-add` sets the values shown. If an earlier `garden-remove` kept
+Garden's data, `garden-add` uses the settings that data already has, and
+refuses a configuration that asks for others before it changes anything:
+Garden cannot change the retention of an existing stream. To start with new
+settings, the kept data has to go: add Garden with its kept settings, run
+`garden-remove --delete-data`, then add it again.
+
+If the Docker volume with Garden's data (`garden-data`) has been deleted
+outside the installer, `garden-add` refuses before it records anything;
+`resume` and `rollback` refuse too, whether Garden is attached or was removed
+with its data kept. The installer does not replace lost data with an empty
+volume by itself. First check that Docker's context and `DOCKER_HOST` are those
+the installation was made with: another Docker host does not have the volume.
+If only Garden's volumes are missing, the refusal prints a
+`docker volume create` command for each. Run them only if you accept that
+Garden's messages are lost, then repeat the installer command; Cairn is not
+affected. `garden-tls` holds no messages, only copies of Garden's TLS files,
+which `resume` writes again. If any of Cairn's own volumes is missing too, the
+refusal prints no command: that points to another Docker host. `blitz` does not
+need the volumes.
+
+An older installer did not compare the settings. Its `garden-add` over kept
+data could fail with a Garden TLS error and leave Garden's container
+restarting, because Garden refuses its own stream under other settings. No
+messages are lost. To finish that add, use this installer from a checkout of
+its own:
+
+```sh
+git clone https://github.com/veridian69/cairn.git "$HOME/cairn-new"
+cd "$HOME/cairn-new"
+./cairn-install resume --name team
+```
+
+Do not update the checkout the installation was made from. `resume` reads its
+path from the record (`source` in `state.json`) and refuses if the path or
+Cairn's files in it have changed; if you already updated it, check out the
+earlier release there again. The new checkout supplies only the installer:
+Cairn and Garden stay at the recorded release.
+
+`resume` reads the settings from the kept stream itself, so it does not matter
+whether the first installation was ever verified. It then corrects the add and
+finishes it. With `--garden-config`, a `stream` that differs from the kept
+settings is refused and nothing is changed. Leave out `stream`, or leave out
+the file.
+
+An older installer also accepted a `max_age` shorter than `5m`. Garden then
+never starts and has no stream, so there is no setting to keep. Correct
+`max_age` in the Garden configuration and finish the add with this installer,
+from a checkout of its own as above: run the same `resume` command and add
+`--garden-config` with the corrected file.
+
+`resume` first checks in Garden's data that no stream exists, and refuses if it
+cannot read the data. Only `stream` may differ from the recorded configuration;
+without `stream`, the add gets the values `garden-add` sets. Without
+`--garden-config`, `resume` refuses and names this command.
+
+This cannot help an installation with a SQLite catalogue, which installers
+from 3.0.0 on refuse. An older installer cannot correct the add either, and
+`garden-remove` refuses an unfinished add. There is no supported repair that
+keeps Garden's data there. Cairn itself keeps working; do not run `blitz`,
+which deletes the data.
+
 ### Upgrade Garden
 
 ```sh
@@ -266,7 +332,9 @@ current data aside to `data.pre-restore-<id>`, which is kept: messages since the
 upgrade are not lost, but they are no longer in the running Garden.
 `--keep-data` keeps the current data with the older binary; `garden-backup`
 then refuses until Garden is upgraded again, because the older binary cannot
-snapshot the newer data.
+snapshot the newer data. `--restore-data` also brings back who last held each
+identity, so a connected session may be told that its identity was taken over
+when nobody took it; restart that session.
 
 ### Move Garden to the memory v2 surface
 

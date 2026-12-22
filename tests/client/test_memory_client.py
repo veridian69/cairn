@@ -212,6 +212,7 @@ async def test_run_turn_recalls_before_callback_then_batches_host_owned_remember
     }
     remember = json.loads(requests[1].content)
     assert remember == {
+        "full_receipts": True,
         "scope": recall["scope"],
         "classification": "internal",
         "facts": [
@@ -1179,3 +1180,78 @@ async def test_remember_failure_keeps_closed_metadata_and_no_server_prose(
     assert failure.correlation_id == correlation
     assert failure.message == "Cairn rejected the memory request."
     assert "PRIVATE" not in repr(failure) + repr(caught.value) + str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_remember_asks_for_full_receipts_and_an_older_server_still_works() -> (
+    None
+):
+    """The client's receipt carries both full receipts, so it asks for them.
+    A server from before the field refuses it as unknown and has saved
+    nothing: the same request goes again without it, under the same key."""
+    requests: list[httpx.Request] = []
+
+    def older(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if "full_receipts" in json.loads(request.content):
+            refusal = _failure_body("invalid_request")
+            failure = refusal["failure"]
+            assert isinstance(failure, dict)
+            failure["detail"] = {
+                "field_path": "full_receipts",
+                "rule": "unknown_field",
+            }
+            return httpx.Response(400, json=refusal)
+        return httpx.Response(200, json=_remember_body())
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(older), base_url="https://cairn.invalid"
+    ) as http:
+        receipt = await _client(http).remember(
+            (DurableObservation("required fact"),), idempotency_key=TURN_ID
+        )
+    assert receipt.status is PersistenceStatus.COMMITTED
+    first, second = (json.loads(request.content) for request in requests)
+    assert first.pop("full_receipts") is True
+    assert first == second
+    assert {request.headers["Idempotency-Key"] for request in requests} == {
+        str(TURN_ID)
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("indexes", "accepted"),
+    [
+        ([1, 0], True),
+        ([None, None], True),
+        ([0], False),
+        ([0, 0], False),
+        ([0, 2], False),
+        ([0, True], False),
+    ],
+)
+async def test_fact_indexes_are_checked_against_the_batch(
+    indexes: list[object], accepted: bool
+) -> None:
+    document = _remember_body(fact_count=2)
+    result = document["result"]
+    assert isinstance(result, dict)
+    result["fact_indexes"] = indexes
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)),
+        base_url="https://cairn.invalid",
+    ) as http:
+        saving = _client(http).remember(
+            (DurableObservation("one"), DurableObservation("two")),
+            idempotency_key=TURN_ID,
+        )
+        if accepted:
+            receipt = await saving
+            assert receipt.result is not None
+            assert receipt.result["fact_indexes"] == tuple(indexes)
+        else:
+            with pytest.raises(RememberFailure) as caught:
+                await saving
+            assert caught.value.failure.code == "invalid_response"
