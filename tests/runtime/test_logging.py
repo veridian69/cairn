@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from io import StringIO
 from typing import Any, cast
 from uuid import UUID
@@ -18,6 +19,7 @@ from cairn.runtime.logging import (
     Operation,
     OutcomeCode,
     RuntimeFailureCode,
+    StoreCertificate,
     Transport,
     configure_logging,
     record_query_embedding_wait,
@@ -571,3 +573,76 @@ def test_the_drift_reporter_reports_each_confirmation_and_failure_once() -> None
     text = metrics.render()[0].decode()
     assert 'cairn_embedding_drift_checks_total{outcome="drift"} 1.0' in text
     assert "cairn_embedding_drift_held 1.0" in text
+
+
+def test_the_store_certificate_events_carry_their_role_end_and_days() -> None:
+    stream = StringIO()
+    logger = configure_logging(stream)
+    end = datetime(2028, 1, 9, 12, 30, 5, tzinfo=UTC)
+    logger.emit(
+        LogEvent.STORE_CERTIFICATE_EXPIRING,
+        level=logging.WARNING,
+        transport=None,
+        certificate=StoreCertificate.SERVER,
+        not_after=end,
+        days_left=41,
+    )
+    logger.emit(
+        LogEvent.STORE_CERTIFICATE_UNCHECKED,
+        level=logging.WARNING,
+        transport=None,
+        certificate=StoreCertificate.CA,
+    )
+    first, second = (json.loads(line) for line in stream.getvalue().splitlines())
+    assert {key: first[key] for key in first if key != "time"} == {
+        "event": "store_certificate_expiring",
+        "certificate": "server",
+        "not_after": "2028-01-09T12:30:05Z",
+        "days_left": 41,
+    }
+    assert {key: second[key] for key in second if key != "time"} == {
+        "event": "store_certificate_unchecked",
+        "certificate": "ca",
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"certificate": "server"},
+        {"not_after": datetime(2028, 1, 1, tzinfo=UTC)},
+        {"days_left": 3},
+        {"not_after": datetime(2028, 1, 1), "days_left": 3},
+        {"not_after": "2028-01-01T00:00:00Z", "days_left": 3},
+        {"not_after": datetime(2028, 1, 1, tzinfo=UTC), "days_left": 3.0},
+    ],
+)
+def test_the_store_certificate_fields_are_refused_when_malformed(
+    fields: dict[str, object],
+) -> None:
+    stream = StringIO()
+    with pytest.raises(TypeError):
+        cast(Any, configure_logging(stream)).emit(
+            LogEvent.STORE_CERTIFICATE_EXPIRING, transport=None, **fields
+        )
+    assert stream.getvalue() == ""
+
+
+def test_the_store_certificate_fields_are_refused_on_any_other_event() -> None:
+    stream = StringIO()
+    logger = configure_logging(stream)
+    with pytest.raises(TypeError, match="certificate"):
+        logger.emit(
+            LogEvent.RUNTIME_STARTED,
+            transport=None,
+            certificate=StoreCertificate.CA,
+        )
+    with pytest.raises(TypeError, match="not_after"):
+        logger.emit(
+            LogEvent.STORE_CERTIFICATE_UNCHECKED,
+            transport=None,
+            certificate=StoreCertificate.CA,
+            not_after=datetime(2028, 1, 1, tzinfo=UTC),
+            days_left=3,
+        )
+    assert stream.getvalue() == ""

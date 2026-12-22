@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/veridian69/cairn/garden/internal/garden"
 	"github.com/veridian69/cairn/garden/internal/gardenauth"
 	"github.com/veridian69/cairn/garden/internal/transport"
@@ -33,6 +35,8 @@ const (
 type toolCounter struct {
 	mu    sync.Mutex
 	calls map[string]int
+	// dataDir is the gateway's store, for tests that let a lease run out.
+	dataDir string
 }
 
 func (c *toolCounter) wrap(next http.Handler) http.Handler {
@@ -58,9 +62,9 @@ func (c *toolCounter) wrap(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r)
-		if tool == "acknowledge" {
+		if tool == "acknowledge" || tool == "heartbeat" {
 			c.mu.Lock()
-			c.calls[token+" acknowledge done"]++
+			c.calls[token+" "+tool+" done"]++
 			c.mu.Unlock()
 		}
 	})
@@ -117,7 +121,7 @@ func connectGateway(t *testing.T) (endpoint string, scope gardenauth.Scope, coun
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = central.Close() })
-	counter = &toolCounter{calls: map[string]int{}}
+	counter = &toolCounter{calls: map[string]int{}, dataDir: dir}
 	server := httptest.NewServer(counter.wrap(central.Handler()))
 	t.Cleanup(server.Close)
 	return server.URL + "/mcp", scope, counter
@@ -225,13 +229,11 @@ func waitCount(t *testing.T, cond func() bool, message string) {
 	}
 }
 
-// A connected `garden connect --harness mcp` session offers no channel, holds and renews the
-// lease, and leaves an addressed message pending: it reads it with read_messages without polling
-// or acknowledging, and a later Claude session on the same identity still receives it.
-func TestConnectMCPHarnessLeavesAddressedMessagesForAPushSession(t *testing.T) {
-	endpoint, _, counter := connectGateway(t)
+// bobHome writes a Garden home whose every harness default is bob and selects it.
+func bobHome(t *testing.T, endpoint string) {
+	t.Helper()
 	home := t.TempDir()
-	config := `{"garden_endpoint":"` + endpoint + `","instance_id":"` + connectInstance + `","scope":{"realm":"test","segments":[]},"classification":"internal","defaults":{"mcp":"bob","claude":"bob"}}`
+	config := `{"garden_endpoint":"` + endpoint + `","instance_id":"` + connectInstance + `","scope":{"realm":"test","segments":[]},"classification":"internal","defaults":{"mcp":"bob","claude":"bob","opencode":"bob"}}`
 	if err := os.WriteFile(filepath.Join(home, "garden.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -243,6 +245,14 @@ func TestConnectMCPHarnessLeavesAddressedMessagesForAPushSession(t *testing.T) {
 	}
 	t.Setenv("GARDEN_HOME", home)
 	t.Setenv("GARDEN_IDENTITY", "")
+}
+
+// A connected `garden connect --harness mcp` session offers no channel, holds and renews the
+// lease, and leaves an addressed message pending: it reads it with read_messages without polling
+// or acknowledging, and a later Claude session on the same identity still receives it.
+func TestConnectMCPHarnessLeavesAddressedMessagesForAPushSession(t *testing.T) {
+	endpoint, _, counter := connectGateway(t)
+	bobHome(t, endpoint)
 
 	generic := startConnect(t, "mcp")
 	generic.send(map[string]any{"id": 1, "method": "initialize", "params": map[string]string{"protocolVersion": "2025-11-25"}})
@@ -341,4 +351,89 @@ func TestConnectMCPHarnessLeavesAddressedMessagesForAPushSession(t *testing.T) {
 	waitCount(t, func() bool { return counter.count("bob-token", "acknowledge") == 1 }, "claude session did not acknowledge the message at the gateway")
 	waitCount(t, func() bool { return counter.count("bob-token", "poll_inbox after acknowledge") > 0 }, "claude session did not return to polling")
 	push.stop()
+}
+
+// expireLeases lets every session lease at the gateway run out, as 120 seconds without a renewal do.
+func (c *toolCounter) expireLeases(t *testing.T) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(c.dataDir, "state.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE garden_inbox SET lease_until=0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// call makes one tool call and returns its reply, passing over notifications such as the probe.
+func (s *connectSession) call(id int, tool string, args map[string]any) (text string, isError bool) {
+	s.t.Helper()
+	s.send(map[string]any{"id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+	for {
+		raw, frame := s.next()
+		if frame["id"] != float64(id) {
+			continue
+		}
+		result, _ := frame["result"].(map[string]any)
+		return raw, result["isError"] == true
+	}
+}
+
+// A session whose lease ran out keeps working while nobody else holds the identity. Once another
+// consumer has taken the identity over, its very next read or send is refused by the gateway,
+// before any heartbeat could tell the session, and it stays refused when the other one is gone.
+func TestConnectHarnessIsStatusOnlyAfterTakeover(t *testing.T) {
+	for _, harness := range []string{"mcp", "claude", "opencode"} {
+		t.Run(harness, func(t *testing.T) {
+			endpoint, _, counter := connectGateway(t)
+			bobHome(t, endpoint)
+			ctx := context.Background()
+			session := startConnect(t, harness)
+			session.send(map[string]any{"id": 1, "method": "initialize", "params": map[string]string{"protocolVersion": "2025-11-25"}})
+			session.next()
+			session.send(map[string]any{"method": "notifications/initialized"})
+			waitCount(t, func() bool { return counter.count("bob-token", "heartbeat done") >= 2 }, "session did not renew its lease")
+
+			counter.expireLeases(t)
+			if text, refused := session.call(2, "send_message", map[string]any{"content": "after an outage"}); refused {
+				t.Fatalf("send refused although nobody took the identity over: %s", text)
+			}
+
+			other, err := garden.Dial(ctx, garden.ClientConfig{Endpoint: endpoint, Token: "bob-token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			if _, err := other.Heartbeat(ctx, garden.HeartbeatArgs{ConsumerID: uuid.NewString()}); err != nil {
+				t.Fatal(err)
+			}
+			text, refused := session.call(3, "send_message", map[string]any{"content": "after the takeover"})
+			if !refused || !strings.Contains(text, "taken over") || !strings.Contains(text, "To reconnect") {
+				t.Fatalf("send after the takeover = %s, want a refusal that says how to reconnect", text)
+			}
+			counter.expireLeases(t)
+			if text, refused := session.call(4, "read_messages", map[string]any{}); !refused || !strings.Contains(text, "taken over") {
+				t.Fatalf("read after the takeover = %s, want a refusal", text)
+			}
+			if text, refused := session.call(5, "status", map[string]any{}); refused || !strings.Contains(text, "lease_lost") {
+				t.Fatalf("status after the takeover = %s, want lease_lost", text)
+			}
+			history, err := other.Read(ctx, garden.ReadArgs{})
+			if err != nil || len(history.Messages) != 1 || history.Messages[0].Content != "after an outage" {
+				t.Fatalf("history = %+v, %v; want only the message sent before the takeover", history.Messages, err)
+			}
+			session.stop()
+
+			// Reconnecting is a new connection: it takes the free lease and works again.
+			again := startConnect(t, harness)
+			again.send(map[string]any{"id": 1, "method": "initialize", "params": map[string]string{"protocolVersion": "2025-11-25"}})
+			again.next()
+			again.send(map[string]any{"method": "notifications/initialized"})
+			if text, refused := again.call(2, "send_message", map[string]any{"content": "reconnected"}); refused {
+				t.Fatalf("send after reconnecting refused: %s", text)
+			}
+			again.stop()
+		})
+	}
 }

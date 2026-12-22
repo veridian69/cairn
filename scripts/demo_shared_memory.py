@@ -89,6 +89,7 @@ async def demonstrate(config: CairnConfig) -> dict:
                 code = document.get("failure", {}).get("code", "unexpected_response")
                 raise RuntimeError(f"Synthetic operation {operation} failed: {code}")
             if mutation:
+                # A remember has one only when it sends full_receipts.
                 report["receipts"].append(document["audit_receipt"])
                 return document["result"]
             return document
@@ -210,6 +211,7 @@ async def demonstrate(config: CairnConfig) -> dict:
             "/memory/v2/remember",
             {
                 "scope": scope_body,
+                "full_receipts": True,
                 "classification": "internal",
                 "facts": [{"body": "Synthetic operator check confirms port 7001."}],
                 "evidence_payload": "Synthetic measurement for the demonstration: port 7001.",
@@ -272,6 +274,7 @@ async def demonstrate(config: CairnConfig) -> dict:
             "/memory/v2/remember",
             {
                 "scope": scope_body,
+                "full_receipts": True,
                 "classification": "internal",
                 "facts": [
                     {
@@ -287,6 +290,7 @@ async def demonstrate(config: CairnConfig) -> dict:
             "/memory/v2/remember",
             {
                 "scope": scope_body,
+                "full_receipts": True,
                 "classification": "internal",
                 "facts": [
                     {

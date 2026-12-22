@@ -44,6 +44,10 @@ standalone OpenCode session. This plugin is the only supported OpenCode path: th
 `defaults.opencode` from `garden.json`. The first standalone session takes that identity. A second
 session that would take the same identity stays disconnected, and its `status` tool says why.
 
+If another machine takes the identity over from a connected session, that session becomes status-only
+until it reconnects. See
+[When another session takes over the identity](../../README.md#when-another-session-takes-over-the-identity).
+
 ## Standalone only
 
 Under the shared background service (`opencode serve --service`), one plugin instance serves every

@@ -170,6 +170,9 @@ class Hooks:
         staging = world.ctx.state["garden"]["upgrade"]["phase"] == "staged"
         world.hit("prune:staged" if staging else "prune:after")
 
+    def garden_crash(self) -> str | None:
+        return None
+
     def garden_open_endpoint(self) -> None:
         pass
 
@@ -225,6 +228,9 @@ class Env:
             ctx.state["garden"] = {
                 "options": {
                     "endpoint": "https://garden.example.test:8443/mcp",
+                    "port": 8443,
+                    "scope": {"realm": "local", "segments": []},
+                    "classification": "internal",
                     "participants": {"val": "codex", "spike": "claude"},
                     "expires_at": (datetime.now(UTC) + timedelta(days=7)).strftime(
                         "%Y-%m-%dT%H:%M:%S.%fZ"

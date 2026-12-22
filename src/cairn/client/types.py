@@ -156,6 +156,24 @@ class DiagnosticPermissions:
 
 
 @dataclass(frozen=True, slots=True)
+class DiagnosticEmbeddingDrift:
+    """The instance's embedding drift check, whatever the scope.
+
+    ``held`` means semantic search is refused for drift until
+    ``rebuild-index``; only then are the other fields set: the state, when it
+    was found, the lowest cosine and that canary's position. ``undetermined``
+    means it is refused for another reason, ``no_check`` that there is no
+    drift check.
+    """
+
+    status: Literal["held", "not_held", "undetermined", "no_check"]
+    drift_state: Literal["pending", "confirmed"] | None = None
+    detected_at: datetime | None = None
+    similarity: float | None = None
+    canary: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectionDiagnostics:
     """Validated metadata from the authenticated memory diagnostic endpoint."""
 
@@ -173,6 +191,8 @@ class ConnectionDiagnostics:
     permissions: DiagnosticPermissions | None = None
     evaluated_at: datetime | None = None
     permission_basis: Literal["current_grants_only"] | None = None
+    # None unless asked for with include_embedding_drift.
+    embedding_drift: DiagnosticEmbeddingDrift | None = None
 
 
 @dataclass(frozen=True, slots=True)

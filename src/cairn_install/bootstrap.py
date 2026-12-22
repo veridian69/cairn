@@ -8,12 +8,23 @@ from secrets import token_hex
 from typing import Any, Protocol
 from uuid import uuid4
 
-from cairn_install.core import TOKEN, Context, InstallError, installation_realm
+from cairn_install.core import (
+    TOKEN,
+    Context,
+    InstallError,
+    defer_spawn_signals,
+    installation_realm,
+)
 from cairn_install.verification import request
+
+# How long an interrupted minting one-off may take to finish. Its token is
+# printed once, so cutting it off after it commits loses the credential.
+MINT_FINISH_SECONDS = 30
 
 
 class Lifecycle(Protocol):
     def lifecycle_argv(self, operation: str) -> list[str]: ...
+    def settle_mint(self, wait: float) -> None: ...
 
 
 def document(raw: str, operation: str, instance_id: str) -> dict[str, Any]:
@@ -40,6 +51,10 @@ def bootstrap(ctx: Context, backend: Lifecycle) -> None:
         raise InstallError(
             "The PostgreSQL store is not provisioned; resume the installation"
         )
+    if ctx.state.get("bootstrap_intent") or ctx.state.get("recover_intent"):
+        # A killed installer may have left its one-off running. The offline
+        # count below proves nothing until that one-off is gone.
+        backend.settle_mint(MINT_FINISH_SECONDS)
     document(
         ctx.command(backend.lifecycle_argv("check-config")),
         "check-config",
@@ -167,14 +182,32 @@ def _mint(
     *,
     realm: str = "local",
 ) -> dict[str, Any]:
-    """Record the intent, then mint into a private capture and read it."""
+    """Record the intent, then mint into a private capture and read it.
+
+    The capture stays for the life of the installation, beside admin.token,
+    which holds the same token. Resume adopts a complete one, and after a
+    rollback bootstrap compares it with admin.token again. It also keeps the
+    identifiers needed to revoke a lost credential.
+    """
     ctx.state[f"{operation}_intent"] = str(capture)
     ctx.save()
-    ctx.command(
-        backend.lifecycle_argv(operation) + ["--realm", realm, "--label", label],
-        private=True,
-        stdout_path=capture,
-    )
+    try:
+        ctx.command(
+            backend.lifecycle_argv(operation) + ["--realm", realm, "--label", label],
+            private=True,
+            stdout_path=capture,
+            finish_seconds=MINT_FINISH_SECONDS,
+        )
+    except BaseException as error:
+        # Ending the Compose client does not end its container, which could
+        # still commit a principal whose token nobody captures.
+        with defer_spawn_signals():
+            try:
+                backend.settle_mint(0)
+            except InstallError as left:
+                code = getattr(error, "code", "interrupted")
+                raise InstallError(f"{error} {left}".strip(), code) from error
+        raise
     return document(ctx.read_secret(capture), operation, ctx.instance_id)
 
 

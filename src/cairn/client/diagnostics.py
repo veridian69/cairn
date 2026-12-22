@@ -13,6 +13,7 @@ from cairn.client.errors import FailureMetadata
 from cairn.client.types import (
     ConnectionDiagnostics,
     ConnectionStatus,
+    DiagnosticEmbeddingDrift,
     DiagnosticPermissions,
 )
 from cairn.client.validation import _timestamp, _uuid
@@ -90,6 +91,7 @@ def diagnostic_result(
     scope: Scope,
     scope_json: dict[str, object],
     classification: Classification,
+    include_embedding_drift: bool = False,
 ) -> ConnectionDiagnostics:
     if response.status_code != 200:
         status = {
@@ -102,7 +104,10 @@ def diagnostic_result(
         return ConnectionDiagnostics(status, failure=failure)
     try:
         raw = _document(response)
-        if type(raw) is not dict or set(raw) != set(DiagnoseBody.model_fields):
+        fields = set(DiagnoseBody.model_fields)
+        if not include_embedding_drift:
+            fields.remove("embedding_drift")
+        if type(raw) is not dict or set(raw) != fields:
             raise ValueError("diagnostic_fields")
         body = DiagnoseBody.model_validate(raw)
         _uuid(body.instance_id)
@@ -114,6 +119,11 @@ def diagnostic_result(
         ):
             raise ValueError("diagnostic_scope_mismatch")
         permissions = DiagnosticPermissions(**body.permissions.model_dump())
+        drift = body.embedding_drift
+        if include_embedding_drift and drift is None:
+            raise ValueError("diagnostic_drift")
+        if drift is not None and drift.detected_at is not None:
+            _timestamp(drift.detected_at)
         return ConnectionDiagnostics(
             status=ConnectionStatus.READY
             if any(body.permissions.model_dump().values())
@@ -130,6 +140,17 @@ def diagnostic_result(
             permissions=permissions,
             evaluated_at=parse_timestamp(body.evaluated_at),
             permission_basis=body.permission_basis,
+            embedding_drift=None
+            if drift is None
+            else DiagnosticEmbeddingDrift(
+                status=drift.status,
+                drift_state=drift.drift_state,
+                detected_at=None
+                if drift.detected_at is None
+                else parse_timestamp(drift.detected_at),
+                similarity=drift.similarity,
+                canary=drift.canary,
+            ),
         )
     except (ValueError, TypeError, RecursionError):
         return ConnectionDiagnostics(

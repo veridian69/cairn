@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,6 +189,52 @@ func TestHostConfigIsStrictAndRetentionIsValidated(t *testing.T) {
 	_ = os.WriteFile(path, raw, 0600)
 	if _, err := LoadHostConfig(path); err == nil {
 		t.Fatal("aliased runtime configuration accepted")
+	}
+}
+
+// NATS refuses a stream whose max_age is below its duplicate window, so the
+// host must refuse exactly those before it opens the store.
+func TestHostMaxAgeIsZeroOrAtLeastTheDuplicateWindow(t *testing.T) {
+	f := newFixture(t)
+	for age, accepted := range map[string]bool{
+		"": true, "0": true, "0s": true, "5m": true, "300s": true, "5m0.000000001s": true,
+		"4m59.999999999s": false, "299s": false, "1ns": false,
+	} {
+		t.Run(age, func(t *testing.T) {
+			cfg := hostConfigForTest(t, f)
+			cfg.Stream.MaxAge = age
+			raw, _ := json.Marshal(cfg)
+			path := filepath.Join(t.TempDir(), "host.json")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadHostConfig(path)
+			if !accepted {
+				if err == nil || !strings.Contains(err.Error(), "max_age must be 0 (no limit) or at least 5m") {
+					t.Fatalf("max_age %q: %v", age, err)
+				}
+				if _, err = startHost(context.Background(), cfg); err == nil {
+					t.Fatal("host started")
+				}
+				if _, err = os.Stat(filepath.Dir(cfg.Gateway.DaemonURLFile)); !os.IsNotExist(err) {
+					t.Fatal("refused host touched its store")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Twice: created, then opened as the existing stream.
+			for range 2 {
+				host, err := startHost(context.Background(), cfg)
+				if err != nil {
+					t.Fatalf("max_age %q: %v", age, err)
+				}
+				if err = host.close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

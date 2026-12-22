@@ -14,7 +14,10 @@ Two things differ from the evidence queue, both from I-78:
 
 *Ordering is by ``sequence``*, instead of ``created_at``. That is the whole reason the column exists: two
 rows written in one transaction share a timestamp, so ``created_at``
-alone leaves their order undefined.
+alone leaves their order undefined. A caller that passes a
+``DeliveryPosition`` rotates: each run starts after the last row the
+previous one attempted and wraps to the head (I-78 as amended), so rows
+that keep failing cannot starve newer ones.
 
 *Rows are content-free* (I-68), so the batch reads the fact's **current**
 catalogue state in the same short transaction that fetches the row, and
@@ -31,7 +34,6 @@ partition encoding travels to the adapter and no further.
 """
 
 import json
-import logging
 import re
 import threading
 from collections.abc import Callable
@@ -58,7 +60,6 @@ from cairn.projection.adapter import (
 )
 from cairn.projection.partition import canonical_partition
 from cairn.runtime.logging import (
-    BulkDemotionShape,
     LogEvent,
     SafeLogger,
     is_safe_outbox_identity,
@@ -72,6 +73,16 @@ _INDEX_REFUSED = "index_refused"
 # retry record over a badly behaved adapter.
 _SAFE_FAILURE_CODE = re.compile(r"[a-z][a-z0-9_]{0,61}[a-z0-9]\Z|[a-z]\Z")
 
+# The embedder's codes for a provider that did not serve the request: no usable
+# answer, a refused key or a refused certificate. The failure's ``fault`` says
+# whether nothing gets through for now, which ends the run at once, or this
+# request was refused for its content, which says nothing about the next one.
+# Without it (a 500, a timeout, the key) a run ends only after several of them.
+_PROVIDER_CODES = frozenset(
+    {"embedding_unavailable", "embedding_key_refused", "embedding_tls_refused"}
+)
+_PROVIDER_FAILURES_TO_STOP = 3
+
 # Process-local, non-reentrant, and distinct from the evidence queue's
 # gate: the two queues drain independently, and one blocking the other
 # would make a stalled index delay evidence custody it has no part in.
@@ -80,64 +91,47 @@ _DELIVERY_GATE = threading.Lock()
 
 @dataclass(frozen=True, slots=True)
 class DeliveryReport:
+    """``stopped`` says that the embedding provider stopped serving during
+    the run, so that the caller waits before the next one."""
+
     delivered: int
     failed: int
     remaining: int
+    stopped: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class _ChunkEntry:
-    """One fact within a chunk: the state projected once, and every
-    outbox row that projection satisfies (I-68 rows are content-free and
-    the batch reads current state in one query, so rows sharing a fact
-    share a state)."""
+@dataclass(slots=True)
+class DeliveryPosition:
+    """Where the next run starts reading: after this ``sequence``, zero for
+    the head. Held in memory by the delivery loop and changed only under the
+    delivery gate; losing it at a restart only starts again at the head."""
 
-    state: ProjectedFactState
-    rows: tuple[tuple[UUID, int], ...]
+    sequence: int = 0
 
 
-def _chunk_batch(
-    batch: tuple[tuple[UUID, int, ProjectedFactState], ...],
-    chunk_size: int,
-) -> tuple[tuple[_ChunkEntry, ...], ...]:
-    """Cut the sequence-ordered batch into contiguous chunks: a chunk
-    grows while the partition stays the same and the cap is unreached,
-    and every partition change cuts a new one — so confirms happen in
-    batch (``sequence``) order, per I-78. Only an *adjacent* run of rows
-    sharing a fact collapses into one entry — collapsing a later
-    re-appearance into an earlier entry would confirm its row out of
-    order — so a fact re-appearing after other rows cuts a new chunk and
-    projects once per appearance, which idempotent projection makes
-    safe."""
-    chunks: list[tuple[_ChunkEntry, ...]] = []
-    current: list[tuple[ProjectedFactState, list[tuple[UUID, int]]]] = []
-    current_facts: set[UUID] = set()
-    current_partition: str | None = None
+@dataclass(slots=True)
+class _ProviderFailures:
+    """Counts the provider's failures since the last projected fact. Once
+    they reach the limit the run is ``stopped``; one that says that nothing gets
+    through is enough. A fact that fails for a reason of its own neither counts
+    nor clears the count: it says nothing about the provider."""
 
-    def cut() -> None:
-        if current:
-            chunks.append(
-                tuple(
-                    _ChunkEntry(state=state, rows=tuple(rows))
-                    for state, rows in current
-                )
+    count: int = 0
+    stopped: bool = False
+
+    def note(self, result: object) -> None:
+        if isinstance(result, FactProjected):
+            self.count = 0
+        elif (
+            isinstance(result, ProjectionFailed)
+            and result.code in _PROVIDER_CODES
+            and result.fault != "content"
+        ):
+            self.count += 1
+            self.stopped = (
+                result.fault == "unreachable"
+                or self.count >= _PROVIDER_FAILURES_TO_STOP
             )
-            current.clear()
-            current_facts.clear()
-
-    for work_id, attempts, state in batch:
-        if state.partition_key != current_partition:
-            cut()
-            current_partition = state.partition_key
-        if current and current[-1][0].fact_id == state.fact_id:
-            current[-1][1].append((work_id, attempts))
-            continue
-        if state.fact_id in current_facts or len(current) >= chunk_size:
-            cut()
-        current.append((state, [(work_id, attempts)]))
-        current_facts.add(state.fact_id)
-    cut()
-    return tuple(chunks)
 
 
 def _record_outcome(
@@ -147,11 +141,10 @@ def _record_outcome(
     clock: Callable[[], datetime],
     result: object,
 ) -> tuple[int, int]:
-    """The single place a projection outcome becomes a confirm: exactly the
-    existing loop's rules, extracted so the per-fact, chunked and fallback
-    paths cannot drift. Anything that is not an explicit ``FactProjected``
-    or ``ProjectionFailed`` — including an exception's sentinel — records
-    as ``index_unavailable`` (fail-closed)."""
+    """The single place a projection outcome becomes a confirm: anything
+    that is not an explicit ``FactProjected`` or ``ProjectionFailed`` —
+    including an exception's sentinel — records as ``index_unavailable``
+    (fail-closed)."""
     if isinstance(result, FactProjected):
         if _confirm_delivered(transactions, work_id, attempts):
             return (1, 0)
@@ -166,110 +159,64 @@ def _record_outcome(
     return (0, 0)
 
 
-def _deliver_chunk(
-    transactions: CatalogueTransactions,
-    index: IndexAdapter,
-    chunk: tuple[_ChunkEntry, ...],
-    clock: Callable[[], datetime],
-    logger: SafeLogger | None,
-) -> tuple[int, int]:
-    """One bulk attempt for one partition's chunk. Anything short of an
-    aligned per-state answer — an exception, a wrong length, a non-tuple,
-    an element that is not an explicit ``FactProjected``/``ProjectionFailed`` —
-    demotes the whole chunk to the per-fact path. Recovery does not rely
-    on ``project_many`` being atomic — a failed or misaligned call may
-    leave the underlying store partially applied — it relies only on each
-    state's projection being idempotent and resumable, which the per-fact
-    path re-establishes one confirm at a time.
-
-    Every demotion emits ``projection_bulk_demoted`` (P-82 gate-4 ruling,
-    25 August 2026): the fallback still delivers, so without the event the
-    only operator-visible symptom is unexplained slowness — the extraction
-    work the bulk attempt already paid for is paid a second time, fact by
-    fact."""
-    states = tuple(entry.state for entry in chunk)
-    try:
-        results = index.project_many(states)
-    except Exception as error:
-        emit_bulk_demoted(logger, len(chunk), error, BulkDemotionShape.ADAPTER_RAISED)
-        return _deliver_fallback(transactions, index, chunk, clock)
-    if (
-        not isinstance(results, tuple)
-        or len(results) != len(states)
-        or not all(
-            isinstance(result, (FactProjected, ProjectionFailed)) for result in results
-        )
-    ):
-        emit_bulk_demoted(
-            logger, len(chunk), None, bulk_answer_shape(results, len(states))
-        )
-        return _deliver_fallback(transactions, index, chunk, clock)
-    delivered = 0
-    failed = 0
-    for entry, result in zip(chunk, results, strict=True):
-        for work_id, attempts in entry.rows:
-            d, f = _record_outcome(transactions, work_id, attempts, clock, result)
-            delivered += d
-            failed += f
-    return (delivered, failed)
-
-
-def _deliver_fallback(
-    transactions: CatalogueTransactions,
-    index: IndexAdapter,
-    chunk: tuple[_ChunkEntry, ...],
-    clock: Callable[[], datetime],
-) -> tuple[int, int]:
-    delivered = 0
-    failed = 0
-    for entry in chunk:
-        try:
-            result: object = index.project(entry.state)
-        except Exception:
-            result = None
-        for work_id, attempts in entry.rows:
-            d, f = _record_outcome(transactions, work_id, attempts, clock, result)
-            delivered += d
-            failed += f
-    return (delivered, failed)
-
-
 def deliver_projection_outbox(
     transactions: CatalogueTransactions,
     index: IndexAdapter,
     *,
     clock: Callable[[], datetime],
     limit: int = 100,
-    chunk_size: int = 1,
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
+    position: DeliveryPosition | None = None,
 ) -> DeliveryReport:
+    """Attempt at most ``limit`` rows once each. With no ``position`` the
+    run starts at the head.
+
+    The run ends early when the provider limits the rate or cannot be reached,
+    and at the third other provider failure with no fact projected in between,
+    because the rest would most likely fail too and each request may cost
+    money. A request refused for its content does not count. The next run goes
+    on after the last row attempted."""
     with _DELIVERY_GATE:
-        raw_batch = transactions.execute_compound(lambda tx: _fetch_batch(tx, limit))
+        after = position.sequence if position is not None else 0
+        raw_batch, sequences, next_after = transactions.execute_compound(
+            lambda tx: _fetch_batch(tx, limit, after)
+        )
         batch, unreadable_work_ids = _parse_batch(raw_batch)
         for raw_work_id in unreadable_work_ids:
             _emit_unreadable_row(logger, raw_work_id)
 
         delivered = 0
         failed = 0
-        if chunk_size <= 1:
-            for work_id, attempts, state in batch:
-                try:
-                    result: object = index.project(state)
-                except Exception:
-                    result = None
-                d, f = _record_outcome(transactions, work_id, attempts, clock, result)
-                delivered += d
-                failed += f
-        else:
-            for chunk in _chunk_batch(batch, chunk_size):
-                d, f = _deliver_chunk(transactions, index, chunk, clock, logger)
-                delivered += d
-                failed += f
+        provider = _ProviderFailures()
+        last_attempted: UUID | None = None
+        for work_id, attempts, state in batch:
+            try:
+                result: object = index.project(state)
+            except Exception:
+                result = None
+            provider.note(result)
+            d, f = _record_outcome(transactions, work_id, attempts, clock, result)
+            delivered += d
+            failed += f
+            last_attempted = work_id
+            if provider.stopped:
+                break
+
+        # Only now: a run the catalogue interrupted starts again where it did.
+        if position is not None:
+            if provider.stopped and last_attempted != batch[-1][0]:
+                next_after = sequences.get(str(last_attempted), next_after)
+            position.sequence = next_after
 
         remaining, oldest_created_at = transactions.execute_compound(_remaining_state)
 
-    report = DeliveryReport(delivered=delivered, failed=failed, remaining=remaining)
+    report = DeliveryReport(
+        delivered=delivered,
+        failed=failed,
+        remaining=remaining,
+        stopped=provider.stopped,
+    )
     if metrics is not None:
         # As in the evidence deliverer: durable work has already committed,
         # so an unreadable created_at costs the run its age gauge, never its
@@ -295,7 +242,27 @@ def deliver_projection_outbox(
     return report
 
 
-def _fetch_batch(tx: CompoundTransaction, limit: int) -> tuple[tuple[object, ...], ...]:
+def _fetch_batch(
+    tx: CompoundTransaction, limit: int, after: int
+) -> tuple[tuple[tuple[object, ...], ...], dict[object, int], int]:
+    """The rows after ``after`` and, where they leave room, the rows from
+    the head up to it; each row's ``sequence`` by its stored ``work_id``; and
+    the position the next run starts from, unless it ends early. A batch
+    short of ``limit`` is the whole queue, so the next run starts at the
+    head. Both reads share one transaction, so rows of one fact carry one
+    state wherever the wrap falls."""
+    rows = _fetch_after(tx, after, limit)
+    if after and len(rows) < limit:
+        head = _fetch_after(tx, 0, limit - len(rows))
+        rows += tuple(row for row in head if cast(int, row[0]) <= after)
+    next_after = cast(int, rows[-1][0]) if rows and len(rows) >= limit else 0
+    sequences = {row[1]: cast(int, row[0]) for row in rows}
+    return tuple(row[1:] for row in rows), sequences, next_after
+
+
+def _fetch_after(
+    tx: CompoundTransaction, after: int, limit: int
+) -> tuple[tuple[object, ...], ...]:
     """One query takes the row and the fact's current state together, in
     the same short transaction, so what is projected is what the catalogue
     holds now (I-68) rather than what it held at enqueue.
@@ -309,14 +276,14 @@ def _fetch_batch(tx: CompoundTransaction, limit: int) -> tuple[tuple[object, ...
     gap ``cairn.evidence.delivery`` documents at length.
     """
     return tx.query(
-        "SELECT p.work_id, p.attempts, f.fact_id, f.realm_id, f.scope_segments, "
-        "f.body, f.classification, f.trust, f.recorded_at, f.valid_from, "
+        "SELECT p.sequence, p.work_id, p.attempts, f.fact_id, f.realm_id, "
+        "f.scope_segments, f.body, f.classification, f.trust, f.recorded_at, f.valid_from, "
         "f.valid_to, i.invalidated_at "
         "FROM projection_outbox p "
         "JOIN facts f ON f.fact_id = p.fact_id "
         "LEFT JOIN fact_invalidations i ON i.fact_id = f.fact_id "
-        "ORDER BY p.sequence ASC LIMIT ?",
-        (limit,),
+        "WHERE p.sequence > ? ORDER BY p.sequence ASC LIMIT ?",
+        (after, limit),
     )
 
 
@@ -333,7 +300,8 @@ def _parse_batch(
     A row in the unreadable group is never handed to the index: there is
     no trustworthy state to project. It is neither delivered nor failed,
     stays in the outbox, and is counted by the next ``_remaining_state``,
-    exactly as its evidence-queue counterpart is.
+    exactly as its evidence-queue counterpart is. Rotation passes it as it
+    passes a failing row.
     """
     parsed: list[tuple[UUID, int, ProjectedFactState]] = []
     unreadable: list[str | None] = []
@@ -429,56 +397,6 @@ def _safe_failure_code(result: ProjectionFailed) -> str:
         # module's own code rather than discarded.
         return _INDEX_REFUSED
     return code
-
-
-def bulk_answer_shape(results: object, expected: int) -> BulkDemotionShape:
-    """Public to this package: classifies a bulk answer the demotion check
-    has already rejected, in the same order that check tests it. A
-    malformed answer carries no exception, so this is the only thing that
-    tells an operator which adapter defect they are looking at — a
-    non-tuple, a misalignment or an element that is not an explicit
-    result. It never reads a fact, a partition or an element's value."""
-    if not isinstance(results, tuple):
-        return BulkDemotionShape.ANSWER_NOT_A_TUPLE
-    if len(results) != expected:
-        return BulkDemotionShape.ANSWER_LENGTH_MISMATCH
-    return BulkDemotionShape.ANSWER_ELEMENT_INVALID
-
-
-def emit_bulk_demoted(
-    logger: SafeLogger | None,
-    chunk_size: int,
-    error: Exception | None,
-    shape: BulkDemotionShape,
-) -> None:
-    """Every demotion carries
-    the chunk size and a partition-free failure shape (P-82 gate-4
-    ruling); ``error`` additionally names the exception class where one
-    demoted the chunk, and is ``None`` for a malformed bulk answer.
-
-    ``adapter_code`` carries the adapter error's safe ``code`` identifier
-    when it has one — six demotions in eight measured runs said only
-    ``adapter_raised`` because this event withheld the one field that
-    distinguishes a timeout from an unavailable index. Duck-typed rather
-    than importing the adapter (the port stays adapter-agnostic), and
-    emitted only when it already looks like a safe identifier, so a
-    foreign exception's ``code`` cannot smuggle content into the log."""
-    if logger is not None:
-        code = getattr(error, "code", None)
-        adapter_code = (
-            code
-            if isinstance(code, str) and _SAFE_FAILURE_CODE.fullmatch(code)
-            else None
-        )
-        logger.emit(
-            LogEvent.PROJECTION_BULK_DEMOTED,
-            level=logging.WARNING,
-            transport=None,
-            chunk_size=chunk_size,
-            exception_type=type(error).__name__ if error is not None else None,
-            failure_shape=shape,
-            adapter_code=adapter_code,
-        )
 
 
 def _emit_unreadable_row(logger: SafeLogger | None, work_id: str | None) -> None:

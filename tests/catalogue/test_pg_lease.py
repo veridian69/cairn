@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from types import FrameType
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -16,6 +18,7 @@ import psycopg
 import pytest
 from psycopg import sql
 from support.postgres import EmptyDatabase, PostgresDatabase
+from support.served import lease_free
 
 from cairn.catalogue import pg_lease
 from cairn.catalogue.pg_lease import (
@@ -79,6 +82,10 @@ def _pid(lease: PostgresLease) -> int:
 
 def _terminate(admin: psycopg.Connection[Any], pid: int) -> None:
     admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+    _wait_until_gone(admin, pid)
+
+
+def _wait_until_gone(admin: psycopg.Connection[Any], pid: int) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if not admin.execute(
@@ -117,7 +124,7 @@ def _code(action: Callable[[], object]) -> str:
 # --- Taking and giving up ---------------------------------------------------------
 
 
-def test_one_lease_at_a_time(make: Make) -> None:
+def test_one_lease_at_a_time(make: Make, database: PostgresDatabase) -> None:
     first, second, third = make(), make(), make()
     first.acquire()
     first.acquire()  # idempotent while held
@@ -125,6 +132,7 @@ def test_one_lease_at_a_time(make: Make) -> None:
     # A refused lease is dead; it does not retry.
     assert _code(second.acquire) == "data_unavailable"
     first.release()
+    lease_free(database)
     third.acquire()
 
 
@@ -246,7 +254,7 @@ def test_a_probe_that_outlasts_its_bound_ends_the_lease(
 
 
 def test_publication_raises_the_epoch_by_one_and_names_the_run(
-    make: Make, admin: psycopg.Connection[Any]
+    make: Make, admin: psycopg.Connection[Any], database: PostgresDatabase
 ) -> None:
     assert _gate(admin) == (0, None)
     run = uuid4()
@@ -262,6 +270,7 @@ def test_publication_raises_the_epoch_by_one_and_names_the_run(
     assert _gate(admin) == (1, str(run))
     first.release()
     assert _gate(admin) == (1, str(run))  # the epoch stays
+    lease_free(database)
     second = make()
     second.acquire()
     assert second.publish().epoch == 2
@@ -308,7 +317,9 @@ def test_publication_waits_for_a_write_in_flight(
     with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as writer:
         writer.execute("BEGIN")
         writer.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
-        thread = threading.Thread(target=lambda: done.append(lease.publish()))
+        thread = threading.Thread(
+            target=lambda: done.append(lease.publish()), daemon=True
+        )
         thread.start()
         _wait_until_blocked(admin)
         assert thread.is_alive() and not done
@@ -339,7 +350,7 @@ def test_a_publication_queued_for_the_gate_is_refused_if_its_lease_died_meanwhil
     with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as holder:
         holder.execute("BEGIN")
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
-        thread = threading.Thread(target=publish)
+        thread = threading.Thread(target=publish, daemon=True)
         thread.start()
         _wait_until_blocked(admin)
         _terminate(admin, _pid(lease))
@@ -370,6 +381,7 @@ def test_publication_is_refused_with_the_triggers_switched_off(
             "ALTER ROLE cairn_app IN DATABASE {} RESET session_replication_role"
         ).format(sql.Identifier(database.dbname))
     )
+    lease_free(database)
     following = make()
     following.acquire()
     assert following.publish().epoch == 1
@@ -398,6 +410,7 @@ def test_the_lease_session_asks_the_server_to_notice_a_vanished_holder(
 def test_an_interrupt_inside_the_lease_ends_it_and_frees_the_lock(
     make: Make,
     admin: psycopg.Connection[Any],
+    database: PostgresDatabase,
     monkeypatch: pytest.MonkeyPatch,
     step: str,
     when: str,
@@ -439,14 +452,236 @@ def test_an_interrupt_inside_the_lease_ends_it_and_frees_the_lock(
     assert _code(lease.publish) == "data_unavailable"
     assert _code(lambda: lease.ownership) == "data_unavailable"
     assert lease._raw is None
+    lease_free(database)
     following = make()
     following.acquire()
     assert following.publish().epoch == before + moved + 1
 
 
+@pytest.mark.parametrize("step", ["release", "check"])
+@pytest.mark.parametrize("when", ["before the close", "after the close"])
+def test_an_interrupt_at_the_close_leaves_a_release_that_closes_the_session(
+    make: Make,
+    admin: psycopg.Connection[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    when: str,
+) -> None:
+    """The connection is forgotten only once its close has returned, so
+    release() can be called again; closing it twice does nothing. The lease
+    is dead from the first attempt."""
+    lease = make()
+    lease.acquire()
+    lease.publish()
+    pid = _pid(lease)
+    raw = lease._raw
+    assert raw is not None
+    real = raw.close
+
+    def interrupted() -> None:
+        if when == "after the close":
+            real()
+        raise KeyboardInterrupt
+
+    if step == "check":
+        monkeypatch.setattr(pg_lease, "_ask", lambda *_: None)
+    with monkeypatch.context() as patched:
+        patched.setattr(raw, "close", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            getattr(lease, step)()
+    for refused in (lease.acquire, lease.check, lease.publish):
+        assert _code(refused) == "data_unavailable"
+    assert _code(lambda: lease.ownership) == "data_unavailable"
+    lease.release()
+    assert raw.closed
+    assert lease._raw is None
+    _wait_until_gone(admin, pid)
+    monkeypatch.undo()
+    make().acquire()
+
+
+def test_an_interrupt_at_any_line_leaves_a_release_that_closes_the_session(
+    make: Make, database: PostgresDatabase
+) -> None:
+    """Every line that opens, takes and ends the lease connection,
+    interrupted in turn: release() then closes the session. The methods
+    that hold the lease's own lock are left out: the tracer can raise
+    between a ``with`` body and its exit, where no signal is delivered."""
+
+    traced = {
+        method.__code__
+        for method in (
+            PostgresLease._connect,
+            PostgresLease._take,
+            PostgresLease._end,
+        )
+    }
+
+    def run(lease: PostgresLease, stop: int) -> int:
+        """Interrupts the ``stop``-th line; the number of lines run."""
+        seen = 0
+
+        def trace(frame: FrameType, event: str, _arg: object) -> Any:
+            nonlocal seen
+            if frame.f_code not in traced:
+                return None
+            if event == "line":
+                seen += 1
+                if seen == stop:
+                    raise KeyboardInterrupt
+            return trace
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            lease.acquire()
+            lease.release()
+        finally:
+            sys.settrace(previous)
+        return seen
+
+    total = run(make(), 0)
+    assert total > 20
+    opened: list[psycopg.Connection[Any]] = []
+    connect = psycopg.connect
+
+    def recording(**keywords: Any) -> psycopg.Connection[Any]:
+        opened.append(connect(**keywords))
+        return opened[-1]
+
+    for stop in range(1, total + 1):
+        lease_free(database)
+        lease = make()
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(psycopg, "connect", recording)
+            with pytest.raises(KeyboardInterrupt):
+                run(lease, stop)
+            lease.release()
+        assert all(raw.closed for raw in opened), stop
+    assert opened
+
+
+def _holds_the_lease(admin: psycopg.Connection[Any], pid: int) -> bool:
+    row = admin.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+        "AND classid::bigint = %s AND objid::bigint = %s AND pid = %s AND granted)",
+        (*LEASE_KEY, pid),
+    ).fetchone()
+    assert row is not None
+    return bool(row[0])
+
+
+@pytest.mark.parametrize("step", ["acquire", "publish", "check"])
+def test_a_second_interrupt_at_any_line_leaves_no_lease_that_claims_to_be_held(
+    make: Make,
+    admin: psycopg.Connection[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    """Every line of ``step``, interrupted in turn, with a second interrupt
+    on entry to ``_end``, before the lease is marked dead: whatever the lease
+    then answers as held or published, the server must still show it held.
+    ``with`` lines are left out: the tracer can raise between a body and its
+    exit, where no signal is delivered."""
+    traced = {
+        function.__code__: inspect.getsourcelines(function)
+        for function in (
+            getattr(PostgresLease, step),
+            PostgresLease._connect,
+            PostgresLease._take,
+            PostgresLease._publish,
+            pg_lease._ask,
+        )
+    }
+
+    def run(lease: PostgresLease, stop: int) -> int:
+        """Interrupts the ``stop``-th line; the number of lines run."""
+        seen = 0
+
+        def trace(frame: FrameType, event: str, _arg: object) -> Any:
+            nonlocal seen
+            if frame.f_code not in traced:
+                return None
+            lines, first = traced[frame.f_code]
+            if event == "line" and not lines[
+                frame.f_lineno - first
+            ].lstrip().startswith("with "):
+                seen += 1
+                if seen == stop:
+                    raise KeyboardInterrupt
+            return trace
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            getattr(lease, step)()
+        finally:
+            sys.settrace(previous)
+        return seen
+
+    def prepared() -> PostgresLease:
+        lease = make()
+        if step != "acquire":
+            lease.acquire()
+        if step == "check":
+            lease.publish()
+        return lease
+
+    def interrupted(_lease: PostgresLease) -> None:
+        raise KeyboardInterrupt
+
+    opened: list[psycopg.Connection[Any]] = []
+    connect = psycopg.connect
+
+    def recording(**keywords: Any) -> psycopg.Connection[Any]:
+        opened.append(connect(**keywords))
+        return opened[-1]
+
+    monkeypatch.setattr(psycopg, "connect", recording)
+    lease = prepared()
+    total = run(lease, 0)
+    lease.release()
+    assert total > 5
+    for stop in range(1, total + 1):
+        lease = prepared()
+        with monkeypatch.context() as patched:
+            patched.setattr(PostgresLease, "_end", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                run(lease, stop)
+        # Asked of the server, by the identity the lease recorded.
+        held = lease._holder is not None and _holds_the_lease(admin, lease._holder[0])
+        for claim in ("ownership", "holder"):
+            try:
+                getattr(lease, claim)
+            except LeaseError:
+                continue
+            assert held, stop
+        # Asked last, on a lease that a fresh acquire() would connect.
+        if lease._raw is not None:
+            try:
+                lease.acquire()
+            except LeaseError:
+                pass
+            else:
+                assert held, stop
+        raw = lease._raw
+        lease.release()
+        assert raw is None or raw.closed, stop
+        # Publication's own session, interrupted outside its round trip,
+        # holds nothing and ends with the frame that held it.
+        for left in opened:
+            left.close()
+        opened.clear()
+        if lease._holder is not None:
+            _wait_until_gone(admin, lease._holder[0])
+
+
 @pytest.mark.parametrize("step", ["acquire", "publish"])
 def test_an_interrupt_between_an_answer_and_its_record_ends_the_lease(
-    make: Make, monkeypatch: pytest.MonkeyPatch, step: str
+    make: Make,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
 ) -> None:
     """Past the statement and its answer, where the method reads the
     result and installs what it learned: an interrupt there too leaves no
@@ -469,6 +704,7 @@ def test_an_interrupt_between_an_answer_and_its_record_ends_the_lease(
     monkeypatch.undo()
     assert lease._raw is None
     assert _code(lambda: lease.ownership) == "data_unavailable"
+    lease_free(database)
     following = make()
     following.acquire()
     following.publish()
@@ -484,6 +720,7 @@ def test_publication_gives_up_at_its_bound_and_ends_the_lease(
         writer.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         assert _code(lease.publish) == "data_unavailable"
     assert _gate(admin) == (0, None)
+    lease_free(database)
     make().acquire()  # the refused lease let go
 
 
@@ -577,9 +814,14 @@ def test_a_role_default_that_changes_current_user_is_refused(
                     sql.Identifier(other), sql.Identifier(login_role)
                 )
             )
+            # In this database only: a setting for every database is shared
+            # state, which a migration in another worker's database refuses to
+            # see change while it runs.
             admin.execute(
-                sql.SQL("ALTER ROLE {} SET role = {}").format(
-                    sql.Identifier(login_role), sql.Literal(other)
+                sql.SQL("ALTER ROLE {} IN DATABASE {} SET role = {}").format(
+                    sql.Identifier(login_role),
+                    sql.Identifier(database.dbname),
+                    sql.Literal(other),
                 )
             )
             login = dataclasses.replace(
@@ -731,7 +973,9 @@ def test_a_writer_that_queued_for_the_gate_is_refused_if_its_lease_died_meanwhil
     with _session(database) as holder, _session(database) as writer:
         holder.execute("BEGIN")
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
-        thread = threading.Thread(target=lambda: answers.append(_fence(writer, mine)))
+        thread = threading.Thread(
+            target=lambda: answers.append(_fence(writer, mine)), daemon=True
+        )
         thread.start()
         _wait_until_blocked(admin)
         assert thread.is_alive()
@@ -869,6 +1113,7 @@ def test_the_unpublished_holder_is_proven_on_the_writing_transaction(
                 with pytest.raises(LeaseError):
                     pg_lease.require_holder(writer, other)
             lease.release()
+            lease_free(database)
             replacement = make()
             replacement.acquire()
             with pytest.raises(LeaseError):

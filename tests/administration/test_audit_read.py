@@ -720,3 +720,24 @@ def test_returned_events_are_parsed_audit_events(
     event = outcome.events[0]
     assert event.draft.action_code == "seed-event"
     assert event.draft.requested_scope == Scope(_REALM, (_REPO,))
+
+
+def test_a_realm_id_with_no_utf8_form_is_invalid_request(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A lone surrogate, refused as any other malformed realm identifier is."""
+    _seed_catalogue(tmp_path)
+
+    outcome = read_audit_events(
+        catalogue_store(tmp_path),
+        _transactions(tmp_path),
+        _reader_actor(),
+        _command(realm_id="acme\ud800", scope_prefix=()),
+        correlation_id=_CORRELATION_ID,
+        clock=lambda: _NOW,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is FailureCode.INVALID_REQUEST
+    rows = _audit_rows(tmp_path)
+    assert rows == [("instance", str(_INSTANCE_ID), 1, "deny", "invalid_realm_id")]

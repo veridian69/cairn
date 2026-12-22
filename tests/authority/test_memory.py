@@ -95,7 +95,7 @@ def _verify(catalogue: Catalogue, path: Path) -> VerificationReport:
 
 
 def _schema_version(catalogue: Catalogue) -> int:
-    return 1
+    return catalogue.schema_version
 
 
 def test_candidates_are_attributed_and_strong_cues_resurface_old_memory(

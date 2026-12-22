@@ -46,7 +46,10 @@ admitted.
 
 Whatever escapes ``acquire()``, ``publish()`` or ``check()``, an interrupt
 included, ends the lease first: its connection is closed, so the lock is
-released, and the object is dead.
+released, and the object is dead. Each marks the object dead before its
+round trip and alive again only once the answer is in, so a second interrupt
+that stops that ending leaves no object that claims a lease: the connection
+is then closed by ``release()``.
 
 ``check()`` is a probe on the lease connection for a heartbeat: it lets a
 process that has lost its lease stop promptly. No write depends on it.
@@ -420,15 +423,18 @@ class PostgresLease:
         return None
 
     def _end(self) -> None:
-        """The lease connection is closed and the lease is dead."""
-        raw, self._raw = self._raw, None
+        """The lease connection is closed and the lease is dead. The
+        connection is forgotten only once its close has returned, so that
+        release() can be called again after an interrupt at any point:
+        closing a closed connection does nothing."""
         self._dead = True
         self._ownership = None
-        if raw is not None:
+        if self._raw is not None:
             try:
-                raw.close()
+                self._raw.close()
             except psycopg.Error as error:
                 discard_driver_traceback(error)
+            self._raw = None
 
     # --- The lease -------------------------------------------------------------
 
@@ -454,18 +460,19 @@ class PostgresLease:
                 raise LeaseError("data_unavailable")
             if self._raw is not None:
                 return
+            self._dead = True
             refusal = self._take()
             if refusal is not None:
                 self._end()
                 raise LeaseError(refusal[0], detail=refusal[1])
+            self._dead = False
 
     def _take(self) -> tuple[str, str | None] | None:
         """None once the lease is taken; otherwise the refusal's code and
         its closed detail, if it has one."""
-        raw = self._connect(self._wait_ms)
+        raw = self._raw = self._connect(self._wait_ms)
         if raw is None:
             return "data_unavailable", None
-        self._raw = raw
         results = _ask(
             raw.pgconn,
             _TAKE.format(wait=self._wait_ms, key1=LEASE_KEY[0], key2=LEASE_KEY[1]),
@@ -514,10 +521,12 @@ class PostgresLease:
                 return self._ownership
             # Interrupted, the epoch may or may not have moved: the lease
             # is given up, and a later owner raises it again.
+            self._dead = True
             epoch = self._publish(self._holder)
             if epoch is None:
                 self._end()
                 raise LeaseError("data_unavailable")
+            self._dead = False
             self._ownership = Ownership(*self._holder, epoch, self._run_id)
             return self._ownership
 
@@ -564,10 +573,10 @@ class PostgresLease:
     def ownership(self) -> Ownership:
         """What was published. ``LeaseError`` before publication and once
         the lease is dead."""
-        ownership = self._ownership
-        if ownership is None:
-            raise LeaseError("data_unavailable")
-        return ownership
+        with self._lock:
+            if self._dead or self._ownership is None:
+                raise LeaseError("data_unavailable")
+            return self._ownership
 
     def check(self) -> None:
         """A bounded probe on the lease connection, which must still be in
@@ -576,6 +585,7 @@ class PostgresLease:
             raw = self._raw
             if self._dead or raw is None:
                 raise LeaseError("data_unavailable")
+            self._dead = True
             results = _ask(raw.pgconn, _PROBE, self._wait_ms / 1000 + _WAIT_MARGIN_S)
             if (
                 results is None
@@ -585,6 +595,7 @@ class PostgresLease:
             ):
                 self._end()
                 raise LeaseError("data_unavailable")
+            self._dead = False
 
     def release(self) -> None:
         """Closes the lease connection, which ends its transaction and

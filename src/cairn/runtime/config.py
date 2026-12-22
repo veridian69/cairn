@@ -393,10 +393,9 @@ class DeliveryConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     interval_seconds: int = Field(default=5, ge=1, le=3600)
-    # The default uses per-fact projection. Larger values batch facts into
-    # calls to ``project_many``. The loop fetches up to 100 rows per pass or
-    # the configured chunk size if it is larger. The maximum size of 500
-    # bounds projection calls and preserves compatibility with existing config.
+    # Only a read size: a pass reads up to 100 rows, or this many if it is
+    # larger, and projects them one by one. The name and the bounds stay for
+    # existing configurations.
     chunk_size: int = Field(default=1, ge=1, le=500)
     # I-99: the most facts the startup repair re-projects without an
     # operator. Above it the pass enqueues nothing and logs
@@ -706,7 +705,10 @@ def _load_config_untrusted(path: Path) -> CairnConfig:
         document = yaml.load(contents, Loader=_StrictSafeLoader)
     except ConfigError as error:
         yaml_failure = (error.code, error.field)
-    except (RecursionError, yaml.YAMLError):
+    except Exception:
+        # Not only YAMLError: PyYAML's scanner and constructors let ValueError,
+        # KeyError, IndexError, AttributeError and TypeError out for a value
+        # that does not fit its tag, some with the value in the message.
         yaml_failure = ("invalid_yaml", None)
     if yaml_failure is not None:
         raise ConfigError(*yaml_failure)

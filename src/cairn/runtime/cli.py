@@ -34,6 +34,8 @@ from cairn.catalogue.transactions import (
     CatalogueTransactions,
 )
 from cairn.catalogue.verification import (
+    UnreadableTextError,
+    UnreadableTexts,
     VerificationError,
     VerificationReport,
     verify_catalogue,
@@ -125,6 +127,10 @@ def _parser() -> argparse.ArgumentParser:
     for command in ("check-config", "verify", "serve"):
         command_parser = commands.add_parser(command, allow_abbrev=False)
         command_parser.add_argument("--config", type=Path)
+        if command == "verify":
+            command_parser.add_argument(
+                "--accept-unreadable-texts", action="store_true"
+            )
 
     rebuild_parser = commands.add_parser("rebuild-index", allow_abbrev=False)
     rebuild_parser.add_argument("--config", type=Path)
@@ -151,6 +157,9 @@ def _parser() -> argparse.ArgumentParser:
     # backup chain and stayed in their custody (D10).
     restore_parser.add_argument("--owner-password-file", type=Path)
     restore_parser.add_argument("--attest-trusted-source", action="store_true")
+    # Fact bodies and invalidation reasons that are not valid UTF-8 are
+    # restored as they are and counted; every other finding still refuses.
+    restore_parser.add_argument("--accept-unreadable-texts", action="store_true")
 
     bootstrap_parser = commands.add_parser("bootstrap", allow_abbrev=False)
     bootstrap_parser.add_argument("--config", type=Path)
@@ -184,6 +193,15 @@ def _parser() -> argparse.ArgumentParser:
         "--database", help="Pre-stage database.json with --instance-id"
     )
     secrets_parser.add_argument("--instance-id", type=UUID)
+    secrets_parser.add_argument(
+        "--reissue-server-certificate",
+        action="store_true",
+        help="Replace server.key and server.crt from the existing CA when the "
+        "certificate is expiring; ca.key and ca.crt are not changed.",
+    )
+
+    tls_expiry = store_commands.add_parser("tls-expiry", allow_abbrev=False)
+    tls_expiry.add_argument("--dir", type=Path, required=True)
 
     bootstrap_store = store_commands.add_parser("bootstrap", allow_abbrev=False)
     bootstrap_store.add_argument("--dir", type=Path, required=True)
@@ -216,6 +234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.command == "store":
         if arguments.store_command == "secrets":
             return _run_store_secrets(arguments)
+        if arguments.store_command == "tls-expiry":
+            return _run_store_tls_expiry(arguments)
         return _run_store_provisioning(arguments)
     config_path = resolve_config_path(
         cast(Path | None, arguments.config),
@@ -228,7 +248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _emit_config_error(error)
 
     if command == "verify":
-        return _run_verify(config)
+        return _run_verify(config, accept=cast(bool, arguments.accept_unreadable_texts))
     if command == "derive-descriptors":
         return derive_descriptors.run(arguments, config)
     if command == "rebuild-index":
@@ -249,6 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cast(Path, arguments.bundle),
             cast(Path | None, arguments.owner_password_file),
             attested=cast(bool, arguments.attest_trusted_source),
+            accept_unreadable=cast(bool, arguments.accept_unreadable_texts),
         )
     if command in {"bootstrap", "recover"}:
         return _run_bootstrap_command(command, config, arguments)
@@ -331,6 +352,7 @@ def _run_store_secrets(arguments: argparse.Namespace) -> int:
             tls_names=names,
             database=arguments.database,
             instance_id=arguments.instance_id,
+            reissue=arguments.reissue_server_certificate,
         )
     except pg_secrets.ProvisionError as error:
         return _emit_error(error.code, error.exit_code)
@@ -342,6 +364,23 @@ def _run_store_secrets(arguments: argparse.Namespace) -> int:
         return _emit_error("secrets_interrupted", 3)
     print(json.dumps(payload, sort_keys=True))
     return 0
+
+
+def _run_store_tls_expiry(arguments: argparse.Namespace) -> int:
+    """Exit 0 when neither certificate is expiring and 1 when one is, so a
+    scheduled run can alert on the status alone; refusals as ``secrets``."""
+    from cairn.catalogue import pg_secrets
+
+    try:
+        payload = pg_secrets.tls_expiry(arguments.dir)
+    except pg_secrets.ProvisionError as error:
+        return _emit_error(error.code, error.exit_code)
+    except OSError:
+        return _emit_error("filesystem_error", 3)
+    except KeyboardInterrupt:
+        return _emit_error("secrets_interrupted", 3)
+    print(json.dumps(payload, sort_keys=True))
+    return 0 if payload["status"] == "ok" else 1
 
 
 @quiet_postgres_driver()
@@ -378,7 +417,7 @@ def _run_store_provisioning(arguments: argparse.Namespace) -> int:
             payload["hint"] = _RECREATE
         if error.code == "catalogue_definition_mismatch":
             payload["hint"] = _RECREATE_DEFINITION
-        if error.code == "catalogue_schema_ahead" and error.hint is not None:
+        if error.hint is not None:
             payload["hint"] = error.hint
         print(json.dumps(payload, sort_keys=True), file=sys.stderr)
         return error.exit_code
@@ -412,10 +451,19 @@ def _store_migration_payload(result: Created | Current | Migrated) -> dict[str, 
     return payload
 
 
-def _run_verify(config: CairnConfig) -> int:
+def _run_verify(config: CairnConfig, *, accept: bool = False) -> int:
     try:
-        report = verify_catalogue(config)
+        report = verify_catalogue(config, stored_text="report" if accept else "refuse")
         payload = _verification_payload(report)
+    except UnreadableTextError as error:
+        return _emit_line_error(
+            {
+                "status": "error",
+                "code": error.code,
+                "unreadable_texts": error.unreadable.payload(),
+            },
+            4,
+        )
     except VerificationError as error:
         exit_code = 3 if error.code == "catalogue_unavailable" else 4
         return _emit_error(error.code, exit_code, detail=error.detail)
@@ -582,6 +630,7 @@ _RESTORE_TARGET_LOADED = frozenset(
         "store_not_activated",
         "store_public_create",
         "store_role_defaults",
+        "stored_text_unreadable",
         "target_in_use",
         "verification_failed",
         "verification_superseded",
@@ -601,7 +650,7 @@ _RESTORE_SETTLEMENT_RECOVERY = {
 _ACTIVATION_UNKNOWN_NOTE = "activation_outcome_unknown: "
 
 
-def _emit_pg_error(code: str, exit_code: int, **fields: str) -> int:
+def _emit_pg_error(code: str, exit_code: int, **fields: object) -> int:
     """One closed line on stderr. If stderr itself fails, the line stays
     with the exit status (``_ReportExit``) and no traceback is printed."""
     return _emit_line_error({"status": "error", "code": code, **fields}, exit_code)
@@ -730,10 +779,16 @@ def _restore_recovery(
 
 
 def _emit_restore_refusal(
-    code: str, notes: object, detail: str, evidence_pattern: re.Pattern[str]
+    code: str,
+    notes: object,
+    detail: str,
+    evidence_pattern: re.Pattern[str],
+    unreadable: UnreadableTexts | None = None,
 ) -> int:
     recovery, evidence = _restore_recovery(code, notes, evidence_pattern)
-    fields = {"recovery": recovery}
+    fields: dict[str, object] = {"recovery": recovery}
+    if unreadable is not None:
+        fields["unreadable_texts"] = unreadable.payload()
     if detail:
         fields["detail"] = detail
     elif evidence is not None:
@@ -742,7 +797,12 @@ def _emit_restore_refusal(
 
 
 def _run_pg_restore(
-    config: CairnConfig, bundle: Path, password: Path | None, *, attested: bool
+    config: CairnConfig,
+    bundle: Path,
+    password: Path | None,
+    *,
+    attested: bool,
+    accept_unreadable: bool,
 ) -> int:
     """Load an attested PostgreSQL bundle into a dedicated empty database,
     verify it and activate it. Nothing is read or opened before the owner's
@@ -769,13 +829,14 @@ def _run_pg_restore(
                 bundle,
                 owner_password_file=password,
                 attest_trusted_source=attested,
+                accept_unreadable_texts=accept_unreadable,
             )
             _ignore_sigint(previous)
         except PgRestoreError as error:
             _ignore_sigint(previous)
             notes = getattr(error, "__notes__", None)
             return _emit_restore_refusal(
-                error.code, notes, error.detail, _ACTIVATION_EVIDENCE
+                error.code, notes, error.detail, _ACTIVATION_EVIDENCE, error.unreadable
             )
         except KeyboardInterrupt as error:
             _ignore_sigint(previous)
@@ -796,6 +857,11 @@ def _run_pg_restore(
                 "bundle": str(bundle),
                 "run_id": run_id,
                 "pending_projection": result.pending_projection,
+                **(
+                    {}
+                    if result.unreadable_texts is None
+                    else {"unreadable_texts": result.unreadable_texts.payload()}
+                ),
             },
             # The target is activated; only this report was lost.
             {
@@ -923,6 +989,8 @@ def _verification_payload(report: VerificationReport) -> dict[str, object]:
             "looped": loops.looped,
             "fact_ids": list(loops.fact_ids),
         }
+    if report.unreadable_texts is not None:
+        payload["unreadable_texts"] = report.unreadable_texts.payload()
     search = report.attic_search
     if search is not None:
         payload["attic_search"] = {
@@ -1002,7 +1070,8 @@ def _serve(config: CairnConfig) -> int:
     nothing, an unreadable packaged migration set) and a refusal of
     ownership in the lifespan are printed as the closed refusal, with the
     store's closed start-up code as ``detail`` where there is one, and
-    exit 3, as every start failure does."""
+    exit 3, as every start failure does. So is ``http_bind_failed``, when
+    the lifespan started and uvicorn then could not bind its socket."""
     servers: list[_Server] = []
     asked: list[bool] = []
 
@@ -1045,6 +1114,13 @@ def _serve(config: CairnConfig) -> int:
         server.run()
     except KeyboardInterrupt:
         pass
+    except SystemExit as exited:
+        # uvicorn itself calls ``sys.exit(3)`` when start-up fails, so a
+        # refused start leaves ``run`` by SystemExit; fall through to print
+        # the recorded refusal. Any other exit, or one after a start, is
+        # not that and propagates.
+        if server.started or exited.code != _UVICORN_STARTUP_FAILURE:
+            raise
     if not server.started:
         # As uvicorn.run ends a server that did not start; uvicorn's own
         # log of the failure is not shown (UVICORN_LOGGING_CONFIG).
@@ -1058,6 +1134,9 @@ def _serve(config: CairnConfig) -> int:
             if refusal.code in get_args(EmbeddingCode):
                 return _emit_error(refusal.code, _UVICORN_STARTUP_FAILURE)
             _emit_error(refusal.code, _UVICORN_STARTUP_FAILURE, detail=refusal.detail)
+        elif getattr(state, "lifespan_started", False):
+            # The start succeeded; all uvicorn does next is bind the socket.
+            _emit_error("http_bind_failed", _UVICORN_STARTUP_FAILURE)
         sys.exit(_UVICORN_STARTUP_FAILURE)
     # The application asks to exit only when it lost ownership of its
     # catalogue: not a clean stop, so a supervisor that restarts on failure

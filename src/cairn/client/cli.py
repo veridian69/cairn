@@ -35,6 +35,7 @@ from cairn.client.profiles import (
 from cairn.client.rendering import CommandOutputError, render_result
 from cairn.client.session_validation import require_preparation_binding
 from cairn.client.types import ConnectionStatus
+from cairn.tls import client_context
 
 _COMMON = """Content-bearing commands read one UTF-8 stdin JSON object (maximum 1048576 bytes).
 Unknown/duplicate keys, nulls, non-finite numbers and authority overrides fail.
@@ -52,12 +53,13 @@ _QUERY = (
 _AS_GIVEN = "\nas_given: optional boolean (default false). A query worded as a question is refused with error.detail question_shaped_query: reword it as the statement you expect to find, or set as_given true to send it as given."
 _TURN = '"turn_id":"11111111-1111-4111-8111-111111111111"'
 _HELP = {
-    "check": "No stdin read. Check explicit expected instance and current grants; ready is not a write permission guarantee.",
+    "check": "No stdin read. Check explicit expected instance and current grants; ready is not a write permission guarantee. --embedding-drift also asks whether semantic search is held for embedding drift; a server before v3.2.0 refuses that.",
     "browse": "Interactive terminal browser; no stdin JSON. Requires a terminal on stdin and stdout, else exit 2 (terminal_required). Lists current facts at the profile scope and its ancestors newest first (recall-page, relevant_only false); / searches, f filters candidate/validated/all on fetched pages, Enter opens history, e opens source evidence. s shows read-only suggestions for the selected or open fact (suggest; never acted on), P lists pending proposals read only (proposal-list), both only when check reports retrieve. c shows the connection and current grants as check reports them, read again on opening and with r. p promotes a candidate at the exact profile scope only when check reports ingest and promote: it records a proposal, then accepts it with the fact's own source evidence, after a required reason and explicit y. Facts without source evidence are refused. m marks the selected or open fact as the second fact. x corrects (invalidates) the selected or open fact at the exact profile scope, X does so superseded by the marked fact, both only when check reports invalidate; d records a disagreement between the marked fact and this one, both at the exact profile scope, only when check reports retrieve and ingest; x in the proposal views rejects a pending proposal, re-read first, only when check reports retrieve (Cairn checks promote at its target). One fact per correction. Every write needs a reason (1..4096 UTF-8 bytes), shows a confirm screen with what will be sent and its idempotency key, and is sent only on y; Esc cancels and sends nothing. Only a receipt is reported as success; an unknown outcome keeps the same key for R. S opens the session view for the profile's session_id (without one, every session command is unavailable, as in the CLI): it reads status on opening and with r, the only session command sent without confirmation. a arrive asks for a query, opens/replays the session and issues a visit after y, then shows the briefing; it never acknowledges. v acknowledge-visit acknowledges the visit just issued (or one status reports), after y. w remember takes 0..8 observation bodies (1..4096 bytes each, no timestamps; an empty line ends) and a response (0..32768 bytes, may be empty), generates turn_id and attempt_id once and sends after y. u resume and b abandon (reason required) act on this browser's latest turn (or one status reports), after y; status is read for that turn once there is one. These need retrieve and ingest as check reports them (status: retrieve). Only a committed custody receipt is reported as saved; prepared is not saved, empty observations are skipped, and an unknown checkpoint keeps its identities for R or u. Exit 0 on quit; 3 if any write outcome is still unknown, with content-free recovery identities and the exact command and stdin JSON (reason, response and observations not repeated) on stderr; 4 operational failure.",
     "arrive": _QUERY
     + '\nhistory_fact_ids: optional distinct UUIDv4 array, 0..8. Opens/replays the configured session and issues a fresh visit. Never acknowledges. Example: {"query":"current work","history_fact_ids":[]}',
     "recall": _QUERY
     + '\nrelevant_only: optional boolean (default true; false also returns memories that do not match). No session, visit or checkpoint mutation. Example: {"query":"new topic","relevant_only":true}'
+    + '\ndetail: optional, only "brief": each hit has fact_id, body and trust, and has_disagreement, superseded_by, valid_from, valid_to, invalidated_at or classification (only restricted) only when it applies. Omit for whole records.'
     + _AS_GIVEN,
     "recall-page": _QUERY
     + '\norder: relevance|newest|oldest (default relevance); time_basis: source|recorded (chronological only); relevant_only: boolean (default true); limit: 1..100 (default 20). Or {"cursor": "<next_cursor>", "budget":..., "limit":...} to continue. Example: {"query":"release plan","order":"newest"}'
@@ -139,7 +141,7 @@ def parser() -> Parser:
     commands = result.add_subparsers(dest="command", required=True)
     for name, description in _HELP.items():
         required, optional = FIELDS[name]
-        commands.add_parser(
+        command = commands.add_parser(
             name,
             allow_abbrev=False,
             description=description,
@@ -147,6 +149,12 @@ def parser() -> Parser:
             + _COMMON,
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
+        if name == "check":
+            command.add_argument(
+                "--embedding-drift",
+                action="store_true",
+                help="ask whether semantic search is held for embedding drift",
+            )
     return result
 
 
@@ -291,6 +299,7 @@ async def execute(
                 **load_access_headers(profile),
             },
             timeout=httpx.Timeout(10),
+            verify=client_context(),
             trust_env=False,
             follow_redirects=False,
             transport=transport,
@@ -303,7 +312,8 @@ async def execute(
                 expected_instance_id=profile.expected_instance_id,
             )
             diagnostic = await client.diagnose(
-                expected_instance_id=profile.expected_instance_id
+                expected_instance_id=profile.expected_instance_id,
+                include_embedding_drift=command == "check" and args.embedding_drift,
             )
             if diagnostic.status is not ConnectionStatus.READY:
                 if diagnostic.failure is not None:
@@ -364,6 +374,7 @@ async def execute(
                     budget=value.budget,
                     relevant_only=value.relevant_only,
                     as_given=value.as_given,
+                    detail=value.detail,
                 )
             elif command == "recall-page":
                 result = (

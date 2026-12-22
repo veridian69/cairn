@@ -141,6 +141,7 @@ from cairn.catalogue.pg_statements import (
 )
 from cairn.catalogue.sql_scan import to_numbered
 from cairn.catalogue.store import (
+    UNDECODABLE_TEXT,
     StoreCommitUnknown,
     StoreConnection,
     StoreConstraintViolation,
@@ -296,6 +297,10 @@ _CONTENTION_STATES: Final = frozenset({"55P03", "57014"})
 _UNAVAILABLE_STATES: Final = frozenset(
     {"08000", "08001", "08003", "08004", "08006", "57P01", "57P02", "57P03"}
 )
+# SQLSTATE classes that, reported for a COMMIT, do not prove it was refused:
+# connection exceptions, operator intervention, system and internal errors
+# (the migration runner's rule too, ``pg_migration._commit_error``).
+_UNCERTAIN_CLASSES: Final = frozenset({"08", "57", "58", "XX"})
 _IMMUTABLE_PREFIX: Final = "immutable_"
 _FROZEN_SUFFIX: Final = "_identity_frozen"
 # A trigger's message is a closed code only if it reads as one.
@@ -416,6 +421,24 @@ def _is_immutable(message: str) -> bool:
     return message.startswith(_IMMUTABLE_PREFIX) or message.endswith(_FROZEN_SUFFIX)
 
 
+def _refused(error: psycopg.Error) -> bool:
+    """Whether a server error in a COMMIT's result proves that nothing was
+    committed. Its severity must be ERROR: the server reports one by aborting
+    the transaction, which it can do only before the commit record is
+    written; after it an error is a PANIC. A backend that is ended (FATAL)
+    may have written the record. A constraint or trigger (class 23), a
+    serialisation failure or deadlock (40) and a lock timeout (55P03) are
+    raised by the checks before the record; so is a statement timeout or
+    cancel (57014), which after it only ends the wait for a standby, with a
+    warning. The uncertain classes prove nothing whatever their severity."""
+    state = error.sqlstate
+    return (
+        state is not None
+        and error.diag.severity_nonlocalized == "ERROR"
+        and (state in _CONTENTION_STATES or state[:2] not in _UNCERTAIN_CLASSES)
+    )
+
+
 def translated(
     error: psycopg.Error, *, writing: bool = False, committing: bool = False
 ) -> Exception:
@@ -428,15 +451,17 @@ def translated(
     immutable violation and any other a constraint violation named by its
     code; a message that is not a closed code is named ``trigger_refusal``.
     In a write transaction a lock or statement timeout is contention.
-    A server that is unreachable or shutting down is ``StoreUnavailable``,
-    except in a COMMIT's result (``committing``), where it is not known
-    that nothing committed. Everything else is ``StoreError``. Each
-    carries ``sqlstate``.
+    A server that is unreachable or shutting down is ``StoreUnavailable``.
+    Everything else is ``StoreError``. In a COMMIT's result (``committing``)
+    an error that does not prove the commit refused (``_refused``) is
+    ``StoreCommitUnknown`` instead. Each carries ``sqlstate``.
     """
     state = error.sqlstate
     diag = error.diag
     result: Exception
-    if state in _CONSTRAINT_STATES:
+    if committing and not _refused(error):
+        result = StoreCommitUnknown("store_commit_unknown")
+    elif state in _CONSTRAINT_STATES:
         name = (
             diag.constraint_name
             or ".".join(part for part in (diag.table_name, diag.column_name) if part)
@@ -459,7 +484,7 @@ def translated(
             result = refused
     elif writing and state in _CONTENTION_STATES:
         result = StoreContention(f"{state} store_contention")
-    elif not committing and state in _UNAVAILABLE_STATES:
+    elif state in _UNAVAILABLE_STATES:
         result = StoreUnavailable(f"{state} store_statement_failed")
     else:
         result = StoreError(
@@ -538,9 +563,6 @@ def _reset(raw: psycopg.Connection[Any], wait: float) -> None:
     """On return to the pool: no session setting survives a checkout."""
     if any(result.status == _FATAL for result in _own(raw.pgconn, _RESET_ALL, wait)):
         raise StoreError("the reset on return failed")
-
-
-_UNDECODABLE_UTF8 = object()
 
 
 class _Result:
@@ -667,7 +689,7 @@ def _decoded(
             except UnicodeDecodeError:
                 if not keep_invalid_utf8:
                     raise
-                values[index] = _UNDECODABLE_UTF8
+                values[index] = UNDECODABLE_TEXT
     return tuple(values)
 
 
@@ -923,20 +945,29 @@ class _WriteConnection(_Connection):
         return _Result(None, self._raw, self._store._utf8, rowcount=total)
 
     def commit(self) -> None:
+        """``StoreError`` or ``StoreContention`` only if nothing was
+        committed; ``StoreCommitUnknown`` if that is not known, and then the
+        connection is closed, so the pool never lends it again."""
         self._require_usable()
         self._require_no_attempt()
         pgconn = self._pgconn
         results = _own(pgconn, _COMMIT, self._wait, committing=True)
-        if pgconn.status != pq.ConnStatus.OK:
-            raise StoreCommitUnknown("store_commit_unknown")
-        for result in results:
-            if result.status == _FATAL:
-                # Deferred keys are checked here; the transaction is over.
-                raise translated(
-                    _result_error(result), writing=True, committing=True
-                ) from None
-        if not results or results[-1].command_status != b"COMMIT":
-            raise StoreError("the commit did not commit")
+        failure: Exception | None = None
+        if pgconn.status != pq.ConnStatus.OK or not results:
+            failure = StoreCommitUnknown("store_commit_unknown")
+        elif results[-1].status == _FATAL:
+            # Deferred keys are checked here; the transaction is over.
+            failure = translated(
+                _result_error(results[-1]), writing=True, committing=True
+            )
+        elif results[-1].command_status == b"ROLLBACK":
+            failure = StoreError("the commit did not commit")
+        elif results[-1].command_status != b"COMMIT":
+            failure = StoreCommitUnknown("store_commit_unknown")
+        if isinstance(failure, StoreCommitUnknown):
+            pgconn.finish()
+        if failure is not None:
+            raise failure
 
     def rollback(self) -> None:
         """Sends ROLLBACK if a transaction is open. On a connection the
@@ -1398,7 +1429,9 @@ class PostgresStore:
         settings, their read-back and the proof of ownership: for a write
         the fence, the gate row locked and then the lease, and for a read
         the gate row as it stands. A transaction that does not prove it is
-        rolled back here and ``StoreFenced`` is raised. ``lookup`` is the
+        refused with ``StoreFenced``. Whatever refuses a transaction whose
+        batch ran rolls it back here: a write's holds the gate by then, and
+        ``begin()`` has no block entry to roll it back. ``lookup`` is the
         store's own read of the server's catalogues at opening, which
         proves nothing and reads nothing of Cairn's.
 
@@ -1445,6 +1478,7 @@ class PostgresStore:
         # A resolution's batch ends with the two timeouts set back.
         reset = _RESET_RESULTS if resolving else 0
         if len(results) != read_back + 1 + proof + reset:
+            self._abandon(pgconn)
             raise connection._failed(StoreError("the admission batch was cut short"))
         back = results[read_back]
         held = tuple(
@@ -1462,6 +1496,7 @@ class PostgresStore:
                 )
                 if value != expected
             ]
+            self._abandon(pgconn)
             raise connection._failed(
                 StoreError(f"the transaction's settings differ: {', '.join(differing)}")
             )
@@ -1479,15 +1514,18 @@ class PostgresStore:
         else:
             proved = same_gate(self._ownership, results[-1])
         if not proved:
-            # Not left open: a write's transaction holds the gate, and
-            # begin() has no block entry to roll it back.
             connection._failure = "store_fenced"
-            try:
-                _own(pgconn, _ROLLBACK, self._wait)
-            except StoreError:
-                pass
+            self._abandon(pgconn)
             raise StoreFenced("store_fenced")
         connection._require_open()
+
+    def _abandon(self, pgconn: Any) -> None:
+        """Rolls back a transaction ``_admit`` refuses. A failure to is not
+        raised: the refusal is, and the connection is then closed."""
+        try:
+            _own(pgconn, _ROLLBACK, self._wait)
+        except StoreError:
+            pass
 
     def _checkout(self) -> psycopg.Connection[Any]:
         try:

@@ -6,7 +6,7 @@ set +ax
 # Every name that holds a secret below, unset first: a caller that exports
 # one of them must not see the secret exported to every child.
 unset -v component token bootstrap_output bootstrap_token bootstrap_secret \
-	recovery_output recovery_token recovery_secret
+	recovery_output recovery_token recovery_secret second_bootstrap_errors
 
 : "${IMAGE:?IMAGE is required}"
 
@@ -495,7 +495,11 @@ start_catalogue_store() {
 	run_store_command none store secrets --dir /var/run/secrets/cairn-store \
 		>/dev/null || fail "cairn store secrets failed"
 
-	mapfile -d '' command < <(postgres_command)
+	# Through a file, because a variable cannot hold the NULs and a process
+	# substitution would lose the helper's exit status.
+	postgres_command >"$smoke_root/postgres-command" ||
+		fail "could not read the postgres command from compose.postgres.yaml"
+	mapfile -d '' command <"$smoke_root/postgres-command"
 	((${#command[@]} > 0)) ||
 		fail "could not read the postgres command from compose.postgres.yaml"
 	docker_bounded 30s run \
@@ -571,6 +575,8 @@ run_catalogue_command() {
 		"$command" --config /etc/cairn/config.yaml
 }
 
+# bootstrap and recover print the token they mint on standard output, which
+# the script captures. Logging is off so that Docker keeps no copy of it.
 run_administration_command() {
 	local user="$1"
 	local container="$2"
@@ -584,6 +590,7 @@ run_administration_command() {
 		--pull=never \
 		--name "$container" \
 		--rm \
+		--log-driver none \
 		--user "$user" \
 		--read-only \
 		--tmpfs /tmp:rw,noexec,nosuid \
@@ -605,7 +612,8 @@ require_i62_token() {
 
 # Fails unless the helper proves a secret component absent. The component
 # reaches it, and the scanner in the container, on standard input alone,
-# never as an argument a process listing would show.
+# never as an argument a process listing would show. It goes through a pipe:
+# Bash before 5.1 would keep a here-string in a temporary file.
 require_secret_absent_from_data() {
 	local data_path="$1"
 	local component
@@ -615,17 +623,56 @@ require_secret_absent_from_data() {
 
 	# Every file of the database server's data directory, WAL included,
 	# read as root in the server's own container while it runs.
-	"${smoke_checks[@]}" scan --where "the PostgreSQL data directory" \
-		--container "$postgres_container" \
-		--dir /var/lib/postgresql/data --expect-file PG_VERSION \
-		<<<"$component" ||
+	builtin printf '%s\n' "$component" |
+		"${smoke_checks[@]}" scan --where "the PostgreSQL data directory" \
+			--container "$postgres_container" \
+			--dir /var/lib/postgresql/data --expect-file PG_VERSION ||
 		fail "the secret scan did not prove the component absent from the PostgreSQL data directory"
 	# And Cairn's own data directory, which should hold nothing at all.
-	"${smoke_checks[@]}" scan --where "on-disk catalogue state" \
-		--image "$IMAGE" --name "$secret_scan_container" \
-		--bind "$data_path" --dir /var/lib/cairn \
-		<<<"$component" ||
+	builtin printf '%s\n' "$component" |
+		"${smoke_checks[@]}" scan --where "on-disk catalogue state" \
+			--image "$IMAGE" --name "$secret_scan_container" \
+			--bind "$data_path" --dir /var/lib/cairn ||
 		fail "the secret scan did not prove the component absent from on-disk catalogue state"
+}
+
+smoke_curl() {
+	# The one place that runs curl; the tests refuse its name anywhere else in
+	# this script. The first argument is the bearer token, or empty for an
+	# anonymous request, and the rest are curl's. The token goes to curl as a
+	# configuration line on standard input. printf is a shell builtin, so the
+	# token is in no process's argument list, and no file holds it; `builtin`
+	# makes a disabled printf fail rather than fall back to /usr/bin/printf.
+	# I-62 tokens carry only characters that need no quoting inside the
+	# configuration string. --disable, which curl honours only as its first
+	# argument, stops a ~/.curlrc from consuming stdin or tracing the header.
+	local token="$1"
+	local argument
+	shift
+
+	# Checked on the values themselves, before curl starts, so that it does
+	# not matter how a caller came to pass a credential. Options that print
+	# the request, header included, are refused too; short options are refused
+	# altogether, as they can be bundled and curl accepts abbreviated long ones.
+	for argument in "$@"; do
+		if [[ -n "$token" && "$argument" == *"${token##*.}"* ]]; then
+			fail "refused a credential in the arguments of an HTTP request"
+		fi
+		case "${argument,,}" in
+			*authorization* | *bearer* | *cairn1.*)
+				fail "refused a credential in the arguments of an HTTP request"
+				;;
+			-[!-]* | --v* | --tr*)
+				fail "refused an option that could print an HTTP request's header"
+				;;
+		esac
+	done
+	if [[ -z "$token" ]]; then
+		curl --disable "$@"
+	else
+		builtin printf 'header = "Authorization: Bearer %s"\n' "$token" |
+			curl --disable --config - "$@"
+	fi
 }
 
 poll_health() {
@@ -638,7 +685,7 @@ poll_health() {
 
 	for ((attempt = 1; attempt <= 120; attempt++)); do
 		if response="$(
-			curl \
+			smoke_curl "" \
 				--silent \
 				--show-error \
 				--connect-timeout 1 \
@@ -774,7 +821,7 @@ require_v1_round_trip() {
 	fact_body="cairn image smoke ${container_suffix}"
 
 	if ! ingest_response="$(
-		curl \
+		smoke_curl "$token" \
 			--silent \
 			--show-error \
 			--connect-timeout 2 \
@@ -782,7 +829,6 @@ require_v1_round_trip() {
 			--write-out $'\n%{http_code}' \
 			--request POST \
 			--header 'Content-Type: application/json' \
-			--header "Authorization: Bearer ${token}" \
 			--header "Idempotency-Key: ${idempotency_key}" \
 			--data "$(
 				jq -nc --arg body "$fact_body" \
@@ -801,7 +847,7 @@ require_v1_round_trip() {
 		fail "/v1/ingest response carried no mutation_id"
 
 	if ! audit_response="$(
-		curl \
+		smoke_curl "$token" \
 			--silent \
 			--show-error \
 			--connect-timeout 2 \
@@ -809,7 +855,6 @@ require_v1_round_trip() {
 			--write-out $'\n%{http_code}' \
 			--request POST \
 			--header 'Content-Type: application/json' \
-			--header "Authorization: Bearer ${token}" \
 			--data '{"realm_id":"local","scope_prefix":[],"after_sequence":0,"limit":500}' \
 			"${base_url}/v1/read-audit-events"
 	)"; then
@@ -840,7 +885,7 @@ mcp_call() {
 	local tool="$3"
 	local arguments="$4"
 
-	curl \
+	smoke_curl "$token" \
 		--silent \
 		--show-error \
 		--connect-timeout 2 \
@@ -849,7 +894,6 @@ mcp_call() {
 		--request POST \
 		--header 'Content-Type: application/json' \
 		--header 'Accept: application/json' \
-		--header "Authorization: Bearer ${token}" \
 		--data "$(
 			jq -nc --arg tool "$tool" --argjson arguments "$arguments" \
 				'{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $tool, arguments: $arguments}}'
@@ -884,6 +928,7 @@ require_mcp_round_trip() {
 	local token="$2"
 	local idempotency_key
 	local fact_body
+	local response
 	local ingest_result
 	local mutation_id
 	local audit_result
@@ -894,26 +939,28 @@ require_mcp_round_trip() {
 	# I-85: the I-27 key is an argument on a mutation tool, never a
 	# header — the endpoint is one path and a header would address the
 	# frame rather than the operation inside it.
-	ingest_result="$(
-		mcp_structured "$(
-			mcp_call "$base_url" "$token" ingest "$(
-				jq -nc --arg body "$fact_body" --arg key "$idempotency_key" \
-					'{scope: {realm: "local", segments: []}, classification: "internal", source_type: "human", facts: [{body: $body}], idempotency_key: $key}'
-			)"
-		)" "the MCP ingest tool"
-	)"
+	if ! response="$(
+		mcp_call "$base_url" "$token" ingest "$(
+			jq -nc --arg body "$fact_body" --arg key "$idempotency_key" \
+				'{scope: {realm: "local", segments: []}, classification: "internal", source_type: "human", facts: [{body: $body}], idempotency_key: $key}'
+		)"
+	)"; then
+		fail "the MCP ingest request did not complete"
+	fi
+	ingest_result="$(mcp_structured "$response" "the MCP ingest tool")"
 	mutation_id="$(jq -r '.mutation_receipt.mutation_id // empty' <<<"$ingest_result")"
 	[[ -n "$mutation_id" ]] ||
 		fail "the MCP ingest tool returned no mutation_id"
 
 	# The three read tools refuse the I-27 key on both surfaces, so the
 	# arguments here are the request body and nothing else.
-	audit_result="$(
-		mcp_structured "$(
-			mcp_call "$base_url" "$token" read-audit-events \
-				'{"realm_id":"local","scope_prefix":[],"after_sequence":0,"limit":500}'
-		)" "the MCP read-audit-events tool"
-	)"
+	if ! response="$(
+		mcp_call "$base_url" "$token" read-audit-events \
+			'{"realm_id":"local","scope_prefix":[],"after_sequence":0,"limit":500}'
+	)"; then
+		fail "the MCP read-audit-events request did not complete"
+	fi
+	audit_result="$(mcp_structured "$response" "the MCP read-audit-events tool")"
 	jq -e --arg mutation_id "$mutation_id" \
 		'.events | any(.mutation_id == $mutation_id and .action_code == "ingest")' \
 		<<<"$audit_result" >/dev/null ||
@@ -932,19 +979,19 @@ require_both_digests_on_both_transports() {
 	local rest_response
 	local rest_status
 	local rest_body
+	local mcp_response
 	local mcp_result
 	local digest
 	local mcp_digest
 	local packaged
 
 	if ! rest_response="$(
-		curl \
+		smoke_curl "$token" \
 			--silent \
 			--show-error \
 			--connect-timeout 2 \
 			--max-time 5 \
 			--write-out $'\n%{http_code}' \
-			--header "Authorization: Bearer ${token}" \
 			"${base_url}/v1/instance"
 	)"; then
 		fail "/v1/instance request did not complete"
@@ -954,11 +1001,10 @@ require_both_digests_on_both_transports() {
 	[[ "$rest_status" == "200" ]] ||
 		fail "/v1/instance returned HTTP ${rest_status}: ${rest_body}"
 
-	mcp_result="$(
-		mcp_structured "$(
-			mcp_call "$base_url" "$token" instance '{}'
-		)" "the MCP instance tool"
-	)"
+	if ! mcp_response="$(mcp_call "$base_url" "$token" instance '{}')"; then
+		fail "the MCP instance request did not complete"
+	fi
+	mcp_result="$(mcp_structured "$mcp_response" "the MCP instance tool")"
 
 	for field in contract_digest mcp_contract_digest; do
 		jq -e --arg field "$field" \
@@ -1001,7 +1047,7 @@ require_retrieve_disabled() {
 	# P-48's disabled posture, invalid_request, never a 503, because no retry
 	# will help.
 	if ! retrieve_response="$(
-		curl \
+		smoke_curl "$token" \
 			--silent \
 			--show-error \
 			--connect-timeout 2 \
@@ -1009,7 +1055,6 @@ require_retrieve_disabled() {
 			--write-out $'\n%{http_code}' \
 			--request POST \
 			--header 'Content-Type: application/json' \
-			--header "Authorization: Bearer ${token}" \
 			--data "$(
 				jq -nc --arg query "$fact_body" \
 					'{scope: {realm: "local", segments: []}, query: $query, budget: 65536, trust_filters: ["candidate"]}'
@@ -1140,7 +1185,7 @@ poll_health "$base_url" "/health/ready" '{"status":"ready"}'
 require_portable_data_files
 
 metrics_status="$(
-	curl \
+	smoke_curl "" \
 		--silent \
 		--show-error \
 		--connect-timeout 2 \
@@ -1196,29 +1241,35 @@ bootstrap_output="$(
 		"$credentials_one" \
 		bootstrap --realm local --label operator
 )"
-bootstrap_token="$(jq -r '.token' <<<"$bootstrap_output")"
+# Through a pipe, as Bash before 5.1 keeps a here-string in a temporary file.
+bootstrap_token="$(builtin printf '%s' "$bootstrap_output" | jq -r '.token')"
 require_i62_token "$bootstrap_token"
 bootstrap_secret="${bootstrap_token##*.}"
 
 printf 'Refusing a duplicate bootstrap of the same realm\n'
-if run_administration_command \
-	"12345:0" \
-	"$bootstrap_conflict_container" \
-	"$config_one" \
-	"$data_one" \
-	"$credentials_one" \
-	bootstrap --realm local --label operator \
-	>"$smoke_root/second-bootstrap.out" 2>"$smoke_root/second-bootstrap.err"
-then
+# A faulty image could mint a token here, so no file keeps what the command
+# prints: standard output is only counted, and standard error is captured.
+if second_bootstrap_errors="$(
+	{
+		run_administration_command \
+			"12345:0" \
+			"$bootstrap_conflict_container" \
+			"$config_one" \
+			"$data_one" \
+			"$credentials_one" \
+			bootstrap --realm local --label operator |
+			wc -c >"$smoke_root/second-bootstrap.bytes"
+	} 2>&1
+)"; then
 	second_bootstrap_status=0
 else
 	second_bootstrap_status=$?
 fi
 [[ "$second_bootstrap_status" -eq 4 ]] ||
 	fail "duplicate bootstrap exited ${second_bootstrap_status}, expected 4"
-[[ ! -s "$smoke_root/second-bootstrap.out" ]] ||
+[[ "$(<"$smoke_root/second-bootstrap.bytes")" -eq 0 ]] ||
 	fail "duplicate bootstrap unexpectedly produced stdout"
-grep -Fq '"code": "realm_exists"' "$smoke_root/second-bootstrap.err" ||
+[[ "$second_bootstrap_errors" == *'"code": "realm_exists"'* ]] ||
 	fail "duplicate bootstrap did not report realm_exists"
 
 printf 'Recovering realm as 23456:0\n'
@@ -1231,7 +1282,7 @@ recovery_output="$(
 		"$credentials_one" \
 		recover --realm local --label recovery
 )"
-recovery_token="$(jq -r '.token' <<<"$recovery_output")"
+recovery_token="$(builtin printf '%s' "$recovery_output" | jq -r '.token')"
 require_i62_token "$recovery_token"
 recovery_secret="${recovery_token##*.}"
 
@@ -1285,7 +1336,7 @@ poll_health "$base_url" "/health/ready" '{"status":"ready"}'
 require_portable_data_files
 
 metrics_status="$(
-	curl \
+	smoke_curl "" \
 		--silent \
 		--show-error \
 		--connect-timeout 2 \
@@ -1324,7 +1375,7 @@ require_retrieve_disabled \
 
 printf 'Checking the stale-index counter\n'
 metrics_status="$(
-	curl \
+	smoke_curl "" \
 		--silent \
 		--show-error \
 		--connect-timeout 2 \

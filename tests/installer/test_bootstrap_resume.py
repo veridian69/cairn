@@ -1,4 +1,10 @@
 import json
+import os
+import pty
+import signal
+import subprocess
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,6 +21,9 @@ OTHER_TOKEN = "cairn1.87654321-4321-4321-8321-cba987654321." + "b" * 43
 class FakeBackend:
     def lifecycle_argv(self, operation: str) -> list[str]:
         return [operation]
+
+    def settle_mint(self, wait: float) -> None:
+        pass
 
 
 def _context(tmp_path: Path) -> Context:
@@ -160,3 +169,157 @@ def test_resume_rejects_unowned_bootstrap_capture(
 
         assert credential.read_text().strip() == TOKEN
         assert "bootstrap" not in calls
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_a_failed_mint_settles_its_one_off_before_it_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settled: bool
+) -> None:
+    with _context(tmp_path) as ctx:
+        calls: list[Any] = []
+
+        def command(argv: list[str], **kwargs: Any) -> str:
+            calls.append((argv[0], kwargs.get("finish_seconds")))
+            if argv[0] == "bootstrap":
+                raise InstallError("Command interrupted", "interrupted")
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "operation": argv[0],
+                    "instance_id": ctx.instance_id,
+                    "realm_count": 0,
+                }
+            )
+
+        class Backend(FakeBackend):
+            def settle_mint(self, wait: float) -> None:
+                calls.append(("settle", wait))
+                if not settled:
+                    raise InstallError("one-off left behind")
+
+        monkeypatch.setattr(ctx, "command", command)
+        with pytest.raises(InstallError, match="Command interrupted") as stopped:
+            bootstrap(ctx, Backend())
+        assert stopped.value.code == "interrupted"
+        assert ("one-off left behind" in str(stopped.value)) is not settled
+        assert calls == [
+            ("check-config", None),
+            ("verify", None),
+            ("bootstrap", 30),
+            ("settle", 0),
+        ]
+
+
+# A docker that keeps one minting one-off until it is removed or finishes.
+DOCKER = """#!{python}
+import json, os, pathlib, sys, time
+here = pathlib.Path({here!r})
+args = sys.argv[1:]
+with open(here / "docker.log", "a") as log:
+    log.write(" ".join(args) + chr(10))
+alive = here / "alive"
+if args[:2] == ["container", "ls"]:
+    print("left" if alive.exists() else "", end="")
+elif args[:2] == ["container", "inspect"]:
+    print((here / "labels").read_text())
+elif args[:2] == ["container", "rm"]:
+    alive.unlink()
+elif "run" in args:
+    operation = args[args.index("--config") - 1]
+    answer = dict(status="ok", operation=operation, realm_count=0,
+                  instance_id=(here / "instance").read_text(),
+                  realm_id="local", token={token!r})
+    if operation == "bootstrap":
+        alive.touch()
+        time.sleep({needs})
+        alive.unlink(missing_ok=True)
+    print(json.dumps(answer))
+"""
+
+INSTALLER = """
+import json, sys
+from pathlib import Path
+from cairn_install import cli, docker, workflow
+
+here = Path(sys.argv[1])
+
+class Backend(docker.Backend):
+    def validate_ownership(self, **kwargs): pass
+    def preflight(self): pass
+    def prepare(self): pass
+    def provision_store(self): pass
+    def is_running(self): return False
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        (here / "instance").write_text(ctx.instance_id)
+        (here / "labels").write_text(json.dumps(self._owner_labels))
+
+workflow.backend = Backend
+raise SystemExit(cli.main([
+    "--non-interactive", "--mode", "docker", "--name", "demo",
+    "--state-root", str(here / "state"),
+], default_source=here / "source"))
+"""
+
+
+@pytest.mark.parametrize("output", ["closed pipe", "hung-up terminal"])
+@pytest.mark.parametrize(
+    ("number", "needs", "captured"),
+    [
+        # A second Ctrl-C ends the wait, and the one-off is removed.
+        (signal.SIGINT, 60, False),
+        # A closed terminal may send SIGHUP twice: still one interrupt.
+        (signal.SIGHUP, 3, True),
+    ],
+)
+def test_an_interrupted_mint_is_settled_when_nothing_can_be_printed(
+    tmp_path: Path, output: str, number: int, needs: int, captured: bool
+) -> None:
+    from .test_cli import source_tree
+
+    source_tree(tmp_path)
+    stub = tmp_path / "bin" / "docker"
+    stub.parent.mkdir()
+    stub.write_text(
+        DOCKER.format(
+            python=sys.executable, here=str(tmp_path), token=TOKEN, needs=needs
+        )
+    )
+    stub.chmod(0o755)
+    reader, writer = os.pipe() if output == "closed pipe" else pty.openpty()
+    environment = os.environ | {
+        "PATH": f"{stub.parent}:{os.environ['PATH']}",
+        "PYTHONPATH": str(Path(__file__).parents[2] / "src"),
+    }
+    with subprocess.Popen(
+        [sys.executable, "-c", INSTALLER, str(tmp_path)],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=writer,
+        stderr=writer,
+        start_new_session=True,
+    ) as process:
+        try:
+            os.close(writer)
+            deadline = time.monotonic() + 20
+            while not (tmp_path / "alive").exists():
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            os.close(reader)
+            for _ in range(2):
+                process.send_signal(number)
+                time.sleep(0.5)
+            assert process.wait(timeout=20) == 2
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert not (tmp_path / "alive").exists()
+    log = (tmp_path / "docker.log").read_text().splitlines()
+    assert ("container rm --force left" in log) is not captured
+    root = tmp_path / "state" / "demo"
+    state = json.loads((root / "state.json").read_text())
+    assert state["status"] == "failed"
+    assert "interrupted" in state["last_error"]
+    capture = (root / "instance" / "credentials" / "bootstrap.json").read_text()
+    assert (TOKEN in capture) is captured
+    assert "Installation stopped" in (root / "commands.log").read_text()

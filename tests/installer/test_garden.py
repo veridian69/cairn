@@ -844,6 +844,76 @@ def test_tls_verification_pins_hostname_and_each_participant(
             thread.join()
 
 
+@pytest.mark.parametrize("problem", [None, "untrusted", "hostname"])
+def test_verification_ignores_sslkeylogfile_and_still_checks_the_certificate(
+    tmp_path: Path,
+    configuration: tuple[Path, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str | None,
+) -> None:
+    keylog = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    path, raw = configuration
+    if problem == "hostname":
+        raw["endpoint"] = "https://wrong.example.test:8443/mcp"
+        path.write_text(json.dumps(raw))
+    served = tmp_path / "server.crt", tmp_path / "server.key"
+    if problem == "untrusted":
+        served = tmp_path / "other.crt", tmp_path / "other.key"
+        self_signed(*served, "garden.example.test", days=2)
+
+    def handshake(connection: Any, *_: Any) -> dict[str, Any]:
+        connection.connect()
+        raise InstallError("handshake accepted")
+
+    monkeypatch.setattr(garden, "_rpc", handshake)
+    with (
+        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
+        authority(ctx) as fake,
+        socket.create_server(("127.0.0.1", 0)) as listener,
+    ):
+        garden.prepare(ctx)
+        garden.enrol(ctx, fake.admin)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(*served)
+
+        def serve() -> None:
+            raw_socket, _ = listener.accept()
+            with raw_socket:
+                try:
+                    tls.wrap_socket(raw_socket, server_side=True).close()
+                except OSError:
+                    pass  # The client refused the certificate.
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        with pytest.raises(
+            InstallError,
+            match="certificate validation failed" if problem else "handshake accepted",
+        ):
+            garden.verify(ctx, connect_port=listener.getsockname()[1])
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert not keylog.exists()
+
+
+def test_client_tls_is_at_least_as_strict_as_the_standard_library_default(
+    configuration: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+    for ca_file in (None, configuration[1]["tls_ca_file"]):
+        expected = ssl.create_default_context(cafile=ca_file)
+        context = garden.client_tls(ca_file)
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname
+        # Some builds leave the default at MINIMUM_SUPPORTED, which is lower.
+        assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+        assert context.minimum_version >= expected.minimum_version
+        assert context.verify_flags & expected.verify_flags == expected.verify_flags
+        assert context.options & expected.options == expected.options
+        assert context.cert_store_stats() == expected.cert_store_stats()
+
+
 def test_tls_verification_reports_openssl_reason(
     tmp_path: Path,
     configuration: tuple[Path, dict[str, Any]],
@@ -1582,6 +1652,7 @@ def test_cli_new_garden_network_options(
 
     monkeypatch.setattr(workflow, "run_install", install)
     monkeypatch.setattr(workflow, "add_garden", add)
+    monkeypatch.setattr(workflow, "kept_retention", lambda ctx: None)
     monkeypatch.setattr(Context, "command", lambda *a, **kw: pytest.fail("command run"))
     if message is not None:
         assert cli.main(args, default_source=source) == 2
@@ -1676,8 +1747,8 @@ def test_retained_docker_network_options_on_resume_install_and_status(
         assert "warning" not in payload["garden"]
     assert (state.read_bytes(), cert.read_bytes()) == before
 
-    # The same-name comparison must handle an invalid recorded option shape
-    # as a mismatch as it did before the legacy-key handling.
+    # An invalid recorded option shape is refused as damage before the
+    # same-name comparison reads it.
     broken = json.loads(before[0])
     broken["garden"]["options"] = []
     state.write_text(json.dumps(broken))
@@ -1689,7 +1760,7 @@ def test_retained_docker_network_options_on_resume_install_and_status(
             )
             == 2
         )
-        assert "Recorded Garden options differ" in capsys.readouterr().err
+        assert "The installer record of demo is damaged" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1932,7 +2003,7 @@ def test_changing_commands_report_recorded_cidrs_once_on_stderr(
 
 
 @pytest.mark.parametrize(
-    "age", ["168h", "0", "1h30m", "45s", "1h", "30m", "0h", "2h0m5s"]
+    "age", ["168h", "0", "1h30m", "5m", "300s", "5m1s", "1h", "0h", "0s", "2h0m5s"]
 )
 def test_stream_accepts_go_duration_units_h_m_s(
     configuration: tuple[Path, dict[str, Any]], age: str
@@ -1973,6 +2044,20 @@ def test_stream_rejects_invalid_retention(
         garden.load_options(path, "docker")
 
 
+@pytest.mark.parametrize("age", ["1s", "45s", "4m59s", "299s"])
+def test_stream_refuses_a_max_age_shorter_than_nats_allows(
+    configuration: tuple[Path, dict[str, Any]], age: str
+) -> None:
+    path, raw = configuration
+    stream = {"max_age": age, "max_bytes": 0}
+    path.write_text(json.dumps(raw | {"stream": stream}))
+    with pytest.raises(InstallError, match="max_age must be 0 .* or at least 5m"):
+        garden.load_options(path, "docker")
+    # An older installer recorded such an add; resume still gives it the
+    # settings of the kept stream, which NATS has already accepted.
+    assert garden.add_needs_kept_retention({"stream": stream}, garden.ADD_RETENTION)
+
+
 def test_retention_prefers_stream_and_falls_back_to_legacy() -> None:
     legacy = {"max_age": "0", "max_bytes": 0}
     assert garden.retention({}, legacy) == legacy
@@ -1988,13 +2073,35 @@ def test_retention_prefers_stream_and_falls_back_to_legacy() -> None:
 
 def test_with_add_defaults_fixes_retention_without_mutating_input() -> None:
     options: dict[str, Any] = {"port": 8443}
-    added = garden.with_add_defaults(options)
+    added = garden.with_add_defaults(options, None)
     assert added["stream"] == {"max_age": "168h", "max_bytes": 1073741824}
     assert "stream" not in options
     added["stream"]["max_age"] = "1h"
     assert garden.ADD_RETENTION["max_age"] == "168h"
     explicit = {"stream": {"max_age": "1h", "max_bytes": 1}}
-    assert garden.with_add_defaults(explicit)["stream"] == explicit["stream"]
+    assert garden.with_add_defaults(explicit, None)["stream"] == explicit["stream"]
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [
+        ("null", None),
+        ('{"max_age": 0, "max_bytes": -1}', ("0", 0)),
+        ('{"max_age": 604800000000000, "max_bytes": 1073741824}', ("168h", 1024**3)),
+        ('{"max_age": 5400000000000, "max_bytes": 5}', ("90m", 5)),
+        ('{"max_age": 301000000000, "max_bytes": 5}', ("301s", 5)),
+    ],
+)
+def test_stored_retention_reads_nats_units(
+    saved: str, expected: tuple[str, int] | None
+) -> None:
+    result = garden.stored_retention(saved)
+    assert result == (expected and {"max_age": expected[0], "max_bytes": expected[1]})
+
+
+def test_stored_retention_refuses_a_fraction_it_cannot_express() -> None:
+    with pytest.raises(ValueError, match="whole seconds"):
+        garden.stored_retention('{"max_age": 1500000000, "max_bytes": 0}')
 
 
 def test_listener_preflight_binds_an_explicit_address() -> None:

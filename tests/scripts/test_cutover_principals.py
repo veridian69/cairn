@@ -50,6 +50,7 @@ import stat  # noqa: E402
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
+from support.tls_server import assert_as_strict, tls_server  # noqa: E402
 
 TOKEN = "cairn1.OPERATOR-TOKEN-DISTINCTIVE"
 EXPIRES = "2026-12-31T23:59:59Z"
@@ -277,3 +278,80 @@ def test_bad_base_url_is_refused_before_reading_credential(
 )
 def test_good_base_urls_accepted(url: str) -> None:
     module.check_base_url(url)
+
+
+# ---- TLS: what a real connection does ----
+@pytest.mark.parametrize("proxied", [False, True])
+def test_a_connection_writes_no_key_log(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, proxied: bool
+) -> None:
+    """Neither to Cairn nor to an https proxy, both trusted through SSL_CERT_FILE."""
+    keylog, credential = tmp_path / "keys.log", tmp_path / "credential"
+    credential.write_text(TOKEN)
+    for name in ("HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    with tls_server(tmp_path) as server:
+        monkeypatch.setenv("SSL_CERT_FILE", str(server.cafile))
+        url = server.url
+        if proxied:
+            monkeypatch.setenv("HTTPS_PROXY", server.url)
+            url = "https://cairn.example.test"
+        with pytest.raises(httpx.ProxyError if proxied else SystemExit):
+            module.main(
+                [
+                    *("--base-url", url, "--realm", "cairn", "--label", "alpha"),
+                    *("--credential-file", str(credential)),
+                    *("--output-dir", str(tmp_path / "out"), "--expires-at", EXPIRES),
+                ]
+            )
+        assert server.handshakes == ["http/1.1"]
+    assert not keylog.exists()
+
+
+def test_no_proxy_still_bypasses_an_https_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy.example.test")
+
+    def direct(host: str) -> bool:
+        with httpx.Client(**module.environment_tls()) as client:
+            url = httpx.URL(f"https://{host}")
+            return client._transport_for_url(url) is client._transport
+
+    assert not direct("cairn.example.test")
+    monkeypatch.setenv("NO_PROXY", "cairn.example.test")
+    assert direct("cairn.example.test")
+    assert not direct("other.example.test")
+    monkeypatch.setenv("NO_PROXY", "*")
+    assert direct("cairn.example.test")
+
+
+def test_the_context_is_at_least_as_strict_as_httpx_makes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    assert_as_strict(module.environment_tls()["verify"], httpx.create_ssl_context())
+
+
+def test_an_injected_transport_is_not_displaced_by_a_proxy(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "https://127.0.0.1:1")
+    credential = tmp_path / "credential"
+    credential.write_text(TOKEN)
+    refusing = httpx.MockTransport(lambda _: httpx.Response(418))
+    with pytest.raises(SystemExit, match="status 418"):
+        module.main(
+            [
+                *("--base-url", "https://cairn.example.test", "--realm", "cairn"),
+                *("--credential-file", str(credential), "--label", "alpha"),
+                *("--output-dir", str(tmp_path / "out"), "--expires-at", EXPIRES),
+            ],
+            refusing,
+        )

@@ -358,3 +358,110 @@ func TestWhoOmitsPrincipalsRemovedFromTheConfiguration(t *testing.T) {
 		t.Fatalf("who = %+v, want alice and bob", res.Participants)
 	}
 }
+
+// leasedClock starts a gateway on a test clock and gives bob's lease to a first consumer.
+func leasedClock(t *testing.T) (*fixture, *testClock, *Client, string) {
+	t.Helper()
+	clock := &testClock{t: time.Now()}
+	f := fixtureBeforeStart(t, func(f *fixture) { f.now = clock.Now })
+	bob, first := f.client("bob"), uuid.NewString()
+	if _, err := bob.Heartbeat(context.Background(), HeartbeatArgs{ConsumerID: first}); err != nil {
+		t.Fatal(err)
+	}
+	return f, clock, bob, first
+}
+
+func TestTakeoverRefusesTheOldConsumersReadsAndSends(t *testing.T) {
+	_, clock, bob, first := leasedClock(t)
+	ctx := context.Background()
+	send := func(consumer string) error {
+		_, err := bob.Send(ctx, SendArgs{Content: "from " + consumer, ConsumerID: consumer})
+		return err
+	}
+	read := func(consumer string) error {
+		_, err := bob.Read(ctx, ReadArgs{ConsumerID: consumer})
+		return err
+	}
+	// The lease ran out during an outage, but nobody took the identity: the holder carries on.
+	clock.Advance(10 * sessionLease)
+	if err := send(first); err != nil {
+		t.Fatalf("send after an expired lease nobody took = %v", err)
+	}
+	if err := read(first); err != nil {
+		t.Fatalf("read after an expired lease nobody took = %v", err)
+	}
+	if _, err := bob.Heartbeat(ctx, HeartbeatArgs{ConsumerID: first, Renew: true}); err != nil {
+		t.Fatalf("renewal of an expired lease nobody took = %v", err)
+	}
+
+	clock.Advance(sessionLease + time.Second)
+	second := uuid.NewString()
+	if _, err := bob.Heartbeat(ctx, HeartbeatArgs{ConsumerID: second}); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(when string) {
+		t.Helper()
+		requireCode(t, send(first), "inbox_busy")
+		requireCode(t, read(first), "inbox_busy")
+		_, err := bob.Heartbeat(ctx, HeartbeatArgs{ConsumerID: first, Renew: true})
+		requireCode(t, err, "inbox_busy")
+		_, err = bob.Poll(ctx, PollArgs{ConsumerID: first, Renew: true})
+		requireCode(t, err, "inbox_busy")
+		if err := send(second); err != nil {
+			t.Fatalf("%s: send by the new holder = %v", when, err)
+		}
+	}
+	refused("while the new lease is live")
+	clock.Advance(sessionLease + time.Second)
+	refused("after the new lease expired")
+
+	// The plain CLI and an older client name no consumer and are not fenced.
+	history, err := bob.Read(ctx, ReadArgs{})
+	if err != nil || len(history.Messages) != 3 {
+		t.Fatalf("history = %+v, %v; want the three accepted sends only", history.Messages, err)
+	}
+	if err := send(""); err != nil {
+		t.Fatalf("send without a consumer = %v", err)
+	}
+	// Reconnecting is a first heartbeat, not a renewal.
+	if _, err := bob.Heartbeat(ctx, HeartbeatArgs{ConsumerID: first}); err != nil {
+		t.Fatalf("reconnect after the other session ended = %v", err)
+	}
+	if err := send(first); err != nil {
+		t.Fatalf("send after reconnecting = %v", err)
+	}
+	requireCode(t, send("not-a-uuid"), "invalid_argument")
+	requireCode(t, read("not-a-uuid"), "invalid_argument")
+}
+
+// A send that races the takeover is either refused and absent from history, or reported as sent
+// and present.
+func TestSendRacingATakeoverIsReportedAsItHappened(t *testing.T) {
+	_, clock, bob, holder := leasedClock(t)
+	ctx := context.Background()
+	for i := 0; i < 20; i++ {
+		clock.Advance(sessionLease + time.Second)
+		content := uuid.NewString()
+		sent := make(chan error, 1)
+		go func(consumer string) {
+			_, err := bob.Send(ctx, SendArgs{Content: content, ConsumerID: consumer})
+			sent <- err
+		}(holder)
+		holder = uuid.NewString()
+		if _, err := bob.Heartbeat(ctx, HeartbeatArgs{ConsumerID: holder}); err != nil {
+			t.Fatal(err)
+		}
+		err := <-sent
+		if err != nil {
+			requireCode(t, err, "inbox_busy")
+		}
+		tail, readErr := bob.Read(ctx, ReadArgs{Tail: 1})
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		stored := len(tail.Messages) == 1 && tail.Messages[0].Content == content
+		if stored != (err == nil) {
+			t.Fatalf("send returned %v but stored = %v", err, stored)
+		}
+	}
+}

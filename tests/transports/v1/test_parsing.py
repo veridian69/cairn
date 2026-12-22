@@ -1,12 +1,19 @@
+import gc
+import weakref
+from collections.abc import Awaitable, Callable
+
 import pytest
 from starlette.requests import Request
 from starlette.types import Message, Scope
 
+from cairn.transports.mcp.server import screen_frame
 from cairn.transports.v1.parsing import (
     MAX_REQUEST_BYTES,
     WireRejection,
     admit_body,
 )
+from cairn.transports.v1.requests import RetrieveRequest
+from cairn.transports.v1.translation import validated
 from cairn.transports.v1.wire import (
     RULE_BODY_NOT_OBJECT,
     RULE_BODY_TOO_LARGE,
@@ -310,3 +317,68 @@ async def test_a_non_object_top_level_is_rejected(body: bytes) -> None:
 async def test_the_same_key_in_sibling_objects_is_not_a_duplicate() -> None:
     request = make_request(b'{"a": 1, "b": {"a": 2}}', _JSON_CONTENT_TYPE)
     assert await admit_body(request) == {"a": 1, "b": {"a": 2}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"query": "private words \xed\xa0\x80"}', id="not-utf8"),
+        pytest.param(b'{"query": "private words"', id="not-json"),
+    ],
+)
+async def test_a_refusal_holds_none_of_the_body(body: bytes) -> None:
+    """The decoder's own exceptions hold the whole document."""
+    with pytest.raises(WireRejection) as caught:
+        await admit_body(make_request(body, _JSON_CONTENT_TYPE))
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+async def _screened(frame: dict[str, object]) -> None:
+    screen_frame(frame)
+
+
+async def _validated(body: dict[str, object]) -> None:
+    validated(RetrieveRequest, body)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "refused",
+    [
+        pytest.param(
+            lambda: admit_body(make_request(b'"\xff"', _JSON_CONTENT_TYPE)),
+            id="body-not-utf8",
+        ),
+        pytest.param(
+            lambda: admit_body(make_request(b"{", _JSON_CONTENT_TYPE)),
+            id="body-not-json",
+        ),
+        pytest.param(lambda: _validated({"query": 1}), id="model"),
+        pytest.param(lambda: _screened({"id": []}), id="frame"),
+        pytest.param(
+            lambda: _screened(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"_meta": 1}}
+            ),
+            id="frame-params",
+        ),
+    ],
+)
+async def test_a_handled_refusal_is_freed_without_the_cyclic_collector(
+    refused: Callable[[], Awaitable[object]],
+) -> None:
+    """A refusal still named by the frame that raised it is a cycle, which
+    keeps that frame's locals, a body of up to 2 MiB among them, alive."""
+    kept: weakref.ref[WireRejection] | None = None
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        try:
+            await refused()
+        except WireRejection as rejection:
+            assert rejection.__cause__ is None and rejection.__context__ is None
+            kept = weakref.ref(rejection)
+        assert kept is not None and kept() is None
+    finally:
+        if collecting:
+            gc.enable()

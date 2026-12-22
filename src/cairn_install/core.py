@@ -15,11 +15,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from types import TracebackType
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from .record import Purpose
 
 NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?")
 # Cairn's realm ID grammar, also used to validate names from backup manifests.
@@ -41,9 +44,16 @@ MAX_OUTPUT = 2 * 1024 * 1024
 
 class InstallError(Exception):
     def __init__(
-        self, message: str, code: str = "installation_failed", *, stderr: str = ""
+        self,
+        message: str,
+        code: str = "installation_failed",
+        *,
+        stderr: str = "",
+        recovery: str | None = None,
     ) -> None:
         self.code = code
+        # What to do instead of resume, for a refusal resume cannot get past.
+        self.recovery = recovery
         # A failed command's redacted stderr, for callers that read a closed
         # refusal from it; never shown beyond what Context.command shows.
         self.stderr = stderr
@@ -179,6 +189,13 @@ def read_owned(path: Path, limit: int = MAX_OUTPUT) -> bytes:
         raise InstallError(f"Cannot safely read {path}: {error.strerror}") from error
 
 
+def _read_record(path: Path) -> Any:
+    try:
+        return json.loads(read_owned(path))
+    except (ValueError, RecursionError) as error:
+        raise InstallError("Cannot safely read recorded installer state") from error
+
+
 def _fsync_directory(path: Path) -> None:
     directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -291,7 +308,7 @@ class Context:
         kind: str | None = None,
         terminal_message: str | None = None,
     ) -> None:
-        from cairn_install.output import paint
+        from cairn_install.output import emit, paint
 
         # Child tools may force ANSI even though capture is not a terminal.
         # Strip their styling/hyperlinks before redaction; only paint() styles
@@ -334,7 +351,7 @@ class Context:
                 kind = "warning"
             else:
                 kind = "plain"
-        print(paint(clean, kind), flush=True)
+        emit(paint(clean, kind))
 
     def read_secret(self, path: Path) -> str:
         raw = read_owned(path, 8192)
@@ -529,8 +546,13 @@ class Context:
         stdin_data: bytes | None = None,
         stdin_path: Path | None = None,
         allowed: tuple[int, ...] = (0,),
+        finish_seconds: float = 0,
     ) -> str:
         """Run a bounded command, optionally streaming protected file input.
+
+        finish_seconds lets an interrupted command run on for that long, or
+        until a second signal, so that its captured output is not lost. The
+        interruption is reported either way.
 
         stdout_limit applies only to stdout_path; stderr and returned stdout
         retain MAX_OUTPUT. stdin_path streams an owned regular file without
@@ -688,11 +710,31 @@ class Context:
                     subprocess.TimeoutExpired,
                     KeyboardInterrupt,
                     InstallError,
+                    OSError,
                 ) as error:
                     if process is not None:
-                        with defer_spawn_signals():
+                        with defer_spawn_signals() as again:
+                            if finish_seconds and isinstance(error, KeyboardInterrupt):
+                                # Not even an unwritable log may skip the rest.
+                                with suppress(OSError, InstallError):
+                                    self.note(
+                                        "# Interrupted; waiting up to "
+                                        f"{finish_seconds:g} seconds for this command "
+                                        "to finish. Interrupt again to stop it."
+                                    )
+                                deadline = time.monotonic() + finish_seconds
+                                while (
+                                    owned_child_running(process)
+                                    # Closing a terminal often sends SIGHUP
+                                    # twice; that is one interrupt.
+                                    and set(again) <= {signal.SIGHUP}
+                                    and time.monotonic() < deadline
+                                ):
+                                    time.sleep(0.2)
                             stop_command_group(process)
-                    if isinstance(error, InstallError):
+                            if finish_seconds and capture_fd is not None:
+                                os.fsync(capture_fd)
+                    if isinstance(error, (InstallError, OSError)):
                         raise
                     raise InstallError(
                         "Command interrupted or timed out; state retained. Use resume.",
@@ -912,6 +954,7 @@ def open_context(
     require_existing: bool = False,
     inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
     check_record: Callable[[Context], None] | None = None,
+    purpose: Purpose | None = None,
 ) -> Context:
     """check, if given, runs with the state root locked exclusively, so no
     other installer records or deletes an installation before this one's
@@ -919,7 +962,8 @@ def open_context(
     disallowing creation if the record disappeared after input validation.
     inspect_record reports on locked state before mode and store validation.
     check_record runs under the instance lock before preparing the instance
-    directory or saving state."""
+    directory or saving state. Every command names its purpose, which selects
+    the recorded fields that must be readable (record.py)."""
     with state_root_guard(state_root, exclusive=check is not None):
         if check is not None:
             check()
@@ -930,11 +974,16 @@ def open_context(
             require_existing=require_existing,
             inspect_record=inspect_record,
             check_record=check_record,
+            purpose=purpose,
         )
 
 
-def open_read_context(state_root: Path, name: str) -> Context:
+def open_read_context(
+    state_root: Path, name: str, *, purpose: Purpose | None = None
+) -> Context:
     """Open immutable recorded state under a shared lock without touching disk."""
+    from . import record
+
     if not NAME.fullmatch(name):
         raise InstallError(
             "Name needs 1–40 lowercase letters/digits/hyphens, beginning with a letter."
@@ -963,7 +1012,7 @@ def open_read_context(state_root: Path, name: str) -> Context:
         if journal.exists() or journal.is_symlink():
             if stat.S_IMODE(journal.lstat().st_mode) != 0o600:
                 raise InstallError("Invalid blitz journal permissions")
-            value = json.loads(read_owned(journal))
+            value = _read_record(journal)
             if (
                 not isinstance(value, dict)
                 or value.get("schema") != 1
@@ -998,7 +1047,7 @@ def open_read_context(state_root: Path, name: str) -> Context:
                 if path.exists() or path.is_symlink():
                     if stat.S_IMODE(path.lstat().st_mode) != 0o600:
                         raise InstallError(f"State must have mode 0600: {path}")
-                    remaining = json.loads(read_owned(path))
+                    remaining = _read_record(path)
                     if not isinstance(remaining, dict) or any(
                         remaining.get(key) != recovery.get(key)
                         for key in ("name", "run_id", "instance_id", "owner_uid")
@@ -1044,7 +1093,7 @@ def open_read_context(state_root: Path, name: str) -> Context:
         else:
             if stat.S_IMODE(path.lstat().st_mode) != 0o600:
                 raise InstallError(f"State must have mode 0600: {path}")
-            state = json.loads(read_owned(path))
+            state = _read_record(path)
             if (
                 not isinstance(state, dict)
                 or state.get("schema") != 1
@@ -1052,6 +1101,9 @@ def open_read_context(state_root: Path, name: str) -> Context:
                 or state.get("name") != name
             ):
                 raise InstallError("Unsupported or foreign installer state")
+        record.check_identity(state, name)
+        if purpose is not None:
+            record.check_record(state, name, purpose)
         context = Context(directory, state, lock, prepare_root=False)
         lock = -1
         return context
@@ -1071,7 +1123,10 @@ def _open_context_locked(
     require_existing: bool = False,
     inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
     check_record: Callable[[Context], None] | None = None,
+    purpose: Purpose | None = None,
 ) -> Context:
+    from . import record
+
     if not NAME.fullmatch(name):
         raise InstallError(
             "Name needs 1–40 lowercase letters/digits/hyphens, beginning with a letter."
@@ -1087,7 +1142,7 @@ def _open_context_locked(
             )
         if stat.S_IMODE(journal.lstat().st_mode) != 0o600:
             raise InstallError("Invalid blitz journal permissions")
-        recovery = json.loads(read_owned(journal))
+        recovery = _read_record(journal)
         if (
             not isinstance(recovery, dict)
             or recovery.get("schema") != 1
@@ -1103,6 +1158,22 @@ def _open_context_locked(
         and recovery is None
     ):
         raise InstallError(f"No recorded installation named {name} in {state_root}")
+
+    def refuse_recorded(state: dict[str, Any]) -> None:
+        record.check_identity(state, name)
+        if inspect_record is not None:
+            inspect_record(state)
+        refuse_semantic_record(state)
+        refuse_removed_record(state)
+        if purpose is not None:
+            record.check_record(state, name, purpose)
+
+    # An interrupted blitz may have deleted the directory: refuse its journal
+    # before making the directory again.
+    journal_checked = False
+    if recovery is not None and not directory.exists():
+        refuse_recorded(recovery)
+        journal_checked = True
     secure_directory(directory, private=True)
     lock = os.open(
         directory / "installer.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
@@ -1128,7 +1199,7 @@ def _open_context_locked(
         path = directory / "state.json"
         if recovery is not None:
             if path.exists() or path.is_symlink():
-                remaining = json.loads(read_owned(path))
+                remaining = _read_record(path)
                 if not isinstance(remaining, dict) or any(
                     remaining.get(key) != recovery.get(key)
                     for key in ("name", "run_id", "instance_id", "owner_uid")
@@ -1138,7 +1209,7 @@ def _open_context_locked(
         elif path.exists() or path.is_symlink():
             if stat.S_IMODE(path.lstat().st_mode) != 0o600:
                 raise InstallError(f"State must have mode 0600: {path}")
-            state = json.loads(read_owned(path))
+            state = _read_record(path)
             if (
                 not isinstance(state, dict)
                 or state.get("schema") != 1
@@ -1163,10 +1234,14 @@ def _open_context_locked(
             )
         else:
             raise InstallError("Run record missing; cannot safely adopt existing files")
-        if inspect_record is not None:
-            inspect_record(state)
-        refuse_semantic_record(state)
-        refuse_removed_record(state)
+        if recovery is not None or path.exists():
+            if not journal_checked:
+                refuse_recorded(state)
+        else:
+            if inspect_record is not None:
+                inspect_record(state)
+            refuse_semantic_record(state)
+            refuse_removed_record(state)
         ctx = Context(directory, state, lock, prepare_root=False)
         if check_record is not None:
             check_record(ctx)

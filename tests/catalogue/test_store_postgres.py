@@ -34,6 +34,7 @@ from uuid import UUID
 import psycopg
 import pytest
 import test_pg_checks as checks
+from psycopg import pq
 from psycopg_pool import PoolTimeout
 from support import pg_catalogue
 from support import pg_statements as tool
@@ -536,12 +537,18 @@ def test_a_writer_cannot_send_transaction_control_as_sql(
         assert _status(connection) == psycopg.pq.TransactionStatus.INTRANS
 
 
-def _fake(state: str, message: str, constraint: str | None = None) -> psycopg.Error:
+def _fake(
+    state: str | None,
+    message: str,
+    constraint: str | None = None,
+    severity: str | None = "ERROR",
+) -> psycopg.Error:
     diag = SimpleNamespace(
         message_primary=message,
         constraint_name=constraint,
         table_name=None,
         column_name=None,
+        severity_nonlocalized=severity,
     )
     return cast(psycopg.Error, SimpleNamespace(sqlstate=state, diag=diag))
 
@@ -600,14 +607,141 @@ def test_a_lost_or_stopping_server_is_unavailable(state: str, writing: bool) -> 
     assert vars(raised)["sqlstate"] == state
 
 
-@pytest.mark.parametrize("state", ["08006", "57P01"])
-def test_a_lost_server_in_a_commits_result_is_not_called_unavailable(
-    state: str,
+@pytest.mark.parametrize(
+    ("state", "severity"),
+    [
+        ("08006", "FATAL"),
+        ("08007", "ERROR"),
+        ("57P01", "FATAL"),
+        ("57P01", "ERROR"),
+        ("57P02", "FATAL"),
+        ("58030", "ERROR"),
+        ("XX000", "ERROR"),
+        # A class that can refuse a COMMIT, but the backend ended with it.
+        ("57014", "FATAL"),
+        ("53200", "FATAL"),
+        ("40001", "PANIC"),
+        # libpq's own error result, with no message from the server.
+        (None, None),
+    ],
+)
+def test_a_lost_server_in_a_commits_result_is_commit_unknown(
+    state: str | None, severity: str | None
 ) -> None:
-    """At COMMIT it is not known that nothing was committed, so the
-    retryable type is never given there."""
+    """At COMMIT it is not known that nothing was committed. Neither the
+    retryable type nor the general failure says so: a caller takes both to
+    mean that nothing was."""
+    raised = postgres_store.translated(
+        _fake(state, "x", severity=severity), writing=True, committing=True
+    )
+    assert type(raised) is StoreCommitUnknown
+    assert str(raised) == "store_commit_unknown"
+
+
+@pytest.mark.parametrize(
+    ("state", "kind"),
+    [
+        ("23503", StoreConstraintViolation),
+        ("23Q01", StoreConstraintViolation),
+        ("40001", StoreError),
+        ("40P01", StoreError),
+        ("53100", StoreError),
+        ("55P03", StoreContention),
+        ("57014", StoreContention),
+    ],
+)
+def test_a_refused_commit_keeps_its_type(state: str, kind: type[Exception]) -> None:
     raised = postgres_store.translated(_fake(state, "x"), writing=True, committing=True)
-    assert type(raised) is StoreError
+    assert type(raised) is kind
+
+
+def _answers_commit(
+    monkeypatch: pytest.MonkeyPatch, state: str, *, landed: bool
+) -> None:
+    """The next COMMIT takes effect or not, and is answered by a real server
+    error result with ``state``, on a connection that stays open."""
+    real = postgres_store._libpq
+    left = [state]
+
+    def answer(pgconn: Any, text: bytes, *rest: Any) -> list[Any]:
+        if text != b"COMMIT" or not left:
+            return real(pgconn, text, *rest)
+        real(pgconn, b"COMMIT" if landed else b"ROLLBACK", *rest)
+        raising = f"DO $$BEGIN RAISE SQLSTATE '{left.pop()}'; END$$"
+        return real(pgconn, raising.encode(), *rest)
+
+    monkeypatch.setattr(postgres_store, "_send", answer)
+
+
+@PG
+@pytest.mark.parametrize("landed", [True, False], ids=["landed", "not-landed"])
+@pytest.mark.parametrize("state", ["57P01", "08006", "08007"])
+def test_a_lost_server_answering_on_an_open_connection_is_commit_unknown(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch, state: str, landed: bool
+) -> None:
+    """libpq can still call the connection open when it gives the result.
+    The connection is closed all the same: the pool never lends it again."""
+    _answers_commit(monkeypatch, state, landed=landed)
+    with store.write() as connection:
+        connection.execute(INSERT_REALM, ("alpha", AT))
+        pgconn = connection._pgconn  # type: ignore[attr-defined]
+        with pytest.raises(StoreCommitUnknown):
+            connection.commit()
+        assert pgconn.status == pq.ConnStatus.BAD
+        # Nothing to send, and nothing raised over the outcome.
+        connection.rollback()
+    with store.read() as connection:
+        assert connection._pgconn is not pgconn  # type: ignore[attr-defined]
+        assert _realms(connection) == (["alpha"] if landed else [])
+
+
+@PG
+def test_a_backend_ended_during_its_commit_is_commit_unknown(
+    instance: PostgresDatabase, store: PostgresStore
+) -> None:
+    """A real 57P01, given by the server to a COMMIT that is running."""
+    with _admin(instance) as admin:
+        admin.execute(
+            "CREATE FUNCTION cairn.ends_backend() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); "
+            "PERFORM pg_sleep(5); RETURN NULL; END$$"
+        )
+        admin.execute(
+            "CREATE CONSTRAINT TRIGGER ends AFTER INSERT ON cairn.realms "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cairn.ends_backend()"
+        )
+    with store.write() as connection:
+        connection.execute(INSERT_REALM, ("alpha", AT))
+        with pytest.raises(StoreCommitUnknown):
+            connection.commit()
+    with store.read() as connection:
+        assert _realms(connection) == []
+
+
+@PG
+@pytest.mark.parametrize("tag", [b"ROLLBACK", b"", None])
+def test_a_commit_not_answered_as_one(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch, tag: bytes | None
+) -> None:
+    """The server's own ROLLBACK says that nothing was committed. No
+    result, or another tag, says nothing."""
+    real = postgres_store._libpq
+
+    def answer(pgconn: Any, text: bytes, *rest: Any) -> list[Any]:
+        results = real(pgconn, text, *rest)
+        if text != b"COMMIT":
+            return results
+        if tag is None:
+            return []
+        return [SimpleNamespace(status=pq.ExecStatus.COMMAND_OK, command_status=tag)]
+
+    monkeypatch.setattr(postgres_store, "_send", answer)
+    with store.write() as connection:
+        connection.execute(INSERT_REALM, ("alpha", AT))
+        with pytest.raises(Exception) as caught:
+            connection.commit()
+    expected = StoreError if tag == b"ROLLBACK" else StoreCommitUnknown
+    assert type(caught.value) is expected
 
 
 @pytest.mark.parametrize(
@@ -2236,6 +2370,49 @@ def test_begin_refuses_a_replica_session(
 
 
 @PG
+@pytest.mark.parametrize(
+    ("fault", "refusal"),
+    [
+        ("settings", "settings differ"),
+        ("cut short", "the admission batch was cut short"),
+    ],
+)
+def test_a_refused_begin_frees_the_gate_at_once(
+    make_store: Make, monkeypatch: pytest.MonkeyPatch, fault: str, refusal: str
+) -> None:
+    """The refused transaction has locked the gate row by then. A caller that
+    catches the refusal may stay in its block, so the gate must not wait for
+    the block's end; and the connection can begin again."""
+    store, other = make_store(), make_store(lock_timeout_ms=200)
+    real = postgres_store._libpq
+
+    def refused(
+        pgconn: Any, text: bytes, values: Any, oids: Any, wait: float
+    ) -> list[Any]:
+        if not text.startswith(b"BEGIN"):
+            return real(pgconn, text, values, oids, wait)
+        if fault == "settings":
+            text = text.replace(b"synchronous_commit = on", b"synchronous_commit = off")
+            return real(pgconn, text, values, oids, wait)
+        return real(pgconn, text, values, oids, wait)[:-1]
+
+    with store.write() as connection:
+        connection.commit()
+        with monkeypatch.context() as patched:
+            patched.setattr(postgres_store, "_send", refused)
+            with pytest.raises(StoreError, match=refusal):
+                connection.begin()
+        with other.write() as elsewhere:
+            elsewhere.execute(INSERT_REALM, ("elsewhere", AT))
+            elsewhere.commit()
+        with pytest.raises(StoreError, match=refusal):
+            connection.execute(SELECT_REALMS)
+        connection.rollback()
+        connection.begin()
+        assert _realms(connection) == ["elsewhere"]
+
+
+@PG
 def test_role_defaults_do_not_make_a_write_read_only_or_strings_nonstandard(
     instance: PostgresDatabase, make_store: Make, sent: list[Sent]
 ) -> None:
@@ -2800,6 +2977,9 @@ def test_a_server_gone_away_is_unavailable_within_the_wait_bound_by_default(
             _through(login, proxy),
             lease=lease,
             registry=_registry(instance),
+            # One connection, so that the first loss leaves none: under load a
+            # larger pool may have opened a second.
+            max_connections=1,
             statement_timeout_ms=1000,
             lock_timeout_ms=1000,
         )
@@ -2836,6 +3016,10 @@ def test_reachable_answers_within_its_bound_and_recovers(
             _through(login, proxy),
             lease=lease,
             registry=_registry(instance),
+            # One connection, so that reuse shows as the same backend. A larger
+            # pool opens a second when the first read arrives before its first
+            # connection is ready, and then lends the two in turn.
+            max_connections=1,
             statement_timeout_ms=1000,
             lock_timeout_ms=1000,
         )

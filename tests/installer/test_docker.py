@@ -240,7 +240,15 @@ def test_minting_one_off_disables_docker_logging(
     run = argv.index("run")
     override = ctx.root / "compose.mint.yaml"
     assert argv[run - 2 : run] == ["-f", str(override)]
-    assert argv[run : run + 4] == ["run", "--rm", "cairn", operation]
+    assert argv[run : run + 6] == [
+        "run",
+        "--rm",
+        # Known, so that an interrupted run's container can be found.
+        "--name",
+        "cairn-install-alpha-mint",
+        "cairn",
+        operation,
+    ]
     assert yaml.safe_load(override.read_text(encoding="utf-8")) == {
         "services": {"cairn": {"logging": {"driver": "none"}}}
     }

@@ -21,6 +21,7 @@ from cairn_install.core import (
     removed_store_message,
 )
 from cairn_install.output import features_label
+from cairn_install.record import damaged_field
 from cairn_install.verification import ingest, ready, validate_ingest, verify_reads
 
 STAGES = (
@@ -62,8 +63,11 @@ class Adapter(Protocol):
     def restart(self) -> None: ...
     def close(self) -> None: ...
     def rollback(self) -> None: ...
+    def check_blitz(self) -> None: ...
+    def prove_blitz(self) -> None: ...
     def blitz(self) -> None: ...
     def lifecycle_argv(self, operation: str) -> list[str]: ...
+    def settle_mint(self, wait: float) -> None: ...
 
 
 class StoreAdapter(Protocol):
@@ -76,6 +80,8 @@ class GardenAdapter(Protocol):
     def garden_prepare(self) -> None: ...
     def garden_start(self) -> None: ...
     def garden_stop(self) -> None: ...
+    def garden_crash(self) -> str | None: ...
+    def garden_kept_retention(self) -> dict[str, Any] | None: ...
     def garden_open_endpoint(self) -> None: ...
     def garden_close_endpoint(self) -> None: ...
 
@@ -136,6 +142,15 @@ def _garden_adapter(adapter: Adapter) -> GardenAdapter:
     return cast(GardenAdapter, adapter)
 
 
+def kept_retention(ctx: Context) -> dict[str, Any] | None:
+    """Settings of the Garden stream this installation holds, or None without one."""
+    adapter = backend(ctx)
+    try:
+        return _garden_adapter(adapter).garden_kept_retention()
+    finally:
+        _close_adapter(adapter)
+
+
 def _garden_add_incomplete(garden: dict[str, Any]) -> bool:
     return (
         garden.get("origin") == "added"
@@ -156,14 +171,23 @@ def _garden_pending(ctx: Context) -> str | None:
     return None
 
 
-def _verify_garden(ctx: Context, adapter: GardenAdapter) -> None:
+def _check_garden_endpoint(ctx: Context, adapter: GardenAdapter) -> None:
     from cairn_install import garden
 
     try:
         adapter.garden_open_endpoint()
         garden.verify(ctx)
+    except InstallError as error:
+        garden.explain_crash(error, adapter.garden_crash)
+        raise
     finally:
         adapter.garden_close_endpoint()
+
+
+def _verify_garden(ctx: Context, adapter: GardenAdapter) -> None:
+    from cairn_install import garden
+
+    _check_garden_endpoint(ctx, adapter)
     garden.profiles(ctx)
 
 
@@ -352,6 +376,8 @@ def status_install(ctx: Context) -> dict[str, Any]:
         }
         if "realm" in restored:
             result["restored_from"]["realm"] = installation_realm(ctx.state)
+        if "unreadable_texts" in restored:
+            result["restored_from"]["unreadable_texts"] = restored["unreadable_texts"]
     pending = ctx.pending_replacements()
     if pending:
         result["pending_replacements"] = pending
@@ -528,8 +554,13 @@ def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
         )
         ctx.state["last_error"] = ctx.redact(str(error))
         ctx.save()
+        recovery = error.recovery if isinstance(error, InstallError) else None
         ctx.note(
-            "Installation stopped; state, data and credentials are retained. Use resume with the same name, or rollback to stop owned services."
+            "Installation stopped; "
+            + (
+                recovery
+                or "state, data and credentials are retained. Use resume with the same name, or rollback to stop owned services."
+            )
         )
         raise
 
@@ -557,6 +588,17 @@ def rollback_install(ctx: Context) -> dict[str, Any]:
         ctx.note(
             "Rollback stopped owned services. Data, volumes, credentials and configuration are retained; resume can reuse them."
         )
+        if damaged := damaged_field(ctx.state, ctx.name, "status"):
+            # Stopping never read it, so the rollback still stands.
+            ctx.note(
+                f"The installer record is damaged ({damaged}), so only the result "
+                "of the rollback is shown. Repair state.json before resume."
+            )
+            return {
+                "name": ctx.name,
+                "status": ctx.state["status"],
+                "state": str(ctx.directory / "state.json"),
+            }
         return status_install(ctx)
     except (InstallError, KeyboardInterrupt) as error:
         ctx.state["status"] = (
@@ -738,15 +780,27 @@ def _utc_timestamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def check_blitz(ctx: Context) -> None:
+    """Refuse, from the record alone, one that blitz could not act on."""
+    adapter = backend(ctx)
+    try:
+        adapter.check_blitz()
+    finally:
+        _close_adapter(adapter)
+
+
 def blitz_install(ctx: Context) -> dict[str, Any]:
     from cairn_install.destruction import check_instance_tree, remove_instance_files
 
     check_instance_tree(ctx)
-    ctx.state["status"] = "blitzing"
-    ctx.save()
     result = {"name": ctx.name, "instance_id": ctx.instance_id, "status": "deleted"}
     adapter = backend(ctx)
     try:
+        if ctx.state.get("blitz_phase") != "resources_removed":
+            # From the next save on, resume and rollback refuse the installation.
+            adapter.prove_blitz()
+        ctx.state["status"] = "blitzing"
+        ctx.save()
         if ctx.state.get("blitz_phase") != "resources_removed":
             ctx.note("\n=== Remove owned services and storage permanently ===")
             adapter.blitz()

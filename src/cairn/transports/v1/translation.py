@@ -67,7 +67,11 @@ from cairn.catalogue.audit import (
 )
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import Committed, Replayed
-from cairn.transports.v1.parsing import WireRejection, validation_rejection
+from cairn.transports.v1.parsing import (
+    WireRejection,
+    encodable,
+    validation_rejection,
+)
 from cairn.transports.v1.requests import (
     CreateGrantRequest,
     CreatePrincipalRequest,
@@ -124,7 +128,15 @@ def validated[ModelT: WireModel](
     try:
         return model_type.model_validate(body)
     except ValidationError as error:
-        raise validation_rejection(error) from error
+        refusal = validation_rejection(error)
+    # Outside the handler: the validation error holds the submitted values,
+    # a refused query among them, and must not travel as cause or context.
+    # Nor may this frame go on naming it: that is a cycle, which would keep
+    # the body alive until the cyclic collector runs.
+    try:
+        raise refusal
+    finally:
+        del refusal
 
 
 def success_envelope[ResultT: WireModel, ValueT](
@@ -204,6 +216,8 @@ def ingest_command(model: IngestRequest) -> IngestAssertion:
         if model.metadata is not None
         else None
     )
+    if model.evidence_payload is not None and not encodable(model.evidence_payload):
+        raise WireRejection(400, RULE_INVALID_VALUE, "evidence_payload")
     return IngestAssertion(
         scope=scope,
         classification=classification,

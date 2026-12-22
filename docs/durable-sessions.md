@@ -68,6 +68,7 @@ from cairn.client import (
     ModelTurn,
 )
 from cairn.client.profiles import load_credential, load_profile
+from cairn.tls import client_context
 
 
 async def main(profile_path: Path, turn_id: UUID, attempt_id: UUID) -> None:
@@ -79,6 +80,7 @@ async def main(profile_path: Path, turn_id: UUID, attempt_id: UUID) -> None:
         headers={"Authorization": f"Bearer {load_credential(profile)}"},
         timeout=30.0,
         follow_redirects=False,
+        verify=client_context(),
         trust_env=False,
     ) as http:
         client = MemoryClient(
@@ -179,6 +181,24 @@ fresh key; they are still readable from the prepared turn through
 reserved key and leave the behaviour as it is: letting such a turn be
 abandoned would need a schema change on both stores for a fault a principal
 can only do to itself.
+
+### When the content rules change
+
+A later release can refuse content that an earlier one accepted. From v3.2.0:
+
+- An exact repeat of a committed `turn-prepare` or `turn-abandon`, with the
+  same key, still returns the stored result, as a repeat of `turn-commit`
+  does. The caller must still be authorised, and the realm and scope of the
+  request must still pass the secret screen, which reads them first.
+- A `turn-commit` that stopped after its ingest can be completed: the facts
+  are already stored.
+- The observations of a turn that was prepared but never ingested are new
+  content when it is committed. If the rules now refuse them, every
+  `turn-commit` is refused as `secret_rejected` or `invalid_request` and
+  stores no fact. The turn stays `prepared` and cannot be abandoned, as above.
+  Later turns of the session are not affected. The observations can still be
+  read through `session-read`; save what the rules allow with an ordinary
+  `remember` under a fresh key.
 
 ## Arrival is not acknowledgement
 

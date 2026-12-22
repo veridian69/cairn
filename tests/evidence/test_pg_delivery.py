@@ -65,6 +65,7 @@ from cairn.evidence.attic_common import AtticStorageError
 from cairn.evidence.delivery import DeliveryReport, deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics, OutboxQueue
+from cairn.projection.delivery import DeliveryReport as ProjectionReport
 from cairn.runtime.delivery import _drain_once
 from cairn.runtime.logging import LogEvent
 
@@ -1345,7 +1346,7 @@ def test_delivery_sends_its_registered_fenced_paths(
 def _loop_decisions(
     world: World,
     monkeypatch: pytest.MonkeyPatch,
-    projection: list[DeliveryReport],
+    projection: list[ProjectionReport],
 ) -> list[str]:
     """Runs the real loop, its evidence pass on PostgreSQL and its
     projection pass a double answering ``projection`` in turn (its last
@@ -1372,7 +1373,7 @@ def _loop_decisions(
         note("evidence")
         return real_evidence(*arguments, **keywords)
 
-    def projected(*arguments: object, **keywords: object) -> DeliveryReport:
+    def projected(*arguments: object, **keywords: object) -> ProjectionReport:
         note("projection")
         calls = events.count("projection")
         return projection[min(calls, len(projection)) - 1]
@@ -1418,7 +1419,7 @@ def test_evidence_progress_redrains_with_projection_backlog(
     """Evidence delivered one and projection has five waiting: the second
     pass follows at once, with no interval wait between them."""
     _enqueue(world, 1, PAYLOAD)
-    events = _loop_decisions(world, monkeypatch, [DeliveryReport(0, 0, 5)])
+    events = _loop_decisions(world, monkeypatch, [ProjectionReport(0, 0, 5)])
     assert events[:4] == _REDRAINED
     assert world.entries() == []
 
@@ -1428,7 +1429,7 @@ def test_projection_progress_redrains_with_evidence_backlog(
 ) -> None:
     """Projection delivered one and evidence keeps a refused row."""
     _enqueue(world, 1, PAYLOAD, EXTERNAL)
-    projection = [DeliveryReport(1, 0, 0), DeliveryReport(0, 0, 0)]
+    projection = [ProjectionReport(1, 0, 0), ProjectionReport(0, 0, 0)]
     events = _loop_decisions(world, monkeypatch, projection)
     assert events[:4] == _REDRAINED
 
@@ -1439,5 +1440,5 @@ def test_a_stalled_pass_on_both_queues_sleeps(
     """Nothing delivered on either queue and work left on both: the loop
     asks for its interval, and no second pass begins before it."""
     _enqueue(world, 1, PAYLOAD, EXTERNAL)
-    events = _loop_decisions(world, monkeypatch, [DeliveryReport(0, 1, 5)])
+    events = _loop_decisions(world, monkeypatch, [ProjectionReport(0, 1, 5)])
     assert events == ["evidence", "projection", "sleep 30.0"]

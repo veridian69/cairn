@@ -43,8 +43,8 @@ from cairn.projection.adapter import (
     ProjectionFailed,
 )
 from cairn.projection.delivery import (
+    DeliveryPosition,
     DeliveryReport,
-    _chunk_batch,
     _oldest_age_seconds,
     _parse_batch,
     deliver_projection_outbox,
@@ -78,11 +78,6 @@ class RecordingIndex:
         self.projected.append(state)
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -97,11 +92,6 @@ class RaisingIndex:
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         raise RuntimeError("index unreachable")
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -122,11 +112,6 @@ class RefusingIndex:
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return ProjectionFailed(code=self._code)
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -141,11 +126,6 @@ class StrangeResultIndex:
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return cast(FactProjected, "delivered, honest")
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -556,11 +536,6 @@ def test_a_row_another_deliverer_won_is_skipped_not_double_counted(
                 connection.execute("DELETE FROM projection_outbox")
             return FactProjected()
 
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            return tuple(self.project(state) for state in states)
-
         def search(
             self, query: str, limit: int, partition_keys: tuple[str, ...]
         ) -> tuple[UUID, ...]:
@@ -869,11 +844,6 @@ class _StealThenFail:
             raise RuntimeError("index unreachable")
         return ProjectionFailed(code="index_rebuilding")
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -946,480 +916,368 @@ def test_an_unreadable_age_without_a_logger_still_completes(tmp_path: Path) -> N
     assert report == DeliveryReport(delivered=0, failed=1, remaining=1)
 
 
-# --- chunk grouping helpers ---
+# --- rotation past failing rows ----------------------------------------------
 
 
-def _batch_row(
-    n: int, fact: UUID, partition: str
-) -> tuple[UUID, int, ProjectedFactState]:
-    state = ProjectedFactState(
-        fact_id=fact,
-        partition_key=partition,
-        body=f"fact {fact}",
-        realm_id="acme",
-        segments=(),
-        classification=Classification.INTERNAL,
-        trust=TrustClass.CANDIDATE,
-        recorded_at=_NOW,
-        valid_from=None,
-        valid_to=None,
-        invalidated_at=None,
-    )
-    return (UUID(int=n), n, state)
+class _FailingFor(RecordingIndex):
+    """Records every attempt; refuses the facts in ``failing``."""
 
-
-def test_chunks_respect_partition_and_size() -> None:
-    a, b = "acme\n[]", 'acme\n[{"kind":"job","id":"j"}]'
-    batch = (
-        _batch_row(1, UUID(int=101), a),
-        _batch_row(2, UUID(int=102), b),
-        _batch_row(3, UUID(int=103), a),
-        _batch_row(4, UUID(int=104), a),
-    )
-    chunks = _chunk_batch(batch, 2)
-    partitions = [{e.state.partition_key for e in chunk} for chunk in chunks]
-    assert all(len(p) == 1 for p in partitions)
-    assert max(len(chunk) for chunk in chunks) <= 2
-    projected = [e.state.fact_id for chunk in chunks for e in chunk]
-    assert sorted(projected) == sorted(
-        [UUID(int=101), UUID(int=102), UUID(int=103), UUID(int=104)]
-    )
-
-
-def test_rows_sharing_a_fact_collapse_into_one_entry_with_both_rows() -> None:
-    fact = UUID(int=105)
-    batch = (
-        _batch_row(1, fact, "acme\n[]"),
-        _batch_row(2, fact, "acme\n[]"),
-    )
-    chunks = _chunk_batch(batch, 10)
-    assert len(chunks) == 1 and len(chunks[0]) == 1
-    assert chunks[0][0].rows == ((UUID(int=1), 1), (UUID(int=2), 2))
-
-
-def test_chunking_preserves_batch_order_within_a_partition() -> None:
-    batch = tuple(_batch_row(n, UUID(int=200 + n), "acme\n[]") for n in range(5))
-    chunks = _chunk_batch(batch, 2)
-    flattened = [e.state.fact_id for chunk in chunks for e in chunk]
-    assert flattened == [UUID(int=200 + n) for n in range(5)]
-
-
-def test_chunking_preserves_global_sequence_order_across_partitions() -> None:
-    """I-78: the batch arrives in ``sequence`` order and confirms in that
-    order. Interleaved partitions cut chunk boundaries; they never let a
-    later row's confirm overtake an earlier row's."""
-    a, b = "acme\n[]", 'acme\n[{"kind":"job","id":"j"}]'
-    batch = (
-        _batch_row(1, UUID(int=101), a),
-        _batch_row(2, UUID(int=102), b),
-        _batch_row(3, UUID(int=103), a),
-    )
-    chunks = _chunk_batch(batch, 10)
-    flattened = [e.state.fact_id for chunk in chunks for e in chunk]
-    assert flattened == [UUID(int=101), UUID(int=102), UUID(int=103)]
-
-
-def test_non_adjacent_rows_sharing_a_fact_confirm_in_sequence_order() -> None:
-    """I-78 within one partition: X@1, Y@2, X@3 must confirm 1, 2, 3.
-    Collapsing X@3 into X@1's entry would confirm 1, 3, 2 — so only
-    adjacent same-fact runs collapse, and a fact re-appearing later in
-    the chunk cuts a new one."""
-    x, y = UUID(int=110), UUID(int=111)
-    batch = (
-        _batch_row(1, x, "acme\n[]"),
-        _batch_row(2, y, "acme\n[]"),
-        _batch_row(3, x, "acme\n[]"),
-    )
-    chunks = _chunk_batch(batch, 10)
-    confirm_order = [
-        work_id for chunk in chunks for e in chunk for work_id, _ in e.rows
-    ]
-    assert confirm_order == [UUID(int=1), UUID(int=2), UUID(int=3)]
-
-
-def test_rows_sharing_a_fact_across_a_partition_break_stay_ordered() -> None:
-    """Contiguous chunking dedups only within one chunk: a fact whose rows
-    straddle another partition's row projects once per run, keeping global
-    order — idempotent projection makes the repeat safe."""
-    fact = UUID(int=105)
-    a, b = "acme\n[]", 'acme\n[{"kind":"job","id":"j"}]'
-    batch = (
-        _batch_row(1, fact, a),
-        _batch_row(2, UUID(int=106), b),
-        _batch_row(3, fact, a),
-    )
-    chunks = _chunk_batch(batch, 10)
-    assert [len(chunk) for chunk in chunks] == [1, 1, 1]
-    assert chunks[0][0].rows == ((UUID(int=1), 1),)
-    assert chunks[2][0].rows == ((UUID(int=3), 3),)
-
-
-# --- P-82: the chunked delivery path and its fallback -------------------
-
-
-class BulkRecordingIndex:
-    """Records every call so tests can assert which path ran."""
-
-    def __init__(self) -> None:
-        self.single: list[ProjectedFactState] = []
-        self.bulk: list[tuple[ProjectedFactState, ...]] = []
+    def __init__(self, failing: tuple[UUID, ...] = ()) -> None:
+        super().__init__()
+        self.failing = set(failing)
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
-        self.single.append(state)
+        self.projected.append(state)
+        if state.fact_id in self.failing:
+            return ProjectionFailed(code="index_refused")
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk.append(states)
-        return tuple(FactProjected() for _ in states)
-
-    def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
-    ) -> tuple[UUID, ...]:
-        raise NotImplementedError
-
-    def clear(self, partition_keys: tuple[str, ...] | None) -> None:
-        raise NotImplementedError
+    def take(self) -> list[UUID]:
+        """The facts attempted since the last call."""
+        attempted = [state.fact_id for state in self.projected]
+        self.projected.clear()
+        return attempted
 
 
-class BulkBrokenIndex(BulkRecordingIndex):
-    """Bulk always breaks; per-fact works — the demotion case."""
+def _rotating_run(
+    data_path: Path,
+    index: IndexAdapter,
+    position: DeliveryPosition,
+    *,
+    limit: int = 2,
+) -> DeliveryReport:
+    return deliver_projection_outbox(
+        _transactions(data_path),
+        index,
+        clock=lambda: _NOW,
+        limit=limit,
+        position=position,
+    )
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk.append(states)
-        raise RuntimeError("bulk path down")
 
-
-def _delivery_fixture[IndexT: IndexAdapter](
-    tmp_path: Path, *, facts: int, index: IndexT
-) -> tuple[CatalogueTransactions, IndexT]:
+@pytest.mark.postgres
+def test_more_failing_rows_than_a_run_takes_do_not_starve_a_newer_row(
+    tmp_path: Path,
+) -> None:
+    """With N rows ahead of it, a new row is attempted within
+    ``N // limit + 1`` runs: here 5 // 2 + 1 = 3, however many of them fail.
+    The failing rows are each retried once a lap, for ever."""
     _seed_catalogue(tmp_path)
-    _ingest(tmp_path, tuple(f"fact {n}" for n in range(facts)), 1)
-    return _transactions(tmp_path), index
+    failing = _ingest(tmp_path, tuple(f"poison {n}" for n in range(5)), 1)
+    (newer,) = _ingest(tmp_path, ("newer",), 2)
+    index = _FailingFor(failing)
+    position = DeliveryPosition()
+
+    reports = [_rotating_run(tmp_path, index, position) for _ in range(3)]
+
+    assert index.take() == [*failing, newer]
+    assert reports[-1] == DeliveryReport(delivered=1, failed=1, remaining=5)
+    # Two whole laps of five rows, two at a time.
+    for _ in range(5):
+        _rotating_run(tmp_path, index, position)
+    assert index.take() == [*failing, *failing]
+    assert [row[4] for row in _outbox_rows(tmp_path)] == [3] * 5
 
 
 @pytest.mark.postgres
-def test_the_default_chunk_size_never_calls_project_many(tmp_path: Path) -> None:
-    transactions, index = _delivery_fixture(
-        tmp_path, facts=3, index=BulkRecordingIndex()
-    )
-    report = deliver_projection_outbox(transactions, index, clock=lambda: _NOW)
-    assert report.delivered == 3 and index.bulk == [] and len(index.single) == 3
-
-
-@pytest.mark.postgres
-def test_a_chunked_pass_projects_through_project_many_and_confirms_every_row(
+def test_failing_rows_spread_through_the_queue_are_passed_and_the_run_wraps(
     tmp_path: Path,
 ) -> None:
-    transactions, index = _delivery_fixture(
-        tmp_path, facts=5, index=BulkRecordingIndex()
-    )
-    report = deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=2
-    )
-    assert report.delivered == 5 and report.remaining == 0
-    assert index.single == []
-    assert [len(states) for states in index.bulk] == [2, 2, 1]
+    """A run that reaches the end fills up from the head, and never attempts
+    a row twice; a row added between runs is reached before the wrap."""
+    _seed_catalogue(tmp_path)
+    a, b, c, d, e = _ingest(tmp_path, tuple("abcde"), 1)
+    index = _FailingFor((a, c, e))
+    position = DeliveryPosition()
+
+    _rotating_run(tmp_path, index, position, limit=3)
+    assert index.take() == [a, b, c]
+    (f,) = _ingest(tmp_path, ("f",), 2)
+    _rotating_run(tmp_path, index, position, limit=3)
+    assert index.take() == [d, e, f]
+    _rotating_run(tmp_path, index, position, limit=3)
+    assert index.take() == [a, c, e]
+    _rotating_run(tmp_path, index, position, limit=2)
+    assert index.take() == [a, c]
+    # The queue holds three rows, so a run of ten attempts exactly three.
+    _rotating_run(tmp_path, index, position, limit=10)
+    assert index.take() == [e, a, c]
 
 
 @pytest.mark.postgres
-def test_a_broken_bulk_call_demotes_the_chunk_to_the_per_fact_path(
+def test_rows_added_during_a_run_are_attempted_by_the_next_one(
     tmp_path: Path,
 ) -> None:
-    transactions, index = _delivery_fixture(tmp_path, facts=3, index=BulkBrokenIndex())
-    report = deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=3
-    )
-    assert report.delivered == 3 and report.remaining == 0
-    assert len(index.bulk) == 1 and len(index.single) == 3
+    _seed_catalogue(tmp_path)
+    failing = _ingest(tmp_path, ("poison 0", "poison 1", "poison 2"), 1)
+    added: list[UUID] = []
 
-
-@pytest.mark.postgres
-def test_a_misaligned_bulk_result_also_demotes(tmp_path: Path) -> None:
-    class ShortIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return (FactProjected(),)  # always one, whatever was asked
-
-    transactions, index = _delivery_fixture(tmp_path, facts=2, index=ShortIndex())
-    report = deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=2
-    )
-    assert report.delivered == 2 and len(index.single) == 2
-
-
-@pytest.mark.postgres
-def test_an_invalid_result_element_demotes_the_chunk(tmp_path: Path) -> None:
-    """An aligned tuple carrying anything that is not an explicit
-    ``FactProjected``/``ProjectionFailed`` is not a per-state answer: the
-    whole chunk demotes to the per-fact path instead of recording the
-    invalid element as a failure."""
-
-    class LyingIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return tuple(
-                cast(FactProjected, None) for _ in states
-            )  # aligned, but no element is an explicit result
-
-    transactions, index = _delivery_fixture(tmp_path, facts=2, index=LyingIndex())
-    report = deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=2
-    )
-    assert report.delivered == 2 and report.failed == 0
-    assert len(index.bulk) == 1 and len(index.single) == 2
-
-
-@pytest.mark.postgres
-def test_a_demoted_chunk_emits_the_bulk_demoted_event(tmp_path: Path) -> None:
-    """P-82 gate-4 ruling (25 August 2026): demotion must be observable.
-    A chunk that falls back to the per-fact path emits one safe event
-    carrying the chunk's size and the exception class that demoted it —
-    without it an operator sees only unexplained slowness."""
-    stream = StringIO()
-    logger = configure_logging(stream)
-    transactions, index = _delivery_fixture(tmp_path, facts=3, index=BulkBrokenIndex())
-
-    deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=3, logger=logger
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    assert demoted[0]["chunk_size"] == 3
-    assert demoted[0]["exception_type"] == "RuntimeError"
-    assert demoted[0]["failure_shape"] == "adapter_raised"
-    assert demoted[0].get("adapter_code") is None
-
-
-class _CodedError(Exception):
-    def __init__(self, code: object) -> None:
-        self.code = code
-        super().__init__("coded adapter failure")
-
-
-class BulkCodedBrokenIndex(BulkRecordingIndex):
-    """Bulk raises an adapter error carrying a safe ``code`` identifier."""
-
-    def __init__(self, code: object) -> None:
-        super().__init__()
-        self._code = code
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self.bulk.append(states)
-        raise _CodedError(self._code)
-
-
-@pytest.mark.postgres
-def test_a_demotion_by_a_coded_adapter_error_carries_the_safe_code(
-    tmp_path: Path,
-) -> None:
-    """Six demotions in eight measured runs and every event said only
-    ``adapter_raised``: the adapter's safe ``code`` — an identifier by
-    contract (I-32) — is exactly the diagnostic the event withheld."""
-    stream = StringIO()
-    logger = configure_logging(stream)
-    transactions, index = _delivery_fixture(
-        tmp_path, facts=3, index=BulkCodedBrokenIndex("index_store_failed")
-    )
-
-    deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=3, logger=logger
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    assert demoted[0]["adapter_code"] == "index_store_failed"
-
-
-@pytest.mark.parametrize(
-    "unsafe_code",
-    ["Secret Value!", "x" * 65, 42, None],
-    ids=["not-an-identifier", "too-long", "not-a-string", "absent"],
-)
-@pytest.mark.postgres
-def test_a_demotion_never_emits_an_unsafe_adapter_code(
-    tmp_path: Path, unsafe_code: object
-) -> None:
-    """Only a string that already looks like a safe identifier travels;
-    anything else — arbitrary text, the wrong type — is withheld, so a
-    non-adapter exception with a ``code`` attribute cannot smuggle
-    content into the log (I-32)."""
-    stream = StringIO()
-    logger = configure_logging(stream)
-    transactions, index = _delivery_fixture(
-        tmp_path, facts=3, index=BulkCodedBrokenIndex(unsafe_code)
-    )
-
-    deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=3, logger=logger
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    assert demoted[0].get("adapter_code") is None
-
-
-def _demotion_event(
-    tmp_path: Path, index: IndexAdapter, *, facts: int
-) -> dict[str, object]:
-    stream = StringIO()
-    logger = configure_logging(stream)
-    transactions, _ = _delivery_fixture(tmp_path, facts=facts, index=index)
-
-    deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=facts, logger=logger
-    )
-
-    events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    demoted = [
-        event
-        for event in events
-        if event["event"] == LogEvent.PROJECTION_BULK_DEMOTED.value
-    ]
-    assert len(demoted) == 1
-    return cast(dict[str, object], demoted[0])
-
-
-@pytest.mark.postgres
-def test_a_misaligned_bulk_result_names_the_length_mismatch(tmp_path: Path) -> None:
-    """P-82 gate-4 ruling: the event names the chunk size *and* a
-    partition-free failure shape. A malformed answer has no exception to
-    name, so without the shape the operator sees a size and nothing else."""
-
-    class ShortIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return (FactProjected(),)
-
-    demoted = _demotion_event(tmp_path, ShortIndex(), facts=2)
-
-    assert demoted["chunk_size"] == 2
-    assert demoted.get("exception_type") is None
-    assert demoted["failure_shape"] == "answer_length_mismatch"
-
-
-@pytest.mark.postgres
-def test_a_non_tuple_bulk_result_names_that_shape(tmp_path: Path) -> None:
-    """A bulk answer that is not a tuple at all is a different adapter
-    defect from a length mismatch and must read as one."""
-
-    class ListIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return cast(
-                tuple[FactProjected | ProjectionFailed, ...],
-                [FactProjected() for _ in states],
-            )
-
-    demoted = _demotion_event(tmp_path, ListIndex(), facts=2)
-
-    assert demoted["chunk_size"] == 2
-    assert demoted.get("exception_type") is None
-    assert demoted["failure_shape"] == "answer_not_a_tuple"
-
-
-@pytest.mark.postgres
-def test_an_invalid_result_element_names_that_shape(tmp_path: Path) -> None:
-    """An aligned tuple of the right length whose elements are not
-    explicit results is the third malformed shape."""
-
-    class LyingIndex(BulkRecordingIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self.bulk.append(states)
-            return tuple(cast(FactProjected, None) for _ in states)
-
-    demoted = _demotion_event(tmp_path, LyingIndex(), facts=2)
-
-    assert demoted["chunk_size"] == 2
-    assert demoted.get("exception_type") is None
-    assert demoted["failure_shape"] == "answer_element_invalid"
-
-
-@pytest.mark.postgres
-def test_fallback_confirms_stay_conditioned_on_the_observed_row(
-    tmp_path: Path,
-) -> None:
-    """The fallback path inherits the per-fact path's confirm rule: a row
-    another deliverer has already won is skipped, never double-counted."""
-
-    class StealingBulkBrokenIndex(BulkBrokenIndex):
+    class _IngestsOnce(_FailingFor):
         def project(
             self, state: ProjectedFactState
         ) -> FactProjected | ProjectionFailed:
-            with catalogue_rows.write(tmp_path) as connection:
-                connection.execute("DELETE FROM projection_outbox")
-            self.single.append(state)
-            return FactProjected()
+            if not added:
+                added.extend(_ingest(tmp_path, ("during",), 2))
+            return super().project(state)
 
-    transactions, index = _delivery_fixture(
-        tmp_path, facts=2, index=StealingBulkBrokenIndex()
-    )
-    report = deliver_projection_outbox(
-        transactions, index, clock=lambda: _NOW, chunk_size=2
-    )
-    assert report.delivered == 0 and report.failed == 0
-    assert len(index.bulk) == 1 and len(index.single) == 2
+    index = _IngestsOnce(failing)
+    position = DeliveryPosition()
+
+    _rotating_run(tmp_path, index, position)
+    assert index.take() == list(failing[:2])
+    _rotating_run(tmp_path, index, position)
+    assert index.take() == [failing[2], added[0]]
 
 
 @pytest.mark.postgres
-def test_a_poison_fact_fails_alone_under_fallback(tmp_path: Path) -> None:
-    """Bulk is always broken (``BulkBrokenIndex``), so the chunk demotes to
-    the per-fact path; one fact's per-fact call also raises. The other two
-    facts still deliver, and the poison row is left retryable with its
-    attempt recorded — the same shape as
-    ``test_a_raising_index_records_a_retryable_attempt_and_retains_the_row``."""
+def test_with_nothing_failing_a_rotating_queue_drains_in_sequence_order(
+    tmp_path: Path,
+) -> None:
     _seed_catalogue(tmp_path)
-    fact_ids = _ingest(tmp_path, ("fact one", "fact two", "fact three"), 1)
-    poison = fact_ids[1]
+    facts = _ingest(tmp_path, tuple("abcde"), 1)
+    index = _FailingFor()
+    position = DeliveryPosition()
 
-    class PoisonIndex(BulkBrokenIndex):
-        def project(
-            self, state: ProjectedFactState
-        ) -> FactProjected | ProjectionFailed:
-            self.single.append(state)
-            if state.fact_id == poison:
-                raise RuntimeError("poison fact")
-            return FactProjected()
+    reports = [_rotating_run(tmp_path, index, position) for _ in range(3)]
 
-    index = PoisonIndex()
+    assert index.take() == list(facts)
+    assert [report.remaining for report in reports] == [3, 1, 0]
+    # Back at the head, where an idle queue is read with one query a run.
+    assert position.sequence == 0
 
-    report = deliver_projection_outbox(
-        _transactions(tmp_path), index, clock=lambda: _NOW, chunk_size=3
-    )
 
-    assert report.delivered == 2
-    assert report.failed == 1
+@pytest.mark.postgres
+def test_an_outage_costs_one_attempt_per_row_of_each_run_and_rotates(
+    tmp_path: Path,
+) -> None:
+    """Every row fails: ``limit`` index calls a run, as before rotation, and
+    nothing delivered, which is what keeps the loop on its interval."""
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcde"), 1)
+    index = _FailingFor(facts)
+    position = DeliveryPosition()
+
+    for _ in range(10):
+        report = _rotating_run(tmp_path, index, position)
+        assert report == DeliveryReport(delivered=0, failed=2, remaining=5)
+        assert len(index.take()) == 2
+
+    # Spread evenly, where a run from the head spent all twenty on a and b.
+    assert [row[4] for row in _outbox_rows(tmp_path)] == [4] * 5
+    index.failing.clear()
+    for _ in range(3):
+        _rotating_run(tmp_path, index, position)
+    assert _outbox_rows(tmp_path) == []
+
+
+@pytest.mark.postgres
+def test_an_older_row_delivered_after_a_newer_one_projects_the_newer_state(
+    tmp_path: Path,
+) -> None:
+    """Two rows of one fact out of order are harmless: a row carries no
+    state (I-68), so the older one, retried last, projects what the fact is
+    now and cannot undo the invalidation."""
+    _seed_catalogue(tmp_path)
+    (fact,) = _ingest(tmp_path, ("the build is green",), 1)
+    index = _FailingFor((fact,))
+    position = DeliveryPosition()
+    _rotating_run(tmp_path, index, position, limit=1)
+    _invalidate(tmp_path, (fact,), 1, now=_NOW + timedelta(hours=1))
+    index.failing.clear()
+    index.take()
+
+    _rotating_run(tmp_path, index, position, limit=1)
     (row,) = _outbox_rows(tmp_path)
-    assert row[3] == str(poison)
-    assert row[4] == 1
+    assert row[2] == "fact-ingested"
+    _rotating_run(tmp_path, index, position, limit=1)
+
+    assert _outbox_rows(tmp_path) == []
+    assert [state.invalidated_at for state in index.projected] == [
+        _NOW + timedelta(hours=1)
+    ] * 2
+
+
+@pytest.mark.postgres
+def test_unreadable_rows_are_passed_like_failing_ones(tmp_path: Path) -> None:
+    _seed_catalogue(tmp_path)
+    (fact,) = _ingest(tmp_path, ("the build is green",), 1)
+    with catalogue_rows.write(tmp_path) as connection:
+        connection.execute("DELETE FROM projection_outbox")
+        for digit in "123":
+            connection.execute(
+                "INSERT INTO projection_outbox (work_id, kind, fact_id, "
+                "mutation_id, created_at, attempts) "
+                "VALUES (?, 'fact-rebuild', ?, NULL, ?, 0)",
+                (
+                    f"000000{digit}--0000-4000-8000-000000000000",
+                    str(fact),
+                    canonical_timestamp(_NOW),
+                ),
+            )
+    (newer,) = _ingest(tmp_path, ("newer",), 2)
+    index = _FailingFor()
+    position = DeliveryPosition()
+
+    _rotating_run(tmp_path, index, position)
+    assert index.take() == []
+    report = _rotating_run(tmp_path, index, position)
+
+    assert index.take() == [newer]
+    assert report == DeliveryReport(delivered=1, failed=0, remaining=3)
+
+
+@pytest.mark.postgres
+def test_an_interrupted_run_leaves_the_position_where_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abc"), 1)
+    index = _FailingFor(facts)
+    position = DeliveryPosition()
+
+    def unwell(*arguments: object) -> tuple[int, int]:
+        raise RuntimeError("catalogue is unwell")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("cairn.projection.delivery._record_outcome", unwell)
+        with pytest.raises(RuntimeError, match="unwell"):
+            _rotating_run(tmp_path, index, position)
+    index.take()
+
+    assert position.sequence == 0
+    _rotating_run(tmp_path, index, position)
+    assert index.take() == list(facts[:2])
+
+
+# --- a provider that stops serving ends the run -------------------------------
+
+
+class _Answers(RecordingIndex):
+    """Answers each attempt with the next code or failure, ``None`` for
+    success, and then succeeds."""
+
+    def __init__(self, *codes: str | ProjectionFailed | None) -> None:
+        super().__init__()
+        self._codes = iter(codes)
+
+    def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
+        self.projected.append(state)
+        code = next(self._codes, None)
+        if code is None:
+            return FactProjected()
+        return ProjectionFailed(code) if isinstance(code, str) else code
+
+    def attempted(self) -> list[UUID]:
+        return [state.fact_id for state in self.projected]
+
+
+_DOWN = "embedding_unavailable"
+_LIMITED = ProjectionFailed(_DOWN, "unreachable")
+_REJECTED = ProjectionFailed(_DOWN, "content")
+
+
+@pytest.mark.postgres
+def test_a_run_ends_at_the_third_provider_failure_and_the_next_goes_on_after_it(
+    tmp_path: Path,
+) -> None:
+    """Rows not attempted keep their attempt count."""
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcdefgh"), 1)
+    index = _Answers(None, _DOWN, _DOWN, _DOWN)
+    position = DeliveryPosition()
+
+    first = _rotating_run(tmp_path, index, position, limit=8)
+
+    assert index.attempted() == list(facts[:4])
+    assert first == DeliveryReport(delivered=1, failed=3, remaining=7, stopped=True)
+    assert [row[4] for row in _outbox_rows(tmp_path)] == [1] * 3 + [0] * 4
+    index.projected.clear()
+
+    second = _rotating_run(tmp_path, index, position, limit=8)
+
+    assert index.attempted() == [*facts[4:], *facts[1:4]]
+    assert second == DeliveryReport(delivered=7, failed=0, remaining=0)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "codes",
+    [
+        pytest.param((_DOWN, _DOWN, None) * 3, id="a-delivery-between"),
+        pytest.param(("vector_invalid",) * 9, id="the-facts-own-fault"),
+        pytest.param(("embedding_input_refused",) * 9, id="refused-input"),
+        pytest.param((_REJECTED,) * 9, id="rejected-by-the-provider"),
+    ],
+)
+def test_failures_that_do_not_show_an_outage_do_not_end_the_run(
+    tmp_path: Path, codes: tuple[str | ProjectionFailed | None, ...]
+) -> None:
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcdefghij"), 1)
+    index = _Answers(*codes)
+
+    report = _rotating_run(tmp_path, index, DeliveryPosition(), limit=10)
+
+    assert index.attempted() == list(facts)
+    assert not report.stopped
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("own", ["vector_invalid", _REJECTED])
+def test_facts_with_faults_of_their_own_do_not_hide_an_outage(
+    tmp_path: Path, own: str | ProjectionFailed
+) -> None:
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcdefgh"), 1)
+    index = _Answers(*(_DOWN, own) * 4)
+
+    report = _rotating_run(tmp_path, index, DeliveryPosition(), limit=8)
+
+    assert index.attempted() == list(facts[:5])
+    assert report == DeliveryReport(delivered=0, failed=5, remaining=8, stopped=True)
+
+
+@pytest.mark.postgres
+def test_a_rate_limit_or_no_connection_ends_the_run_at_once(
+    tmp_path: Path,
+) -> None:
+    """What is stored is the code alone, as before."""
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcdef"), 1)
+    index = _Answers(None, _LIMITED)
+    position = DeliveryPosition()
+
+    report = _rotating_run(tmp_path, index, position, limit=6)
+
+    assert index.attempted() == list(facts[:2])
+    assert report == DeliveryReport(delivered=1, failed=1, remaining=5, stopped=True)
+    assert _outbox_rows(tmp_path)[0][6] == _DOWN
+    index.projected.clear()
+    _rotating_run(tmp_path, index, position, limit=6)
+    assert index.attempted() == [*facts[2:], facts[1]]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("refusal", "attempts"),
+    [
+        (ProjectionFailed("embedding_key_refused"), 3),
+        (ProjectionFailed("embedding_tls_refused", "unreachable"), 1),
+    ],
+    ids=["key", "tls"],
+)
+def test_a_refused_key_or_certificate_ends_the_run(
+    tmp_path: Path, refusal: ProjectionFailed, attempts: int
+) -> None:
+    """The codes of the compatible route, which end the run where the pinned
+    route's 401 and failed handshake do."""
+    _seed_catalogue(tmp_path)
+    facts = _ingest(tmp_path, tuple("abcdef"), 1)
+    index = _Answers(*(refusal,) * 6)
+
+    report = _rotating_run(tmp_path, index, DeliveryPosition(), limit=6)
+
+    assert index.attempted() == list(facts[:attempts])
+    assert report == DeliveryReport(
+        delivered=0, failed=attempts, remaining=6, stopped=True
+    )

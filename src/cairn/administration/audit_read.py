@@ -258,7 +258,10 @@ def _reject_shape(
         safe_request_fingerprint=(
             None
             if fingerprint_source is None
-            else hashlib.sha256(fingerprint_source.encode()).digest()
+            else hashlib.sha256(
+                # A malformed identifier may hold a lone surrogate.
+                fingerprint_source.encode("utf-8", "surrogatepass")
+            ).digest()
         ),
     )
     failure = StableFailure(

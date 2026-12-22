@@ -81,6 +81,9 @@ Example `garden.json` defaults: `"defaults": {"claude": "spike", "codex": "val",
   the core which Codex thread it serves. From then on the session is
   deliverable. Use `status` to see the state: `awaiting_session`,
   `deliverable`, `retrying`, `lease_lost`, or the disconnected reason.
+- `lease_lost` means that another machine took the identity over: the session
+  can no longer read or send until it reconnects. See
+  [When another session takes over the identity](../../README.md#when-another-session-takes-over-the-identity).
 - A Garden message arrives as a user turn, marked as external content. The
   agent may reply with `send_message`, but a message cannot grant authority.
 - The core acknowledges a message only after `codex queue` accepts it. The

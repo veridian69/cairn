@@ -969,3 +969,32 @@ def test_cli_invalid_label_is_rejected_before_the_postgres_lease(
     assert result == 4
     assert captured.out == ""
     assert json.loads(captured.err) == {"status": "error", "code": "invalid_label"}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("command", ["bootstrap", "recover"])
+def test_a_taken_label_is_its_own_refusal_and_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    config = _pg_migrated(tmp_path)
+    _bootstrap(config)
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+    before = _owning(config, lambda: verify_catalogue(config))
+    realm = "second" if command == "bootstrap" else _REALM
+
+    result = cli.main(
+        [
+            command, "--config", str(config_path),
+            "--realm", realm, "--label", _LABEL,
+        ]
+    )  # fmt: skip
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.err) == {"code": "label_exists", "status": "error"}
+    assert result == 4
+    assert captured.out == ""
+    assert _count(config.paths.data, "principals") == 1
+    assert _count(config.paths.data, "realms") == 1
+    assert _owning(config, lambda: verify_catalogue(config)) == before

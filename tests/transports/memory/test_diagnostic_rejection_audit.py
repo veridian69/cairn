@@ -66,7 +66,7 @@ async def test_diagnostic_wire_denial_is_audited_without_untrusted_values(
         assert event["correlation_id"] == result["failure"]["correlation_id"]
         assert event["requested_scope"] is None
         assert event["grant_id"] is None
-        assert event["safe_request_fingerprint"] is not None
+        assert event["safe_request_fingerprint"] is None
         for value in (
             token,
             "UNTRUSTED-PRINCIPAL",
@@ -150,17 +150,13 @@ async def test_diagnostic_rejection_audit_failure_never_returns_ordinary_denial(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("transport", ["rest", "mcp"])
-async def test_diagnostic_fingerprint_tracks_malformed_arguments_without_raw_storage(
+async def test_diagnostic_malformed_arguments_leave_no_fingerprint(
     tmp_path: Path, transport: str
 ) -> None:
     instance = Instance(tmp_path)
     _, token = instance.add_actor()
     async with serve(instance) as http:
-        for identifier in (
-            "private scope one",
-            "private scope one",
-            "private scope two",
-        ):
+        for identifier in ("private scope one", "private scope two"):
             result = await Api(http, token, transport).call(
                 "diagnose",
                 {
@@ -177,26 +173,19 @@ async def test_diagnostic_fingerprint_tracks_malformed_arguments_without_raw_sto
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose' ORDER BY sequence"
             ).fetchall()
         fingerprints = [json.loads(row[0])["safe_request_fingerprint"] for row in rows]
-        assert len(fingerprints) == 3
-        assert fingerprints[0] is not None
-        assert fingerprints[0] == fingerprints[1]
-        assert fingerprints[1] != fingerprints[2]
+        assert fingerprints == [None, None]
         assert "private scope" not in str(rows)
         assert "unknown-realm" not in str(rows)
 
 
 @pytest.mark.anyio
-async def test_rest_malformed_admission_fingerprint_tracks_read_bytes(
+async def test_rest_malformed_admission_leaves_no_fingerprint(
     tmp_path: Path,
 ) -> None:
     instance = Instance(tmp_path)
     _, token = instance.add_actor()
     async with serve(instance) as http:
-        for content in (
-            b'{"PRIVATE-BODY-ONE":',
-            b'{"PRIVATE-BODY-ONE":',
-            b'{"PRIVATE-BODY-TWO":',
-        ):
+        for content in (b'{"PRIVATE-BODY-ONE":', b'{"PRIVATE-BODY-TWO":'):
             response = await http.post(
                 "/memory/v2/diagnose",
                 headers={
@@ -211,8 +200,5 @@ async def test_rest_malformed_admission_fingerprint_tracks_read_bytes(
                 "SELECT canonical_event FROM audit_events WHERE action_code = 'memory-diagnose' ORDER BY sequence"
             ).fetchall()
         fingerprints = [json.loads(row[0])["safe_request_fingerprint"] for row in rows]
-        assert len(fingerprints) == 3
-        assert fingerprints[0] is not None
-        assert fingerprints[0] == fingerprints[1]
-        assert fingerprints[1] != fingerprints[2]
+        assert fingerprints == [None, None]
         assert "PRIVATE-BODY" not in str(rows)

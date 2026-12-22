@@ -35,6 +35,12 @@ class Backend:
     def close(self) -> None:
         pass
 
+    def check_blitz(self) -> None:
+        pass
+
+    def prove_blitz(self) -> None:
+        pass
+
     def blitz(self) -> None:
         self.calls.append("blitz")
         if self.fail:

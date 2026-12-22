@@ -3,6 +3,7 @@ import json
 from _thread import LockType
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -188,6 +189,48 @@ class Rejected:
 
 
 type MutationOutcome[T] = Committed[T] | Replayed[T] | Rejected
+
+
+@dataclass(slots=True)
+class RequestCommit:
+    """Whether the current request has committed its caller's own write, or
+    failed at that commit without the server's refusal.
+
+    The foundation middleware sets a fresh one for each request, and
+    ``mutate_idempotent`` alone marks it. An object, not a bare flag: the
+    write runs in a worker thread, on a copy of the request's context, which
+    a set would not leave but a change to a shared object does. A denial, an
+    idempotency conflict and a read's audit event also commit, and mark
+    nothing: there is no stored result to return for them.
+    """
+
+    mutation: bool = False
+
+
+# Unset outside a request (the CLI, the delivery loops): nothing is marked.
+REQUEST_COMMIT: ContextVar[RequestCommit | None] = ContextVar(
+    "cairn_request_commit", default=None
+)
+
+
+def internal_error_retry() -> RetryClass:
+    """The retry class of an ``internal_error`` answer to this request.
+
+    Once the caller's write is committed, or its commit failed without the
+    server's refusal, repeating the call with the same idempotency key returns
+    the stored result or performs what is missing, and writes nothing twice.
+    ``never`` means that this request did not commit the write.
+    """
+    commit = REQUEST_COMMIT.get()
+    if commit is not None and commit.mutation:
+        return RetryClass.SAME_REQUEST
+    return RetryClass.NEVER
+
+
+def _mark_request(outcome: MutationOutcome[object]) -> None:
+    commit = REQUEST_COMMIT.get()
+    if commit is not None and not isinstance(outcome, Rejected):
+        commit.mutation = True
 
 
 class MutationRejection(Exception):
@@ -468,9 +511,15 @@ class CatalogueTransactions:
                     # by the callbacks above is handled as any failure.
                     try:
                         self._commit(connection)
-                    except CommitAmbiguity:
-                        pass
+                    except (StoreError, StoreContention, StoreFenced):
+                        # The seam's word that nothing was committed.
+                        raise
+                    except Exception as error:
+                        _mark_request(outcome)
+                        if not isinstance(error, CommitAmbiguity):
+                            raise
                     else:
+                        _mark_request(outcome)
                         return outcome
                 except MutationRejection as rejection:
                     connection.rollback()
@@ -503,16 +552,22 @@ class CatalogueTransactions:
         self,
         work: Callable[[CompoundTransaction], T],
     ) -> T:
+        """Runs ``work`` and commits it, or rolls it back and raises.
+        ``commit_outcome_unknown`` is the loss of this commit alone: what
+        ``work`` raises, a ``StoreCommitUnknown`` included, is raised as it
+        is, and this commit was then never sent."""
         with self._writer_gate:
             with self._store.write() as connection:
                 transaction = CompoundTransaction(connection, self._append)
                 try:
                     result = work(transaction)
-                    self._commit(connection)
+                    try:
+                        self._commit(connection)
+                    except CommitAmbiguity as error:
+                        raise CatalogueTransactionError(
+                            "commit_outcome_unknown"
+                        ) from error
                     return result
-                except CommitAmbiguity as error:
-                    connection.rollback()
-                    raise CatalogueTransactionError("commit_outcome_unknown") from error
                 except BaseException:
                     connection.rollback()
                     raise
@@ -558,7 +613,9 @@ class CatalogueTransactions:
             reason_code="commit_ambiguous",
             idempotency_key=idempotency_key,
             mutation_id=None,
-            command_digest=command_digest,
+            # A conflict's digest covers unscreened text: see
+            # _replay_or_reject.
+            command_digest=None if isinstance(outcome, Rejected) else command_digest,
             replay_of_mutation_id=None,
             # P-16 permits evidence fields only on a data-plane allow
             # event; see _replay_or_reject for why turning an allow draft
@@ -748,7 +805,10 @@ class CatalogueTransactions:
                 reason_code="idempotency_conflict",
                 idempotency_key=idempotency_key,
                 mutation_id=None,
-                command_digest=command_digest,
+                # The custody screen need not have read the refused
+                # command, and a digest of a short text can be confirmed by
+                # guessing, so the event holds none (I-31).
+                command_digest=None,
                 replay_of_mutation_id=None,
                 # The caller's draft describes the mutation it *would* have
                 # made, so a mutation that creates or cites evidence hands one
@@ -768,9 +828,8 @@ class CatalogueTransactions:
                 # pre-existing row, so clearing it forgoes naming the
                 # attempted target — accepted by P-35 (Operator, 6 August 2026):
                 # the closed cairn.audit/v1 value has no field for an
-                # attempted target, reopening I-54 is out of scope per P-26,
-                # and
-                # command_digest already identifies the refused command. The
+                # attempted target, and reopening I-54 is out of scope per
+                # P-26. The event names the key, not the refused command. The
                 # residual forensic gap is confined to conflicts, which mean
                 # a key was reused with a different command — overwhelmingly
                 # a client defect; a hostile revocation attempt with a fresh

@@ -1,7 +1,7 @@
 """Initial recall-page selection and page assembly over real catalogues."""
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -100,6 +100,13 @@ from cairn.catalogue.transactions import (
     Rejected,
     RetryClass,
     StableFailure,
+)
+from cairn.projection.semantic_evidence import (
+    PG_RECALL_SEARCH_POLICY,
+    PartitionGrades,
+    SemanticEvidence,
+    local_representation_sha256,
+    query_sha256,
 )
 from cairn.screening import SecretScreen
 from cairn.transports.v1.wire import failure_envelope
@@ -2141,6 +2148,104 @@ def test_t3_clearance_lowered_or_scope_narrowed_between_the_reads(
         # Assembly filters by clearance again, so only the frozen selection
         # shows that selection itself used D's ceiling.
         assert located[0].fact_ids == tuple(sorted(internal, key=str))
+
+
+class _StagedSource:
+    """A staged source that finds nothing, and runs ``meanwhile`` as it
+    scores: once the disclosure read's snapshot is open."""
+
+    def __init__(self, meanwhile: Callable[[], None]) -> None:
+        self.meanwhile = meanwhile
+
+    def prepare_evidence(
+        self, query: str, limit: int, partition_keys: tuple[str, ...]
+    ) -> object:
+        return query, partition_keys
+
+    def scored_evidence(self, connection: object, prepared: object) -> object:
+        self.meanwhile()
+        return prepared
+
+    def admitted_evidence(
+        self,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None = None,
+    ) -> SemanticEvidence:
+        query, keys = cast(tuple[str, tuple[str, ...]], scored)
+        return SemanticEvidence(
+            query_sha256(query),
+            local_representation_sha256(),
+            PG_RECALL_SEARCH_POLICY,
+            (),
+            tuple(PartitionGrades(key, True, 0, ()) for key in keys),
+        )
+
+
+@pytest.mark.parametrize("change", ["none", "revoked", "narrowed", "lowered", "hidden"])
+def test_a_too_small_first_page_tells_no_size_the_recheck_would_exclude(
+    catalogue: Catalogue, tmp_path: Path, change: str
+) -> None:
+    """The first record exceeds the budget while authority changes after the
+    disclosure read's snapshot opened. Revoked, or left with a grant beside
+    the scope, the caller is refused as an ungranted one is, with no size.
+    With a lower clearance the size is that of the first record it may still
+    read, or none when there is no such record."""
+    catalogue.extend([_REVOKE_AT_GATE], _REVOKE_SITE)
+    support._seed_catalogue(tmp_path)
+    support._seed_agent(tmp_path)  # restricted, on the request scope
+    if change in ("narrowed", "lowered", "hidden"):
+        _insert_grant(
+            tmp_path,
+            grant_id=_SECOND_GRANT_ID,
+            segments=(
+                (support._SIBLING_JOB,) if change == "narrowed" else _SCOPE.segments
+            ),
+            read_clearance=Classification.INTERNAL,
+        )
+    _ingest_facts(
+        tmp_path,
+        bodies=("quartz vein, the longer record",),
+        classification=Classification.RESTRICTED,
+    )
+    if change != "hidden":
+        _ingest_facts(tmp_path, bodies=("quartz",))
+    command = RecallPage(_SCOPE, "quartz vein", relevant_only=False, budget=16384)
+    before = len(_json(memory_value(_page(tmp_path, command).hits[0])))
+
+    done: list[UUID] = []
+
+    def meanwhile() -> None:
+        if change != "none":
+            _revoke(tmp_path, _DATA_GRANT_ID)
+        done.append(_DATA_GRANT_ID)
+
+    memory = _memory(tmp_path, now=_AT)
+    memory._semantic_evidence = cast(Any, _StagedSource(meanwhile))
+    snapshots = SnapshotStore()
+    result = CairnMemoryPages(memory, snapshots).recall_page(
+        _agent_actor(), replace(command, budget=1), correlation_id=_REQUEST_CID
+    )
+
+    assert len(done) == 1
+    assert snapshots.usage() == (0, 0)
+    if change in ("revoked", "narrowed"):
+        _assert_denied(tmp_path, result)
+        return
+    (event,) = _events(tmp_path, _REQUEST_CID)
+    if change == "hidden":
+        assert isinstance(result, RecallPageResult) and result.hits == ()
+        assert not result.budget_exhausted and not result.facts_remaining
+        assert event.draft.outcome is Outcome.ALLOW
+        return
+    assert isinstance(result, PageRejected)
+    if change == "none":
+        assert result.detail == PageBudgetTooSmall(before)
+    else:
+        # The size a request made wholly after the change is told.
+        after = len(_json(memory_value(_page(tmp_path, command).hits[0])))
+        assert result.detail == PageBudgetTooSmall(after) and after != before
+    assert event.draft.reason_code == "page_budget_too_small"
 
 
 @pytest.mark.parametrize("entry", ["recall", "page"])

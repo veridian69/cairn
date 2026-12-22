@@ -99,7 +99,7 @@ A client of a shared Garden keeps its remote home in the same directory (or in
 - `~/.garden/garden.json` - gateway endpoint, optional CA file, binding and the default identity per harness
 - `~/.garden/tls/internal-ca.pem` - the gateway's CA as `garden join` and `garden login` install it; a home configured by hand may name another CA file in `garden_tls_ca_file`, or none to use the system roots
 - `~/.garden/identities/<name>.token` - one identity's Cairn token (mode `0600`), or `<name>.sealed` for a passphrase-sealed human identity
-- `~/.garden/run/` - per-identity claim locks held by running `garden connect` sessions, and consumer records that persist after exit so the next session on this home reuses its gateway consumer ID
+- `~/.garden/run/` - per-identity claim locks held by running `garden connect` sessions, and consumer records that persist after exit so the next session on this host and home presents the same gateway consumer ID; a copy of the home presents [another one](#a-copied-or-moved-home)
 
 The data directory is created with mode `0700`; SQLite database and lock files use `0600`.
 
@@ -172,6 +172,9 @@ stream:
   max_age: 168h
   max_bytes: 1073741824
 ```
+
+`max_age` is `0`, which sets no limit, or at least `5m`: NATS refuses to create
+Garden's stream with a shorter one.
 
 Existing stream settings, including retention, must match the saved stream on
 startup. Changing `max_age` or `max_bytes` requires an explicit stream migration;
@@ -309,7 +312,9 @@ gateway or host holds either lock. A gateway that starts during these operations
 must still reach the daemon after taking its lock, so it fails before opening
 `state.db`. Snapshots with gateway tables need a Garden binary that recognises
 them, so an older binary refuses to restore them rather than guessing at their
-schema.
+schema. A restored gateway also brings back who last held each identity, so a
+connected session may be told that its identity was taken over when nobody took
+it; restart that session.
 
 Because the config is copied literally, any literal API key in it is copied too.
 Prefer `$ENV_VAR` references. Snapshot creation needs enough temporary space for
@@ -690,6 +695,116 @@ most 100 with `limit`); page on by passing the returned `generation` and
 `next_seq` as `generation` and `after_seq`. `status` reports delivery
 `tools_only`. Without a usable home, identity or gateway, the session serves
 `status` alone with the reason.
+
+### When another session takes over the identity
+
+A connected session holds its identity's lease at the gateway for 120 seconds
+at a time and renews it every 30 seconds. If it misses the renewals, for
+example because the machine slept, one of two things happens:
+
+- **Nobody else took the identity.** The session carries on, and the next
+  renewal that the gateway answers restores the lease. This also holds while a
+  delivered message waits for the agent's confirmation. If the agent confirms
+  while the gateway is away or the lease has expired, the session repeats the
+  acknowledgement, not the delivery. A message that the OpenCode plugin could
+  not inject stays waiting, and is delivered again after the next prompt in the
+  session. A session that receives deliveries can
+  still end if the lease expires a second time between the renewal and the
+  repeated acknowledgement, or if the gateway answers but refuses the session
+  or no longer has the message waiting, for example after its token was revoked
+  or its data was restored. Restart the session then; a message that is still
+  waiting is delivered again.
+- **Another session or machine took the identity over.** The first session
+  becomes status-only. `status` reports delivery `lease_lost`, and every other
+  Garden tool is refused with a message that says what happened. It stays so
+  even after the other session ends. A message that the first session had
+  received but not yet acknowledged is delivered again, to the new holder.
+
+To reconnect, end the other session, wait up to 2 minutes for its lease to
+expire, then restart the status-only session or its Garden MCP server. To keep
+both, restart one with `GARDEN_IDENTITY=<name>` set to another identity.
+
+This holds for every harness (`claude`, `codex`, `opencode` and `mcp`), and for
+a `--profile` Claude session once it has held the lease. `garden attend` stops
+with the same message instead, because it has no tools; if a delivery was in
+progress, it also says that the outcome is uncertain. The `--remote` commands
+(`say`, `history`, `watch`, `chat`) and a `--profile` connection for another
+adapter hold no lease and are not affected.
+
+A session names its lease in each read and send, and the gateway checks it
+there, so a takeover counts from the next call. A message is either refused
+before it is posted or posted and reported as sent; if the answer is lost, the
+tool says that the message may or may not have been posted. With a gateway or a
+client from before this check, both keep working, with less protection: a new
+client on an older gateway learns of the takeover from its next refused renewal
+or poll, normally within 30 seconds, and only if the other lease is still live;
+an older client is not stopped.
+
+A session notes at connect time whether the gateway has this check. One that
+was connected before the gateway was upgraded is therefore not checked until it
+reconnects, so restart connected sessions after the upgrade. After a rollback
+to a gateway without the check, connected sessions notice it at their next call
+and carry on with the lesser protection. They repeat a refused call only when
+the refusal proves that the gateway did nothing, so no message is posted twice.
+Restart them once the gateway is upgraded again.
+
+The check separates cooperating sessions. It is
+not an access control: whoever holds the identity's token can still read and
+send without naming a lease, as the CLI does.
+
+### A copied or moved home
+
+A copy of a Garden home, at another path or on another host with a machine ID of
+its own, is another session. While a session of one home holds the identity, a session on the other is told
+that the identity is already in use, and serves `status` alone. The same holds
+for a home on a network share that two hosts use. For up to 2 minutes after a
+session has ended the gateway still counts the identity as in use, except for a
+new session on the same host and home, which carries on at once. A session that
+was refused does not try again by itself: once the 2 minutes have passed,
+restart it or its Garden MCP server.
+
+The client derives its consumer ID from a random key in `run/<name>.consumer`,
+the machine ID (`/etc/machine-id`) and the resolved path of the home. The
+gateway gets only the resulting digest, never these values. A changed host name
+makes no difference. If you move or rename a home, or its machine ID changes,
+end its sessions first and wait 2 minutes before you start the next one; an
+earlier start is refused as above.
+
+The machine ID and the path do not tell these copies apart, so they still count
+as the original:
+
+- a clone of a whole virtual machine or WSL distribution;
+- a home at the same path in two containers, or on two hosts, that have the same
+  machine ID or none, if it was copied together with its `run/` directory, is
+  shared between the hosts, or comes with one from the image.
+
+For a home shared between hosts, give each host a machine ID of its own. In a
+copy, delete the `run/` directory of the Garden home while no session
+is running there. The next session creates a new key and is a session of its
+own. Never bake `run/` into an image. It is also good practice to give each
+clone and container a machine ID of its own. On a cloned systemd host: as root,
+remove `/etc/machine-id` and `/var/lib/dbus/machine-id`, run
+`systemd-machine-id-setup`, restart the clone and compare the two machines'
+`/etc/machine-id`. They can still be equal, because the command reuses an ID
+that the virtual machine or container manager supplies. In that case give the
+clone its own ID in that manager and repeat the steps, or rely on deleting
+`run/`, which is enough for Garden.
+
+A record from an older client carries on. The first session after the upgrade
+gives the record a key, and resumes a lease that is still live under the old
+consumer ID. It cannot tell who holds that lease. If the home was copied before
+the upgrade and a session of the copy holds it, both act as one session, and
+both may receive the same message. This can happen only until the upgraded home
+has once held the lease under its new ID, which it takes at the first start
+that finds the old lease expired. The old ID is then removed from the record
+and the home never uses it again. To rule sharing out, end all sessions of both
+homes, wait 2 minutes, and then start the upgraded one. If the record cannot be
+rewritten, for example on a full disk, the home keeps the old behaviour until a
+later start succeeds.
+
+An older client that finds an upgraded record replaces it with an ID of its
+own. After such a downgrade its first session is refused if it starts within 2
+minutes of the last one.
 
 ## Memory
 

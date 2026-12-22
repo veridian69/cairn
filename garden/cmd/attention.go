@@ -82,7 +82,9 @@ func newConnectCommand() *cobra.Command {
 		}
 		if p.Adapter == "claude" {
 			runner := attention.Runner{Inbox: remote, Host: server, ConsumerID: uuid.NewString()}
-			return server.Run(ctx, in, runner.Run)
+			return server.Run(ctx, in, func(ctx context.Context) error {
+				return remote.StandDown(ctx, runner.Run(ctx), nil)
+			})
 		}
 		return server.Run(ctx, in, nil)
 	}
@@ -134,7 +136,7 @@ func connectHarness(cmd *cobra.Command, harness string) error {
 			if err := session.Remote.StartDelivery(ctx, server); err != nil {
 				return err
 			}
-			return runner.Run(ctx)
+			return session.Remote.StandDown(ctx, runner.Run(ctx), nil)
 		})
 	}
 	return server.Run(ctx, in, nil)
@@ -195,7 +197,7 @@ func newAttendCommand() *cobra.Command {
 		}
 		defer client.Close()
 		runner := attention.Runner{Inbox: remote, Host: client, ConsumerID: uuid.NewString()}
-		return runner.Run(ctx)
+		return remote.DeliveryEnded(runner.Run(ctx))
 	}
 	return command
 }

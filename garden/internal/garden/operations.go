@@ -85,9 +85,19 @@ func (s *Server) exact(ctx context.Context, seq uint64) (model.Message, error) {
 	}
 	return m, nil
 }
+
+// errTakenOver refuses a consumer whose identity another consumer has taken over since.
+var errTakenOver = failure("inbox_busy", "Another adapter has taken over this identity; reconnect to use it again")
+
+// takenFrom reports whether another consumer took the lease after this one held it. An expired
+// lease alone is not a takeover: the inbox still names its last holder, which may carry on.
+func (b inbox) takenFrom(consumer string) bool {
+	return b.consumer != "" && b.consumer != consumer
+}
+
 func (s *Server) send(ctx context.Context, principal string, a SendArgs) (SendResult, error) {
-	if strings.TrimSpace(a.Content) == "" || len(a.Content) > 64*1024 || !utf8.ValidString(a.Content) || len(a.Recipients) > 100 || (a.ReplyTo != "" && !canonicalUUID(a.ReplyTo)) {
-		return SendResult{}, failure("invalid_argument", "Invalid message content, recipients or reply ID")
+	if strings.TrimSpace(a.Content) == "" || len(a.Content) > 64*1024 || !utf8.ValidString(a.Content) || len(a.Recipients) > 100 || (a.ReplyTo != "" && !canonicalUUID(a.ReplyTo)) || (a.ConsumerID != "" && !canonicalUUID(a.ConsumerID)) {
+		return SendResult{}, failure("invalid_argument", "Invalid message content, recipients, reply ID or consumer ID")
 	}
 	names := map[string]bool{}
 	for _, name := range s.principalMap() {
@@ -105,6 +115,11 @@ func (s *Server) send(ctx context.Context, principal string, a SendArgs) (SendRe
 	p, b, err := s.position(ctx, principal)
 	if err != nil {
 		return SendResult{}, err
+	}
+	// Under s.mu, so a takeover comes either before this check, and nothing is published, or
+	// after the publish, and the send reports success.
+	if a.ConsumerID != "" && b.takenFrom(a.ConsumerID) {
+		return SendResult{}, errTakenOver
 	}
 	now := s.now()
 	var reply *string
@@ -307,6 +322,9 @@ func (s *Server) heartbeat(ctx context.Context, principal string, a HeartbeatArg
 	if b.consumer != "" && b.consumer != a.ConsumerID && b.leaseUntil > now.UnixNano() {
 		return HeartbeatResult{}, failure("inbox_busy", "Another adapter owns this inbox lease")
 	}
+	if a.Renew && b.takenFrom(a.ConsumerID) {
+		return HeartbeatResult{}, errTakenOver
+	}
 	b.consumer = a.ConsumerID
 	b.leaseUntil = now.Add(sessionLease).UnixNano()
 	b.deliverable = a.Deliverable
@@ -322,6 +340,9 @@ func (s *Server) heartbeat(ctx context.Context, principal string, a HeartbeatArg
 const historyJSONBudget = 2 * 1024 * 1024
 
 func (s *Server) read(ctx context.Context, principal string, a ReadArgs) (ReadResult, error) {
+	if a.ConsumerID != "" && !canonicalUUID(a.ConsumerID) {
+		return ReadResult{}, failure("invalid_argument", "History consumer_id must be a UUID")
+	}
 	if a.Tail != 0 {
 		if a.Tail < 0 || a.Tail > 100 || a.AfterSeq != 0 || a.Limit != 0 {
 			return ReadResult{}, failure("invalid_argument", "Tail requires 1..100 without after_seq or limit")
@@ -339,6 +360,9 @@ func (s *Server) read(ctx context.Context, principal string, a ReadArgs) (ReadRe
 	p, b, err := s.position(ctx, principal)
 	if err != nil {
 		return ReadResult{}, err
+	}
+	if a.ConsumerID != "" && b.takenFrom(a.ConsumerID) {
+		return ReadResult{}, errTakenOver
 	}
 	if a.Generation != "" && a.Generation != b.generation {
 		return ReadResult{}, failure("stream_reset", "History cursor belongs to another stream generation")
@@ -426,7 +450,7 @@ func (s *Server) poll(ctx context.Context, principal string, a PollArgs) (PollRe
 	}
 	deadline := time.Now().Add(time.Duration(a.WaitSeconds) * time.Second)
 	for {
-		out, err := s.pollOnce(ctx, principal, a.ConsumerID)
+		out, err := s.pollOnce(ctx, principal, a.ConsumerID, a.Renew)
 		if err != nil || out.Message != nil || !time.Now().Before(deadline) {
 			return out, err
 		}
@@ -442,7 +466,7 @@ func (s *Server) poll(ctx context.Context, principal string, a PollArgs) (PollRe
 		}
 	}
 }
-func (s *Server) pollOnce(ctx context.Context, principal, consumer string) (PollResult, error) {
+func (s *Server) pollOnce(ctx context.Context, principal, consumer string, renew bool) (PollResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, b, err := s.position(ctx, principal)
@@ -452,6 +476,9 @@ func (s *Server) pollOnce(ctx context.Context, principal, consumer string) (Poll
 	now := s.now()
 	if b.consumer != "" && b.consumer != consumer && b.leaseUntil > now.UnixNano() {
 		return PollResult{}, failure("inbox_busy", "Another adapter owns this inbox lease")
+	}
+	if renew && b.takenFrom(consumer) {
+		return PollResult{}, errTakenOver
 	}
 	b.consumer = consumer
 	b.leaseUntil = now.Add(sessionLease).UnixNano()

@@ -25,7 +25,6 @@ from cairn.projection.adapter import (
     ProjectedFactState,
     ProjectionFailed,
 )
-from cairn.projection.memory import MemoryIndex
 
 NOW = datetime(2026, 8, 8, 12, 0, 0, tzinfo=UTC)
 REALM = "acme"
@@ -86,11 +85,6 @@ class InMemoryIndex:
         self.projected.append(state.fact_id)
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -127,11 +121,6 @@ class HostileIndex:
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return FactProjected()
 
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
-
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> tuple[UUID, ...]:
@@ -148,11 +137,6 @@ class RefusingIndex:
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         return ProjectionFailed(code="index_unavailable")
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        return tuple(self.project(state) for state in states)
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]
@@ -297,21 +281,3 @@ def test_a_hostile_index_returns_whatever_it_likes() -> None:
 
     assert hits == (FACT_THREE.fact_id, unknown, unknown)
     assert index.searched_partitions == [(PARTITION,)]
-
-
-def test_project_many_matches_repeated_project() -> None:
-    index = MemoryIndex()
-    states = tuple(
-        fact(f"{i:08x}-1111-4111-8111-111111111111", f"the state number {i}")
-        for i in range(3)
-    )
-
-    results = index.project_many(states)
-
-    assert results == tuple(FactProjected() for _ in states)
-    for state in states:
-        assert index.search(state.body, 10, (state.partition_key,)) == (state.fact_id,)
-
-
-def test_project_many_of_nothing_is_nothing() -> None:
-    assert MemoryIndex().project_many(()) == ()

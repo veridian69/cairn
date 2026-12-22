@@ -9,6 +9,11 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from cairn.catalogue.transactions import (
+    REQUEST_COMMIT,
+    RequestCommit,
+    internal_error_retry,
+)
 from cairn.operations.metrics import Metrics
 from cairn.runtime.logging import (
     QUERY_EMBEDDING_WAITS,
@@ -310,9 +315,13 @@ class FoundationMiddleware:
         # Both transports pass here, and the MCP SDK's task and every
         # ``anyio.to_thread`` worker inherit this context, so both report.
         waits = QUERY_EMBEDDING_WAITS.set([])
+        # What became of the caller's write, which decides the retry class of
+        # an ``internal_error``; shared the same way.
+        commit = REQUEST_COMMIT.set(RequestCommit())
         try:
             await self._serve(scope, receive, send)
         finally:
+            REQUEST_COMMIT.reset(commit)
             QUERY_EMBEDDING_WAITS.reset(waits)
 
     async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -553,10 +562,10 @@ def _resolved_outcome(scope: Scope, status_code: int | None) -> OutcomeCode:
 
     The signal wins because the status line cannot be right for every
     surface: an identified MCP tool answers 200 whatever it decided, so
-    reading the status alone files every MCP failure as a success. Where
-    nothing was signalled — REST, and every MCP refusal decided before a
-    tool was identified, which does carry a real 4xx — the status remains
-    the answer.
+    reading the status alone files every MCP failure as a success, and one
+    REST status serves several refusals. Where nothing was signalled — a
+    success, or a request refused for its shape — the status remains the
+    answer.
     """
     signalled = scope.get("state", {}).get(OUTCOME_STATE_KEY)
     if type(signalled) is OutcomeCode:
@@ -584,7 +593,7 @@ async def _send_internal_failure(
             "failure": {
                 "code": "internal_error",
                 "message": "The request could not be completed.",
-                "retry": "never",
+                "retry": internal_error_retry().value,
                 "correlation_id": str(correlation_id),
             }
         },

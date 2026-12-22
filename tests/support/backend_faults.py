@@ -1,8 +1,10 @@
 """Fault injection for inner pytest runs checking catalogue admission guards.
 
 These faults simulate a missing fixture lookup, a body that uses no store,
-an application that touches its data directory, or a served test that
-never marks operations as its own.
+an application that touches its data directory, a served test that
+never marks operations as its own, a body that ends in a skip or an
+xfail once it has used its store or that marks itself as expected to fail,
+or a set-up that skips after the catalogue's.
 """
 
 from __future__ import annotations
@@ -17,7 +19,16 @@ from support import catalogue_fixture, catalogue_rows
 
 FAULT_ENV = "CAIRN_TEST_BACKEND_FAULT"
 INVENTORY_ENV = "CAIRN_TEST_BACKEND_INVENTORY"
-FAULTS = ("fallback", "skip-body", "unserved", "undriven")
+FAULTS = (
+    "fallback",
+    "skip-body",
+    "unserved",
+    "undriven",
+    "skip-late",
+    "xfail-late",
+    "xfail-mark-late",
+    "skip-setup",
+)
 
 
 class _Unmarked:
@@ -51,6 +62,14 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
+    yield
+    if _fault() == "skip-setup":
+        pytest.skip("a skip in set-up")
+
+
+# Innermost, so that pytest sees a mark added here as one the body added.
+@pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
     fault = _fault()
     if fault == "fallback":
@@ -75,6 +94,16 @@ def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(served, "_DRIVING", _Unmarked())
             return (yield)
+    if fault == "skip-late":
+        yield
+        pytest.skip("a late skip")
+    if fault == "xfail-late":
+        yield
+        pytest.xfail("a late xfail")
+    if fault == "xfail-mark-late":
+        yield
+        item.add_marker(pytest.mark.xfail(reason="a late mark"))
+        raise AssertionError("an expected failure")
     return (yield)
 
 

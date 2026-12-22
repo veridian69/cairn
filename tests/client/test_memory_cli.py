@@ -1042,3 +1042,26 @@ async def test_proxy_refusal_of_a_read_after_preflight_is_a_confirmed_refusal(
         assert code == 2
         assert "recovery" not in result["result"]
         assert "private" not in json.dumps(result)
+
+
+@pytest.mark.anyio
+async def test_check_shows_the_embedding_drift_state_when_asked(
+    tmp_path: Path, memory_support: ModuleType
+) -> None:
+    instance = memory_support.Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with memory_support.serve(instance) as http:
+        path = profile(tmp_path, instance, token, str(http.base_url).rstrip("/"))
+        code, plain = await invoke(path, "check", {}, http._transport)
+        assert code == 0 and plain["result"]["embedding_drift"] is None
+        output = io.BytesIO()
+        code = await cli().execute(
+            ["--profile", str(path), "check", "--embedding-drift"],
+            stdin=io.BytesIO(b""),
+            stdout=output,
+            stderr=io.BytesIO(),
+            transport=http._transport,
+        )
+        assert code == 0
+        shown = json.loads(output.getvalue())["result"]["embedding_drift"]
+        assert shown["status"] == "no_check"

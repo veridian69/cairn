@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -33,6 +34,7 @@ from cairn.catalogue.audit import (
     Scope,
     ScopeSegment,
     TrustClass,
+    parse_canonical_audit_bytes,
 )
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.transactions import (
@@ -46,6 +48,8 @@ from cairn.catalogue.verification import (
     SupersessionCheck,
     VerificationError,
     VerificationReport,
+    _audited_facts,
+    _commits,
     supersession_check,
 )
 from cairn.evidence.delivery import deliver_evidence_outbox
@@ -1015,7 +1019,11 @@ _MARKER_SEVEN = (
     ),
 )
 _VERSION_FOURTEEN = (
-    ("data", (("UPDATE schema_migrations SET version = ?", (14,)),), None),
+    (
+        "data",
+        (("UPDATE schema_migrations SET version = ? WHERE version = 2", (14,)),),
+        None,
+    ),
 )
 
 
@@ -1166,6 +1174,115 @@ def test_result_digest_tamper_is_detected_even_for_canonical_json(
     )
 
     _assert_code(catalogue, config, "idempotency_invalid")
+
+
+# Stored JSON the parser itself gives up on: RecursionError for the nesting,
+# ValueError for an integer past the interpreter's digit limit.
+_DEEP = "[" * 100_000 + "]" * 100_000
+_HUGE = "1" * 5_000
+_UNPARSABLE = [("deep", _DEEP), ("huge", f"[{_HUGE}]")]
+
+
+@pytest.mark.parametrize(("name", "document"), _UNPARSABLE)
+def test_an_unparsable_stored_result_is_the_idempotency_phases_own(
+    catalogue: Catalogue,
+    copied_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    document: str,
+) -> None:
+    config = copied_catalogue(f"result-{name}")
+    stored = document.encode()
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            (
+                "UPDATE idempotency_records SET result_bytes = ?, result_digest = ?",
+                (stored, hashlib.sha256(stored).digest()),
+            ),
+        ),
+    )
+
+    _assert_code(catalogue, config, "idempotency_invalid")
+
+
+@pytest.mark.parametrize(("name", "document"), _UNPARSABLE)
+def test_an_unparsable_stored_event_is_the_audit_phases_own(
+    catalogue: Catalogue,
+    copied_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    document: str,
+) -> None:
+    config = copied_catalogue(f"event-{name}")
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            (
+                "UPDATE audit_events SET canonical_event = ? " + _REALM_EVENT,
+                (document.encode(),),
+            ),
+        ),
+    )
+
+    _assert_code(catalogue, config, "audit_event_invalid")
+
+
+@pytest.mark.parametrize(("name", "document"), _UNPARSABLE)
+@pytest.mark.parametrize(
+    ("column", "constraint"),
+    [
+        ("scope_segments", "ck_grants_scope_segments"),
+        ("operations", "ck_grants_operations"),
+    ],
+)
+def test_an_unparsable_stored_grant_is_the_authority_phases_own(
+    catalogue: Catalogue,
+    copied_authority_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    document: str,
+    column: str,
+    constraint: str,
+) -> None:
+    config = copied_authority_catalogue(f"grant-{column}-{name}")
+    _ordinary_or_unchecked(
+        catalogue,
+        config,
+        (_row("grants", _INTACT_GRANT, **{column: document}),),
+        # The server's own parser takes the integer.
+        ("grants", constraint) if name == "deep" else None,
+    )
+
+    _assert_code(catalogue, config, "authority_json_not_canonical")
+
+
+@pytest.mark.parametrize(("name", "document"), _UNPARSABLE)
+@pytest.mark.parametrize(
+    ("column", "constraint"),
+    [
+        ("scope_segments", "ck_assertions_scope_segments"),
+        ("metadata", "ck_assertions_metadata"),
+    ],
+)
+def test_an_unparsable_stored_assertion_is_the_custody_phases_own(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    document: str,
+    column: str,
+    constraint: str,
+) -> None:
+    config = copied_custody_catalogue(f"assertion-{column}-{name}")
+    _ordinary_or_unchecked(
+        catalogue,
+        config,
+        (_row("assertions", _INTACT_ASSERTION, **{column: document}),),
+        ("assertions", constraint) if name == "deep" else None,
+    )
+
+    _assert_code(catalogue, config, "custody_json_not_canonical")
 
 
 def test_intact_authority_catalogue_reports_verified_inventory(
@@ -1890,6 +2007,7 @@ def test_every_custody_count_reports_its_own_table(
             *extra_projection_outbox,
         ),
     )
+    _append_naming_event(catalogue, config)
 
     report = _verify(catalogue, config)
 
@@ -2082,12 +2200,71 @@ def _add_other_realm(catalogue: Catalogue, config: CairnConfig) -> None:
     )
 
 
+def _append_naming_event(
+    catalogue: Catalogue,
+    config: CairnConfig,
+    *,
+    fixture: str = "ingest",
+    **changes: object,
+) -> None:
+    """The fixture's own audited ``fixture`` event, renamed to the fact
+    tamper baseline and changed in the named fields, appended through the
+    writer so the hash chain stays intact. A committing ingest gets the
+    stored result its writer would have committed with it."""
+    with catalogue.tamper(config.paths.data.name, "ordinary") as connection:
+        (raw,) = connection.execute(
+            "SELECT canonical_event FROM audit_events WHERE action_code = ?",
+            (fixture,),
+        ).fetchone()
+    draft = replace(
+        parse_canonical_audit_bytes(raw).draft,
+        affected_fact_ids=(_TAMPER_ID,),
+        idempotency_key=_extra_id(50),
+        mutation_id=_extra_id(51),
+    )
+    draft = replace(draft, **changes)  # type: ignore[arg-type]
+    CatalogueTransactions(
+        catalogue.store(config.paths.data.name),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=10),
+        uuid_factory=lambda: _extra_id(52),
+    ).append_audit(draft)
+    if not _commits(draft, "ingest"):
+        return
+    assert draft.command_digest is not None
+    stored = json.dumps(
+        {
+            "mutation_receipt": {
+                "command_digest": draft.command_digest.hex(),
+                "mutation_id": str(draft.mutation_id),
+            },
+            "result": {},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    record = _row(
+        "idempotency_records",
+        {
+            "principal_id": str(draft.principal_id),
+            "operation": "ingest",
+            "idempotency_key": str(draft.idempotency_key),
+            "command_digest": draft.command_digest,
+            "result_schema": "cairn.authority.assertion/v1",
+            "result_bytes": stored,
+            "result_digest": hashlib.sha256(stored).digest(),
+            "mutation_id": str(draft.mutation_id),
+            "original_event_id": str(_extra_id(52)),
+            "created_at": _LATER,
+        },
+    )
+    _tamper(catalogue, config, "ordinary", (record,))
+
+
 @pytest.mark.parametrize(
     ("name", "statements"),
     [
         ("assertion", (_row("assertions", _INTACT_ASSERTION),)),
-        ("fact", (_row("facts", _INTACT_FACT),)),
-        ("promoted-fact", (_row("facts", _INTACT_PROMOTED_FACT),)),
         ("evidence", (_row("evidence_records", _INTACT_EVIDENCE),)),
         # An exact record keeps a copy of its payload (on PostgreSQL its
         # custody is verified, slice 5): here its one outbox entry.
@@ -2118,7 +2295,11 @@ def _add_other_realm(catalogue: Catalogue, config: CairnConfig) -> None:
             "projection-outbox",
             (_row("projection_outbox", _INTACT_PROJECTION_OUTBOX),),
         ),
-        ("invalidation", (_row("fact_invalidations", _INTACT_INVALIDATION),)),
+        # The fact and invalidation baselines are not here: no audited event
+        # names them, so each is refused for that alone, and
+        # test_a_fact_row_without_its_event_is_refused and
+        # test_an_invalidation_row_without_its_event_is_refused prove that
+        # is their only fault.
     ],
 )
 def test_custody_tamper_baselines_verify_cleanly(
@@ -2145,6 +2326,14 @@ def test_other_realm_counterparty_verifies_cleanly(
 ) -> None:
     config = copied_custody_catalogue("custody-other-realm")
     _add_other_realm(catalogue, config)
+    _append_naming_event(
+        catalogue,
+        config,
+        chain_identity="other",
+        requested_scope=Scope(realm="other", segments=()),
+        affected_fact_ids=(_OTHER_FACT_ID,),
+        affected_assertion_ids=(_OTHER_ASSERTION_ID,),
+    )
 
     assert _verify(catalogue, config).fact_count == 3
 
@@ -2923,6 +3112,378 @@ def test_custody_orphan_rows_are_caught_by_the_foreign_key_phase(
     _assert_code(catalogue, config, "foreign_key_failed")
 
 
+# --- facts accounted for by the audit chain -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "baseline"),
+    [("ingested", _INTACT_FACT), ("promoted", _INTACT_PROMOTED_FACT)],
+)
+def test_a_fact_row_without_its_event_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    baseline: dict[str, object],
+) -> None:
+    """Retrieval serves a fact for its row alone, so a row no audited event
+    names would be a memory nobody is recorded as writing.
+
+    Each row is a custody tamper baseline, valid in every other way: the
+    accounting is the custody phase's last check, so the tamper cases built
+    on them still report their own fault first.
+    """
+    config = copied_custody_catalogue(f"custody-fact-unaccounted-{name}")
+    _tamper(catalogue, config, "ordinary", (_row("facts", baseline),))
+
+    _assert_code(catalogue, config, "custody_fact_unaccounted")
+
+
+def test_a_fact_row_its_ingest_event_names_verifies(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """The event the refused cases below each change in one way."""
+    config = copied_custody_catalogue("custody-fact-accounted")
+    _append_naming_event(catalogue, config)
+    _tamper(catalogue, config, "ordinary", (_row("facts", _INTACT_FACT),))
+
+    assert _verify(catalogue, config).fact_count == 3
+
+
+_INGEST_MUTATION = UUID("30000000-0000-4000-8000-000000000000")
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        # What commit_ambiguous appends when the commit's fate is unknown.
+        (
+            "commit-ambiguous",
+            {
+                "outcome": Outcome.ERROR,
+                "reason_code": "commit_ambiguous",
+                "mutation_id": None,
+                "evidence_reference": None,
+                "evidence_digest": None,
+            },
+        ),
+        # What a replay appends: it names the original mutation, writes nothing.
+        (
+            "replay",
+            {
+                "reason_code": "idempotent_replay",
+                "mutation_id": None,
+                "replay_of_mutation_id": _INGEST_MUTATION,
+            },
+        ),
+        # No writer appends the rest. Each leaves exactly one condition as
+        # the only reason the event does not count.
+        (
+            "error-claiming-a-mutation",
+            {
+                "outcome": Outcome.ERROR,
+                "reason_code": "commit_ambiguous",
+                "evidence_reference": None,
+                "evidence_digest": None,
+            },
+        ),
+        ("allow-claiming-no-mutation", {"mutation_id": None}),
+        (
+            "replay-claiming-a-mutation",
+            {
+                "reason_code": "idempotent_replay",
+                "replay_of_mutation_id": _INGEST_MUTATION,
+            },
+        ),
+        (
+            "allowed-on-another-realm",
+            {
+                "chain_identity": "other",
+                "requested_scope": Scope(realm="other", segments=()),
+            },
+        ),
+        (
+            "administration",
+            {
+                "action_kind": ActionKind.ADMINISTRATION,
+                "evidence_reference": None,
+                "evidence_digest": None,
+            },
+        ),
+        ("another-principal", {"principal_id": _extra_id(53)}),
+        (
+            "another-action",
+            {
+                "action_code": "retrieve",
+                "evidence_reference": None,
+                "evidence_digest": None,
+            },
+        ),
+        ("another-fact", {"affected_fact_ids": (_extra_id(54),)}),
+    ],
+)
+def test_a_fact_row_named_only_by_a_non_committing_event_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    changes: dict[str, object],
+) -> None:
+    """An event accounts for an ingested fact only if it is an allowed,
+    committed, non-replay ingest on the fact's own realm chain, by the
+    principal its assertion names."""
+    config = copied_custody_catalogue(f"custody-fact-event-{name}")
+    _add_other_realm(catalogue, config)
+    # Without the other realm's own fact, which no event names, the baseline
+    # is the only row in question.
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (("DELETE FROM facts WHERE fact_id = ?", (str(_OTHER_FACT_ID),)),),
+    )
+    _append_naming_event(catalogue, config, **changes)  # type: ignore[arg-type]
+    _tamper(catalogue, config, "ordinary", (_row("facts", _INTACT_FACT),))
+
+    _assert_code(catalogue, config, "custody_fact_unaccounted")
+
+
+@pytest.mark.parametrize(
+    ("name", "baseline", "action_code"),
+    [
+        ("ingested-by-promote", _INTACT_FACT, "promote"),
+        ("promoted-by-ingest", _INTACT_PROMOTED_FACT, "ingest"),
+    ],
+)
+def test_a_fact_row_named_only_by_the_other_writer_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    baseline: dict[str, object],
+    action_code: str,
+) -> None:
+    """The row's provenance says which writer made it, and only that
+    writer's event accounts for it: a promotion once named its source facts
+    beside the ones it wrote."""
+    config = copied_custody_catalogue(f"custody-fact-{name}")
+    _append_naming_event(catalogue, config, fixture=action_code)
+    _tamper(catalogue, config, "ordinary", (_row("facts", baseline),))
+
+    _assert_code(catalogue, config, "custody_fact_unaccounted")
+
+
+def test_an_instance_chain_event_accounts_for_no_fact() -> None:
+    """Judged alone, because no catalogue can isolate it: an instance chain's
+    identity is not a realm's, so the realm check refuses such a row too."""
+    draft = SimpleNamespace(
+        chain_kind=ChainKind.REALM,
+        chain_identity="local",
+        action_kind=ActionKind.DATA,
+        action_code="ingest",
+        outcome=Outcome.ALLOW,
+        mutation_id=_INGEST_MUTATION,
+        replay_of_mutation_id=None,
+        principal_id=_CUSTODY_AGENT_ID,
+        affected_fact_ids=(_TAMPER_ID,),
+    )
+
+    def accounted() -> object:
+        events = {"event": SimpleNamespace(draft=draft)}
+        return _audited_facts(events, "ingest")  # type: ignore[arg-type]
+
+    assert accounted() == {str(_TAMPER_ID): {("local", str(_CUSTODY_AGENT_ID))}}
+    draft.chain_kind = ChainKind.INSTANCE
+    assert accounted() == {}
+
+
+def test_a_promoted_fact_attributed_to_another_principal_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """The fixture's own promoted fact, renamed to a promoter its event
+    does not name."""
+    config = copied_custody_catalogue("custody-fact-other-promoter")
+    other = _extra_id(53)
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            _row(
+                "principals",
+                {
+                    "principal_id": str(other),
+                    "kind": "workload",
+                    "label": "bystander",
+                    "created_at": _LATER,
+                },
+            ),
+            (
+                "UPDATE facts SET promoted_by = ? WHERE fact_id = ?",
+                (str(other), str(_PROMOTED_FACT_ID)),
+            ),
+        ),
+    )
+
+    _assert_code(catalogue, config, "custody_fact_unaccounted")
+
+
+# --- invalidations accounted for by the audit chain --------------------------
+
+
+def test_an_invalidation_row_without_its_event_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """Retrieval suppresses a fact for its invalidation row alone, so a row
+    no audited ``invalidate`` event names would hide the fact unrecorded.
+
+    The row is the custody tamper baseline, valid in every other way: the
+    accounting is the last check made of a row, so the tamper cases built
+    on it still report their own fault first, and this code is the only
+    one left for the baseline itself.
+    """
+    config = copied_custody_catalogue("custody-invalidation-unaccounted")
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (_row("fact_invalidations", _INTACT_INVALIDATION),),
+    )
+
+    _assert_code(catalogue, config, "custody_invalidation_unaccounted")
+
+
+def test_an_invalidation_row_attributed_to_another_principal_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """The fixture's audited invalidation rewritten to name a principal its
+    event does not: the event names the fact, but not this row's writer."""
+    config = copied_custody_catalogue("custody-invalidation-other-principal")
+    other = UUID("dddddddd-ffff-4ddd-8ddd-dddddddddddd")
+    _tamper(
+        catalogue,
+        config,
+        "data",
+        (
+            _row(
+                "principals",
+                {
+                    "principal_id": str(other),
+                    "kind": "workload",
+                    "label": "bystander",
+                    "created_at": _LATER,
+                },
+            ),
+            (
+                "DELETE FROM fact_invalidations WHERE fact_id = ?",
+                (str(_SOURCE_FACT_ID),),
+            ),
+            _row(
+                "fact_invalidations",
+                _INTACT_INVALIDATION,
+                fact_id=str(_SOURCE_FACT_ID),
+                principal_id=str(other),
+                superseded_by=str(_PROMOTED_FACT_ID),
+            ),
+        ),
+    )
+
+    _assert_code(catalogue, config, "custody_invalidation_unaccounted")
+
+
+_FIXTURE_MUTATION = UUID("50000000-0000-4000-8000-000000000000")
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        # What commit_ambiguous appends when the commit's fate is unknown: the
+        # draft's affected facts are kept, but no mutation is claimed.
+        (
+            "commit-ambiguous",
+            {
+                "outcome": Outcome.ERROR,
+                "reason_code": "commit_ambiguous",
+                "mutation_id": None,
+            },
+        ),
+        # What a replay appends: it names the original mutation, writes nothing.
+        (
+            "replay",
+            {
+                "reason_code": "idempotent_replay",
+                "mutation_id": None,
+                "replay_of_mutation_id": _FIXTURE_MUTATION,
+            },
+        ),
+        # No writer appends these three. Each leaves exactly one of the
+        # filters above as the only reason the event does not count.
+        (
+            "error-claiming-a-mutation",
+            {"outcome": Outcome.ERROR, "reason_code": "commit_ambiguous"},
+        ),
+        ("allow-claiming-no-mutation", {"mutation_id": None}),
+        (
+            "replay-claiming-a-mutation",
+            {
+                "reason_code": "idempotent_replay",
+                "replay_of_mutation_id": _FIXTURE_MUTATION,
+            },
+        ),
+        (
+            "allowed-on-another-realm",
+            {
+                "chain_identity": "other",
+                "requested_scope": Scope(realm="other", segments=()),
+            },
+        ),
+    ],
+)
+def test_an_invalidation_row_named_only_by_a_non_committing_event_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    name: str,
+    changes: dict[str, object],
+) -> None:
+    """An event naming the fact and the row's principal accounts for the
+    row only if it is an allowed, committed, non-replay invalidate on the
+    fact's own realm chain.
+
+    The event is the fixture's own invalidate, renamed to the promoted fact
+    and changed in the named fields, and appended through the writer so the
+    hash chain stays intact; the row is the custody tamper baseline.
+    """
+    config = copied_custody_catalogue(f"custody-invalidation-event-{name}")
+    _add_other_realm(catalogue, config)
+    with catalogue.tamper(config.paths.data.name, "ordinary") as connection:
+        (raw,) = connection.execute(
+            "SELECT canonical_event FROM audit_events WHERE action_code = 'invalidate'"
+        ).fetchone()
+    fixture = parse_canonical_audit_bytes(raw).draft
+    assert fixture.mutation_id == _FIXTURE_MUTATION
+    draft = replace(
+        fixture,
+        affected_fact_ids=(_PROMOTED_FACT_ID,),
+        idempotency_key=_extra_id(40),
+        mutation_id=_extra_id(41),
+    )
+    CatalogueTransactions(
+        catalogue.store(config.paths.data.name),
+        writer_gate=threading.Lock(),
+        clock=lambda: NOW + timedelta(seconds=10),
+        uuid_factory=lambda: _extra_id(42),
+    ).append_audit(replace(draft, **changes))  # type: ignore[arg-type]
+    _tamper(
+        catalogue,
+        config,
+        "ordinary",
+        (_row("fact_invalidations", _INTACT_INVALIDATION),),
+    )
+
+    _assert_code(catalogue, config, "custody_invalidation_unaccounted")
+
+
 # --- supersession loops: reported, never a finding (v2.0.2) -------------------
 
 
@@ -2961,17 +3522,26 @@ def test_a_stored_self_supersession_is_reported_and_still_verifies(
     copied_custody_catalogue: Callable[[str], CairnConfig],
 ) -> None:
     """A row written before correct refused it: the instance must start,
-    and ``cairn verify`` names the fact."""
+    and ``cairn verify`` names the fact.
+
+    The fixture's audited invalidation is rewritten in place, since the
+    writer now refuses a self-supersession and a row no event names is
+    refused outright."""
     config = copied_custody_catalogue("self-superseded")
     _tamper(
         catalogue,
         config,
-        "ordinary",
+        "data",
         (
+            (
+                "DELETE FROM fact_invalidations WHERE fact_id = ?",
+                (str(_SOURCE_FACT_ID),),
+            ),
             _row(
                 "fact_invalidations",
                 _INTACT_INVALIDATION,
-                superseded_by=_INTACT_INVALIDATION["fact_id"],
+                fact_id=str(_SOURCE_FACT_ID),
+                superseded_by=str(_SOURCE_FACT_ID),
             ),
         ),
     )
@@ -2979,5 +3549,5 @@ def test_a_stored_self_supersession_is_reported_and_still_verifies(
     report = _verify(catalogue, config)
 
     assert report.supersession == SupersessionCheck(
-        "supersession_loops", 1, 0, (str(_INTACT_INVALIDATION["fact_id"]),)
+        "supersession_loops", 1, 0, (str(_SOURCE_FACT_ID),)
     )

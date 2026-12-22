@@ -29,7 +29,13 @@ from cairn_install.restore import read_bundle, select_realm
 
 from .test_cli import install_workflow, source_tree
 from .test_docker_garden import Interrupted
-from .test_docker_postgres_lifecycle import PORT, PgSim, _make_source, _summary
+from .test_docker_postgres_lifecycle import (
+    PORT,
+    PgSim,
+    _make_source,
+    _service_arguments,
+    _summary,
+)
 
 INSTANCE = "0b7c3f6e-5a1d-4c2b-9e8f-7a6b5c4d3e2f"
 RUN_ID = "4f3e2d1c-0b9a-4876-8543-210fedcba987"
@@ -96,6 +102,7 @@ class RestoreSim(PgSim):
         self.state = "empty"
         self.refuse: tuple[str, ...] | None = None
         self.probe_fails: InstallError | None = None
+        self.unreadable: dict[str, object] | None = None
         self.recovers = 0
         self.bundle_realms: tuple[str, ...] = ("local",)
         # The bundle's principals; each recover adds one. Labels are unique,
@@ -110,12 +117,19 @@ class RestoreSim(PgSim):
     def _run(self, command: list[str]) -> str:
         if command[:2] == ["docker", "run"] and "restore" in command:
             return self._restore(command)
-        if command[:2] == ["docker", "run"] and command[-3] == "verify":
+        if command[:2] == ["docker", "run"] and "verify" in command:
             if self.probe_fails is not None:
                 raise self.probe_fails
             if self.activated:
+                accepted = "--accept-unreadable-texts" in command
+                assert self.unreadable is None or accepted
                 return json.dumps(
-                    {"status": "ok", "operation": "verify", "instance_id": INSTANCE}
+                    {
+                        "status": "ok",
+                        "operation": "verify",
+                        "instance_id": INSTANCE,
+                        **({"unreadable_texts": self.unreadable} if accepted else {}),
+                    }
                 )
             # The probe runs as cairn_app, which cannot see an ungranted load.
             detail = {
@@ -148,6 +162,20 @@ class RestoreSim(PgSim):
                 else ("empty" if recovery == "fix_and_retry" else "granted")
             )
             raise _refusal(code, recovery)
+        accepted = "--accept-unreadable-texts" in command
+        if self.unreadable is not None and not accepted:
+            self.state = "granted"
+            raise InstallError(
+                "Command failed with exit 4",
+                stderr=json.dumps(
+                    {
+                        "status": "error",
+                        "code": "stored_text_unreadable",
+                        "recovery": "restore_target_dirty",
+                        "unreadable_texts": self.unreadable,
+                    }
+                ),
+            )
         self.state = "activated"
         self.realms = len(self.bundle_realms)
         return json.dumps(
@@ -158,6 +186,7 @@ class RestoreSim(PgSim):
                 "instance_id": INSTANCE,
                 "run_id": RUN_ID,
                 "pending_projection": 0,
+                **({"unreadable_texts": self.unreadable} if accepted else {}),
             }
         )
 
@@ -168,9 +197,10 @@ class RestoreSim(PgSim):
         project: str,
         document: dict[str, Any],
     ) -> str:
-        operation = arguments[2]
+        operation = _service_arguments(arguments)[1]
         assert operation != "bootstrap", "a restored catalogue is never bootstrapped"
         if operation == "verify":
+            assert self.unreadable is None or "--accept-unreadable-texts" in arguments
             return json.dumps(
                 {
                     "status": "ok",
@@ -276,7 +306,7 @@ def _sha(path: Path) -> str:
 def _label(command: list[str]) -> str | None:
     if command[:2] == ["docker", "run"] and "restore" in command:
         return "restore"
-    if command[:2] == ["docker", "run"] and command[-3] == "verify":
+    if command[:2] == ["docker", "run"] and "verify" in command:
         return "probe verify"
     return _summary(command)
 
@@ -720,6 +750,28 @@ def test_a_loaded_unactivated_restore_advises_blitz_only_from_the_offline_check(
     assert sim.restores == 1
 
 
+def test_unreadable_texts_are_named_and_restored_only_when_accepted(
+    tmp_path: Path, sim: RestoreSim, server: FakeServer
+) -> None:
+    fact = "00000001-0000-4000-8000-000000000000"
+    sim.unreadable = {"bodies": 1, "reasons": 0, "facts": 1, "fact_ids": [fact]}
+    with pytest.raises(InstallError, match="--accept-unreadable-texts") as refused:
+        _provision(tmp_path, sim)
+    assert refused.value.code == "restore_target_dirty"
+    assert "1 fact bodies" in str(refused.value) and fact in str(refused.value)
+    # As after the blitz the refusal leads to, installed again with the option.
+    sim.state = "empty"
+    with _open(tmp_path) as ctx:
+        ctx.state["restored_from"]["accept_unreadable_texts"] = True
+        ctx.save()
+    _install(tmp_path, sim)
+    with _open(tmp_path) as ctx:
+        assert ctx.state["status"] == "verified"
+        assert ctx.state["restored_from"]["unreadable_texts"] == sim.unreadable
+        shown = workflow.status_install(ctx)["restored_from"]
+        assert shown["unreadable_texts"] == sim.unreadable
+
+
 def test_a_load_committed_before_its_grants_stays_unknown_and_never_reruns(
     tmp_path: Path, sim: RestoreSim
 ) -> None:
@@ -779,6 +831,25 @@ def test_an_activation_whose_reply_was_lost_is_adopted_on_resume(
     _provision(tmp_path, sim)
     with _open(tmp_path) as ctx:
         assert ctx.state["resources"]["docker"]["store"]["restore"] == "complete"
+    assert sim.restores == 1
+
+
+def test_a_lost_reply_still_records_the_accepted_unreadable_texts(
+    tmp_path: Path, sim: RestoreSim
+) -> None:
+    """Restore's own report is gone, so the count comes from the probe."""
+    sim.unreadable = {"bodies": 1, "reasons": 0, "facts": 1, "fact_ids": [RUN_ID]}
+    sim.refuse = ("activation_outcome_unknown", "owner_check_required", "activated")
+    with pytest.raises(InstallError):
+        _provision(tmp_path, sim)
+    with _open(tmp_path) as ctx:
+        ctx.state["restored_from"]["accept_unreadable_texts"] = True
+        ctx.save()
+    sim.refuse = None
+    _provision(tmp_path, sim)
+    with _open(tmp_path) as ctx:
+        shown = workflow.status_install(ctx)["restored_from"]
+        assert shown["unreadable_texts"] == sim.unreadable
     assert sim.restores == 1
 
 
@@ -1146,6 +1217,7 @@ def test_restore_uses_selected_realm(
         ),
         (["--attest-trusted-source"], "invalid_arguments", "needs --restore-from"),
         (["--restore-realm", "cairn"], "invalid_arguments", "needs --restore-from"),
+        (["--accept-unreadable-texts"], "invalid_arguments", "needs --restore-from"),
     ],
 )
 def test_restore_flags_outside_install_from_a_bundle_are_refused(

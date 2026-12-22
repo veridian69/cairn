@@ -173,6 +173,9 @@ class ManagedGardenAdapter(Adapter):
     def garden_stop(self) -> None:
         self.calls.append("garden_stop")
 
+    def garden_crash(self) -> str | None:
+        return None
+
     def garden_open_endpoint(self) -> None:
         self.calls.append("garden_open")
 
@@ -463,3 +466,39 @@ def test_garden_verification_dials_the_configured_address(
     )
     workflow._verify_garden(SimpleNamespace(mode="docker"), adapter)  # type: ignore[arg-type]
     assert calls == [()]
+
+
+@pytest.mark.parametrize("probe", ["stopping", "steady", "unreadable"])
+def test_garden_verification_adds_a_stopping_container_to_the_failure(
+    monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    from types import SimpleNamespace
+
+    from cairn_install import garden
+
+    original = InstallError("Garden TLS validation failed: EOF", "some_code")
+
+    def verify(ctx: Any) -> None:
+        raise original
+
+    def crash() -> str | None:
+        if probe == "unreadable":
+            raise InstallError("Docker is gone")
+        return "Garden is stopping: settings differ" if probe == "stopping" else None
+
+    monkeypatch.setattr(garden, "verify", verify)
+    adapter = SimpleNamespace(
+        garden_open_endpoint=lambda: None,
+        garden_close_endpoint=lambda: None,
+        garden_crash=crash,
+    )
+    with pytest.raises(InstallError) as caught:
+        workflow._verify_garden(SimpleNamespace(), adapter)  # type: ignore[arg-type]
+    # The same error, so its code and every other field reach the operator.
+    assert caught.value is original and original.code == "some_code"
+    assert str(original) == (
+        "Garden is stopping: settings differ. The check that failed reported: "
+        "Garden TLS validation failed: EOF"
+        if probe == "stopping"
+        else "Garden TLS validation failed: EOF"
+    )

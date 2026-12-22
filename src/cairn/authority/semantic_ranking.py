@@ -47,10 +47,9 @@ def validate(
         or type(value.pooled) is not tuple
         or (value.pooled and not postgres_recall)
         or len(value.pooled) > len(partitions) * evidence.GRADE_LIMIT
-        or (
-            postgres_recall
-            and len(value.candidate_ids) > 2 * len(partitions) * evidence.GRADE_LIMIT
-        )
+        # A partition gives at most GRADE_LIMIT pooled hits and as many graded
+        # facts, so no source binds more candidates than twice that.
+        or len(value.candidate_ids) > 2 * len(partitions) * evidence.GRADE_LIMIT
         or any(type(identity) is not UUID for identity in value.candidate_ids)
     ):
         raise evidence.SemanticEvidenceError()

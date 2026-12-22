@@ -167,6 +167,17 @@ _RECREATE_DEFINITION = (
     "they were changed outside the migration runner. Restore a backup, or "
     "recreate the database."
 )
+# The confirmations that compare before with after. Another session's change
+# can fail them, and is then part of the next run's "before". The others judge
+# the state itself, so running again would be refused again.
+_OTHERS_CHANGE = frozenset(
+    {"owned object", "shared state", "outside schema", "database", "outside privilege"}
+)
+_RUN_AGAIN = (
+    "something outside Cairn's schemas changed while the migration ran, for "
+    "example a role's settings on the same server. Nothing was applied. Run "
+    "the command again; if it is refused again, find what makes the change."
+)
 _AHEAD = (
     "this database was migrated by a later Cairn release (schema version "
     "{claimed}; this release knows up to {head}): run that release. "

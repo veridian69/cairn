@@ -345,9 +345,12 @@ async def test_retrieve_without_the_operation_is_denied(tmp_path: Path) -> None:
     "body",
     [
         pytest.param({"query": ""}, id="empty-query"),
+        pytest.param({"query": "build \ud800"}, id="query-with-no-utf8-form"),
         pytest.param({"budget": 0}, id="zero-budget"),
         pytest.param({"budget": 1048577}, id="budget-above-bound"),
         pytest.param({"as_of": "2026-08-07T12:00:00"}, id="naive-as-of"),
+        pytest.param({"as_of": "0001-01-01T00:30:00+01:00"}, id="as-of-before-utc"),
+        pytest.param({"as_of": "9999-12-31T23:30:00-01:00"}, id="as-of-after-utc"),
     ],
 )
 @pytest.mark.postgres

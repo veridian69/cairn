@@ -90,8 +90,6 @@ COLUMNS = {
             principal_id operation idempotency_key command_digest:bytea result_schema
             result_bytes:bytea result_digest:bytea mutation_id original_event_id created_at
         """,
-        "projection_extraction_cache": "cache_key fact_id payload created_at",
-        "projection_embedding_cache": "cache_key payload created_at",
         "memory_disagreements": """
             relationship_id realm_id scope_segments left_fact_id right_fact_id
             classification principal_id reason:bytea recorded_at mutation_id
@@ -157,8 +155,6 @@ PRIMARY_KEYS = {
         "evidence_outbox": "work_id",
         "projection_outbox": "sequence",
         "idempotency_records": "principal_id operation idempotency_key",
-        "projection_extraction_cache": "cache_key fact_id",
-        "projection_embedding_cache": "cache_key",
         "memory_disagreements": "relationship_id",
         "memory_resolutions": "relationship_id",
         "memory_session_operations": "mutation_id",

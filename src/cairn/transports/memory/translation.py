@@ -30,6 +30,7 @@ from cairn.authority.mutations import (
 )
 from cairn.authority.recall_pipeline import question_shaped
 from cairn.catalogue.audit import Classification, Scope
+from cairn.catalogue.transactions import Committed, Replayed
 from cairn.transports.memory.models import (
     AdviceBody,
     CorrectRequest,
@@ -42,9 +43,11 @@ from cairn.transports.memory.models import (
     RecallPageBody,
     RecallPageRequest,
     RecallRequest,
+    RememberEnvelope,
     RememberFactBody,
     RememberRequest,
     RememberResult,
+    RememberSummary,
     ResolveRequest,
     SupersessionBody,
 )
@@ -58,9 +61,9 @@ from cairn.transports.v1.translation import (
     _scope,
     _uuid,
     ingest_command,
-    ingest_result,
     invalidate_command,
     retrieve_command,
+    success_envelope,
     validated,
 )
 from cairn.transports.v1.wire import (
@@ -96,10 +99,13 @@ def _refuse_question(query: str, as_given: bool) -> None:
 
 
 def recall_page_request(body: dict[str, object]) -> RecallPageRequest:
-    """A continuation carrying ``as_given`` is refused as an unknown field
-    whatever its value, before the initial-request boolean is validated."""
-    if body.get("cursor") is not None and "as_given" in body:
-        raise WireRejection(400, RULE_UNKNOWN_FIELD, "as_given")
+    """A continuation is exactly scope, cursor, budget and limit, because
+    everything else is bound at creation. Any other field of the model is
+    refused as unknown by its presence, before its value is validated."""
+    if body.get("cursor") is not None:
+        extra = RecallPageRequest.model_fields.keys() - _CONTINUATION_FIELDS
+        if present := sorted(extra & body.keys()):
+            raise WireRejection(400, RULE_UNKNOWN_FIELD, present[0])
     return validated(RecallPageRequest, body)
 
 
@@ -125,10 +131,12 @@ def remember_command(
         IngestRequest(
             **model.model_dump(
                 exclude={
+                    "advise": True,
+                    "full_receipts": True,
                     "facts": {
                         "__all__": {"supersedes", "supersede_reason"}
                         | _DESCRIPTOR_FIELDS
-                    }
+                    },
                 }
             ),
             source_type="agent-claim",
@@ -150,7 +158,11 @@ def remember_command(
 def remember_request(
     body: dict[str, object],
 ) -> tuple[
-    IngestAssertion, tuple[Supersede | None, ...], tuple[Descriptors | None, ...]
+    IngestAssertion,
+    tuple[Supersede | None, ...],
+    tuple[Descriptors | None, ...],
+    bool,
+    bool,
 ]:
     """The remember handler's translation. Descriptor values are taken out
     of the body before the strict model sees it, so that a descriptor of
@@ -158,7 +170,9 @@ def remember_request(
     the supersedes shape, exactly as a descriptor out of bounds is
     (``invalid_descriptors``), rather than as a generic wire refusal. The
     published field types are unchanged; every other field, and a facts
-    member that is not an object, is still the model's to refuse."""
+    member that is not an object, is still the model's to refuse. The last
+    two are the request's ``advise`` and ``full_receipts``, which change what
+    is returned and nothing that is saved."""
     facts = body.get("facts")
     taken: list[dict[str, object]] = []
     if type(facts) is list:
@@ -173,11 +187,12 @@ def remember_request(
                 taken.append({})
                 stripped.append(item)
         body = {**body, "facts": stripped}
-    command, supersedes, _ = remember_command(validated(RememberRequest, body))
+    model = validated(RememberRequest, body)
+    command, supersedes, _ = remember_command(model)
     descriptors = tuple(_raw_descriptors(entry) for entry in taken)
     if all(entry is None for entry in descriptors):
         descriptors = ()
-    return command, supersedes, descriptors
+    return command, supersedes, descriptors, model.advise, model.full_receipts
 
 
 def _raw_descriptors(entry: dict[str, object]) -> Descriptors | None:
@@ -233,8 +248,20 @@ def _supersede(
 
 
 def remember_result(value: AssertionIngested) -> RememberResult:
+    indexes = value.fact_indexes if isinstance(value, SupersedingIngested) else None
+    # In submitted order, the unproved last, so that a reader who takes the
+    # two lists by position is not misled.
+    pairs = sorted(
+        zip(value.fact_ids, indexes or (None,) * len(value.fact_ids), strict=True),
+        key=lambda pair: (pair[1] is None, pair[1] or 0),
+    )
     return RememberResult(
-        **ingest_result(value).model_dump(),
+        assertion_id=encode_uuid(value.assertion_id),
+        fact_ids=[encode_uuid(fact_id) for fact_id, _ in pairs],
+        fact_indexes=[index for _, index in pairs],
+        evidence_id=(
+            None if value.evidence_id is None else encode_uuid(value.evidence_id)
+        ),
         supersessions=[
             SupersessionBody(
                 fact_id=encode_uuid(fact_id),
@@ -256,11 +283,43 @@ def remember_result(value: AssertionIngested) -> RememberResult:
     )
 
 
+def remember_envelope(
+    value: Committed[AssertionIngested] | Replayed[AssertionIngested],
+    *,
+    full_receipts: bool,
+) -> RememberEnvelope:
+    result = remember_result(value.value)
+    full = success_envelope(value, result)
+    if full_receipts:
+        return RememberEnvelope(
+            outcome=full.outcome,
+            result=result,
+            mutation_receipt=full.mutation_receipt,
+            audit_receipt=full.audit_receipt,
+        )
+    return RememberEnvelope(
+        outcome=full.outcome,
+        result=RememberSummary(
+            fact_ids=result.fact_ids,
+            fact_indexes=result.fact_indexes,
+            evidence_id=result.evidence_id,
+            advice=result.advice,
+        ),
+        audit_sequence=full.audit_receipt.sequence,
+    )
+
+
 def recall_command(model: RecallRequest) -> Recall:
     command = retrieve_command(
         RetrieveRequest(
             **model.model_dump(
-                exclude={"relevant_only", "max_hit_bytes", "intent", "as_given"}
+                exclude={
+                    "relevant_only",
+                    "max_hit_bytes",
+                    "intent",
+                    "as_given",
+                    "detail",
+                }
             )
         )
     )
@@ -273,6 +332,7 @@ def recall_command(model: RecallRequest) -> Recall:
         relevant_only=model.relevant_only,
         max_hit_bytes=model.max_hit_bytes,
         intent=model.intent,
+        detail=model.detail,
     )
 
 
@@ -313,12 +373,8 @@ def history_result(value: MemoryHistory) -> HistoryBody:
 
 
 def recall_page_command(model: RecallPageRequest) -> RecallPage | RecallContinue:
-    """Initial or continuation page; a continuation is exactly scope, cursor,
-    budget and limit, because everything else is bound at creation."""
+    """Initial or continuation page, from ``recall_page_request``'s model."""
     if model.cursor is not None:
-        extra = sorted(model.model_fields_set - _CONTINUATION_FIELDS)
-        if extra:
-            raise WireRejection(400, RULE_UNKNOWN_FIELD, extra[0])
         return RecallContinue(
             _scope(model.scope, "scope"), model.cursor, model.budget, model.limit
         )

@@ -1,14 +1,15 @@
 """Strict memory requests and fully described, attributed result packets."""
 
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from cairn.authority.custody import SourceType
 from cairn.authority.evidence_window import MAX_START_BYTE
 from cairn.authority.memory_page_types import QUESTION_REMEDY
 from cairn.authority.memory_types import (
     BODY_MAX_BYTES,
+    MAX_EXCERPT_SEARCH_BYTES,
     MAX_HIT_BYTES,
     MAX_OMITTED_FOLDED,
     MIN_HIT_BYTES,
@@ -18,7 +19,14 @@ from cairn.catalogue.audit import Classification, TrustClass
 from cairn.catalogue.transactions import FailureCode, RetryClass
 from cairn.transports.v1.requests import FactBody, InvalidateRequest, ScopeBody
 from cairn.transports.v1.responses import IngestResult, RetrievedFactBody
-from cairn.transports.v1.wire import WireModel, vocabulary, vocabulary_items
+from cairn.transports.v1.wire import (
+    AuditReceiptBody,
+    MutationReceiptBody,
+    WireModel,
+    WireOutcome,
+    vocabulary,
+    vocabulary_items,
+)
 
 
 def _no_default(schema: dict[str, Any]) -> None:
@@ -35,6 +43,10 @@ def _no_default(schema: dict[str, Any]) -> None:
 class DiagnoseRequest(WireModel):
     scope: ScopeBody
     classification: Literal["public", "internal", "restricted"]
+    include_embedding_drift: bool = Field(
+        default=False,
+        description="True adds embedding_drift to the answer: whether semantic search is held for embedding drift.",
+    )
 
 
 class CorrectRequest(InvalidateRequest):
@@ -50,6 +62,36 @@ class PermissionsBody(WireModel):
     ingest: bool
     promote: bool
     invalidate: bool
+
+
+class EmbeddingDriftBody(WireModel):
+    """The instance's embedding drift check, whatever the scope asked about."""
+
+    status: Literal["held", "not_held", "undetermined", "no_check"] = Field(
+        description="held: semantic search is refused for drift, so recall answers by words with semantic_degraded true and new facts wait to be indexed, until rebuild-index or, for a pending drift found by the running start, until its retry finds none. not_held: it is not refused. undetermined: it is refused for another reason, such as a provider or store that did not answer at start, so drift is not known. no_check: this instance has no drift check. The other four fields are null unless held."
+    )
+    drift_state: Literal["pending", "confirmed"] | None = Field(
+        description="confirmed: two answered rounds in a row below the threshold. pending: one, whose confirmation did not finish; held as drift all the same."
+    )
+    detected_at: str | None = Field(
+        description="When the drift was confirmed or, if pending, first seen."
+    )
+    similarity: float | None = Field(
+        ge=-1,
+        le=1,
+        description="The lowest cosine between a canary's stored reference and its fresh vector.",
+    )
+    canary: int | None = Field(
+        ge=0,
+        description="That canary's position: the query side's first, then the document side's. Never its text.",
+    )
+
+    @model_validator(mode="after")
+    def _described_only_when_held(self) -> "EmbeddingDriftBody":
+        row = (self.drift_state, self.detected_at, self.similarity, self.canary)
+        if any((value is not None) != (self.status == "held") for value in row):
+            raise ValueError("embedding_drift_inconsistent")
+        return self
 
 
 class DiagnoseBody(WireModel):
@@ -75,9 +117,24 @@ class DiagnoseBody(WireModel):
         default="current_grants_only",
         description="Exact-scope grant snapshot at evaluated_at, not readiness or a promise of operation success. Ingest/promote include target write classification; retrieve includes memory read clearance; invalidate is classification independent. Source, evidence, content screening and fresh authorisation checks still apply.",
     )
+    # Clients up to v3.1.x, Garden's login and the installer refuse any other
+    # key, so it is sent only to a caller that asked.
+    embedding_drift: EmbeddingDriftBody | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=_no_default,
+        description="Present exactly when the request set include_embedding_drift.",
+    )
 
 
 class RememberFactBody(FactBody):
+    valid_to: str | None = Field(
+        default=None,
+        description=(
+            "Time with offset, such as 2027-01-31T00:00:00Z. From then on recall "
+            "does not return the fact; history still does. Omit when unsure."
+        ),
+    )
     supersedes: list[str] | None = Field(
         default=None,
         description="Up to 100 live fact IDs per call at this scope. Corrected atomically.",
@@ -111,7 +168,7 @@ class RememberRequest(WireModel):
     scope: ScopeBody
     classification: str = Field(json_schema_extra=vocabulary(Classification))
     facts: list[RememberFactBody] = Field(
-        description="One self-contained candidate claim per item. Batch result IDs are unordered."
+        description="One self-contained candidate claim per item."
     )
     observed_at: str | None = None
     metadata: dict[str, object] | None = None
@@ -121,6 +178,14 @@ class RememberRequest(WireModel):
             "Real source excerpt, screened and saved in Attic. When exact "
             "evidence (Attic) is disabled, omit to avoid an evidence_disabled refusal."
         ),
+    )
+    advise: bool = Field(
+        default=False,
+        description="Set true to receive advice on facts saved without questions.",
+    )
+    full_receipts: bool = Field(
+        default=False,
+        description="Set true for the full mutation and audit receipts.",
     )
 
 
@@ -166,6 +231,14 @@ class RecallRequest(WireModel):
         ),
         json_schema_extra=_no_default,
     )
+    detail: Literal["brief"] | None = Field(
+        default=None,
+        description=(
+            "brief returns only ID, body, trust and warning markers per hit. "
+            "Omit for whole records."
+        ),
+        json_schema_extra=_no_default,
+    )
     as_given: bool = Field(default=False, description=AS_GIVEN_DESCRIPTION)
 
     @field_validator("query")
@@ -175,7 +248,7 @@ class RecallRequest(WireModel):
         value.encode("utf-8")
         return value
 
-    @field_validator("max_hit_bytes", "intent", mode="before")
+    @field_validator("max_hit_bytes", "intent", "detail", mode="before")
     @classmethod
     def _not_null(cls, value: object) -> object:
         # Runs only on a supplied value: an absent field keeps its default.
@@ -241,7 +314,47 @@ class AdviceBody(WireModel):
     codes: list[Literal["descriptors_absent"]]
 
 
+def _fact_indexes_field() -> Any:
+    return Field(
+        description=(
+            "One per fact_ids entry: the index in the request's facts it was "
+            "saved from. null when it could be any of several identical facts."
+        )
+    )
+
+
+def _advice_field() -> Any:
+    # None is "absent", never sent: the published schema is an optional,
+    # non-nullable array, so omission and [] stay distinct wire forms.
+    return Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=_array_only,
+        description=(
+            "Only when the newly committed remember set advise: each new "
+            "fact_id saved without questions, with the closed code "
+            "descriptors_absent; [] when every new fact has questions. "
+            "A replay returns the result as stored."
+        ),
+    )
+
+
+class RememberSummary(WireModel):
+    """What a remember returns unless it asks for full receipts."""
+
+    fact_ids: list[str]
+    fact_indexes: list[int | None] = _fact_indexes_field()
+    evidence_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=_uuid_only,
+        description="Present only when the request sent evidence_payload.",
+    )
+    advice: list[AdviceBody] | None = _advice_field()
+
+
 class RememberResult(IngestResult):
+    fact_indexes: list[int | None] = _fact_indexes_field()
     supersessions: list[SupersessionBody] = Field(
         default_factory=list,
         exclude_if=lambda value: not value,
@@ -250,19 +363,36 @@ class RememberResult(IngestResult):
             "the fact IDs it superseded."
         ),
     )
-    # None is "absent", never sent: the published schema is an optional,
-    # non-nullable array, so omission and [] stay distinct wire forms.
-    advice: list[AdviceBody] | None = Field(
+    advice: list[AdviceBody] | None = _advice_field()
+
+
+class RememberEnvelope(WireModel):
+    """One closed envelope for both forms: ``audit_sequence`` with the short
+    result, or both receipts with the full one."""
+
+    outcome: WireOutcome
+    result: RememberSummary | RememberResult
+    audit_sequence: int | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         json_schema_extra=_array_only,
         description=(
-            "For every newly committed remember: each new "
-            "fact_id saved without questions, with the closed code "
-            "descriptors_absent; [] when every new fact has questions. "
-            "Absent in a replay of a result stored before the "
-            "field: a replay returns the result as stored."
+            "Without full_receipts: this call's event in the realm's audit "
+            "chain. read-audit-events with after_sequence one lower and limit 1 "
+            "returns it to a caller with audit-read."
         ),
+    )
+    mutation_receipt: MutationReceiptBody | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=_array_only,
+        description="Only with full_receipts.",
+    )
+    audit_receipt: AuditReceiptBody | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=_array_only,
+        description="Only with full_receipts.",
     )
 
 
@@ -466,8 +596,9 @@ class OmittedBody(WireModel):
     )
     skipped_higher_ranked: bool = Field(
         description=(
-            "True when a fact ranked above a returned hit was skipped to fit "
-            "the budget, so hit positions are not ranks."
+            "True when a fact ranked above a returned hit was skipped, to fit "
+            "the budget or as counted in excerpt_skipped, so hit positions are "
+            "not ranks."
         )
     )
     folded: list[str] = Field(
@@ -505,12 +636,26 @@ class OmittedBody(WireModel):
         le=1,
         description=(
             "The highest relevance_score among the facts counted in "
-            "budget_skipped, null when that is 0. It says how strong the best "
+            "budget_skipped or excerpt_skipped, null when there are none. It says how strong the best "
             "hit you did not see is, compared with those you did: page on if "
             "it is close to your last hit's score. It is not a probability "
             "and does not say whether the answer is among the skipped facts. "
             "When a hit is returned and skipped_higher_ranked is false it is "
             "at most the lowest returned score."
+        ),
+    )
+    excerpt_skipped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description=(
+            "Present only when above 0; absent means none. Of the eligible facts not returned, how many were left out because "
+            "choosing their excerpts would have searched more than "
+            f"{MAX_EXCERPT_SEARCH_BYTES:,} body bytes in one request, so "
+            "whether they fit the budget is not known. They are not counted in "
+            "budget_skipped and do not set budget_exhausted. Only a request with "
+            "max_hit_bytes can have any. Neither a larger budget nor a recall without "
+            "max_hit_bytes brings them back: read them with recall-page."
         ),
     )
 
@@ -522,9 +667,67 @@ class OmittedBody(WireModel):
         return value
 
 
+def _absent(value: object) -> bool:
+    return value is None
+
+
+class RecallBriefHitBody(WireModel):
+    """A hit of a request that sent detail brief: ``body``, or with
+    max_hit_bytes ``excerpt`` and ``body_bytes``. Every other optional field
+    is a marker, absent when it does not apply."""
+
+    fact_id: str
+    trust: str = Field(json_schema_extra=vocabulary(TrustClass))
+    body: str | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+    excerpt: ExcerptBody | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+    body_bytes: int | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+    classification: Literal["restricted"] | None = Field(
+        default=None,
+        exclude_if=_absent,
+        json_schema_extra=_no_default,
+        description="Only on a restricted fact.",
+    )
+    has_disagreement: Literal[True] | None = Field(
+        default=None,
+        exclude_if=_absent,
+        json_schema_extra=_no_default,
+        description="A disagreement names this fact: read it with history.",
+    )
+    superseded_by: str | None = Field(
+        default=None,
+        exclude_if=_absent,
+        json_schema_extra=_no_default,
+        description="No longer current: the hit above that replaced it.",
+    )
+    valid_from: str | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+    valid_to: str | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+    invalidated_at: str | None = Field(
+        default=None, exclude_if=_absent, json_schema_extra=_no_default
+    )
+
+    @model_validator(mode="after")
+    def _one_text(self) -> Self:
+        if (self.body is None) != (self.excerpt is not None) or (
+            self.excerpt is None
+        ) != (self.body_bytes is None):
+            raise ValueError("body, or excerpt with body_bytes")
+        return self
+
+
 class RecallBody(WireModel):
-    # Two closed forms: a whole fact, or with max_hit_bytes its excerpt.
-    hits: list[RecallFactBody | RecallExcerptHitBody]
+    # Closed forms: a whole fact, with max_hit_bytes its excerpt, or with
+    # detail brief the short record of either.
+    hits: list[RecallFactBody | RecallExcerptHitBody | RecallBriefHitBody]
     disagreements: list[DisagreementBody]
     resolutions: list[ResolutionBody]
     budget_consumed: int
@@ -798,7 +1001,8 @@ class UnreadableWriteDetailBody(WireModel):
     """remember refused the write and stored nothing. ``invalid_body``: a
     fact body is blank, or holds a terminal control character or a text
     direction override. ``invalid_validity``: ``observed_at`` is more than a
-    day in the future."""
+    day in the future, or ``observed_at``, ``valid_from`` or ``valid_to`` is
+    an instant UTC cannot represent."""
 
     reason: Literal["invalid_body", "invalid_validity"]
 

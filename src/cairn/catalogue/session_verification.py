@@ -13,7 +13,7 @@ from uuid import RFC_4122, UUID, uuid5
 
 from cairn.catalogue.audit import AuditEvent, hash_audit_event
 from cairn.catalogue.errors import CatalogueStorageError
-from cairn.catalogue.store import StoreConnection, StoreError
+from cairn.catalogue.store import UNDECODABLE_TEXT, StoreConnection, StoreError
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 
@@ -105,6 +105,7 @@ def verify_sessions(
         ValueError,
         OverflowError,
         AttributeError,
+        RecursionError,
         StoreError,
     ) as error:
         raise SessionVerificationError("session_integrity_invalid") from error
@@ -693,11 +694,18 @@ class _History:
             (assertion_id,),
         ).fetchall()
         _require({r[0] for r in stored} == set(ids))
+        # A body that is not valid UTF-8 is left to the stored-text check. It
+        # still has to stand for an observation no other fact accounts for.
+        unmatched = Counter(
+            (o["body"], o["valid_from"], o["valid_to"]) for o in observations
+        )
+        unmatched.subtract(
+            (r[1], r[2], r[3]) for r in stored if r[1] is not UNDECODABLE_TEXT
+        )
+        _require(min(unmatched.values()) >= 0)
         _require(
-            Counter((r[1], r[2], r[3]) for r in stored)
-            == Counter(
-                (o["body"], o["valid_from"], o["valid_to"]) for o in observations
-            )
+            Counter((start, end) for _, start, end in unmatched.elements())
+            == Counter((r[2], r[3]) for r in stored if r[1] is UNDECODABLE_TEXT)
         )
         for r in stored:
             _require(

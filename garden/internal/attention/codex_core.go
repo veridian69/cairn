@@ -148,6 +148,7 @@ func (c *CodexCore) Run(ctx context.Context, server *Stdio) error {
 		err := remote.StartDelivery(delivery, server)
 		if err == nil {
 			err = Runner{Inbox: remote, Host: host, ConsumerID: consumer, Stop: stop}.Run(delivery)
+			err = remote.StandDown(delivery, err, stop)
 		}
 		cancel()
 		<-watched

@@ -28,9 +28,12 @@ from uuid import UUID
 import psycopg
 import pytest
 from psycopg import sql
+from support import pg_catalogue
 from support.postgres import PostgresDatabase
+from support.served import lease_free
 
 from cairn.catalogue import pg_migration, pg_startup
+from cairn.catalogue.migration_common import Migrated
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import (
     Roles,
@@ -55,9 +58,22 @@ Connection = psycopg.Connection[Any]
 
 
 @pytest.fixture
-def database(postgres_database: PostgresDatabase) -> PostgresDatabase:
-    initialise_instance(postgres_database.owner.login(), INSTANCE, NOW)
-    return postgres_database
+def at_version_1() -> None:
+    """Requested by a test whose ``database`` is at schema version 1."""
+
+
+@pytest.fixture
+def database(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> PostgresDatabase:
+    if "at_version_1" not in request.fixturenames:
+        head: PostgresDatabase = request.getfixturevalue("postgres_database")
+        initialise_instance(head.owner.login(), INSTANCE, NOW)
+        return head
+    older: PostgresDatabase = request.getfixturevalue("postgres_version_1_database")
+    release = pg_catalogue.write_version_1(tmp_path_factory.mktemp("release-1"))
+    initialise_instance(older.owner.login(), INSTANCE, NOW, root=release)
+    return older
 
 
 @pytest.fixture
@@ -408,10 +424,10 @@ _RUNBOOK = Path(__file__).resolve().parents[2] / "docs/operations/postgres-store
 def test_the_runbooks_grants_restore_the_proofs_privileges(
     database: PostgresDatabase, admin: Connection
 ) -> None:
-    """The operations guide's repair for the type's USAGE (cairn_app's and
-    cairn_owner's) and cairn_app's routine EXECUTE: its own five commands,
-    with ``<schema>`` filled, run by a session whose search path does not
-    hold pgvector's schema, restore start-up."""
+    """The operations guide's repair for cairn_owner's USAGE on the type and
+    cairn_app's routine EXECUTE: its own four commands, with
+    ``<schema>`` filled, run by a session whose search path does not hold
+    pgvector's schema, restore start-up."""
     _move_extension(admin, "probe_ext")
     admin.execute("SET search_path = pg_catalog")
     grants = [
@@ -429,10 +445,7 @@ def test_the_runbooks_grants_restore_the_proofs_privileges(
         vector_in,
     )
     assert sorted(grants) == sorted(
-        [
-            on.format("USAGE", signatures[0], role)
-            for role in ("cairn_app", "cairn_owner")
-        ]
+        [on.format("USAGE", signatures[0], "cairn_owner")]
         + [on.format("EXECUTE", signature, "cairn_app") for signature in signatures[1:]]
     )
     for signature in signatures:
@@ -691,6 +704,7 @@ def test_a_drifted_definition_is_refused_with_the_epoch_unchanged(
         rival.acquire()
     finally:
         rival.release()
+    lease_free(database)
     admin.execute("ALTER TABLE cairn.realms DROP COLUMN probe")
     healthy = open_owner(_store_config(tmp_path / "again", database))
     healthy.acquire()
@@ -773,6 +787,7 @@ def _verify_prints(
     return status, capsys.readouterr().err.strip().splitlines()[-1]
 
 
+@pytest.mark.usefixtures("at_version_1")
 def test_a_catalogue_behind_the_release_is_catalogue_schema_behind(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -798,16 +813,32 @@ def test_a_catalogue_behind_the_release_is_catalogue_schema_behind(
     )
 
 
+@pytest.mark.usefixtures("at_version_1")
+def test_the_packaged_release_refuses_version_1_until_it_is_migrated(
+    database: PostgresDatabase,
+) -> None:
+    """An installation upgraded to this release without ``cairn store
+    migrate``: refused as behind, then served once migrated."""
+    assert _refused(database) == "catalogue_schema_behind"
+    login = database.owner.login()
+    assert pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW) == Migrated(
+        1, 2, ("drop_projection_caches",)
+    )
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+
+
+@pytest.mark.usefixtures("at_version_1")
 def test_a_catalogue_ahead_of_the_release_is_catalogue_schema_ahead(
     tmp_path: Path,
     database: PostgresDatabase,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Migrated to version 3 by a 'later release', then started by this
-    one, whose head is version 1."""
+    """Migrated to version 3 by a 'later release', then started by one
+    whose head is version 1."""
     root = _two_steps(tmp_path, database, monkeypatch)
     pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    _release(monkeypatch, pg_catalogue.write_version_1(tmp_path / "release-1"))
     assert _refused(database) == "catalogue_schema_ahead"
     assert _verify_prints(tmp_path, database, monkeypatch, capsys) == (
         3,
@@ -816,6 +847,7 @@ def test_a_catalogue_ahead_of_the_release_is_catalogue_schema_ahead(
     )
 
 
+@pytest.mark.usefixtures("at_version_1")
 def test_a_catalogue_at_the_head_of_a_stepped_release_passes(
     tmp_path: Path, database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -826,6 +858,7 @@ def test_a_catalogue_at_the_head_of_a_stepped_release_passes(
 
 
 @pytest.mark.parametrize("at", ["version-1", "head"])
+@pytest.mark.usefixtures("at_version_1")
 def test_drift_at_any_version_is_catalogue_definition_mismatch(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -843,6 +876,7 @@ def test_drift_at_any_version_is_catalogue_definition_mismatch(
     assert _refused(database) == "catalogue_definition_mismatch"
 
 
+@pytest.mark.usefixtures("at_version_1")
 def test_an_unguarded_history_claim_is_not_ahead(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -853,6 +887,7 @@ def test_an_unguarded_history_claim_is_not_ahead(
     the guard: drift, not ahead."""
     root = _two_steps(tmp_path, database, monkeypatch)
     pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    _release(monkeypatch, pg_catalogue.write_version_1(tmp_path / "release-1"))
     admin.execute(
         "CREATE RULE probe AS ON INSERT TO cairn.schema_migrations DO ALSO NOTHING"
     )
@@ -878,7 +913,7 @@ def test_a_history_one_row_short_at_the_head_passes_start_up_and_fails_verify(
     definition with its last history row gone passes the preflight, and
     the verifier, which compares the history, refuses it."""
     admin.execute("SET session_replication_role = replica")
-    admin.execute("DELETE FROM cairn.schema_migrations WHERE version = 1")
+    admin.execute("DELETE FROM cairn.schema_migrations WHERE version = 2")
     admin.execute("SET session_replication_role = origin")
     assert preflight(database.app.login(), ROLES) == str(INSTANCE)
     status, printed = _verify_prints(tmp_path, database, monkeypatch, capsys)
@@ -888,16 +923,18 @@ def test_a_history_one_row_short_at_the_head_passes_start_up_and_fails_verify(
     )
 
 
+@pytest.mark.usefixtures("at_version_1")
 def test_a_later_history_that_differs_within_the_head_is_drift_at_start_up(
     tmp_path: Path,
     database: PostgresDatabase,
     admin: Connection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Read as cairn_app: version 3 claimed, but row 1 is not this
-    release's, so the catalogue is not ahead of it."""
+    """Read as cairn_app: version 3 claimed, but row 1 is not that
+    of the release started, so the catalogue is not ahead of it."""
     root = _two_steps(tmp_path, database, monkeypatch)
     pg_migration.apply_baseline(database.owner.login(), lambda: NOW, root=root)
+    _release(monkeypatch, pg_catalogue.write_version_1(tmp_path / "release-1"))
     admin.execute("SET session_replication_role = replica")
     admin.execute("UPDATE cairn.schema_migrations SET name = 'other' WHERE version = 1")
     admin.execute("SET session_replication_role = origin")

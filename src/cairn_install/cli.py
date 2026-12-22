@@ -31,7 +31,13 @@ from .core import (
     refuse_removed_record,
     refuse_semantic_record,
 )
-from .output import features_label, paint
+from .output import (
+    emit,
+    features_label,
+    paint,
+    settle_output,
+    take_lost_output,
+)
 
 DEFAULT_PORT = 8000
 # Docker Compose is the only installation mode; --mode stays so that existing
@@ -296,6 +302,12 @@ def _parser() -> ArgumentParser:
         "and stayed in your custody",
     )
     parser.add_argument(
+        "--accept-unreadable-texts",
+        action="store_true",
+        help="with --restore-from, restore a bundle in which some fact bodies or "
+        "invalidation reasons cannot be read, and report how many",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="show detailed commands, command output and the full result",
@@ -397,6 +409,8 @@ def _restore_configuration(
     refuse_bundle_in_state_root(bundle, [state_root, _DEFAULT_STATE_ROOT.expanduser()])
     restored, realms = read_bundle(bundle)
     restored["realm"] = select_realm(realms, args.restore_realm)
+    if args.accept_unreadable_texts:
+        restored["accept_unreadable_texts"] = True
     instance_id = restored.pop("instance_id")
     refuse_held_instance(state_root, name, instance_id)
     print(f"  Restore from: {restored['bundle']} (taken {restored['created_at']})")
@@ -438,7 +452,7 @@ def _show_configuration(
     operation: str,
     name: str,
     mode: str,
-    port: int,
+    port: int | None,
     semantic: bool,
     garden: bool,
     source: Path | None,
@@ -448,8 +462,12 @@ def _show_configuration(
     print(f"  Operation: {operation}")
     print(f"  Name: {name}")
     print(f"  Mode: {mode}")
-    print(f"  Port: {port}")
-    print(f"  Features: {features_label(semantic, garden)}")
+    print(f"  Port: {'unreadable' if port is None else port}")
+    # Only status still reads a garden-server record; name it as ls does.
+    features = (
+        "Garden server" if mode == "garden-server" else features_label(semantic, garden)
+    )
+    print(f"  Features: {features}")
     if source is not None:
         print(f"  Source: {source}")
     print(f"  Private state: {state_root / name}")
@@ -557,6 +575,12 @@ def _render_result(result: object, *, operation: str, verbose: bool) -> None:
     restored = result.get("restored_from")
     if isinstance(restored, dict) and restored.get("realm"):
         print(f"  Recovery realm: {restored['realm']}")
+    if isinstance(restored, dict) and restored.get("unreadable_texts"):
+        texts = restored["unreadable_texts"]
+        print(
+            f"  Texts that cannot be read: {texts['bodies']} fact bodies, "
+            f"{texts['reasons']} invalidation reasons"
+        )
 
 
 def _render_listing(rows: list[dict[str, object]], *, verbose: bool) -> None:
@@ -608,9 +632,7 @@ def _transcript_footer(args: argparse.Namespace | None, *, failed: bool) -> None
         and info.st_uid == os.getuid()
         and stat.S_IMODE(info.st_mode) == 0o600
     ):
-        print(
-            f"Transcript: {path}", file=sys.stderr if failed else sys.stdout, flush=True
-        )
+        emit(f"Transcript: {path}", sys.stderr if failed else sys.stdout)
 
 
 def _assert_garden_add_allowed(ctx: Any) -> None:
@@ -668,15 +690,17 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
         non_interactive=args.non_interactive,
     )
     # Refuse new input before the writable context can publish anything.
-    with open_read_context(state_root, name) as recorded:
+    with open_read_context(state_root, name, purpose="change") as recorded:
         warn_recorded_cidrs(recorded.state)
         refuse_semantic_record(recorded.state)
         refuse_removed_record(recorded.state)
         _assert_garden_add_allowed(recorded)
         _assert_cairn_source(recorded, validate_source(args.source or recorded.source))
-        options = with_add_defaults(load_options(args.garden_config, recorded.mode))
+        options = load_options(args.garden_config, recorded.mode)
         identity = {key: recorded.state[key] for key in ("run_id", "instance_id")}
-    with open_context(state_root, name, check_record=_assert_garden_add_allowed) as ctx:
+    with open_context(
+        state_root, name, check_record=_assert_garden_add_allowed, purpose="change"
+    ) as ctx:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         _assert_immutable(ctx.state, identity)
@@ -685,6 +709,7 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
         if options["port"] == ctx.port:
             raise InstallError("Garden and Cairn need different listening ports")
         require_unexpired(options)
+        options = with_add_defaults(options, workflow.kept_retention(ctx))
         _show_configuration(
             operation="garden-add",
             name=ctx.name,
@@ -728,7 +753,7 @@ def _install_garden_options(
             or (state_root / f".{name}.blitz.json").exists()
         ):
             raise
-    with open_read_context(state_root, name) as ctx:
+    with open_read_context(state_root, name, purpose="change") as ctx:
         warn_recorded_cidrs(ctx.state)
         refuse_semantic_record(ctx.state)
         refuse_removed_record(ctx.state)
@@ -746,7 +771,9 @@ def _run_garden_remove(args: argparse.Namespace, state_root: Path) -> None:
         "Installation name: ",
         non_interactive=args.non_interactive,
     )
-    with open_context(state_root, name, inspect_record=warn_recorded_cidrs) as ctx:
+    with open_context(
+        state_root, name, inspect_record=warn_recorded_cidrs, purpose="change"
+    ) as ctx:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         workflow.check_garden_remove(ctx, delete_data=args.delete_data)
@@ -798,6 +825,10 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
     if args.restore_from is None and args.attest_trusted_source:
         raise InstallError(
             "--attest-trusted-source needs --restore-from", "invalid_arguments"
+        )
+    if args.restore_from is None and args.accept_unreadable_texts:
+        raise InstallError(
+            "--accept-unreadable-texts needs --restore-from", "invalid_arguments"
         )
     if args.restore_from is not None and args.garden_config is not None:
         raise InstallError(
@@ -875,16 +906,19 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         _render_result(result, operation=operation, verbose=args.verbose)
         return None
     if operation == "blitz":
+        from . import workflow
+
         name = _required(
             args.name,
             "--name",
             "Installation name: ",
             non_interactive=args.non_interactive,
         )
-        with open_read_context(state_root, name) as recorded:
+        with open_read_context(state_root, name, purpose="blitz") as recorded:
             # Refuse before the irreversible prompt; open_context refuses again.
             refuse_semantic_record(recorded.state)
             refuse_removed_record(recorded.state)
+            workflow.check_blitz(recorded)
             instance = recorded.state.get("instance_id")
             identity = f" under {state_root}" + (
                 f" (instance {instance})" if isinstance(instance, str) else ""
@@ -892,9 +926,7 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         _confirm_blitz(
             name, non_interactive=args.non_interactive, yes=args.yes, identity=identity
         )
-        with open_context(state_root, name) as ctx:
-            from . import workflow
-
+        with open_context(state_root, name, purpose="blitz") as ctx:
             ctx.verbose = args.verbose
             args.transcript_path = ctx.directory / "commands.log"
             try:
@@ -913,7 +945,7 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             "Installation name: ",
             non_interactive=args.non_interactive,
         )
-        with open_read_context(state_root, name) as ctx:
+        with open_read_context(state_root, name, purpose="status") as ctx:
             from . import workflow
 
             ctx.verbose = args.verbose
@@ -946,17 +978,19 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             "Installation name: ",
             non_interactive=args.non_interactive,
         )
-        with open_context(state_root, name) as ctx:
+        with open_context(state_root, name, purpose="rollback") as ctx:
             from . import workflow
 
             ctx.verbose = args.verbose
             args.transcript_path = ctx.directory / "commands.log"
+            port = ctx.state.get("port")
             _show_configuration(
                 operation=operation,
                 name=ctx.name,
                 mode=ctx.mode,
-                port=ctx.port,
-                semantic=ctx.semantic,
+                # Stopping needs neither, so damage to them is only shown.
+                port=port if type(port) is int else None,
+                semantic=bool(ctx.state.get("semantic")),
                 garden="garden" in ctx.state,
                 source=None,
                 state_root=state_root,
@@ -969,7 +1003,12 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         return None
 
     if operation == "resume":
-        from .garden import warn_recorded_cidrs
+        from .garden import (
+            add_needs_kept_retention,
+            adopt_retention,
+            max_age_too_short,
+            warn_recorded_cidrs,
+        )
 
         name = _required(
             args.name,
@@ -977,7 +1016,9 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             "Installation name: ",
             non_interactive=args.non_interactive,
         )
-        with open_context(state_root, name, inspect_record=warn_recorded_cidrs) as ctx:
+        with open_context(
+            state_root, name, inspect_record=warn_recorded_cidrs, purpose="change"
+        ) as ctx:
             from . import workflow
 
             ctx.verbose = args.verbose
@@ -992,6 +1033,27 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             source = validate_source(args.source or ctx.source)
             _assert_cairn_source(ctx, source)
             _assert_resume_core_options(ctx.state, args)
+            repair = None
+            too_short = False
+            if isinstance(recorded_garden, dict) and workflow._garden_add_incomplete(
+                recorded_garden
+            ):
+                kept = workflow.kept_retention(ctx)
+                if add_needs_kept_retention(recorded_garden["options"], kept):
+                    repair = kept
+                elif kept is None and max_age_too_short(
+                    recorded_garden["options"]["stream"]
+                ):
+                    # No stream was ever made, so nothing holds the setting.
+                    too_short = True
+                    if args.garden_config is None:
+                        raise InstallError(
+                            "Garden cannot start with the recorded stream max_age "
+                            f"{recorded_garden['options']['stream']['max_age']}. Set "
+                            "it to 0 (no limit) or at least 5m in the Garden "
+                            f"configuration, then run resume --name {name} "
+                            "--garden-config with that file"
+                        )
             if args.garden_config is not None:
                 from .garden import (
                     load_options,
@@ -1006,12 +1068,29 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
                 if isinstance(saved, dict) and "expires_at" in saved:
                     require_unexpired(saved)
                 requested = load_options(args.garden_config, ctx.mode, retained=saved)
-                if ctx.state.get("garden", {}).get("origin") == "added":
-                    requested = with_add_defaults(requested)
+                if repair is not None:
+                    requested = with_add_defaults(requested, repair, "resume")
+                    repair = requested["stream"]
+                    saved = {**saved, "stream": repair}
+                elif too_short:
+                    requested = with_add_defaults(requested, None, "resume")
+                    repair = requested["stream"]
+                    saved = {**saved, "stream": repair}
+                elif ctx.state.get("garden", {}).get("origin") == "added":
+                    # Omitted means as recorded: a default or the kept settings.
+                    requested.setdefault("stream", saved["stream"])
                 if not options_match(saved, requested):
                     raise InstallError(
                         "Recorded Garden options differ; resume with the original configuration"
                     )
+            if repair is not None:
+                adopt_retention(
+                    ctx,
+                    repair,
+                    "Garden uses the corrected settings"
+                    if too_short
+                    else "Garden keeps the settings of its kept data",
+                )
             _show_configuration(
                 operation=operation,
                 name=ctx.name,
@@ -1082,6 +1161,7 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         require_existing=retained_only,
         # Retained input already reported on the record during validation.
         inspect_record=None if retained_only else warn_recorded_cidrs,
+        purpose="change",
     ) as ctx:
         from . import workflow
 
@@ -1114,6 +1194,21 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
 def main(
     argv: Sequence[str] | None = None, *, default_source: Path | None = None
 ) -> int:
+    take_lost_output()
+    code = _main(argv, default_source)
+    if reason := take_lost_output():
+        # The operation ran to its end; only what it printed is incomplete.
+        done = "" if code else ". The operation itself finished; only its output is cut"
+        emit(
+            f"{paint('error', 'error', fd=2)} [output_failed]: could not write all "
+            f"output: {reason}{done}",
+            sys.stderr,
+        )
+        return code or 1
+    return code
+
+
+def _main(argv: Sequence[str] | None, default_source: Path | None) -> int:
     operation: str | None = None
     args: argparse.Namespace | None = None
     failed = True
@@ -1126,30 +1221,26 @@ def main(
         return code if code is not None else 0
     except InstallError as error:
         failed = True
-        sys.stdout.flush()
-        print(
-            f"{paint('error', 'error', fd=2)} [{error.code}]: {error}",
-            file=sys.stderr,
-            flush=True,
-        )
+        settle_output(sys.stdout)
+        emit(f"{paint('error', 'error', fd=2)} [{error.code}]: {error}", sys.stderr)
         return 2
     except KeyboardInterrupt:
         failed = True
-        sys.stdout.flush()
+        settle_output(sys.stdout)
         recovery = {
             "blitz": "recovery information retained. Retry blitz with the same name.",
             "garden-remove": "state retained. Run garden-remove again.",
             "garden-upgrade": "state retained. Run garden-upgrade again.",
             "garden-backup": "state retained. Run garden-backup again.",
         }.get(operation or "", "state retained. Use resume.")
-        print(
+        emit(
             f"{paint('error', 'error', fd=2)} [interrupted]: interrupted; {recovery}",
-            file=sys.stderr,
-            flush=True,
+            sys.stderr,
         )
         return 130
     finally:
         _transcript_footer(args, failed=failed)
+        settle_output(sys.stdout)
 
 
 def run() -> None:

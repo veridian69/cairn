@@ -577,10 +577,10 @@ def run(args: argparse.Namespace, state_root: Path) -> int | dict[str, Any]:
     name = _required(
         args.name, "--name", "Installation name: ", non_interactive=args.non_interactive
     )
-    with open_read_context(state_root, name) as readonly:
+    with open_read_context(state_root, name, purpose="change") as readonly:
         garden.warn_recorded_cidrs(readonly.state)
         _mode(readonly)
-    with open_context(state_root, name) as ctx:
+    with open_context(state_root, name, purpose="change") as ctx:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         record = _preconditions(ctx)

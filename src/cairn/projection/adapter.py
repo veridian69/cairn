@@ -1,4 +1,4 @@
-"""Retrieval index adapter protocol (P-38): the closed four-operation
+"""Retrieval index adapter protocol (P-38): the closed three-operation
 contract for the rebuildable retrieval index, and its frozen result values.
 
 Modelled on ``cairn.evidence.adapter`` clause for clause, because the two
@@ -18,7 +18,7 @@ delivery time, per I-68's content-free outbox rows: the fact as it stands
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 from cairn.catalogue.audit import Classification, ScopeSegment, TrustClass
@@ -60,14 +60,23 @@ class FactProjected:
     changed state replaces what the index held."""
 
 
+# What an unserved embedding request says about the next one: nothing gets
+# through for now ("unreachable": a rate limit, a 503 or no connection), or the
+# provider refused this request for its content. Read by delivery alone, to pace
+# itself; never stored, logged or answered.
+ProviderFault = Literal["unreachable", "content"]
+
+
 @dataclass(frozen=True, slots=True)
 class ProjectionFailed:
     """The index refused this fact for a reason of its own — the typed
     domain failure the deliverer records as a retryable attempt rather
     than a crash. ``code`` is a safe lowercase identifier, never text
-    derived from fact content."""
+    derived from fact content. ``fault`` is ``None`` where the index cannot
+    tell, or no provider was involved."""
 
     code: str
+    fault: ProviderFault | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,8 +93,30 @@ class CoverageAudit:
     unidentified: int
 
 
+@dataclass(frozen=True, slots=True)
+class EmbeddingDriftState:
+    """Whether semantic search is held for embedding drift, as the index
+    knows it in memory, for ``diagnose``.
+
+    * ``held``: refused for drift. The other four describe the row that
+      holds: its state, its time, the lowest cosine and that canary's
+      position (the query side's canaries first, then the document side's).
+    * ``not_held``: the index does not refuse search.
+    * ``undetermined``: refused for another reason, or not yet started, so
+      nothing can be said about drift.
+    * ``no_check``: this route has no drift check.
+
+    Never a canary's text or a vector."""
+
+    status: Literal["held", "not_held", "undetermined", "no_check"]
+    drift_state: Literal["pending", "confirmed"] | None = None
+    detected_at: str | None = None
+    similarity: float | None = None
+    canary: int | None = None
+
+
 class CoverageAuditor(Protocol):
-    """Optional fifth capability, outside the closed four-operation
+    """Optional fourth capability, outside the closed three-operation
     protocol: an index that can name the facts its audit refuses.
     The deliverer's startup repair and ``repair-index`` use it when the
     adapter has it and skip repair when it does not.
@@ -105,30 +136,13 @@ class QueryEmbeddingError(Exception):
 
 
 class IndexAdapter(Protocol):
-    """Closed four-operation protocol. The index never authorises
+    """Closed three-operation protocol. The index never authorises
     anything — every result is a candidate for the caller to reconcile
     against the catalogue."""
 
     def project(
         self, state: ProjectedFactState
     ) -> FactProjected | ProjectionFailed: ...
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        """P-82: project several states sharing one partition key.
-
-        The result aligns index-for-index with ``states``. Callers
-        guarantee the shared partition; adapters may assume it. A raised
-        exception is an infrastructure failure for the whole call — the
-        deliverer responds by demoting the chunk to per-fact ``project``
-        calls. It means no result from this call is trustworthy and the
-        underlying store may already be partially applied; ``project_many``
-        is not required to be atomic. Correct recovery depends only on
-        each state's projection being idempotent and resumable when
-        retried individually, which ``project`` already guarantees.
-        """
-        ...
 
     def search(
         self, query: str, limit: int, partition_keys: tuple[str, ...]

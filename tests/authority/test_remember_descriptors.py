@@ -40,7 +40,14 @@ from cairn.authority.mutations import (
     SupersedingIngested,
     _ingest_digest,
 )
-from cairn.catalogue.audit import Classification, TrustClass
+from cairn.catalogue.audit import (
+    ActionKind,
+    ChainKind,
+    Classification,
+    Outcome,
+    TrustClass,
+    parse_canonical_audit_bytes,
+)
 from cairn.catalogue.transactions import (
     Committed,
     FailureCode,
@@ -137,7 +144,7 @@ def test_a_plain_remember_keeps_its_digest_and_is_advised_only_on_postgres(
     advice = [{"fact_id": str(fact), "codes": [DESCRIPTORS_ABSENT]}]
     assert document["result"]["advice"] == advice and wire["advice"] == advice
     assert "supersessions" not in document["result"]
-    assert set(wire) == _PLAIN | {"advice"}
+    assert set(wire) == _PLAIN | {"advice", "fact_indexes"}
 
 
 def test_v1_ingest_is_never_advised(catalogue: Catalogue, tmp_path: Path) -> None:
@@ -159,7 +166,8 @@ def test_a_receipt_stored_without_advice_replays_without_it(
     again = _remember(tmp_path, ("body",), ())
     assert isinstance(again, Replayed)
     assert type(again.value) is AssertionIngested
-    assert set(remember_result(again.value).model_dump()) == _PLAIN
+    wire = remember_result(again.value).model_dump()
+    assert set(wire) == _PLAIN | {"fact_indexes"}
 
 
 def test_well_formed_descriptors_are_committed(
@@ -935,7 +943,7 @@ def test_a_plain_stored_result_keeps_its_canonical_bytes(
     assert bytes(cast(bytes, stored[0])) == expected
 
 
-@pytest.mark.parametrize(
+_MALFORMED = pytest.mark.parametrize(
     "descriptors",
     [
         Descriptors("a legal subject", cast("tuple[str, ...]", None)),
@@ -945,6 +953,9 @@ def test_a_plain_stored_result_keeps_its_canonical_bytes(
     ],
     ids=["questions-none", "identifiers-none", "questions-list", "subject-int"],
 )
+
+
+@_MALFORMED
 def test_the_authority_refuses_a_malformed_internal_value(
     catalogue: Catalogue, tmp_path: Path, descriptors: Descriptors
 ) -> None:
@@ -962,8 +973,30 @@ def test_the_authority_refuses_a_malformed_internal_value(
     assert _facts(tmp_path) == facts
 
 
+@_MALFORMED
+def test_the_authority_checks_a_descriptors_types_itself(
+    monkeypatch: pytest.MonkeyPatch, descriptors: Descriptors
+) -> None:
+    """The types are the authority's own check, not left to the shared
+    rules, which refuse some of these too: here they accept everything."""
+    from cairn.authority.mutations import descriptor_shape_failure
+    from cairn.catalogue import descriptors as rules
+
+    monkeypatch.setattr(rules, "shape_failure", lambda *_: False)
+    assert descriptor_shape_failure(descriptors)
+    assert not descriptor_shape_failure(Descriptors("a legal subject"))
+
+
 @pytest.mark.parametrize(
-    "stored", [{}, "", None, [1], [{"fact_id": "x", "codes": "y"}]]
+    "stored",
+    [
+        {},
+        "",
+        None,
+        [1],
+        # Iterated as a list, this object would give the one legal code.
+        [{"fact_id": str(_KEY), "codes": {DESCRIPTORS_ABSENT: 1}}],
+    ],
 )
 def test_stored_advice_that_is_not_a_list_is_a_corrupt_result(stored: object) -> None:
     from cairn.authority.mutations import _decode_assertion_ingested
@@ -1075,12 +1108,128 @@ def test_descriptor_evidence_without_a_row_is_refused(
     assert caught.value.code == ("custody_reference_invalid")
 
 
+@pytest.mark.parametrize("fact", ["described", "plain"])
+def test_an_ingest_whose_stored_result_was_deleted_is_refused(
+    catalogue: Catalogue, tmp_path: Path, fact: str
+) -> None:
+    """The stored result is the only evidence that a fact had descriptors, so
+    deleting it together with the rows must not pass for an ingest that
+    wrote none. A replay has no result of its own and still verifies."""
+    from test_retrieval import _seed_agent, _seed_catalogue
+
+    from cairn.catalogue.verification import VerificationError
+
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path, segments=())
+    descriptors = (_DESCRIBED,) if fact == "described" else ()
+    committed = _remember(tmp_path, ("a fact",), descriptors)
+    assert isinstance(committed, Committed)
+    assert isinstance(_remember(tmp_path, ("a fact",), descriptors), Replayed)
+    assert _verify(catalogue, tmp_path) is not None
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "DELETE FROM idempotency_records WHERE mutation_id = ?",
+            (str(committed.mutation_receipt.mutation_id),),
+        )
+        if fact == "described":
+            connection.execute("DELETE FROM fact_descriptors")
+    with pytest.raises(VerificationError) as caught:
+        _verify(catalogue, tmp_path)
+    assert caught.value.code == "idempotency_invalid"
+
+
+@pytest.mark.parametrize("row", ["kept", "deleted"])
+@pytest.mark.parametrize("operation", ["promote", "invalidate", "session-commit"])
+def test_a_relabelled_result_does_not_skip_its_descriptor_evidence(
+    catalogue: Catalogue, tmp_path: Path, operation: str, row: str
+) -> None:
+    """Only an ingest records descriptor digests, so a result that bears them
+    under another label disagrees with its chained event. With the label
+    deciding whether to look, deleting the row as well left no trace."""
+    from test_retrieval import _seed_agent, _seed_catalogue
+
+    from cairn.catalogue.verification import VerificationError
+
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path, segments=())
+    described = _remember(tmp_path, ("a described fact",), (_DESCRIBED,))
+    assert isinstance(described, Committed)
+    assert _verify(catalogue, tmp_path) is not None
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "UPDATE idempotency_records SET operation = ? WHERE mutation_id = ?",
+            (operation, str(described.mutation_receipt.mutation_id)),
+        )
+        if row == "deleted":
+            connection.execute("DELETE FROM fact_descriptors")
+    with pytest.raises(VerificationError) as caught:
+        _verify(catalogue, tmp_path)
+    assert caught.value.code == "idempotency_invalid"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"chain_kind": ChainKind.INSTANCE},
+        {"action_kind": ActionKind.ADMINISTRATION},
+        {"action_code": "promote"},
+        {"outcome": Outcome.ERROR},
+        {"reason_code": "idempotent_replay"},
+        {"affected_assertion_ids": (UUID(int=1),)},
+        {"affected_fact_ids": (UUID(int=1),)},
+    ],
+    ids=lambda changes: next(iter(changes)),
+)
+def test_descriptor_evidence_must_agree_with_its_chained_ingest(
+    catalogue: Catalogue, tmp_path: Path, changes: dict[str, object]
+) -> None:
+    from types import SimpleNamespace
+
+    from test_retrieval import _seed_agent, _seed_catalogue
+
+    from cairn.catalogue.verification import (
+        VerificationError,
+        _collect_descriptor_evidence,
+    )
+
+    _seed_catalogue(tmp_path, catalogue=catalogue)
+    _seed_agent(tmp_path, segments=())
+    described = _remember(tmp_path, ("a described fact",), (_DESCRIBED,))
+    assert isinstance(described, Committed)
+    ((data, schema, raw),) = _rows(
+        tmp_path,
+        "SELECT i.result_bytes, i.result_schema, e.canonical_event "
+        "FROM idempotency_records i "
+        "JOIN audit_events e ON e.event_id = i.original_event_id",
+    )
+    result = json.loads(cast(bytes, data))["result"]
+    draft = parse_canonical_audit_bytes(cast(bytes, raw)).draft
+    fields = {name: getattr(draft, name) for name in draft.__dataclass_fields__}
+
+    def collect(schema: object, **changed: object) -> dict[str, str]:
+        evidence: dict[str, str] = {}
+        event = SimpleNamespace(draft=SimpleNamespace(**{**fields, **changed}))
+        _collect_descriptor_evidence(result, schema, event, evidence)  # type: ignore[arg-type]
+        return evidence
+
+    assert list(collect(schema)) == [str(described.value.fact_ids[0])]
+    with pytest.raises(VerificationError, match="idempotency_invalid"):
+        collect(schema, **changes)
+    with pytest.raises(VerificationError, match="idempotency_invalid"):
+        collect("cairn.authority.promotion/v1")
+
+
 def test_an_oversized_timestamp_is_refused_before_any_descriptor_bytes(
     catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review B: the metadata page compares the row's timestamp with the
     fact's in SQL and returns a flag, so a megabyte of timestamp is never
-    transferred, and the page is judged before any range is fetched."""
+    transferred, and the whole page is judged before any range is fetched:
+    the corrupt row sorts after a valid one, whose bytes stay unread too."""
 
     from test_retrieval import _seed_agent, _seed_catalogue
 
@@ -1089,12 +1238,15 @@ def test_an_oversized_timestamp_is_refused_before_any_descriptor_bytes(
 
     _seed_catalogue(tmp_path, catalogue=catalogue)
     _seed_agent(tmp_path, segments=())
-    assert isinstance(_remember(tmp_path, ("body",), (_DESCRIBED,)), Committed)
+    saved = _remember(tmp_path, ("one", "two"), (_DESCRIBED, _DESCRIBED))
+    assert isinstance(saved, Committed)
+    valid, corrupt = sorted(map(str, saved.value.fact_ids))
     name = catalogue.name_of(tmp_path)
     assert name is not None
     with catalogue.tamper(name, "data") as connection:
         connection.execute(
-            "UPDATE fact_descriptors SET recorded_at = ?", ("9" * (1 << 20),)
+            "UPDATE fact_descriptors SET recorded_at = ? WHERE fact_id = ?",
+            ("9" * (1 << 20), corrupt),
         )
     pages: list[list[object]] = []
     original = verification._descriptor_page
@@ -1112,10 +1264,10 @@ def test_an_oversized_timestamp_is_refused_before_any_descriptor_bytes(
     with pytest.raises(VerificationError) as caught:
         _verify(catalogue, tmp_path)
     assert caught.value.code == "custody_reference_invalid"
-    ((row,),) = pages
-    values = cast("tuple[object, ...]", row)
-    assert all(len(repr(value)) < 64 for value in values)
-    assert values[2] == 0
+    (page_rows,) = pages
+    rows = [cast("tuple[object, ...]", row) for row in page_rows]
+    assert all(len(repr(value)) < 64 for row in rows for value in row)
+    assert [(row[0], row[2]) for row in rows] == [(valid, 1), (corrupt, 0)]
 
 
 def test_both_contracts_publish_advice_as_an_optional_non_null_array() -> None:
@@ -1151,8 +1303,9 @@ def test_both_contracts_publish_advice_as_an_optional_non_null_array() -> None:
         assert {"type": "null"} in branches
     tools = json.loads((root / "contracts/cairn-memory-mcp-tools-v2.json").read_text())
     (remember,) = [tool for tool in tools["tools"] if tool["name"] == "remember"]
-    advice = remember["outputSchema"]["$defs"]["RememberResult"]["properties"]["advice"]
-    assert plain(advice) == {
+    result = remember["outputSchema"]["$defs"]["RememberResult"]
+    assert "advice" not in result["required"]
+    assert plain(result["properties"]["advice"]) == {
         "items": {"$ref": "#/$defs/AdviceBody"},
         "title": "Advice",
         "type": "array",

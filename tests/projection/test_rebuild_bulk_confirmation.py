@@ -3,7 +3,6 @@
 import threading
 from datetime import timedelta
 from pathlib import Path
-from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -89,8 +88,6 @@ class ResultsIndex(MemoryIndex):
         self.gate = gate
         self.failures = failures
         self.seen: list[str] = []
-        self.single: list[str] = []
-        self.bulk_sizes: list[int] = []
 
     def _outside_gate(self) -> None:
         assert self.gate.acquire(blocking=False), "adapter called under writer gate"
@@ -103,24 +100,11 @@ class ResultsIndex(MemoryIndex):
 
     def project(self, state: ProjectedFactState) -> FactProjected | ProjectionFailed:
         self._outside_gate()
-        self.single.append(str(state.fact_id))
+        position = len(self.seen)
+        self.seen.append(str(state.fact_id))
+        if position in self.failures:
+            return ProjectionFailed("fixture_failure")
         return super().project(state)
-
-    def project_many(
-        self, states: tuple[ProjectedFactState, ...]
-    ) -> tuple[FactProjected | ProjectionFailed, ...]:
-        self._outside_gate()
-        self.bulk_sizes.append(len(states))
-        results: list[FactProjected | ProjectionFailed] = []
-        for state in states:
-            position = len(self.seen)
-            self.seen.append(str(state.fact_id))
-            results.append(
-                ProjectionFailed("fixture_failure")
-                if position in self.failures
-                else MemoryIndex.project(self, state)
-            )
-        return tuple(results)
 
 
 @pytest.mark.parametrize(
@@ -133,7 +117,7 @@ class ResultsIndex(MemoryIndex):
     ],
 )
 @pytest.mark.postgres
-def test_valid_bulk_response_confirms_only_successes_in_individual_transactions(
+def test_only_successes_are_confirmed_each_in_its_own_transaction(
     tmp_path: Path, failures: set[int]
 ) -> None:
     _seed_facts(tmp_path, 5)
@@ -147,14 +131,11 @@ def test_valid_bulk_response_confirms_only_successes_in_individual_transactions(
         commit=probe,
     )
     index = ResultsIndex(tmp_path, gate, failures)
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path), transactions, index, chunk_size=3
-    )
+    report = _stage_and_deliver(catalogue_store(tmp_path), transactions, index)
     assert [len(group) for group in probe.groups] == [1] * report.delivered
     assert report.delivered == 5 - len(failures)
     assert report.failed == len(failures)
     assert _owed(tmp_path) == {index.seen[position] for position in failures}
-    assert index.single == []
 
 
 @pytest.mark.parametrize(("count", "sizes"), [(501, [500, 1]), (1001, [500, 500, 1])])
@@ -175,61 +156,15 @@ def test_large_staged_rebuild_keeps_each_delivery_batch_bounded(
     )
     stage_rebuild(store.store, store, index, uuid_factory=uuid4)
     for size in sizes:
-        report = deliver_projection_outbox(
-            store, index, clock=lambda: NOW, limit=500, chunk_size=500
-        )
+        report = deliver_projection_outbox(store, index, clock=lambda: NOW, limit=500)
         assert report.delivered == size
     assert [len(group) for group in probe.groups] == [1] * count
     assert set.union(*probe.groups) == set(index.seen)
-    assert index.bulk_sizes == sizes
-    assert not index.single
     assert not _owed(tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["default", "raised", "malformed"])
 @pytest.mark.postgres
-def test_default_and_demotion_keep_individual_transactions(
-    tmp_path: Path, mode: str
-) -> None:
-    _seed_facts(tmp_path, 3)
-    gate = threading.Lock()
-    probe = CommitProbe()
-
-    class DemotingIndex(ResultsIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            self._outside_gate()
-            assert mode != "default", "default must not call bulk"
-            if mode == "raised":
-                raise RuntimeError("fixture bulk failure")
-            # A tempting success prefix does not authorise any confirmation.
-            return cast(
-                tuple[FactProjected | ProjectionFailed, ...],
-                (FactProjected(), None, FactProjected()),
-            )
-
-    index = DemotingIndex(tmp_path, gate, set())
-    store = CatalogueTransactions(
-        catalogue_store(tmp_path),
-        writer_gate=gate,
-        clock=lambda: NOW,
-        uuid_factory=uuid4,
-        commit=probe,
-    )
-    report = _stage_and_deliver(
-        catalogue_store(tmp_path),
-        store,
-        index,
-        chunk_size=1 if mode == "default" else 3,
-    )
-    assert report.delivered == 3
-    assert len(index.single) == 3
-    assert [len(group) for group in probe.groups] == [1, 1, 1]
-
-
-@pytest.mark.postgres
-def test_unreadable_fact_retains_obligation_alongside_bulk_successes(
+def test_unreadable_fact_retains_obligation_alongside_successes(
     tmp_path: Path,
 ) -> None:
     _seed_facts(tmp_path, 3)
@@ -252,14 +187,14 @@ def test_unreadable_fact_retains_obligation_alongside_bulk_successes(
         uuid_factory=uuid4,
         commit=probe,
     )
-    report = _stage_and_deliver(catalogue_store(tmp_path), store, index, chunk_size=3)
+    report = _stage_and_deliver(catalogue_store(tmp_path), store, index)
     assert (report.delivered, report.failed, report.remaining) == (3, 0, 1)
     assert [len(group) for group in probe.groups] == [1, 1, 1]
     assert _owed(tmp_path) == {bad_id}
 
 
 @pytest.mark.postgres
-def test_large_library_interruption_can_retain_more_than_500_successes(
+def test_an_interrupted_large_run_keeps_every_confirmed_success(
     tmp_path: Path,
 ) -> None:
     _seed_facts(tmp_path, 1001)
@@ -274,13 +209,13 @@ def test_large_library_interruption_can_retain_more_than_500_successes(
         commit=probe,
     )
     with pytest.raises(KeyboardInterrupt):
-        _stage_and_deliver(
-            catalogue_store(tmp_path), store, index, limit=1001, chunk_size=1001
-        )
-    assert index.bulk_sizes == [1001]
+        _stage_and_deliver(catalogue_store(tmp_path), store, index, limit=1001)
     assert [len(group) for group in probe.groups] == [1] * 502
-    assert _owed(tmp_path) == set(index.seen[501:])
-    assert len(_owed(tmp_path)) == 500
+    # The last one's confirmation was lost with the interruption.
+    assert len(index.seen) == 502
+    owed = _owed(tmp_path)
+    assert len(owed) == 500
+    assert owed.isdisjoint(index.seen[:501]) and index.seen[501] in owed
 
 
 @pytest.mark.postgres
@@ -290,17 +225,19 @@ def test_confirmation_preserves_exact_other_kind_row(tmp_path: Path) -> None:
     custody: list[tuple[object, ...]] = []
 
     class OtherKindIndex(ResultsIndex):
-        def project_many(
-            self, states: tuple[ProjectedFactState, ...]
-        ) -> tuple[FactProjected | ProjectionFailed, ...]:
-            result = super().project_many(states)
+        def project(
+            self, state: ProjectedFactState
+        ) -> FactProjected | ProjectionFailed:
+            result = super().project(state)
+            if custody:
+                return result
             # Insert after enqueue's intentionally unchanged supersession.
             with catalogue_rows.write(tmp_path) as connection:
                 connection.execute(
                     "INSERT INTO projection_outbox "
                     "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
                     "VALUES (?, 'fact-ingested', ?, ?, '2026-08-08T12:00:00.000000Z', 7)",
-                    (str(uuid4()), str(states[0].fact_id), str(uuid4())),
+                    (str(uuid4()), str(state.fact_id), str(uuid4())),
                 )
                 custody.extend(
                     connection.execute(
@@ -316,12 +253,7 @@ def test_confirmation_preserves_exact_other_kind_row(tmp_path: Path) -> None:
         clock=lambda: NOW,
         uuid_factory=uuid4,
     )
-    assert (
-        _stage_and_deliver(
-            catalogue_store(tmp_path), store, index, chunk_size=3
-        ).delivered
-        == 3
-    )
+    assert _stage_and_deliver(catalogue_store(tmp_path), store, index).delivered == 3
     assert catalogue_rows.rows(tmp_path, "SELECT * FROM projection_outbox") == custody
     assert len(custody) == 1
 
@@ -347,7 +279,7 @@ def test_commit_interruption_observes_actual_persistence_and_restart_heals(
         CatalogueTransactionError if failure is CommitAmbiguity else failure
     )
     with pytest.raises(expected_error) as caught:
-        _stage_and_deliver(catalogue_store(tmp_path), store, index, chunk_size=2)
+        _stage_and_deliver(catalogue_store(tmp_path), store, index)
     if isinstance(caught.value, CatalogueTransactionError):
         assert caught.value.code == "commit_outcome_unknown"
     # The failed acknowledgement did not roll back the committed delete.

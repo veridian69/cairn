@@ -1,9 +1,15 @@
 import pytest
 
-from cairn.transports.memory.models import RememberRequest
+from cairn.transports.memory.models import (
+    EvidenceWindowRequest,
+    RecallPageRequest,
+    RecallRequest,
+    RememberRequest,
+)
 from cairn.transports.memory.translation import remember_command
 from cairn.transports.v1.parsing import WireRejection
 from cairn.transports.v1.translation import validated
+from cairn.transports.v1.wire import WireModel
 
 
 def test_remember_forces_authenticated_candidate_claim() -> None:
@@ -57,3 +63,25 @@ def test_disagreement_context_flags_are_required_in_the_wire_contract() -> None:
     for field in ("has_disagreement", "disagreement_context_incomplete"):
         assert field in schema["required"]
         assert "default" not in schema["properties"][field]
+
+
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        (RecallRequest, {}),
+        (RecallPageRequest, {}),
+        (EvidenceWindowRequest, {"evidence_id": "x"}),
+    ],
+)
+def test_a_refused_query_is_not_kept_by_the_exception(
+    model: type[WireModel], extra: dict[str, object]
+) -> None:
+    body: dict[str, object] = {
+        "scope": {"realm": "acme", "segments": []},
+        "query": "private words \ud800",
+        **extra,
+    }
+    with pytest.raises(WireRejection) as caught:
+        validated(model, body)
+    assert (caught.value.rule, caught.value.field_path) == ("invalid_value", "query")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None

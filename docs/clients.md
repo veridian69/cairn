@@ -1,6 +1,6 @@
 # Cairn client guide
 
-**Last updated:** 6 December 2026.
+**Last updated:** 22 December 2026.
 
 This guide is for software calling one Cairn v0.1 instance through REST or
 MCP. Operators deploying or backing up an instance should use the
@@ -35,11 +35,11 @@ operation.
 
 ## Moving to the memory v2 surface
 
-Cairn v2.0.6 and v3.0.0 serve memory under `/memory/v2` (MCP at
+Cairn v2.0.6 and every v3 release serve memory under `/memory/v2` (MCP at
 `/memory/v2/mcp`, contract identity `cairn.memory/v2`). A client still
 pointing to `/memory/v1` receives 404. The core contract remains at `/v1`.
 
-From v2.0.6 to v3.0.0 the core digests are identical. Update any pins
+From v2.0.6 to v3.2.0 the core digests are identical. Update any pins
 for the regenerated [memory REST](../contracts/cairn-memory-openapi-v2.json)
 and [memory MCP](../contracts/cairn-memory-mcp-tools-v2.json) contracts.
 When moving from a release that only serves memory v1, also check the
@@ -66,10 +66,13 @@ authenticated `POST /memory/v2/diagnose` returns `contract_identity`
 `cairn.memory/v2`, and `POST /memory/v1/recall` returns 404.
 
 Take and verify a [PostgreSQL backup bundle](operations/backup-restore.md)
-with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6
-and v3.0.0. Once v3 writes a `cairn.audit/v2` event, a release that only
-reads `cairn.audit/v1` refuses the catalogue at startup. To return to that
-release, restore the pre-upgrade bundle with its original version in a
+with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6,
+v3.0.x and v3.1.x. v3.2.0 has a later one and refuses the catalogue until
+`cairn store migrate` has run with Cairn stopped (see
+[Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version));
+earlier releases refuse a migrated catalogue. Once v3 writes a
+`cairn.audit/v2` event, a release that only reads `cairn.audit/v1` refuses the
+catalogue at startup. To return to that release, restore the pre-upgrade bundle with its original version in a
 replacement database, then restore the previous caller URLs and pins.
 Retain the upgraded database until the replacement passes its checks.
 The restored database contains the data as it stood at the backup boundary.
@@ -103,28 +106,82 @@ Any old client that validates the closed hit schema will reject these reads
 when a hit lists visible predecessors, even if ordinary `correct` created the
 link before the upgrade. Existing writes, including plain `remember` and
 `correct`, still accept their old requests. `correct` returns its old receipt
-shape, while a newly committed `remember` carries `advice` as described
-below. Operator accepted this breaking transition on 3 December 2026 in place of
+shape, while `remember` returns a short receipt as described below. Operator accepted this breaking transition on 3 December 2026 in place of
 version negotiation.
 
 Descriptors (`subject`, `questions`, `identifiers` on `remember`) change two
 more reads. Upgrade the same clients to accept a `history` response with and
 without `descriptors`, and a `remember` result with and without `advice`.
-Every newly committed `remember` result, a plain one included, carries
-`advice`, naming each new fact saved without `questions`
-with `descriptors_absent`, or `[]` when every new fact has questions; a
-replay returns the result as stored, without `advice` if it was stored
-before the field. A successful result can be up to about 40 KB at the
-largest legal batch, so raise any 16 KiB read limit for it. So a
-plain `remember` from an old client that validates the closed receipt
-schema fails its check although the facts were saved; do not let such a
-client retry with a new key. A `history` that discloses a fact with
+A newly committed `remember` result carries `advice` only when the
+request sets `advise` to true, naming each new fact saved without
+`questions` with `descriptors_absent`, or `[]` when every new fact has
+questions; a replay returns `advice` as stored, or none if none was. An older server refuses a request that sends `advise`, as an
+unknown field. A successful result can be up to about 40 KB at the
+largest legal batch, so raise any 16 KiB read limit for it. A replay of
+a plain `remember` committed before `advise` existed still carries
+`advice`, so an old client that validates the closed receipt schema fails
+its check on it although the facts were saved; do not let such a client
+retry with a new key. A `history` that discloses a fact with
 descriptors is likewise rejected by an old client that validates the closed
 history schema. After upgrading the server, check `remember` with
 and without descriptors and `history` of a fact that has them through the
 upgraded clients. Operator accepted both breaking changes on 4 December 2026.
 
-The same order covers the recall response shape. Every `recall`
+For an existing PostgreSQL database on the v2.0.6 baseline, keep the verified
+pre-upgrade bundle, migrate the catalogue as above when moving to v3.2.0 or
+later, and follow the server and caller rollback order above. A database made
+against an earlier preview baseline can be refused with
+`catalogue_definition_mismatch`. See
+[Schema versions](operations/postgres-store.md#schema-versions) for baseline
+compatibility and the
+[PostgreSQL store setup](operations/postgres-dba.md#provision-a-team-postgresql-database-for-cairn)
+for a fresh database.
+
+### Short `remember` receipts
+
+A `remember` request that sends no new field is accepted as before, but its
+success envelope is now short: `outcome`, `result` and `audit_sequence`, with
+`fact_ids` and `fact_indexes` in `result`, `evidence_id` only when
+`evidence_payload` was sent and `advice` only as described above. To get
+`mutation_receipt`, `audit_receipt`, `result.assertion_id`,
+`result.supersessions` and an `evidence_id` that is null when there is none,
+send `full_receipts: true`. Refusals and failures are unchanged, and so are
+the other operations and `/v1/ingest`.
+
+A client that validates the closed success schema has to change in one of two
+ways, and rejects every successful `remember` until it does, although the
+facts were saved. Do not let it retry with a new key.
+
+- To keep reading the receipts: send `full_receipts: true` and accept the new
+  `result.fact_indexes`.
+- Otherwise: accept the short envelope. Accept the old one too while any
+  server is still on an earlier release.
+
+An older server refuses `full_receipts` as an unknown field, before it saves
+anything or uses the key, so the same key can be sent again without the
+field. The Python client does this by itself, so it still upgrades first.
+Any other client should start sending the field after the server upgrade.
+
+`fact_indexes[i]` is the position in the request's `facts` that `fact_ids[i]`
+was saved from. It is null when the request held several identical facts
+(same body, validity, descriptors and `supersedes`), since nothing then says
+which is which. An earlier release does not send the field, and its
+`fact_ids` are in no useful order. A replay carries the indexes too, for
+writes committed by an earlier release as well: the server matches the saved
+facts to the request, because the stored result does not hold the order.
+
+`audit_sequence` is this call's event in the realm's audit chain. A caller
+with `audit-read` gets that event, with its `mutation_id`, `command_digest`
+and `event_id`, from `POST /v1/read-audit-events` with `after_sequence` one
+lower and `limit` 1. No operation looks a write up by `mutation_id`. A caller
+without `audit-read` repeats the call with the same key and
+`full_receipts: true`: it is outside the idempotency digest, so the result is
+a replay with the original `mutation_receipt`. The `audit_receipt` of a
+replay, like its `audit_sequence`, is the replay's own event.
+
+### The recall response shape
+
+The client-first order at the top of this section covers it. Every `recall`
 response from the upgraded server carries `omitted`: `not_returned`,
 `budget_skipped` and `skipped_higher_ranked`, counted over facts the caller
 may read. An old client that validates the closed recall packet rejects every
@@ -192,6 +249,32 @@ higher than the lowest returned score. Legacy packets are unchanged: they may no
 After the upgrade, check one
 `recall` with a budget too small for every hit through the upgraded clients.
 
+From v3.2.0, `diagnose` shows the embedding drift state to a caller that sends
+`include_embedding_drift` `true`. This sets no upgrade order. Without that
+field the answer keeps its shape in every state, so a v3.1.x Python client,
+Garden and installer still accept it while semantic search is held for drift. A
+server before v3.2.0 refuses the field (`invalid_request`, `unknown_field`), so
+send it only to a server that has it; the Python client does not send it unless
+asked. See [the client guide](shared-memory-client.md#embedding-drift-state).
+
+From v3.2.0, one `recall` with `max_hit_bytes` searches at most 4,194,304 body
+bytes to choose excerpts. When that leaves eligible facts out, `omitted`
+carries `excerpt_skipped`, how many; absent means none. It takes megabytes of
+long bodies in one ranking to reach. These facts are not in `budget_skipped`,
+and `best_skipped_score` and `skipped_higher_ranked` cover them too. Read them
+with `recall-page`: neither a larger budget nor a `recall` without
+`max_hit_bytes` brings them back. The field sets no upgrade order: every
+other `recall` keeps its shape, and a v3.1.x client refuses only a packet that carries the field (`object_fields`), which it can
+avoid by not sending `max_hit_bytes`. A client from v3.2.0 accepts both.
+`suggest` never sends `max_hit_bytes`, so the bound does not affect it.
+
+Also from v3.2.0, `recall` accepts `detail`, only with the value `brief`: each
+hit is then `fact_id`, `trust` and the body or excerpt, with
+`has_disagreement`, `superseded_by`, `invalidated_at`, `valid_from`,
+`valid_to` or `classification` (only `restricted`) only when it applies, and no disagreement or resolution records.
+Only a request that sends `detail` gets such hits, so it sets no upgrade order
+for clients; a server older than v3.2.0 refuses the field as `invalid_request`.
+
 Breaking change: `recall`, and the first page of `recall-page`, refuse a query
 worded as a question. A query is question-shaped when, trimmed, it ends with
 `?` or its first word is one of who, whom, whose, what, when, where, why, how,
@@ -213,15 +296,6 @@ language model, such as hooks and evaluation scripts, should send
 `as_given` `true`; the Python `MemoryClient.recall` and `recall_page` take an
 `as_given` argument, default `False`. `suggest`, `history` and
 `evidence-window` are unchanged.
-
-For an existing PostgreSQL database on the v2.0.6 baseline, keep the verified
-pre-upgrade bundle and follow the server and caller rollback order above. A
-database made against an earlier preview baseline can be refused with
-`catalogue_definition_mismatch`. See
-[Schema versions](operations/postgres-store.md#schema-versions) for baseline
-compatibility and the
-[PostgreSQL store setup](operations/postgres-dba.md#provision-a-team-postgresql-database-for-cairn)
-for a fresh database.
 
 ## Credentials
 
@@ -541,7 +615,9 @@ REST failures use one stable envelope:
 {"failure":{"code":"...","message":"...","retry":"...","correlation_id":"..."}}
 ```
 
-Only `invalid_request` and `secret_rejected` may include bounded `detail`.
+Only `invalid_request` and `secret_rejected` may include bounded `detail`. For
+`secret_rejected` it names the policy, the rule and the path of the refused
+field, for a read as for a write, and never the text.
 Clients should branch on `failure.code` and `failure.retry`, never the prose
 message. The closed codes are:
 
@@ -555,6 +631,25 @@ Authentication failures deliberately do not reveal whether the credential,
 principal or grant exists. A denied or failed call still appends an audit
 event, so blind retries are both noisy and durable. Retry only when the
 returned retry class permits it; preserve the idempotency key for a mutation.
+
+An `internal_error` with retry `same-request` means that the write is
+committed, or may be, or that the connection dropped at the commit: repeat the
+call to find out. Use the same idempotency key and identical arguments, never a
+new key. The repeat returns the stored result or performs what is missing, and
+writes nothing twice. Repeat once: if that fails in the same way, stop and
+report the correlation ID, because the server sets no limit on repeats and each
+one can add an audit event. The repeat can also be refused, for example when a
+grant has been revoked meanwhile, or when the call revoked the only grant that
+allowed it; a refusal does not say whether the write is committed.
+
+A repeated `issue-credential` that answers `replayed` has no plaintext, which
+is never stored: revoke that credential and issue another. A `turn-commit` may
+be committed in part, and until a repeat succeeds its observations may not be
+saved. `session-read` with the `turn_id` confirms the turn once its state is
+`committed`, or `skipped` when there was nothing to save.
+
+An `internal_error` with retry `never` on a mutation means that this call did
+not commit the write. An earlier call with the same key may have.
 
 ## MCP clients
 

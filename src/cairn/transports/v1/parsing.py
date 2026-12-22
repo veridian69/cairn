@@ -66,15 +66,30 @@ class WireRejection(Exception):
     Carries the refined HTTP status (I-73), the wire rule identity and the
     field path the ``invalid_request`` ``detail`` will name — never the
     submitted content, and never more than ``_FIELD_PATH_MAX_CHARACTERS``
-    of a caller-authored key name. The exception message is
-    ``wire rejection: <rule>`` — the rule identity and nothing else.
+    of a caller-authored key name. A lone surrogate in such a name is
+    written as its ``\\udXXX`` escape, since a response holding one cannot
+    be encoded. The exception message is ``wire rejection: <rule>`` — the
+    rule identity and nothing else.
     """
 
     def __init__(self, status: int, rule: str, field_path: str) -> None:
         self.status = status
         self.rule = rule
-        self.field_path = field_path[:_FIELD_PATH_MAX_CHARACTERS]
+        self.field_path = field_path.encode("utf-8", "backslashreplace").decode(
+            "utf-8"
+        )[:_FIELD_PATH_MAX_CHARACTERS]
         super().__init__(f"wire rejection: {rule}")
+
+
+def encodable(text: str) -> bool:
+    """Whether text decoded from JSON has a UTF-8 form. A lone surrogate is
+    legal as a JSON escape and has none, so nothing holding one can be
+    stored or sent back."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 async def admit_body(request: Request) -> dict[str, object]:
@@ -97,10 +112,20 @@ async def admit_body(request: Request) -> dict[str, object]:
         if len(received) > MAX_REQUEST_BYTES:
             raise WireRejection(413, RULE_BODY_TOO_LARGE, "body")
 
+    # Both decoders' exceptions hold the whole body, so neither refusal is
+    # raised inside its handler, where the exception would stay its context.
+    # Nor may this frame go on naming it: that is a cycle, which would keep
+    # the body alive until the cyclic collector runs.
+    refusal: WireRejection | None = None
     try:
         text = bytes(received).decode("utf-8")
     except UnicodeDecodeError:
-        raise WireRejection(400, RULE_INVALID_ENCODING, "body") from None
+        refusal = WireRejection(400, RULE_INVALID_ENCODING, "body")
+    if refusal is not None:
+        try:
+            raise refusal
+        finally:
+            del refusal
 
     try:
         parsed: object = json.loads(
@@ -118,7 +143,12 @@ async def admit_body(request: Request) -> dict[str, object]:
         # ``ValueError``. Both are well-formed-looking bodies inside the
         # 2 MiB cap, and both must refuse here rather than escape the
         # fail-before-custody boundary as an unhandled exception.
-        raise WireRejection(400, RULE_MALFORMED_JSON, "body") from None
+        refusal = WireRejection(400, RULE_MALFORMED_JSON, "body")
+    if refusal is not None:
+        try:
+            raise refusal
+        finally:
+            del refusal
 
     if type(parsed) is not dict:
         raise WireRejection(400, RULE_BODY_NOT_OBJECT, "body")

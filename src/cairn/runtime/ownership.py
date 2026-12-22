@@ -49,10 +49,13 @@ import importlib
 import os
 import re
 import socket
+import ssl
+import struct
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Final
@@ -80,6 +83,8 @@ from cairn.runtime.lease import STORE_REFUSALS as STORE_REFUSALS
 from cairn.runtime.lease import LeaseError
 
 if TYPE_CHECKING:
+    from cryptography import x509
+
     from cairn.catalogue.pg_lease import PostgresLease
     from cairn.catalogue.pg_migration import PgLogin, Roles, Secret
     from cairn.catalogue.postgres_store import PostgresStore
@@ -695,3 +700,93 @@ class _Admission[T]:
         if block is None:
             return None
         return block.__exit__(exc_type, exc_value, traceback)
+
+
+# --- The store's TLS certificates at start -----------------------------------------
+
+STORE_CERTIFICATE_TIMEOUT_S: Final = 2.0
+# PostgreSQL's SSLRequest: length 8, then the code 1234 5679.
+_SSL_REQUEST: Final = struct.pack("!ii", 8, 80877103)
+
+
+def server_certificate(login: PgLogin, timeout: float) -> x509.Certificate | None:
+    """The certificate the store presents, read by one TLS handshake made
+    as libpq makes it: to ``hostaddr``, with the SSLRequest negotiation,
+    TLS 1.2 or later, verified against ``sslrootcert`` and, for
+    ``verify-full``, for ``host``. No startup message is sent, so nothing
+    is authenticated; the close is announced, so the server logs nothing.
+    None when the server declines TLS."""
+    from cryptography import x509
+
+    parameters = dict(login.parameters)
+    # Construct the context directly: create_default_context also reads
+    # SSLKEYLOGFILE, and the store's connections disable key logging.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=parameters["sslrootcert"])
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = parameters["sslmode"] == "verify-full"
+    address = (parameters["hostaddr"], login.port)
+    with socket.create_connection(address, timeout=timeout) as raw:
+        raw.sendall(_SSL_REQUEST)
+        if raw.recv(1) != b"S":
+            return None
+        tls = context.wrap_socket(raw, server_hostname=login.host)
+        try:
+            der = tls.getpeercert(binary_form=True)
+            try:
+                tls.unwrap()
+            except (OSError, ValueError):
+                pass
+        finally:
+            tls.close()
+    return None if der is None else x509.load_der_x509_certificate(der)
+
+
+def store_certificate_warnings(
+    login: PgLogin,
+    now: datetime,
+    *,
+    probe: Callable[[PgLogin, float], x509.Certificate | None] = server_certificate,
+) -> list[tuple[str, x509.Certificate | None]]:
+    """The store's TLS certificates that ``serve`` warns of at start:
+    ``("server", certificate)`` when the server's is expiring and
+    ``("ca", certificate)`` for each CA in ``sslrootcert`` that issued it and
+    is expiring (``pg_secrets.leaf_expiring`` and ``ca_expiring``); with
+    ``None`` for one that could not be read. When the server's could not be
+    read, every CA in the file is judged. Nothing for ``sslmode`` without
+    verification, which names no CA. Never raises an ``Exception``: the
+    check is a warning and does not stop the start."""
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
+
+    from cairn.catalogue.pg_secrets import ca_expiring, leaf_expiring
+
+    parameters = dict(login.parameters)
+    if parameters.get("sslmode") not in {"verify-ca", "verify-full"}:
+        return []
+    found: list[tuple[str, x509.Certificate | None]] = []
+    leaf: x509.Certificate | None
+    try:
+        leaf = probe(login, STORE_CERTIFICATE_TIMEOUT_S)
+    except Exception:
+        leaf = None
+    if leaf is None:
+        found.append(("server", None))
+    elif leaf_expiring(leaf, now):
+        found.append(("server", leaf))
+    try:
+        roots = x509.load_pem_x509_certificates(
+            Path(parameters["sslrootcert"]).read_bytes()
+        )
+    except Exception:
+        found.append(("ca", None))
+        return found
+    for root in roots:
+        if leaf is not None:
+            try:
+                leaf.verify_directly_issued_by(root)
+            except (ValueError, TypeError, InvalidSignature):
+                continue
+        if ca_expiring(root, now):
+            found.append(("ca", root))
+    return found

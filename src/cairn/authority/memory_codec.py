@@ -8,7 +8,21 @@ from uuid import UUID
 
 from cairn.authority.custody import IngestedProvenance, PromotedProvenance
 from cairn.authority.memory_types import MemoryFact, MemoryHistory, RecallOmitted
+from cairn.catalogue.audit import Classification
 from cairn.catalogue.timestamps import canonical_timestamp
+
+# What a brief hit keeps, each only when set. The times are there because a
+# reader must not take a withdrawn or time-limited fact for a standing one.
+_BRIEF_FIELDS = (
+    "fact_id",
+    "trust",
+    "body",
+    "excerpt",
+    "body_bytes",
+    "valid_from",
+    "valid_to",
+    "invalidated_at",
+)
 
 
 def memory_value(value: object) -> object:
@@ -44,6 +58,17 @@ def memory_value(value: object) -> object:
                 "end": value.excerpt.end,
             }
             fact["body_bytes"] = value.body_bytes
+        if value.brief:
+            brief = {
+                name: fact[name] for name in _BRIEF_FIELDS if fact.get(name) is not None
+            }
+            if value.has_disagreement:
+                brief["has_disagreement"] = True
+            if value.superseded_by is not None:
+                brief["superseded_by"] = str(value.superseded_by)
+            if value.fact.classification is Classification.RESTRICTED:
+                brief["classification"] = Classification.RESTRICTED.value
+            return brief
         provenance = value.fact.provenance
         ingested = provenance if isinstance(provenance, IngestedProvenance) else None
         promoted = provenance if isinstance(provenance, PromotedProvenance) else None
@@ -81,6 +106,13 @@ def memory_value(value: object) -> object:
             "folded": [str(identity) for identity in value.folded],
             "subject_capped": value.subject_capped,
             "best_skipped_score": value.best_skipped_score,
+            # Absent rather than 0, so a recall within the search bound shows
+            # what it always did.
+            **(
+                {"excerpt_skipped": value.excerpt_skipped}
+                if value.excerpt_skipped
+                else {}
+            ),
         }
     if isinstance(value, MemoryHistory) and not value.descriptors:
         # Absent rather than empty, so a history without descriptors shows

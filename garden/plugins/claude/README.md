@@ -73,6 +73,10 @@ A default identity that is already connected in another session gives a
 disconnected session. Its `status` tool says to set `GARDEN_IDENTITY` to
 connect as another identity.
 
+If another machine takes the identity over from a connected session, that
+session becomes status-only until it reconnects. See
+[When another session takes over the identity](../../README.md#when-another-session-takes-over-the-identity).
+
 ## Garden home
 
 `GARDEN_HOME` selects the home. It must be an absolute path. If it is unset,

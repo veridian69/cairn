@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/veridian69/cairn/garden/internal/config"
 	"github.com/veridian69/cairn/garden/internal/maintenance"
 	"github.com/veridian69/cairn/garden/internal/transport"
 	"golang.org/x/sys/unix"
@@ -66,6 +68,9 @@ func (c HostConfig) validate() (time.Duration, error) {
 	}
 	if err != nil || age < 0 || c.Stream.MaxBytes < 0 {
 		return 0, errors.New("Garden retention must use a nonnegative duration and byte limit")
+	}
+	if age != 0 && age < config.MinStreamMaxAge {
+		return 0, fmt.Errorf("Garden stream max_age must be 0 (no limit) or at least %s, not %s", config.MinStreamMaxAge, c.Stream.MaxAge)
 	}
 	return age, nil
 }

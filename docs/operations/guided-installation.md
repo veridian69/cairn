@@ -12,7 +12,9 @@ An installation can also manage a shared Garden server. Add
 the [managed Garden guide](managed-garden.md) covers TLS, participant credentials,
 remote adapters and the same preserving recovery/removal lifecycle.
 
-This installer does not upgrade or adopt an existing installation. Its
+This installer does not upgrade or adopt an existing installation. To move one
+to a release with a later catalogue schema, replace it from a backup:
+[Upgrading a guided installation](postgres-store.md#a-guided-installation). Its
 `disposable` and `native` modes, and with them its macOS support, were removed
 in v3.0.0; see
 [Disposable and native modes were removed](#disposable-and-native-modes-were-removed).
@@ -217,6 +219,37 @@ SQLite, this installer keeps refusing it, and the installation is still
 operated and removed with the Cairn 2.x installer. An installation made by
 this installer is always a new one.
 
+## Never use a 2.x installer on a 3.x installation
+
+Do not run the `cairn-install` from Cairn 2.x on an installation made by
+Cairn 3.x. Both use the same default state root and the 2.x installer does not
+recognise a 3.x record as foreign, so check which checkout you are in before
+`rollback` or `blitz`. This is what v2.0.6 does with one:
+
+- `status` works and changes nothing.
+- `rollback` is refused: `recorded Docker volume is missing`. The record then
+  says `failed`; run the 3.x `resume`.
+- `blitz` normally stops with `Recorded Docker volume ownership is malformed`.
+  It has deleted nothing, and Cairn keeps running, but the record now says
+  `blitzing`: the 3.x `resume` and `rollback` refuse with
+  `This instance is being deleted`.
+- `blitz` on a record that lists no volumes (tried with the list emptied by
+  hand) reports `deleted`. It removes the installation directory with the
+  database passwords, but leaves the volumes `cairn-install-NAME_pgdata` and
+  `cairn-install-NAME_store-secrets`. No record names them any more; remove
+  them with `docker volume rm`.
+
+To get an installation back after the `malformed` refusal, do not run `blitz`
+again: the 3.x `blitz` would finish the deletion. Copy `state.json` from the
+installation's directory under the state root, then change its top-level
+`"status": "blitzing"` to `"status": "failed"` and keep the file's mode
+`0600`. Then run the 3.x `resume`. If it refuses because a Garden command is in
+progress, run the command it names again, with that command's original options.
+This was tried with and without Garden, and with an unfinished
+`garden-upgrade`; other unfinished Garden commands were not tried. Do this
+only if that 2.x refusal set the status, never after a 3.x `blitz`, which may
+already have deleted something.
+
 ## Output and diagnostics
 
 The default display is deliberately quiet: it shows the chosen configuration,
@@ -316,6 +349,22 @@ ambiguous post-commit result stops for explicit credential recovery; it does
 not silently bootstrap again or issue a replacement.
 Docker logging is disabled for the credential-minting one-off on first install
 and on restore. Compose still passes its output to the installer's private capture.
+
+If you interrupt the installer while that one-off runs, it waits up to 30
+seconds for the one-off to finish, so that the credential is captured and
+`resume` can use it. A second interrupt ends the wait. The installer then
+removes the one-off (`cairn-install-NAME-mint`) before it exits. If the
+installer itself was killed, the next `resume` or `rollback` gives a one-off
+that is still running the same 30 seconds and then removes it. Closing the
+terminal counts as one interrupt, and losing only the output, for example a
+pipe to `tee`, does not stop the installer: `commands.log` stays complete. A
+one-off cut off after it added the administrator but before it printed the
+credential still ends in `needs_credential_recovery`.
+
+The capture stays until `blitz` deletes the installation. `resume` after
+`rollback` compares it with `admin.token` and refuses without it, and it holds
+the identifiers needed to revoke a lost credential. It contains the same token
+as `admin.token`, in the same private directory: protect both alike.
 
 If the error is `needs_credential_recovery`, first use `rollback` with the same
 name to stop owned services. Keep the whole private installation directory.
@@ -477,6 +526,8 @@ FalkorDB) still appears in `ls` and `status` as `Attic plus semantic search`.
 This installer refuses every operation that would change it, with
 `semantic_removed`; roll it back or blitz it with the `cairn-install` from
 Cairn 2.x.
+A Docker installation recorded on SQLite is refused the same way, with
+`store_removed`; see [The SQLite store was removed](#the-sqlite-store-was-removed).
 Any other Docker installation made by Cairn 2.x has a
 configuration with a `graphiti:` block, which Cairn 3 refuses to load. This
 installer refuses to rewrite that configuration, with `graphiti_removed`;
@@ -493,6 +544,17 @@ Resume after correcting the reported problem:
 ```sh
 ./cairn-install resume --name notes
 ```
+
+When a new installation is refused for a reason `resume` would only meet again,
+such as rootless Docker, the summary gives the `blitz` command that removes the
+record instead. Nothing has been installed at that point.
+
+A command refuses a record with a damaged field it needs, before it changes
+the installation; repair `state.json` and run it again. `rollback` needs only
+what stopping the services reads and `blitz` only what deletion reads. `blitz`
+also compares the recorded resources with Docker before it marks the
+installation as being deleted, so a refusal at that point leaves `resume` and
+`rollback` available.
 
 Resume requires the recorded source path and installation-relevant source
 content to remain unchanged. It reuses the same run UUID, Cairn instance UUID,
@@ -567,7 +629,8 @@ A backup bundle of a guided installation, taken as
 [backup and restore](backup-restore.md#in-a-guided-installation) describes,
 restores only as a new installation that takes the bundle's instance ID.
 The installer provisions pgvector 0.8.7 in `public`. The bundle must match
-that version and schema and the catalogue baseline. Guided restore recovers
+that version and schema, and its catalogue schema version must be one the
+installing release packages; an earlier one is migrated. Guided restore recovers
 catalogue custody and Attic. The installer has no semantic search option.
 For v2.0.x bundles, see the
 [guided upgrade restore](../install.md#restore-into-a-new-guided-installation).
@@ -616,8 +679,11 @@ Read what it brings back before you run it:
   installer chooses and records before it mints, so a backup of a
   restored installation restores again under another label.
 
-Keep beside each bundle a checkout of the Cairn source version that took
-it: a bundle restores only with the same packaged migrations. The bundle's
+Keep beside each bundle a note of the Cairn release that took it: a bundle
+restores with any release that packages its migration history, which
+migrates it forward if the release's schema is later; a release whose
+packaged history ends before the bundle's refuses it (`bundle_incompatible`).
+The bundle's
 files must be owned by the user who installs: the installer reads no file
 another user owns, and the guided backup command leaves them so. Keep the
 bundle outside every installer state root: the installer refuses one
@@ -794,11 +860,14 @@ an answer it cannot read changes nothing.
   bundle back and resume.
 - `restore_refused`: restore refused before loading, or loaded and was
   rolled back (`load_failed`); the database is untouched. Fix the cause
-  and resume. `bundle_incompatible` is one such refusal: the Cairn source,
-  the PostgreSQL major version or the pgvector version or schema differs
-  from the bundle's. An installation's source cannot change, so blitz it
-  (nothing was loaded) and install again from a checkout of the version
-  that took the bundle.
+  and resume. `bundle_incompatible` is one such refusal: the bundle's
+  catalogue schema is from a later release, or is not one this release
+  knows, or the PostgreSQL major version or the pgvector version or schema
+  differs from the bundle's. A bundle from an earlier release is not
+  refused: restore migrates it to this release's schema. An installation's
+  source cannot change, so blitz it (nothing was loaded) and install again
+  from a checkout of a release at least as new as the one that took the
+  bundle.
 - `restore_owner_check_required`, `restore_outcome_unknown`: restore did
   not report a usable outcome, or resume could not read the database's
   state. Resume; these are often transient. If `restore_outcome_unknown`
@@ -806,6 +875,15 @@ an answer it cannot read changes nothing.
   grants were applied answers the offline check this way every time.
 - `restore_target_dirty`: the database holds a loaded but unactivated
   restore. See [Before you blitz a restore](#before-you-blitz-a-restore).
+  If the message says that the bundle holds texts that cannot be read, it
+  names up to 100 of the affected facts. Restoring the same bundle again
+  stops in the same way. Use a bundle from before the damage, or, after the
+  blitz, install again with `--accept-unreadable-texts` beside
+  `--restore-from`: everything is restored, and `status` shows how many
+  texts cannot be read under `restored_from.unreadable_texts`. Cairn then
+  starts, but while a fact body cannot be read, `recall` answers
+  `internal_error` to every query whose scope covers that fact, and
+  projection delivery stops when it reaches a queued entry of that fact.
 - `needs_credential_recovery`: no complete `cairn recover` capture
   survives and the offline check shows that recover added a principal, so
   `restored-admin` may exist without a saved token. Resume cannot fix it.

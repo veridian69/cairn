@@ -208,6 +208,8 @@ def _excerpt(fact: dict[str, object], max_hit_bytes: int) -> None:
 
 _OMITTED_FIELDS = frozenset({"not_returned", "budget_skipped", "skipped_higher_ranked"})
 _OMITTED_SELECTION = frozenset({"folded", "subject_capped", "best_skipped_score"})
+# From v3.2.0, on a fused packet and only when some were; absent means none.
+_OMITTED_EXCERPT = frozenset({"excerpt_skipped"})
 
 
 def _omitted(
@@ -217,6 +219,7 @@ def _omitted(
     exhausted: bool,
     hit_ids: frozenset[str],
     selection: bool,
+    capped_hits: bool = False,
     lowest: float | None = None,
 ) -> None:
     """What the server's budget loop can produce: skips are a subset of
@@ -234,25 +237,35 @@ def _omitted(
     refused. Folded facts are distinct, are not hits, and are counted in
     ``not_returned`` apart from the budget skips. ``subject_capped`` is 0:
     this server assigns no subjects, so its subject cap never moves a fact.
+    ``excerpt_skipped``, absent when there are none, counts further facts not returned, needs
+    a request that sent ``max_hit_bytes`` (``capped_hits``) and does not exhaust the budget.
     ``best_skipped_score`` is null exactly when nothing was skipped, else a
     score in [0, 1]. Displayed scores never rise down the ranking and a
     predecessor shows its successor's score, so with a hit and no
     higher-ranked skip it is at most ``lowest``, the lowest score among the
     hits (None when there is no hit)."""
-    omitted = _object(
-        value, _OMITTED_FIELDS | _OMITTED_SELECTION if selection else _OMITTED_FIELDS
-    )
+    fields = _OMITTED_FIELDS
+    if selection:
+        fields |= _OMITTED_SELECTION
+        if type(value) is dict and "excerpt_skipped" in value:
+            fields |= _OMITTED_EXCERPT
+    omitted = _object(value, fields)
     not_returned = omitted["not_returned"]
     skipped = omitted["budget_skipped"]
     higher = omitted["skipped_higher_ranked"]
+    unsearched = omitted.get("excerpt_skipped", 0)
     if (
         type(not_returned) is not int
         or type(skipped) is not int
         or type(higher) is not bool
-        or not 0 <= skipped <= not_returned
+        or type(unsearched) is not int
+        or skipped < 0
+        or unsearched < 0
+        or (unsearched > 0 and not capped_hits)
+        or skipped + unsearched > not_returned
         or (skipped > 0 and not exhausted)
         or (exhausted and returned == 0 and skipped == 0)
-        or (higher and (skipped == 0 or returned == 0))
+        or (higher and (skipped + unsearched == 0 or returned == 0))
     ):
         raise ValueError("invalid_omitted")
     if selection:
@@ -262,7 +275,7 @@ def _omitted(
             len(folded) > MAX_OMITTED_FOLDED
             or len(set(folded)) != len(folded)
             or not hit_ids.isdisjoint(folded)
-            or len(folded) + skipped > not_returned
+            or len(folded) + skipped + unsearched > not_returned
             or (folded and not hit_ids)
             or type(capped) is not int
             or capped != 0
@@ -270,7 +283,7 @@ def _omitted(
             raise ValueError("invalid_omitted")
         best = omitted["best_skipped_score"]
         if best is None:
-            if skipped > 0:
+            if skipped + unsearched > 0:
                 raise ValueError("invalid_omitted")
             return
         if type(best) not in {int, float}:
@@ -280,7 +293,7 @@ def _omitted(
         except OverflowError:
             raise ValueError("invalid_omitted") from None
         if (
-            skipped == 0
+            skipped + unsearched == 0
             or not 0 <= number <= 1
             or (not higher and lowest is not None and number > lowest)
         ):
@@ -541,20 +554,23 @@ def validate_recall(
     budget: int,
     max_hit_bytes: int | None = None,
     intent: str | None = None,
+    detail: str | None = None,
 ) -> dict[str, object]:
     """Validate the complete current recall packet without discarding fields.
 
     A packet whose policy is of the fused family must carry ``omitted``
-    with all six keys and meets ``_fused_hits``; ``intent`` is the one the
-    request sent, if any. A legacy packet keeps the legacy rules: ``omitted``
+    with all its keys (``excerpt_skipped`` is absent when there are none) and meets ``_fused_hits``; ``intent`` is the one the request
+    sent, if any. A legacy packet keeps the legacy rules: ``omitted``
     is checked when present and accepted when absent, from a server older
     than the field, and neither ``superseded_by`` nor ``omitted``'s
-    ``folded``, ``subject_capped`` and ``best_skipped_score`` may appear. Excerpts are accepted only
-    when the request sent ``max_hit_bytes``.
+    ``folded``, ``subject_capped``, ``best_skipped_score`` and
+    ``excerpt_skipped`` may appear. Excerpts are accepted only when the request sent ``max_hit_bytes``.
+    A request that sent ``detail`` "brief" gets brief hits and no other,
+    always from a server of the fused family.
     """
     fused = type(value) is dict and _fused(value.get("policy"))
     reported = type(value) is dict and "omitted" in value
-    if fused and not reported:
+    if (fused or detail is not None) and not reported:
         raise ValueError("invalid_omitted")
     # ``intent`` (how the server read the query) is checked when present and
     # accepted when absent, from a server older than the field.
@@ -566,6 +582,22 @@ def validate_recall(
         or (intent is not None and document["intent"] != intent)
     ):
         raise ValueError("invalid_intent")
+    if detail is not None:
+        if not fused:
+            raise ValueError("invalid_policy")
+        returned, identities = _brief_packet(
+            document, budget=budget, max_hit_bytes=max_hit_bytes, intent=intent
+        )
+        _omitted(
+            document["omitted"],
+            returned=returned,
+            exhausted=document["budget_exhausted"] is True,
+            hit_ids=identities,
+            selection=True,
+            capped_hits=max_hit_bytes is not None,
+            lowest=None,
+        )
+        return document
     _validate_packet(
         document,
         budget=budget,
@@ -589,9 +621,104 @@ def validate_recall(
                 cast(str, cast(dict[str, object], hit)["fact_id"]) for hit in hits
             ),
             selection=fused,
+            capped_hits=max_hit_bytes is not None,
             lowest=min(scores, default=None),
         )
     return document
+
+
+_BRIEF_MARKERS = frozenset(
+    {
+        "classification",
+        "has_disagreement",
+        "superseded_by",
+        "valid_from",
+        "valid_to",
+        "invalidated_at",
+    }
+)
+
+
+def _brief_packet(
+    document: dict[str, object],
+    *,
+    budget: int,
+    max_hit_bytes: int | None,
+    intent: str | None,
+) -> tuple[int, frozenset[str]]:
+    """A brief recall's hits: ``fact_id``, ``trust`` and the body or its
+    excerpt, and a marker only when it applies. A withdrawn fact is always a
+    predecessor directly below the hit that replaced it, among the first
+    three. Returns the count of eligible hits, and every hit's ID."""
+    _packet_head(document, budget=budget)
+    hits = _list(document["hits"])
+    if document["disagreements"] != [] or document["resolutions"] != []:
+        raise ValueError("unexpected_relationships")
+    identities: set[str] = set()
+    eligible = group = 0
+    successor: str | None = None
+    for raw in hits:
+        if type(raw) is not dict:
+            raise ValueError("not_object")
+        hit = cast(dict[str, object], raw)
+        fields = {"fact_id", "trust", "body"}
+        if max_hit_bytes is not None and "excerpt" in hit:
+            fields = {"fact_id", "trust", "excerpt", "body_bytes"}
+            _excerpt(hit, max_hit_bytes)
+        if hit.keys() - _BRIEF_MARKERS != fields:
+            raise ValueError("object_fields")
+        identity = _uuid(hit["fact_id"])
+        assert identity is not None
+        if identity in identities:
+            raise ValueError("duplicate_fact")
+        identities.add(identity)
+        _member(hit["trust"], TrustClass)
+        if "body" in hit:
+            body = _text(hit["body"])
+            assert body is not None
+            if max_hit_bytes is not None and len(body.encode("utf-8")) > max_hit_bytes:
+                raise ValueError("body_over_cap")
+        if hit.get("has_disagreement", True) is not True:
+            raise ValueError("invalid_disagreement_flags")
+        if hit.get("classification", "restricted") != "restricted":
+            raise ValueError("invalid_classification")
+        for name in ("valid_from", "valid_to", "invalidated_at"):
+            if name in hit:
+                _timestamp(hit[name])
+        if ("superseded_by" in hit) != ("invalidated_at" in hit):
+            raise ValueError("invalid_superseded_by")
+        if "superseded_by" in hit:
+            group += 1
+            if (
+                intent in _NO_PREDECESSOR_INTENTS
+                or successor is None
+                or hit["superseded_by"] != successor
+                or eligible > _PREDECESSOR_HITS
+                or group > MAX_FACT_SUPERSEDES
+            ):
+                raise ValueError("invalid_superseded_by")
+        else:
+            eligible += 1
+            group = 0
+            successor = identity
+    if document["budget_consumed"] != sum(_canonical_size(hit) for hit in hits):
+        raise ValueError("invalid_budget_consumed")
+    return eligible, frozenset(identities)
+
+
+def _packet_head(document: dict[str, object], *, budget: int) -> int:
+    """The checks of a packet's own fields; returns ``budget_consumed``."""
+    consumed = document["budget_consumed"]
+    if type(consumed) is not int or not 0 <= consumed <= budget:
+        raise ValueError("invalid_budget_consumed")
+    if type(document["budget_exhausted"]) is not bool:
+        raise ValueError("invalid_budget_exhausted")
+    policy = _text(document["policy"])
+    if policy == "":
+        raise ValueError("invalid_policy")
+    if type(document["semantic_degraded"]) is not bool:
+        raise ValueError("invalid_semantic_degraded")
+    return consumed
 
 
 def _validate_packet(
@@ -603,16 +730,7 @@ def _validate_packet(
     flagged: bool = False,
 ) -> dict[str, object]:
     """Recall-packet checks shared by legacy recall and ordered pages."""
-    consumed = document["budget_consumed"]
-    if type(consumed) is not int or not 0 <= consumed <= budget:
-        raise ValueError("invalid_budget_consumed")
-    if type(document["budget_exhausted"]) is not bool:
-        raise ValueError("invalid_budget_exhausted")
-    policy = _text(document["policy"])
-    if policy == "":
-        raise ValueError("invalid_policy")
-    if type(document["semantic_degraded"]) is not bool:
-        raise ValueError("invalid_semantic_degraded")
+    consumed = _packet_head(document, budget=budget)
 
     facts = [
         _fact(item, fact_fields, max_hit_bytes, flagged=flagged)
@@ -950,11 +1068,25 @@ def validate_remember_success(
     raw = document["result"]
     if type(raw) is dict and "advice" in cast(dict[str, object], raw):
         fields |= {"advice"}
+    # Older servers, and a durable turn's custody result, omit the indexes.
+    if type(raw) is dict and "fact_indexes" in cast(dict[str, object], raw):
+        fields |= {"fact_indexes"}
     result = _object(raw, fields)
     _uuid(result["assertion_id"])
     facts = [_uuid(item) for item in _list(result["fact_ids"])]
     if len(facts) != fact_count or len(set(facts)) != len(facts):
         raise ValueError("invalid_fact_receipts")
+    if "fact_indexes" in result:
+        indexes = _list(result["fact_indexes"])
+        known = [index for index in indexes if index is not None]
+        if (
+            len(indexes) != fact_count
+            or any(
+                type(index) is not int or not 0 <= index < fact_count for index in known
+            )
+            or len(set(known)) != len(known)
+        ):
+            raise ValueError("invalid_fact_indexes")
     if supersedes:
         pairs = _list(result["supersessions"])
         replacements: list[str | None] = []

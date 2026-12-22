@@ -59,6 +59,7 @@ import cairn.runtime.composition as composition
 from cairn.authority import recall_pipeline
 from cairn.bootstrap.procedures import bootstrap_realm, recover_realm
 from cairn.catalogue import pg_migration, postgres_store
+from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.catalogue.migration_common import Current
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import LEASE_KEY, initialise_instance
@@ -67,6 +68,7 @@ from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.store import StoreError, StoreFenced
 from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.catalogue.verification import VerificationError, verify_store
+from cairn.client import ConnectionStatus, DiagnosticEmbeddingDrift, MemoryClient
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations.metrics import Metrics
@@ -209,8 +211,10 @@ async def _mcp_ingest(client: AsyncClient, token: str) -> Response:
     )
 
 
-def _bootstrap(config: CairnConfig) -> str:
-    return bootstrap_realm(
+def _bootstrap(config: CairnConfig, database: PostgresDatabase) -> str:
+    """Bootstraps under the procedure's own lease and returns once that
+    lease is free: the next owner takes it with a try-lock."""
+    token = bootstrap_realm(
         config,
         realm_id=REALM,
         label="operator",
@@ -218,14 +222,16 @@ def _bootstrap(config: CairnConfig) -> str:
         uuid_factory=uuid.uuid4,
         entropy=secrets.token_bytes,
     ).token
+    lease_free(database)
+    return token
 
 
-def _internal_error(response: Response) -> None:
+def _internal_error(response: Response, retry: str = "never") -> None:
     """Foundation's correlated failure for an outcome that is not known."""
     body = response.json()
     failure = body["failure"]
     assert failure["code"] == "internal_error", body
-    assert failure["retry"] == "never", body
+    assert failure["retry"] == retry, body
 
 
 def _unavailable(response: Response) -> None:
@@ -292,7 +298,9 @@ def _lease_backend(admin: psycopg.Connection[Any]) -> int | None:
 
 
 def _free(database: PostgresDatabase) -> None:
-    """Nobody holds the lease: another can be taken at once."""
+    """Once the last owner's session has ended nobody holds the lease:
+    another can be taken at once."""
+    lease_free(database)
     rival = PostgresLease(database.app.login(), run_id=uuid.uuid4())
     try:
         rival.acquire()
@@ -309,7 +317,7 @@ async def test_a_server_on_postgres_serves_an_authenticated_write_and_read(
     recorded: Recorded,
 ) -> None:
     config = _config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     before = _epoch(admin)
     application = composition.build_application(config)
     async with LifespanManager(application), _client(application) as client:
@@ -369,7 +377,7 @@ async def test_a_lost_lease_closes_the_handle_stops_delivery_and_asks_to_exit(
     stays up until uvicorn exits, and the shutdown still runs."""
     monkeypatch.setattr(composition, "HEARTBEAT_INTERVAL_S", 0.05)
     config = _config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     asked = anyio.Event()
     application = composition.build_application(config, request_exit=asked.set)
     async with LifespanManager(application), _client(application) as client:
@@ -740,6 +748,46 @@ async def test_an_application_built_as_the_tests_build_it_never_freezes(
 
 @pytest.mark.postgres
 @pytest.mark.anyio
+async def test_the_start_logs_a_warning_for_each_store_certificate_found(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each warning ``store_certificate_warnings`` returns is one line
+    before ``runtime_started``, with the start's own clock, and the server
+    starts and serves as without them."""
+    now = datetime(2027, 12, 1, tzinfo=UTC)
+    end = datetime(2028, 1, 9, 12, 0, 0, tzinfo=UTC)
+    leaf = SimpleNamespace(not_valid_after_utc=end)
+    asked: list[datetime] = []
+
+    def warnings(login: Any, moment: datetime) -> list[tuple[str, Any]]:
+        asked.append(moment)
+        return [("server", leaf), ("ca", None)]
+
+    monkeypatch.setattr(composition, "store_certificate_warnings", warnings)
+    config = _config(tmp_path, database.app)
+    application = composition.build_application(config, clock=lambda: now)
+    async with LifespanManager(application), _client(application) as client:
+        assert (await client.get("/health/ready")).status_code == 200
+    assert asked == [now]
+    events = [line["event"] for line in recorded.events()]
+    assert events.index("store_certificate_expiring") < events.index("runtime_started")
+    (expiring,) = recorded.named("store_certificate_expiring")
+    assert (
+        expiring["instance_id"],
+        expiring["certificate"],
+        expiring["not_after"],
+        expiring["days_left"],
+    ) == (str(INSTANCE), "server", "2028-01-09T12:00:00Z", 39)
+    (unchecked,) = recorded.named("store_certificate_unchecked")
+    assert unchecked["certificate"] == "ca"
+    assert recorded.named("runtime_start_failed") == []
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
 @pytest.mark.parametrize("failing", ["collect", "freeze"])
 async def test_a_failing_freeze_leaves_the_start_as_it_was(
     tmp_path: Path,
@@ -789,7 +837,7 @@ async def test_a_closed_handle_renders_as_each_transport_renders_a_store_failure
     MCP tool handler it is an HTTP 200 tool error of the same code; both
     retry=after-delay, as any unreachable store."""
     config = _config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     monkeypatch.setattr(composition, "ServingStore", _ClosingOnWrite)
     monkeypatch.setattr(_ClosingOnWrite, "closing", False)
     application = await _serving(config, database)
@@ -1567,14 +1615,14 @@ async def test_an_unknown_commit_with_the_handle_closed_is_commit_outcome_unknow
     """C4: a commit whose outcome is unknown, the handle closed before the
     resolver's ``resolve()`` is entered: the resolver's closed code is
     ``commit_outcome_unknown``, rendered on REST as the correlated HTTP 500
-    ``internal_error``, retry=never, as every such failure is today."""
+    ``internal_error``, retry=same-request: the write may be stored."""
     from cairn.catalogue.transactions import (
         CatalogueTransactionError,
         CatalogueTransactions,
     )
 
     config = _config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     codes: list[str] = []
     real = CatalogueTransactions._resolve_commit_ambiguity
 
@@ -1594,7 +1642,7 @@ async def test_an_unknown_commit_with_the_handle_closed_is_commit_outcome_unknow
         response = await _ingest(client, token)
     assert codes == ["commit_outcome_unknown"]
     assert response.status_code == 500
-    _internal_error(response)
+    _internal_error(response, retry="same-request")
 
 
 # --- A delivery pass paused before its admission (plan slice 4, PR D, Step 7) ----
@@ -1796,7 +1844,7 @@ async def test_a_delivery_pass_paused_before_its_admission_is_fenced_when_resume
     config = config.model_copy(
         update={"delivery": config.delivery.model_copy(update={"interval_seconds": 1})}
     )
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     # The bootstrap owned the database and has let it go: seen free before
     # the server asks for it.
     await anyio.to_thread.run_sync(lease_free, database)
@@ -2507,8 +2555,7 @@ async def test_the_memory_transport_remembers_recalls_and_diagnoses_on_postgres(
     its history, and the diagnostic service's snapshot read (the one
     producer site of slice 4 that no other test on PostgreSQL reaches)."""
     config = _config(tmp_path, database.app)
-    token = _bootstrap(config)
-    await anyio.to_thread.run_sync(lease_free, database)
+    token = _bootstrap(config, database)
     application = composition.build_application(config)
     async with LifespanManager(application), _client(application) as client:
         first = await _memory(
@@ -2747,6 +2794,35 @@ _RETRIEVE = {
 }
 
 
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_the_application_role_needs_no_usage_on_the_vector_type(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    stub: _Stub,
+) -> None:
+    """PostgreSQL asks for USAGE on a type only to create an object that
+    depends on it, which is the owner's work: without it the store starts,
+    a fact is written and indexed, meaning alone recalls it, and it starts
+    again on the index it wrote."""
+    admin.execute("REVOKE USAGE ON TYPE vector FROM PUBLIC")
+    assert admin.execute(
+        "SELECT has_type_privilege('cairn_app', 'vector', 'USAGE')"
+    ).fetchone() == (False,)
+    config = _semantic_config(tmp_path, database.app)
+    token = _bootstrap(config, database)
+    application = await _serving(config, database)
+    async with LifespanManager(application), _client(application) as client:
+        (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
+        await _soon(lambda: _indexed(admin) == {fact})
+        first = _graded(await _call(client, token, "rest", "recall", _recall("color")))
+    application = await _serving(config, database)
+    async with LifespanManager(application), _client(application) as client:
+        again = _graded(await _call(client, token, "rest", "recall", _recall("color")))
+    assert set(first) == set(again) == {fact}
+
+
 async def _gauge(client: AsyncClient, depth: int) -> None:
     """Poll ``/metrics`` until a completed pass has set the projection
     outbox depth to ``depth``, for up to 25 s."""
@@ -2797,8 +2873,7 @@ async def test_a_fact_reachable_only_by_meaning_is_recalled_suggested_and_retrie
     first recall page return it graded, suggest offers it, and retrieve
     returns it."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
-    await anyio.to_thread.run_sync(lease_free, database)
+    token = _bootstrap(config, database)
     application = composition.build_application(config)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, transport, MEANING_ONLY)
@@ -3053,17 +3128,20 @@ def test_a_loaded_catalogue_refuses_serving_and_offline_commands_until_activatio
         ("store_invalid", "store_not_activated")
     ]
 
+    lease_free(target)
     assert cli.main(["verify", "--config", config]) == 3
     assert capsys.readouterr() == (
         "",
         '{"code": "catalogue_unavailable", "detail": "store_not_activated", "status": "error"}\n',
     )
     for command in ("rebuild-index", "repair-index"):
+        lease_free(target)
         assert cli.main([command, "--config", config]) == 4
         assert capsys.readouterr() == (
             "",
             '{"code": "retrieval_index_disabled", "status": "error"}\n',
         )
+        lease_free(target)
         assert cli.main([command, "--config", semantic]) == 3
         assert capsys.readouterr() == ("", refused + "\n")
     with psycopg.connect(target.conninfo().reveal()) as admin:
@@ -3079,9 +3157,9 @@ def test_reprovisioning_a_loaded_catalogue_leaves_it_unactivated(
     login = target.owner.login()
     with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
         migrated = pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW)
-        assert migrated == Current(1)
+        assert migrated == Current(2)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
-        assert initialise_instance(login, INSTANCE, NOW) == Current(1)
+        assert initialise_instance(login, INSTANCE, NOW) == Current(2)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
         apply_privileges(login)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
@@ -3105,6 +3183,7 @@ def test_restore_can_verify_an_unactivated_catalogue_under_its_own_identity(
 
         owner = ownership.open_owner(config, allow_unactivated=True)
         try:
+            lease_free(target)
             owned = owner.acquire()
             assert verify_store(owned.store, INSTANCE).instance_id == INSTANCE
             assert _epoch(admin) == 1
@@ -3135,7 +3214,7 @@ async def test_an_unindexed_or_refused_fact_is_found_by_its_words_and_counted(
     its row's attempts rise, the delivery log counts it failed, the gauge
     keeps it queued, and ``cairn verify`` counts it missing, exit 0."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     stub.refused.add("refused")
     stub.held.add("pending")
@@ -3199,7 +3278,7 @@ async def test_a_query_that_cannot_be_embedded_falls_back_within_the_wait(
     real clock only what nesting guarantees is asserted: the wait's span
     lies inside the request's, on the same clock."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         try:
@@ -3267,7 +3346,7 @@ async def test_a_request_reports_its_query_embedding_wait_and_no_other_does(
         pg_index_module, "time", SimpleNamespace(monotonic=lambda: readings.pop(0))
     )
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     elsewhere = {"realm": "elsewhere", "segments": []}
     async with LifespanManager(application), _client(application) as client:
@@ -3320,7 +3399,7 @@ async def test_a_staged_rebuild_drains_while_ingest_and_search_complete(
     nothing, ``cairn repair-index --dry-run`` reports it owed
     and queues nothing, and ``cairn repair-index`` queues it."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         # Two calls, so that the sea is recorded, and so queued, after the sky.
@@ -3371,9 +3450,11 @@ async def test_a_staged_rebuild_drains_while_ingest_and_search_complete(
     assert admin.execute(chunks, (facts[0],)).fetchone() == (0,)
     assert _rows(admin) == []  # verify enqueues nothing
     path = _config_file(config, tmp_path)  # the rows are the test space's
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["repair-index", "--dry-run", "--config", path]) == 4
     dry = json.loads(capsys.readouterr().out)
     assert _rows(admin) == []
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["repair-index", "--config", path]) == 0
     repaired = json.loads(capsys.readouterr().out)
     assert [(dry[k], repaired[k]) for k in ("status", "affected", "queued")] == [
@@ -3400,7 +3481,7 @@ async def test_first_enabling_semantic_backfills_only_within_the_repair_cap(
     queued, recall grades over those indexed while the rest wait, and the
     projection gauge falls from one to zero across completed passes."""
     plain = _config(tmp_path, database.app)
-    token = _bootstrap(plain)
+    token = _bootstrap(plain, database)
     application = await _serving(plain, database)
     async with LifespanManager(application), _client(application) as client:
         # Two calls, so that the sea is recorded, and so queued, after the sky.
@@ -3467,7 +3548,7 @@ async def test_question_vectors_switched_on_over_the_repair_cap_need_repair_inde
     ``projection_repair_over_cap`` with the count owed; ``repair-index``
     queues them, and the next start embeds their questions alone."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         answer = await _call(
@@ -3515,6 +3596,7 @@ async def test_question_vectors_switched_on_over_the_repair_cap_need_repair_inde
     assert (_rows(admin), _questions(admin), stub.batches) == ([], set(), batches)
     capsys.readouterr()
     path = _config_file(switched, tmp_path)
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["repair-index", "--config", path]) == 0
     assert json.loads(capsys.readouterr().out)["queued"] == 2
     assert {row[0] for row in _rows(admin)} == {sky, sea}
@@ -3538,7 +3620,7 @@ async def test_local_representation_change_repairs_at_startup(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     config = _semantic_config(tmp_path, database.app, repair_cap=2)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     path = _config_file(config, tmp_path)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
@@ -3560,6 +3642,7 @@ async def test_local_representation_change_repairs_at_startup(
         lambda: {**recipe, "version": "cairn.fact-local-vector/next"},
     )
     capsys.readouterr()
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["verify", "--config", path]) == 0
     assert json.loads(capsys.readouterr().out)["semantic_index"] == {
         "outcome": "index_behind",
@@ -3567,6 +3650,7 @@ async def test_local_representation_change_repairs_at_startup(
         "missing": 0,
         "defective": 2,
     }
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["repair-index", "--dry-run", "--config", path]) == 4
     assert json.loads(capsys.readouterr().out)["affected"] == 2
     assert _rows(admin) == []
@@ -3605,6 +3689,7 @@ async def test_local_representation_change_repairs_at_startup(
     assert (new_space, new_width) == (space, width)
     assert new_identity != identity
     capsys.readouterr()
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["verify", "--config", path]) == 0
     assert json.loads(capsys.readouterr().out)["semantic_index"] == {
         "outcome": "index_consistent",
@@ -3627,7 +3712,7 @@ async def test_a_space_change_requires_rebuild_and_serves_lexical_until_then(
 ) -> None:
     """A mode change needs the same stop and rebuild as a recipe change."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -3654,16 +3739,19 @@ async def test_a_space_change_requires_rebuild_and_serves_lexical_until_then(
         == test_identity
     )
     capsys.readouterr()
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["verify", "--config", path]) == 4
     assert (
         json.loads(capsys.readouterr().err)["code"]
         == "embedding_space_rebuild_required"
     )
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["repair-index", "--config", path]) == 4
     assert (
         json.loads(capsys.readouterr().err)["code"]
         == "embedding_space_rebuild_required"
     )
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["rebuild-index", "--config", path]) == 0
     assert json.loads(capsys.readouterr().out)["queued"] == 1
     assert _indexed(admin) == set()
@@ -3727,7 +3815,7 @@ async def test_startup_retry_restores_graded_recall(
         code = "index_store_failed"
 
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -3782,7 +3870,7 @@ async def test_compatible_startup_retries_only_transient_failures(
     )
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 0.05)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -3867,7 +3955,7 @@ async def test_compatible_drift_while_serving_degrades_recall_and_holds_projecti
     monkeypatch.setattr(delivery, "INDEX_CHECK_SECONDS", 1.0)
     monkeypatch.setattr(delivery, "INDEX_CHECK_RETRY_SECONDS", 0.05)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -3960,6 +4048,7 @@ async def test_compatible_drift_while_serving_degrades_recall_and_holds_projecti
     assert len(logged.named("embedding_references_taken")) == 1
     # rebuild-index clears the vectors, the references and the record; the
     # next start takes the changed model as the reference.
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["rebuild-index", "--config", _config_file(config, tmp_path)]) == 0
     for table in ("embedding_reference", "embedding_drift", "fact_state"):
         count = f"SELECT count(*) FROM cairn_index.{table}"
@@ -3972,6 +4061,164 @@ async def test_compatible_drift_while_serving_degrades_recall_and_holds_projecti
         assert {hit["fact_id"] for hit in rebuilt["hits"]} == {fact, second}
         assert "cairn_embedding_drift_held 0.0" in (await client.get("/metrics")).text
     assert len(logged.named("embedding_references_taken")) == 2
+    await anyio.to_thread.run_sync(lease_free, database)
+
+
+async def _drift_shown(application: Any, token: str, *, degraded: bool) -> Any:
+    """diagnose's ``embedding_drift``, the same over REST and MCP and in the
+    Python client, beside what search does at that moment: ``recall`` and
+    ``suggest`` are degraded or not. Unasked, the answer is v3.1.x's."""
+    request = {"scope": MEMORY_SCOPE, "classification": "internal"}
+    asked = {**request, "include_embedding_drift": True}
+    async with _client(application) as client:
+        plain = await _call(client, token, "rest", "diagnose", request)
+        rest = await _call(client, token, "rest", "diagnose", asked)
+        mcp = await _call(client, token, "mcp", "diagnose", asked)
+        recalled = await _call(client, token, "rest", "recall", _recall("hue"))
+        suggested = await _call(
+            client,
+            token,
+            "rest",
+            "suggest",
+            {
+                "scope": MEMORY_SCOPE,
+                "expected_instance_id": str(INSTANCE),
+                "observation": "hue",
+            },
+        )
+    assert set(plain) == {
+        "instance_id",
+        "product_version",
+        "contract_identity",
+        "contract_digest",
+        "mcp_contract_digest",
+        "principal_id",
+        "principal_kind",
+        "scope",
+        "classification",
+        "permissions",
+        "evaluated_at",
+        "permission_basis",
+    }
+    shown = rest["embedding_drift"]
+    assert mcp["embedding_drift"] == shown
+    for answer in (recalled, suggested):
+        assert answer["semantic_degraded"] is degraded, answer
+        assert ("semantic-unavailable" in answer["policy"]) is degraded, answer
+    # The client requires TLS or a numeric loopback address.
+    async with AsyncClient(
+        transport=ASGITransport(app=application),
+        base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as http:
+        diagnostic = await MemoryClient(
+            http,
+            scope=Scope(REALM, (ScopeSegment("repository", "r1"),)),
+            classification=Classification.INTERNAL,
+        ).diagnose(expected_instance_id=INSTANCE, include_embedding_drift=True)
+    assert diagnostic.status is ConnectionStatus.READY
+    detected = shown["detected_at"]
+    assert diagnostic.embedding_drift == DiagnosticEmbeddingDrift(
+        shown["status"],
+        shown["drift_state"],
+        None if detected is None else datetime.fromisoformat(detected),
+        shown["similarity"],
+        shown["canary"],
+    )
+    return shown
+
+
+def _drift_unheld(status: str) -> dict[str, object]:
+    fields = ("drift_state", "detected_at", "similarity", "canary")
+    return {"status": status, **dict.fromkeys(fields)}
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_diagnose_shows_the_embedding_drift_state(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    logged: Recorded,
+) -> None:
+    """Not held while the provider is unchanged; held, with the confirmed
+    row as stored, once a change while stopped is confirmed at the next
+    start, and after a restart, which asks the provider nothing; not held
+    once ``rebuild-index`` has lifted it; undetermined while the provider
+    does not answer a start; no check on the route without one."""
+    changed, answering = False, True
+    canaries = 0
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        nonlocal canaries
+        if not answering:
+            return httpx2.Response(503, stream=httpx2.ByteStream(b""))
+        texts = json.loads(request.content)["input"]
+        canaries += sum(1 for t in texts if t.endswith(EMBEDDING_CANARIES))
+        vector = [0.0, 1.0] if changed else [1.0, 0.0]
+        return _compatible_reply([vector + [0.0] * 6 for _ in texts])
+
+    monkeypatch.setattr(
+        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+    )
+    monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
+    config = _compatible_config(tmp_path, database.app)
+    token = _bootstrap(config, database)
+    application = await _serving(config, database)
+    async with LifespanManager(application), _client(application) as client:
+        (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
+        await _soon(lambda: _indexed(admin) == {fact})
+        shown = await _drift_shown(application, token, degraded=False)
+        assert shown == _drift_unheld("not_held")
+    changed = True
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        await _soon(lambda: logged.named("embedding_drift_detected"))
+        confirmed = await _drift_shown(application, token, degraded=True)
+    ((state, detected, similarity, canary),) = admin.execute(
+        "SELECT state, detected_at, similarity, canary FROM cairn_index.embedding_drift"
+    ).fetchall()
+    assert (state, similarity) == ("confirmed", 0.0)
+    assert confirmed == {
+        "status": "held",
+        "drift_state": state,
+        "detected_at": detected,
+        "similarity": similarity,
+        "canary": canary,
+    }
+    before = canaries
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        await _soon(lambda: logged.named("embedding_drift_held"))
+        assert await _drift_shown(application, token, degraded=True) == confirmed
+    assert canaries == before
+    assert cli.main(["rebuild-index", "--config", _config_file(config, tmp_path)]) == 0
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        await _soon(lambda: _indexed(admin) == {fact})
+        shown = await _drift_shown(application, token, degraded=False)
+        assert shown == _drift_unheld("not_held")
+    answering = False
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        await _soon(lambda: logged.named("semantic_index_retrying"))
+        shown = await _drift_shown(application, token, degraded=True)
+        assert shown == _drift_unheld("undetermined")
+    await anyio.to_thread.run_sync(lease_free, database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_diagnose_shows_no_drift_check_on_a_route_without_one(
+    tmp_path: Path, database: PostgresDatabase
+) -> None:
+    config = _semantic_config(tmp_path, database.app)
+    token = _bootstrap(config, database)
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        shown = await _drift_shown(application, token, degraded=False)
+        assert shown == _drift_unheld("no_check")
     await anyio.to_thread.run_sync(lease_free, database)
 
 
@@ -4012,7 +4259,7 @@ async def test_compatible_references_are_stored_and_a_change_while_stopped_is_dr
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     stored = (
         "SELECT space, side, canary FROM cairn_index.embedding_reference "
         "ORDER BY side DESC, canary"
@@ -4101,7 +4348,7 @@ async def test_compatible_drift_confirmed_by_a_retry_during_shutdown_is_reported
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -4165,7 +4412,7 @@ async def test_compatible_pending_write_refused_at_start_is_logged_and_never_con
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 60.0)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -4231,7 +4478,7 @@ async def _changed_provider_store(
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         (fact,) = await _remember(client, token, "rest", MEANING_ONLY)
@@ -4482,8 +4729,8 @@ class _Paused:
         self.events.append("finished")
 
     def wrap(self, call: Any) -> Any:
-        def paused(*args: Any) -> Any:
-            result = call(*args)
+        def paused(*args: Any, **options: Any) -> Any:
+            result = call(*args, **options)
             self.hold()
             return result
 
@@ -4536,7 +4783,7 @@ async def test_a_cancelled_start_releases_the_owner_only_after_its_worker(
     thread: the owner is released only once that thread has finished, and
     the task ends cancelled, with no start failure logged."""
     config = _config(tmp_path, database.app)
-    _bootstrap(config)
+    _bootstrap(config, database)
     paused = _Paused(monkeypatch)
     if worker == "acquire":
         monkeypatch.setattr(
@@ -4662,8 +4909,8 @@ async def test_an_anyio_cancellation_of_the_start_sends_no_further_canary(
 
     verify = verify_store
 
-    def verifying(*args: Any) -> Any:
-        result = verify(*args)
+    def verifying(*args: Any, **options: Any) -> Any:
+        result = verify(*args, **options)
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(10)
         return result
@@ -4926,7 +5173,7 @@ async def test_a_cancelled_start_that_stored_references_logs_their_agreement_onc
     agreement is logged once, by that start; the next start, which reads
     the stored references, does not log it again."""
     config = _compatible_config(tmp_path, database.app)
-    _bootstrap(config)
+    _bootstrap(config, database)
     requests: list[str] = []
 
     def reply(request: httpx2.Request) -> httpx2.Response:
@@ -5082,7 +5329,7 @@ async def test_shutdown_during_semantic_startup_retry_wait_releases_resources(
     monkeypatch.setattr(httpx2, "HTTPTransport", lambda **_: Transport(reply))
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 30.0)
     config = _compatible_config(tmp_path, database.app)
-    _bootstrap(config)
+    _bootstrap(config, database)
     application = await _serving(config, database)
 
     def app_connections() -> int:
@@ -5145,7 +5392,7 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
         httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
     )
     config = _compatible_config(tmp_path, database.app, floor=0.85)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
         fact_ids = []
@@ -5273,7 +5520,7 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
         lambda **_: httpx2.MockTransport(reply),
     )
     config = _compatible_config(tmp_path, database.app, width)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
     path = _config_file(config, tmp_path)
     application = await _serving(config, database)
     async with LifespanManager(application), _client(application) as client:
@@ -5301,6 +5548,7 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
     assert admin.execute(widths).fetchall() == [(width,)] * 4
 
     def verify(outcome: str, *, defective: int = 0) -> None:
+        lease_free(database)
         assert cli.main(["verify", "--config", path]) == 0
         assert json.loads(capsys.readouterr().out)["semantic_index"] == {
             "outcome": outcome,
@@ -5318,8 +5566,10 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
         )
         verify("index_behind", defective=1)
         before = len(requests)
+        await anyio.to_thread.run_sync(lease_free, database)
         assert cli.main(["repair-index", "--dry-run", "--config", path]) == 4
         assert json.loads(capsys.readouterr().out)["affected"] == 1
+        await anyio.to_thread.run_sync(lease_free, database)
         assert cli.main(["repair-index", "--config", path]) == 0
         assert json.loads(capsys.readouterr().out)["queued"] == 1
         assert len(requests) == before
@@ -5330,6 +5580,7 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
         assert len(requests) > before + 2
 
     before = len(requests)
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["rebuild-index", "--config", path]) == 0
     assert json.loads(capsys.readouterr().out)["queued"] == 2
     assert not _indexed(admin)
@@ -5355,6 +5606,7 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
         assert lexical["semantic_degraded"] is True
     assert len(requests) == before
     capsys.readouterr()
+    await anyio.to_thread.run_sync(lease_free, database)
     assert cli.main(["verify", "--config", _config_file(revised, tmp_path)]) == 4
     assert (
         json.loads(capsys.readouterr().err)["code"]
@@ -5410,8 +5662,7 @@ def test_shutdown_stops_the_embedder_at_the_signal_and_replays_after_restart(
     config = _semantic_config(tmp_path, database.app).model_copy(
         update={"http": HttpConfig(host="127.0.0.1", port=port)}
     )
-    token = _bootstrap(config)
-    lease_free(database)
+    token = _bootstrap(config, database)
     log = (tmp_path / "server.log").open("w")
     server = subprocess.Popen(
         [sys.executable, "-c", _SERVE_WITH_A_STALL, _config_file(config, tmp_path)],
@@ -5647,7 +5898,7 @@ def test_staging_refuses_another_instances_database(
     each staging command refuses ``instance_mismatch``, exit 4, before it
     stages anything, so the outbox and both index tables are unchanged."""
     config = _semantic_config(tmp_path, database.app)
-    token = _bootstrap(config)
+    token = _bootstrap(config, database)
 
     async def index_one() -> None:
         application = await _serving(config, database)

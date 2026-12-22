@@ -12,13 +12,16 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from urllib.request import getproxies
 
+import certifi
 import httpx
 
 NAMESPACE = uuid.UUID("7e1b9d3a-5c2f-4e8a-9b61-2f0c4d7a8e55")
@@ -87,6 +90,46 @@ def post(
         raise SystemExit(f"{operation} failed with status {response.status_code}")
     payload: dict[str, Any] = response.json()
     return payload
+
+
+def client_context() -> ssl.SSLContext:
+    """A verifying context without roots, which ignores SSLKEYLOGFILE."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = max(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+    if sys.version_info >= (3, 13):
+        # As create_default_context sets since Python 3.13.
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    return context
+
+
+def environment_tls() -> dict[str, Any]:
+    """httpx's own trust and proxies from the environment, as client arguments.
+
+    Left to itself httpx also honours SSLKEYLOGFILE, for Cairn and for an
+    https proxy, and so writes the secrets of this script's connection to a file.
+    """
+    context = client_context()
+    if cafile := os.environ.get("SSL_CERT_FILE"):
+        context.load_verify_locations(cafile=cafile)
+    elif capath := os.environ.get("SSL_CERT_DIR"):
+        context.load_verify_locations(capath=capath)
+    else:
+        context.load_verify_locations(cafile=certifi.where())
+    proxies = getproxies()
+    mounts: dict[str, httpx.BaseTransport] = {}
+    if "*" not in [host.strip() for host in proxies.get("no", "").split(",")]:
+        for scheme in ("http", "https", "all"):
+            # httpx handles every other proxy, and NO_PROXY, whose more
+            # specific patterns outrank these.
+            if proxies.get(scheme, "").lower().startswith("https://"):
+                proxy_context = client_context()
+                proxy_context.load_default_certs()
+                proxy_context.load_verify_locations(cafile=certifi.where())
+                mounts[f"{scheme}://"] = httpx.HTTPTransport(
+                    verify=context,
+                    proxy=httpx.Proxy(proxies[scheme], ssl_context=proxy_context),
+                )
+    return {"verify": context, "mounts": mounts}
 
 
 def check_base_url(url: str) -> None:
@@ -205,6 +248,8 @@ def main(argv: list[str], transport: httpx.BaseTransport | None = None) -> int:
         timeout=30.0,
         follow_redirects=False,
         transport=transport,
+        # An injected transport replaces the network, proxies included.
+        **(environment_tls() if transport is None else {}),
     ) as client:
         for step in plan(args.realm, labels, args.expires_at, reissue=args.reissue):
             label, operation, body = step["label"], step["operation"], step["body"]

@@ -7,7 +7,8 @@ reads the database afterwards. The allowlist and mid-migration cases build
 their migration set in ``tmp_path`` with a manifest whose hashes match, so
 the hash check cannot be what refuses; the two hash cases are the only ones
 whose hashes differ. A database from ``postgres_empty_database`` holds
-nothing; one from ``postgres_database`` holds the recorded baseline.
+nothing; one from ``postgres_database`` holds the packaged
+head, and one from ``postgres_version_1_database`` the baseline alone.
 """
 
 from __future__ import annotations
@@ -156,7 +157,7 @@ def _refused(code: str, run: Any) -> PgMigrationError:
 
 def test_the_packaged_set_loads_and_the_baseline_is_allowed_whole() -> None:
     loaded = load_pg_migration_set()
-    (baseline,) = loaded.migrations
+    baseline = loaded.migrations[0]
     entry = pg_catalogue.manifest()["baseline"][0]
     assert (baseline.version, baseline.name, baseline.resource) == (
         1,
@@ -758,7 +759,7 @@ def test_the_grammar_refuses_what_is_outside_the_forms(text: str) -> None:
 
 
 def test_the_baselines_projection_outbox_statement_is_accepted() -> None:
-    (baseline,) = load_pg_migration_set().migrations
+    baseline = load_pg_migration_set().migrations[0]
     (statement,) = [
         s
         for s in baseline.statements
@@ -873,10 +874,12 @@ def test_on_an_empty_database_the_owner_applies_and_a_second_run_is_current(
 ) -> None:
     login = postgres_empty_database.owner.login()
     result = pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock)
-    assert result == Created(version=1)
-    entry = pg_catalogue.manifest()["baseline"][0]
+    assert result == Created(version=2)
     recorded = _recorded(postgres_empty_database)
-    assert recorded == [(1, "baseline", bytes.fromhex(entry["sha256"]), APPLIED_AT)]
+    assert recorded == [
+        (m.version, m.name, m.sha256, APPLIED_AT)
+        for m in load_pg_migration_set().migrations
+    ]
     digest = _digest(postgres_empty_database)
     assert digest == PINNED_DIGEST
     with _superuser(postgres_empty_database) as connection:
@@ -899,7 +902,7 @@ def test_on_an_empty_database_the_owner_applies_and_a_second_run_is_current(
     assert (singleton, archive, created_at) == (1, None, APPLIED_AT)
 
     later = lambda: datetime(2027, 1, 1, tzinfo=UTC)  # noqa: E731
-    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, later) == Current(1)
+    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, later) == Current(2)
     assert _recorded(postgres_empty_database) == recorded
     assert _digest(postgres_empty_database) == digest
     with _superuser(postgres_empty_database) as connection:
@@ -912,15 +915,15 @@ def test_apply_baseline_writes_no_instance_and_a_second_run_is_current(
     postgres_empty_database: PostgresDatabase,
 ) -> None:
     login = postgres_empty_database.owner.login()
-    assert apply_baseline(login, _clock) == Created(version=1)
-    assert apply_baseline(login, _clock) == Current(version=1)
+    assert apply_baseline(login, _clock) == Created(version=2)
+    assert apply_baseline(login, _clock) == Current(version=2)
     with _superuser(postgres_empty_database) as connection:
         for table in ("catalogue_metadata", "audit_heads", "store_activation"):
             query = sql.SQL("SELECT count(*) FROM cairn.{}").format(
                 sql.Identifier(table)
             )
             assert connection.execute(query).fetchone() == (0,)
-    assert len(_recorded(postgres_empty_database)) == 1
+    assert len(_recorded(postgres_empty_database)) == 2
 
 
 def test_a_naive_clock_is_refused_before_connecting(
@@ -991,14 +994,16 @@ def test_migration_records_genesis_activation_and_applied_sql(
     )
     rows = _postgres_rows(postgres_empty_database)
     _assert_genesis(rows)
-    data = (PACKAGED / "0001_baseline.sql").read_bytes()
     assert rows["schema_migrations"] == [
         {
-            "version": 1,
-            "name": "baseline",
-            "sql_sha256": hashlib.sha256(data).digest(),
+            "version": version,
+            "name": name,
+            "sql_sha256": hashlib.sha256(
+                (PACKAGED / f"{version:04d}_{name}.sql").read_bytes()
+            ).digest(),
             "applied_at": APPLIED_AT,
         }
+        for version, name in ((1, "baseline"), (2, "drop_projection_caches"))
     ]
 
 
@@ -1010,12 +1015,12 @@ def test_a_clone_is_initialised_with_its_own_identity_and_clock(
     before = _postgres_rows(postgres_database)
     assert before["catalogue_metadata"] == [] and before["audit_heads"] == []
     assert before["store_activation"] == []
-    assert initialise_instance(login, INSTANCE_ID, NOW) == Current(version=1)
+    assert initialise_instance(login, INSTANCE_ID, NOW) == Current(version=2)
     after = _postgres_rows(postgres_database)
     _assert_genesis(after)
     assert after["schema_migrations"] == before["schema_migrations"]
     # The same identity again changes nothing; another is refused.
-    assert initialise_instance(login, INSTANCE_ID, NOW) == Current(version=1)
+    assert initialise_instance(login, INSTANCE_ID, NOW) == Current(version=2)
     _refused(
         "instance_mismatch",
         lambda: initialise_instance(login, OTHER_INSTANCE, NOW),
@@ -1108,21 +1113,27 @@ def test_baseline_bytes_that_differ_from_the_manifest_are_refused(
 
 
 def test_a_recorded_hash_that_differs_is_refused_and_says_to_recreate(
-    tmp_path: Path, postgres_database: PostgresDatabase
+    tmp_path: Path, postgres_version_1_database: PostgresDatabase
 ) -> None:
-    """The clone records the packaged baseline; this set's baseline differs
+    """The database records the packaged baseline; this set's baseline differs
     by one trailing comment, and its manifest matches it."""
     data = (PACKAGED / "0001_baseline.sql").read_bytes() + b"-- amended\n"
-    root = _write_set(tmp_path / "set", data, definition=PINNED_DIGEST)
-    before = (_digest(postgres_database), _recorded(postgres_database))
+    root = _write_set(tmp_path / "set", data, definition=FROZEN_BASELINE_DIGEST)
+    before = (
+        _digest(postgres_version_1_database),
+        _recorded(postgres_version_1_database),
+    )
     error = _refused(
         "catalogue_history_mismatch",
         lambda: pg_migration.migrate_catalogue(
-            postgres_database.owner.login(), INSTANCE_ID, _clock, root=root
+            postgres_version_1_database.owner.login(), INSTANCE_ID, _clock, root=root
         ),
     )
     assert "recreate the database" in str(error)
-    assert (_digest(postgres_database), _recorded(postgres_database)) == before
+    assert (
+        _digest(postgres_version_1_database),
+        _recorded(postgres_version_1_database),
+    ) == before
 
 
 # --- The preflight ------------------------------------------------------------------
@@ -1133,7 +1144,7 @@ def test_the_owner_role_applies_with_create_granted_or_as_the_database_owner(
     postgres_empty_database: PostgresDatabase,
 ) -> None:
     login = postgres_empty_database.owner.login()
-    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(1)
+    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(2)
     assert _digest(postgres_empty_database) == PINNED_DIGEST
 
 
@@ -1412,7 +1423,7 @@ def test_adverse_role_defaults_in_the_database_do_not_reach_the_baseline(
             ).fetchone() == (pinned,), setting
 
     monkeypatch.setattr(pg_migration, "_before_commit", observe)
-    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(1)
+    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(2)
     assert _digest(postgres_empty_database) == PINNED_DIGEST
 
 
@@ -1507,7 +1518,11 @@ def test_two_runners_serialise_on_the_advisory_lock(
         except BaseException as error:  # noqa: BLE001 - reported below
             results[name] = error
 
-    threads = {name: threading.Thread(target=run, args=(name,)) for name in "ab"}
+    # Daemon threads: a runner stuck in the product past the join below fails
+    # this test and does not keep pytest.
+    threads = {
+        name: threading.Thread(target=run, args=(name,), daemon=True) for name in "ab"
+    }
     # By the simple protocol, the key written in.
     waiting = (
         "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
@@ -1534,8 +1549,10 @@ def test_two_runners_serialise_on_the_advisory_lock(
         for thread in threads.values():
             if thread.ident is not None:
                 thread.join(60)
-    assert results == {"a": Created(version=1), "b": Current(version=1)}
-    assert len(_recorded(postgres_empty_database)) == 1
+    assert results == {"a": Created(version=2), "b": Current(version=2)}
+    recorded = "SELECT count(*) FROM cairn.schema_migrations"
+    with served.probing(postgres_empty_database, "record") as admin:
+        assert served.probe(admin, recorded, "record") == b"2"
 
 
 def _until(
@@ -1555,15 +1572,16 @@ def _until(
 
 
 def _role_setting(database: PostgresDatabase, name: str, value: str) -> None:
-    """``ALTER ROLE cairn_owner IN DATABASE <db> SET <name> = <value>``."""
-    with _superuser(database) as admin:
-        admin.execute(
-            sql.SQL("ALTER ROLE cairn_owner IN DATABASE {} SET {} = {}").format(
-                sql.Identifier(database.dbname),
-                sql.Identifier(name),
-                sql.Literal(value),
-            )
+    """``ALTER ROLE cairn_owner IN DATABASE <db> SET <name> = <value>``,
+    bounded on the client as the probes are."""
+    with served.probing(database, "role setting") as admin:
+        # The probe reads a value: the statement gives none of its own.
+        setting = sql.SQL(
+            "ALTER ROLE cairn_owner IN DATABASE {} SET {} = {}; SELECT 1"
+        ).format(
+            sql.Identifier(database.dbname), sql.Identifier(name), sql.Literal(value)
         )
+        assert served.probe(admin, setting.as_string(admin), "role setting") == b"1"
 
 
 # --- The session, the lock and the error boundary ----------------------------------
@@ -1729,7 +1747,6 @@ def test_the_packaged_baseline_with_a_wrong_pinned_digest_is_refused(
     root = tmp_path / "set"
     shutil.copytree(PACKAGED, root, ignore=shutil.ignore_patterns("__*"))
     manifest = json.loads((root / "manifest.json").read_text())
-    manifest["definition_digest"] = "f" * 64
     manifest["baseline"][0]["definition_digest"] = "f" * 64
     (root / "manifest.json").write_text(json.dumps(manifest))
     _refused(
@@ -1887,6 +1904,52 @@ def test_a_body_that_changes_state_outside_the_schemas_is_refused(
     assert _default_acls(postgres_empty_database) == []
     assert _large_objects(postgres_empty_database) == 0
     assert _role_settings(postgres_empty_database) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        ("ALTER DATABASE {} SET geqo = off", "shared state"),
+        ("CREATE SCHEMA another AUTHORIZATION cairn_owner", "owned object"),
+        ("CREATE SCHEMA another", "outside schema"),
+        ("COMMENT ON DATABASE {} IS 'another'", "database"),
+        (
+            "CREATE TABLE public.another (); GRANT SELECT ON public.another TO PUBLIC",
+            "outside privilege",
+        ),
+    ],
+)
+def test_a_change_another_session_commits_meanwhile_asks_for_another_run(
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    detail: str,
+) -> None:
+    """The refusal applies nothing, and the same command then succeeds. Each
+    change is this database's own, so that no other test's migration sees it."""
+    from cairn.catalogue import pg_provisioning
+
+    database = postgres_version_1_database
+    confirm = pg_migration._confirm
+
+    def after_another_session(*arguments: Any) -> None:
+        with _superuser(database) as admin:
+            admin.execute(sql.SQL(change).format(sql.Identifier(database.dbname)))
+        confirm(*arguments)
+
+    def migrate() -> Any:
+        return pg_migration.migrate_catalogue(
+            database.owner.login(), INSTANCE_ID, _clock, initialise_existing=True
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pg_migration, "_confirm", after_another_session)
+        error = _refused("migration_leaves_schemas", migrate)
+    assert error.detail == detail
+    failure = pg_provisioning._provisioning_failure(error)
+    assert isinstance(failure, pg_provisioning.PgProvisionError)
+    assert failure.hint == pg_migration._RUN_AGAIN
+    assert isinstance(migrate(), Migrated)
 
 
 EXPRESSIONS = {
@@ -2265,8 +2328,9 @@ def test_another_sessions_temporary_table_does_not_fail_a_migration(
         result = pg_migration.migrate_catalogue(
             postgres_empty_database.owner.login(), INSTANCE_ID, _clock
         )
-    assert calls == [1, 1]
-    assert result == Created(version=1)
+    # Once before and once after each of the two packaged versions.
+    assert calls == [1] * 4
+    assert result == Created(version=2)
 
 
 def test_the_runner_uses_no_digest_function() -> None:
@@ -2536,7 +2600,7 @@ def test_the_baseline_migrates_wherever_pgvector_is(
     if schema != "public":
         _place_extension(postgres_empty_database, schema)
     login = postgres_empty_database.owner.login()
-    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(1)
+    assert pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock) == Created(2)
     assert _digest(postgres_empty_database) == PINNED_DIGEST
 
 
@@ -2651,7 +2715,7 @@ def test_the_owner_needs_usage_on_the_type_where_public_lost_it(
     assert _contents(postgres_empty_database) == ([], [])
     with _superuser(postgres_empty_database) as admin:
         admin.execute(grant.replace("<schema>", "public"))
-    assert run() == Created(1)
+    assert run() == Created(2)
 
 
 @pytest.mark.parametrize(
@@ -2678,7 +2742,7 @@ def test_what_migration_does_not_check_about_pgvectors_schema(
         return pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock)
 
     if code is None:
-        assert run() == Created(1)
+        assert run() == Created(2)
     else:
         error = _refused(code, run)
         # Without USAGE the schema is not searched: the type is not found.
@@ -2686,12 +2750,13 @@ def test_what_migration_does_not_check_about_pgvectors_schema(
         assert error.__cause__.diag.message_primary == 'type "vector" does not exist'
         with _superuser(postgres_empty_database) as admin:
             admin.execute("GRANT USAGE ON SCHEMA probe_ext TO cairn_owner")
-        assert run() == Created(1)
+        assert run() == Created(2)
 
 
 # --- Ordered steps after the baseline ------------------------------------------
 #
-# Synthetic sets over the real baseline: step 2 creates two tables, step 3
+# The packaged step first, then synthetic sets over the real baseline, which
+# play other releases and so start from ``postgres_version_1_database``: step 2 creates two tables, step 3
 # drops one, so every version leaves its own definition. Their digests are
 # pinned by a first run that records them and rolls back (_pin_steps).
 
@@ -2714,7 +2779,7 @@ STEP_TABLES = {
     "probe_third": {"dropped": [], "created": ["cairn.probe_three"]},
 }
 STEP_THIRD = ("probe_third", "CREATE TABLE cairn.probe_three (c bigint);\n")
-# A real table no statement uses, in the test's own database only.
+# A real version 1 table no statement uses.
 STEP_DROP_REAL = ("drop_cache", "DROP TABLE cairn.projection_embedding_cache;\n")
 _PINNED_STEPS: dict[tuple[tuple[str, str], ...], list[str]] = {}
 
@@ -2729,12 +2794,101 @@ def test_the_baseline_bytes_and_their_definition_digest_are_frozen() -> None:
     assert entry["definition_digest"] == FROZEN_BASELINE_DIGEST
 
 
-def test_the_packaged_set_has_no_step_and_its_head_is_the_baseline() -> None:
+FROZEN_STEP_2_SHA256 = (
+    "3172790e9b4d5f1b814774ba3f1be36242e2093fae7c3117522ecf8a1edfa727"
+)
+FROZEN_STEP_2_DIGEST = (
+    "09aaac4729111aeefcc08741195fc75bceb9212794c5945f7eb02091561aeeee"
+)
+CACHES = ("cairn.projection_extraction_cache", "cairn.projection_embedding_cache")
+
+
+def test_the_packaged_set_is_the_baseline_and_the_step_that_drops_the_caches() -> None:
     loaded = load_pg_migration_set()
-    assert "steps" not in pg_catalogue.manifest()
-    assert loaded.head == 1
-    assert loaded.digests == (loaded.definition_digest,) == (PINNED_DIGEST,)
-    assert [m.kind for m in loaded.migrations] == ["baseline"]
+    assert [(m.version, m.name, m.kind) for m in loaded.migrations] == [
+        (1, "baseline", "baseline"),
+        (2, "drop_projection_caches", "step"),
+    ]
+    step = loaded.migrations[1]
+    assert step.sha256.hex() == FROZEN_STEP_2_SHA256
+    assert step.tables == pg_migration.StepTables(dropped=CACHES, created=())
+    assert loaded.digests == (FROZEN_BASELINE_DIGEST, FROZEN_STEP_2_DIGEST)
+    assert loaded.definition_digest == PINNED_DIGEST == FROZEN_STEP_2_DIGEST
+
+
+def _caches(database: PostgresDatabase) -> list[bool]:
+    with _superuser(database) as admin:
+        return [
+            admin.execute("SELECT to_regclass(%s) IS NOT NULL", (name,)).fetchone()
+            == (True,)
+            for name in CACHES
+        ]
+
+
+def test_the_caches_own_no_sequence_and_nothing_depends_on_them(
+    postgres_version_1_database: PostgresDatabase,
+) -> None:
+    """Step 2 drops them without CASCADE, and the backup's fixed sequence set
+    needs no change for it."""
+    with _superuser(postgres_version_1_database) as admin:
+        assert (
+            admin.execute(
+                "SELECT d.objid::regclass::text FROM pg_depend d "
+                "JOIN pg_class c ON c.oid = d.objid AND c.relkind = 'S' "
+                "WHERE d.refobjid = ANY(%s::regclass[])",
+                (list(CACHES),),
+            ).fetchall()
+            == []
+        )
+        assert (
+            admin.execute(
+                "SELECT conname::text FROM pg_constraint WHERE contype = 'f' "
+                "AND (conrelid = ANY(%s::regclass[]) OR confrelid = ANY(%s::regclass[]))",
+                (list(CACHES), list(CACHES)),
+            ).fetchall()
+            == []
+        )
+
+
+def test_the_packaged_release_migrates_version_1_and_drops_the_caches(
+    postgres_version_1_database: PostgresDatabase,
+    postgres_empty_database: PostgresDatabase,
+) -> None:
+    """An installation at version 1, its caches holding rows, reaches the
+    definition and history a fresh install has; a second run is current."""
+    database = postgres_version_1_database
+    login = database.owner.login()
+    with _superuser(database) as admin:
+        admin.execute(
+            "INSERT INTO cairn.projection_extraction_cache VALUES ('k', 'f', '{}', %s)",
+            (APPLIED_AT,),
+        )
+        admin.execute(
+            "INSERT INTO cairn.projection_embedding_cache VALUES ('k', '[]', %s)",
+            (APPLIED_AT,),
+        )
+        admin.execute(
+            "INSERT INTO cairn.realms (realm_id, created_at) VALUES ('kept', %s)",
+            (APPLIED_AT,),
+        )
+    assert _digest(database) == FROZEN_BASELINE_DIGEST
+    assert _caches(database) == [True, True]
+    refused = _refused(
+        "catalogue_schema_behind", lambda: initialise_instance(login, INSTANCE_ID, NOW)
+    )
+    assert "cairn store migrate" in refused.detail
+    assert pg_migration.apply_baseline(login, _clock) == Migrated(
+        1, 2, ("drop_projection_caches",)
+    )
+    assert _caches(database) == [False, False]
+    with _superuser(database) as admin:
+        assert admin.execute("SELECT realm_id FROM cairn.realms").fetchall() == [
+            ("kept",)
+        ]
+    fresh = postgres_empty_database.owner.login()
+    assert pg_migration.apply_baseline(fresh, _clock) == Created(2)
+    assert _state(database) == _state(postgres_empty_database)
+    assert pg_migration.apply_baseline(login, _clock) == Current(2)
 
 
 def _write_steps(
@@ -2762,9 +2916,9 @@ def _write_steps(
                 "tables": STEP_TABLES.get(name, {"dropped": [], "created": []}),
             }
         )
-    manifest = pg_catalogue.manifest()
+    manifest = pg_catalogue.version_1_manifest()
     manifest["steps"] = entries
-    manifest["definition_digest"] = pins[-1] if pins else PINNED_DIGEST
+    manifest["definition_digest"] = pins[-1] if pins else FROZEN_BASELINE_DIGEST
     (root / "manifest.json").write_text(json.dumps(manifest))
     return root
 
@@ -2814,20 +2968,22 @@ TWO_STEPS = (STEP_CREATE, STEP_DROP)
 def test_a_fresh_build_to_the_head_equals_the_baseline_then_the_steps(
     tmp_path: Path,
     postgres_empty_database: PostgresDatabase,
-    postgres_database: PostgresDatabase,
+    postgres_version_1_database: PostgresDatabase,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
     fresh = pg_migration.apply_baseline(
         postgres_empty_database.owner.login(), _clock, root=root
     )
     stepped = pg_migration.apply_baseline(
-        postgres_database.owner.login(), _clock, root=root
+        postgres_version_1_database.owner.login(), _clock, root=root
     )
     assert fresh == Created(3)
     assert stepped == Migrated(1, 3, ("probe_create", "probe_drop"))
-    assert _state(postgres_empty_database) == _state(postgres_database)
-    digest, history = _state(postgres_database)
+    assert _state(postgres_empty_database) == _state(postgres_version_1_database)
+    digest, history = _state(postgres_version_1_database)
     assert digest == load_pg_migration_set(root).definition_digest
     assert [row[:2] for row in history] == [
         (1, "baseline"),
@@ -2837,30 +2993,41 @@ def test_a_fresh_build_to_the_head_equals_the_baseline_then_the_steps(
 
 
 def test_migrate_reports_migrated_then_current_and_starts_after_it(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
-    initialise_instance(login, INSTANCE_ID, NOW)
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
+    release = pg_catalogue.write_version_1(tmp_path / "release-1")
+    initialise_instance(login, INSTANCE_ID, NOW, root=release)
     result = pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock, root=root)
     assert result == Migrated(
         previous_version=1, version=3, applied=("probe_create", "probe_drop")
     )
     again = pg_migration.migrate_catalogue(login, INSTANCE_ID, _clock, root=root)
     assert again == Current(3)
-    with _superuser(postgres_database) as admin:
+    with _superuser(postgres_version_1_database) as admin:
         assert admin.execute(
             "SELECT applied_at FROM cairn.schema_migrations WHERE version > 1"
         ).fetchall() == [(APPLIED_AT,), (APPLIED_AT,)]
 
 
 def test_one_step_from_a_two_step_set_migrates_the_rest(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A catalogue at version 2 of a two-step set gets step 3 alone."""
-    one = _pin_steps(tmp_path / "one", (STEP_CREATE,), postgres_database, monkeypatch)
-    two = _pin_steps(tmp_path / "two", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
+    one = _pin_steps(
+        tmp_path / "one", (STEP_CREATE,), postgres_version_1_database, monkeypatch
+    )
+    two = _pin_steps(
+        tmp_path / "two", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
     assert pg_migration.apply_baseline(login, _clock, root=one) == Migrated(
         1, 2, ("probe_create",)
     )
@@ -2870,29 +3037,35 @@ def test_one_step_from_a_two_step_set_migrates_the_rest(
 
 
 def test_a_step_whose_result_differs_from_its_pin_rolls_back_to_version_1(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _pin_steps(tmp_path / "pinned", TWO_STEPS, postgres_database, monkeypatch)
+    _pin_steps(tmp_path / "pinned", TWO_STEPS, postgres_version_1_database, monkeypatch)
     pins = list(_PINNED_STEPS[TWO_STEPS])
     # Step 3 pinned with what step 2 leaves: two versions alike are refused
     # by the loader, so the wrong pin is a digest no version has.
     root = _write_steps(tmp_path / "set", TWO_STEPS, [pins[0], "e" * 64])
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     error = _refused(
         "definition_digest_mismatch",
         lambda: pg_migration.apply_baseline(
-            postgres_database.owner.login(), _clock, root=root
+            postgres_version_1_database.owner.login(), _clock, root=root
         ),
     )
     assert error.detail == "after version 3 (probe_drop)"
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_a_failure_before_the_commit_leaves_version_1_and_a_rerun_migrates(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    before = _state(postgres_database)
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    before = _state(postgres_version_1_database)
 
     class Killed(Exception):
         pass
@@ -2904,40 +3077,46 @@ def test_a_failure_before_the_commit_leaves_version_1_and_a_rerun_migrates(
         patch.setattr(pg_migration, "_before_commit", kill)
         with pytest.raises(Killed):
             pg_migration.apply_baseline(
-                postgres_database.owner.login(), _clock, root=root
+                postgres_version_1_database.owner.login(), _clock, root=root
             )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
     assert pg_migration.apply_baseline(
-        postgres_database.owner.login(), _clock, root=root
+        postgres_version_1_database.owner.login(), _clock, root=root
     ) == Migrated(1, 3, ("probe_create", "probe_drop"))
 
 
 def test_migrating_while_the_lease_is_held_is_catalogue_in_use(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    before = _state(postgres_database)
-    with _superuser(postgres_database) as holder:
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    before = _state(postgres_version_1_database)
+    with _superuser(postgres_version_1_database) as holder:
         holder.execute("SELECT pg_advisory_lock(%s, %s)", pg_migration.LEASE_KEY)
         _refused(
             "catalogue_in_use",
             lambda: pg_migration.apply_baseline(
-                postgres_database.owner.login(), _clock, root=root
+                postgres_version_1_database.owner.login(), _clock, root=root
             ),
         )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_a_step_waiting_on_a_table_lock_is_catalogue_in_use(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A running pg_dump holds ACCESS SHARE on every Cairn table; a step's
     DROP TABLE waits for it, then gives up at the lock timeout."""
     steps = (STEP_DROP_REAL,)
-    root = _pin_steps(tmp_path / "set", steps, postgres_database, monkeypatch)
-    before = _state(postgres_database)
+    root = _pin_steps(tmp_path / "set", steps, postgres_version_1_database, monkeypatch)
+    before = _state(postgres_version_1_database)
     monkeypatch.setattr(pg_migration, "LOCK_TIMEOUT", "300ms")
-    with _superuser(postgres_database) as holder:
+    with _superuser(postgres_version_1_database) as holder:
         holder.execute("BEGIN")
         holder.execute(
             "LOCK TABLE cairn.projection_embedding_cache IN ACCESS SHARE MODE"
@@ -2945,30 +3124,35 @@ def test_a_step_waiting_on_a_table_lock_is_catalogue_in_use(
         error = _refused(
             "catalogue_in_use",
             lambda: pg_migration.apply_baseline(
-                postgres_database.owner.login(), _clock, root=root
+                postgres_version_1_database.owner.login(), _clock, root=root
             ),
         )
         holder.execute("ROLLBACK")
     assert "a session held a lock on a Cairn table" in error.detail
     assert isinstance(error.__cause__, psycopg.errors.LockNotAvailable)
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
     assert pg_migration.apply_baseline(
-        postgres_database.owner.login(), _clock, root=root
+        postgres_version_1_database.owner.login(), _clock, root=root
     ) == Migrated(1, 2, ("drop_cache",))
 
 
 def test_a_database_ahead_of_the_release_is_catalogue_schema_ahead(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Migrated by a 'later release' (the two-step set), then met by this
-    one, whose head is version 1."""
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
+    """Migrated by a 'later release' (the two-step set), then met by one
+    whose head is version 1."""
+    release = pg_catalogue.write_version_1(tmp_path / "release-1")
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
     pg_migration.apply_baseline(login, _clock, root=root)
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     error = _refused(
         "catalogue_schema_ahead",
-        lambda: pg_migration.apply_baseline(login, _clock),
+        lambda: pg_migration.apply_baseline(login, _clock, root=release),
     )
     assert error.detail == (
         "this database was migrated by a later Cairn release (schema version 3; "
@@ -2976,23 +3160,25 @@ def test_a_database_ahead_of_the_release_is_catalogue_schema_ahead(
         "supported; to go back, restore a backup taken before the upgrade, "
         "with the release that took it."
     )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 @pytest.mark.parametrize("at", ["version-1", "head"])
 def test_drift_is_catalogue_definition_mismatch_at_any_version(
     tmp_path: Path,
-    postgres_database: PostgresDatabase,
+    postgres_version_1_database: PostgresDatabase,
     monkeypatch: pytest.MonkeyPatch,
     at: str,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
     if at == "head":
         pg_migration.apply_baseline(login, _clock, root=root)
-    with _superuser(postgres_database) as admin:
+    with _superuser(postgres_version_1_database) as admin:
         admin.execute("ALTER TABLE cairn.realms ADD COLUMN drifted text")
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     error = _refused(
         "catalogue_definition_mismatch",
         lambda: pg_migration.apply_baseline(login, _clock, root=root),
@@ -3002,38 +3188,46 @@ def test_drift_is_catalogue_definition_mismatch_at_any_version(
         "they were changed outside the migration runner. Restore a backup, or "
         "recreate the database."
     )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_a_history_that_is_not_a_packaged_prefix_is_refused(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Version 1's definition, but a history that also records step 2."""
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
     step = load_pg_migration_set(root).migrations[1]
-    with _superuser(postgres_database) as admin:
+    with _superuser(postgres_version_1_database) as admin:
         admin.execute(
             "INSERT INTO cairn.schema_migrations VALUES (2, %s, %s, %s)",
             (step.name, step.sha256, APPLIED_AT),
         )
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     _refused(
         "catalogue_history_mismatch",
         lambda: pg_migration.apply_baseline(
-            postgres_database.owner.login(), _clock, root=root
+            postgres_version_1_database.owner.login(), _clock, root=root
         ),
     )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_initialising_an_instance_on_a_catalogue_behind_is_refused(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
     error = _refused(
         "catalogue_schema_behind",
         lambda: initialise_instance(
-            postgres_database.owner.login(), INSTANCE_ID, NOW, root=root
+            postgres_version_1_database.owner.login(), INSTANCE_ID, NOW, root=root
         ),
     )
     assert "cairn store migrate" in error.detail
@@ -3067,32 +3261,39 @@ def _owner_transaction(database: PostgresDatabase) -> Iterator[Connection]:
 
 
 def test_the_held_steps_apply_under_the_callers_lease(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``apply_steps_held``: in the caller's transaction, under its lease;
     a wrong starting version is refused and changes nothing; at the head it
     answers Current."""
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    before = _state(postgres_database)
-    with _held_lease(postgres_database) as lease:
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    before = _state(postgres_version_1_database)
+    with _held_lease(postgres_version_1_database) as lease:
         with pytest.raises(PgMigrationError, match="catalogue_history_mismatch"):
-            with _owner_transaction(postgres_database) as raw:
+            with _owner_transaction(postgres_version_1_database) as raw:
                 pg_migration.apply_steps_held(raw, lease.holder, 2, _clock, root=root)
-        assert _state(postgres_database) == before
-        with _owner_transaction(postgres_database) as raw:
+        assert _state(postgres_version_1_database) == before
+        with _owner_transaction(postgres_version_1_database) as raw:
             result = pg_migration.apply_steps_held(
                 raw, lease.holder, 1, _clock, root=root
             )
         assert result == Migrated(1, 3, ("probe_create", "probe_drop"))
-        with _owner_transaction(postgres_database) as raw:
+        with _owner_transaction(postgres_version_1_database) as raw:
             again = pg_migration.apply_steps_held(
                 raw, lease.holder, 3, _clock, root=root
             )
         assert again == Current(3)
         holder = lease.holder
-    assert _digest(postgres_database) == load_pg_migration_set(root).definition_digest
+    assert (
+        _digest(postgres_version_1_database)
+        == load_pg_migration_set(root).definition_digest
+    )
     # Once the lease has ended, the caller's proof fails before anything.
-    with _owner_transaction(postgres_database) as raw:
+    with _owner_transaction(postgres_version_1_database) as raw:
         with pytest.raises(LeaseError, match="data_unavailable"):
             pg_migration.apply_steps_held(raw, holder, 3, _clock, root=root)
 
@@ -3195,7 +3396,7 @@ def test_a_two_step_set_loads_in_order(tmp_path: Path) -> None:
         (2, "probe_create", "step"),
         (3, "probe_drop", "step"),
     ]
-    assert loaded.digests == (PINNED_DIGEST, "0" * 63 + "1", "0" * 63 + "2")
+    assert loaded.digests == (FROZEN_BASELINE_DIGEST, "0" * 63 + "1", "0" * 63 + "2")
     assert loaded.definition_digest == loaded.digests[-1]
     assert loaded.migrations[2].tables == pg_migration.StepTables(
         dropped=("cairn.probe_one",), created=()
@@ -3213,7 +3414,7 @@ def _set_step(index: int, key: str, value: Any) -> Callable[[dict[str, Any]], No
         _set_step(0, "version", 3),
         lambda m: m.__setitem__("definition_digest", "0" * 63 + "1"),
         _set_step(1, "definition_digest", "0" * 63 + "1"),
-        _set_step(1, "definition_digest", PINNED_DIGEST),
+        _set_step(1, "definition_digest", FROZEN_BASELINE_DIGEST),
         lambda m: m["baseline"][0].pop("definition_digest"),
         lambda m: m["steps"][0].pop("definition_digest"),
         lambda m: m["steps"][0].pop("tables"),
@@ -3281,7 +3482,7 @@ def _claimed(database: PostgresDatabase) -> int | None:
 @pytest.mark.parametrize(
     ("change", "claimed"),
     [
-        ("", 1),
+        ("", 2),
         (
             "ALTER TABLE cairn.schema_migrations RENAME TO schema_migrations_kept; "
             "CREATE VIEW cairn.schema_migrations AS SELECT 7::bigint AS version",
@@ -3497,9 +3698,9 @@ def test_the_protected_tables_are_the_runners_and_start_ups_own() -> None:
 @pytest.mark.parametrize(
     "pins",
     [
-        [PINNED_DIGEST, "0" * 63 + "2", "0" * 63 + "3"],
+        [FROZEN_BASELINE_DIGEST, "0" * 63 + "2", "0" * 63 + "3"],
         ["0" * 63 + "1", "0" * 63 + "1", "0" * 63 + "3"],
-        ["0" * 63 + "1", PINNED_DIGEST, "0" * 63 + "3"],
+        ["0" * 63 + "1", FROZEN_BASELINE_DIGEST, "0" * 63 + "3"],
     ],
     ids=["first-step-alike-baseline", "two-steps-alike", "middle-alike-baseline"],
 )
@@ -3524,24 +3725,28 @@ def _delete_history(database: PostgresDatabase, version: int) -> None:
 
 
 def test_a_history_one_row_short_at_the_head_is_refused(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
     pg_migration.apply_baseline(login, _clock, root=root)
-    _delete_history(postgres_database, 3)
-    before = _state(postgres_database)
+    _delete_history(postgres_version_1_database, 3)
+    before = _state(postgres_version_1_database)
     _refused(
         "catalogue_history_mismatch",
         lambda: pg_migration.apply_baseline(login, _clock, root=root),
     )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
-def test_the_packaged_head_with_its_one_row_missing_is_refused(
+def test_the_packaged_head_with_its_last_row_missing_is_refused(
     postgres_database: PostgresDatabase,
 ) -> None:
-    _delete_history(postgres_database, 1)
+    _delete_history(postgres_database, 2)
     _refused(
         "catalogue_history_mismatch",
         lambda: pg_migration.apply_baseline(postgres_database.owner.login(), _clock),
@@ -3552,7 +3757,9 @@ def test_the_packaged_head_with_its_one_row_missing_is_refused(
 
 
 def test_a_step_creating_an_unsafe_function_is_refused_by_the_confirmation(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The grammar refuses SECURITY DEFINER; set aside, the server's
     confirmation still refuses the step."""
@@ -3562,20 +3769,22 @@ def test_a_step_creating_an_unsafe_function_is_refused_by_the_confirmation(
     )
     root = _write_steps(tmp_path / "set", (("probe_func", text),))
     monkeypatch.setattr(pg_migration, "_check_grammar", lambda migrations: None)
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     _refused(
         "migration_function_unsafe",
         lambda: pg_migration.apply_baseline(
-            postgres_database.owner.login(), _clock, root=root
+            postgres_version_1_database.owner.login(), _clock, root=root
         ),
     )
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_a_step_leaving_the_schemas_is_refused_by_the_confirmation(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with _superuser(postgres_database) as admin:
+    with _superuser(postgres_version_1_database) as admin:
         admin.execute("CREATE TABLE public.probe_target (id integer PRIMARY KEY)")
         admin.execute("GRANT REFERENCES ON public.probe_target TO cairn_owner")
     text = (
@@ -3585,15 +3794,15 @@ def test_a_step_leaving_the_schemas_is_refused_by_the_confirmation(
     root = _write_steps(tmp_path / "set", (("probe_ref", text),))
     _with_tables(root, 0, [], ["cairn.probe_ref"])
     monkeypatch.setattr(pg_migration, "_check_grammar", lambda migrations: None)
-    before = _state(postgres_database)
+    before = _state(postgres_version_1_database)
     error = _refused(
         "migration_leaves_schemas",
         lambda: pg_migration.apply_baseline(
-            postgres_database.owner.login(), _clock, root=root
+            postgres_version_1_database.owner.login(), _clock, root=root
         ),
     )
     assert error.detail == "foreign key"
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 # --- apply_steps_held: an empty database, and a caller that commits anyway --------
@@ -3612,36 +3821,43 @@ def test_the_held_steps_refuse_an_empty_database(
 
 
 def test_a_refusal_in_the_held_steps_leaves_nothing_for_the_caller_to_commit(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Step 2 applied and recorded, step 3's pin wrong: the caller catches
     the refusal and commits, and the catalogue is exactly as before."""
-    _pin_steps(tmp_path / "pinned", TWO_STEPS, postgres_database, monkeypatch)
+    _pin_steps(tmp_path / "pinned", TWO_STEPS, postgres_version_1_database, monkeypatch)
     pins = list(_PINNED_STEPS[TWO_STEPS])
     root = _write_steps(tmp_path / "set", TWO_STEPS, [pins[0], "e" * 64])
-    before = _state(postgres_database)
-    with _held_lease(postgres_database) as lease:
-        with _owner_transaction(postgres_database) as raw:
+    before = _state(postgres_version_1_database)
+    with _held_lease(postgres_version_1_database) as lease:
+        with _owner_transaction(postgres_version_1_database) as raw:
             with pytest.raises(PgMigrationError) as caught:
                 pg_migration.apply_steps_held(raw, lease.holder, 1, _clock, root=root)
             # The caller's transaction is still usable and commits.
             assert raw.execute("SELECT 1").fetchone() == (1,)
     assert caught.value.code == "definition_digest_mismatch"
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 # --- Ahead needs this release's history ---------------------------------------------
 
 
 def test_ahead_with_a_different_row_within_the_head_is_drift(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """At version 3 of a 'later release' whose version 1 row differs from
-    this release's (another baseline name): not ahead of this release."""
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    login = postgres_database.owner.login()
+    that of the release that meets it: not ahead of it."""
+    release = pg_catalogue.write_version_1(tmp_path / "release-1")
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    login = postgres_version_1_database.owner.login()
     pg_migration.apply_baseline(login, _clock, root=root)
-    with _superuser(postgres_database) as admin:
+    with _superuser(postgres_version_1_database) as admin:
         admin.execute("SET session_replication_role = replica")
         admin.execute(
             "UPDATE cairn.schema_migrations SET sql_sha256 = %s WHERE version = 1",
@@ -3649,7 +3865,7 @@ def test_ahead_with_a_different_row_within_the_head_is_drift(
         )
     error = _refused(
         "catalogue_definition_mismatch",
-        lambda: pg_migration.apply_baseline(login, _clock),
+        lambda: pg_migration.apply_baseline(login, _clock, root=release),
     )
     assert "changed outside the migration runner" in error.detail
 
@@ -3658,13 +3874,13 @@ def test_the_guarded_claim_reads_rows_only_up_to_the_head(
     postgres_database: PostgresDatabase,
 ) -> None:
     """A row past the head is not compared: this release's prefix plus one
-    more is a claim of 2."""
+    more is a claim of 3."""
     with _superuser(postgres_database) as admin:
         admin.execute(
-            "INSERT INTO cairn.schema_migrations VALUES (2, 'later', %s, %s)",
+            "INSERT INTO cairn.schema_migrations VALUES (3, 'later', %s, %s)",
             (bytes(32), APPLIED_AT),
         )
-    assert _claimed(postgres_database) == 2
+    assert _claimed(postgres_database) == 3
 
 
 @pytest.mark.parametrize("column", ["sql_sha256", "name"])
@@ -3684,7 +3900,7 @@ def test_a_null_in_the_recorded_history_is_drift_not_a_crash(
         )
         admin.execute("SET session_replication_role = DEFAULT")
         admin.execute(
-            "INSERT INTO cairn.schema_migrations VALUES (2, 'later', %s, %s)",
+            "INSERT INTO cairn.schema_migrations VALUES (3, 'later', %s, %s)",
             (bytes(32), APPLIED_AT),
         )
     assert _claimed(postgres_database) is None
@@ -3791,7 +4007,9 @@ def test_the_baseline_keeps_its_forms_on_its_own_tables() -> None:
 
 
 def test_a_trigger_that_changes_the_schema_at_the_history_insert_is_rolled_back(
-    tmp_path: Path, postgres_database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    postgres_version_1_database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defence in depth: with the load-time rules set aside, a step's
     trigger on the history table creates a table when the step's own row is
@@ -3807,35 +4025,38 @@ def test_a_trigger_that_changes_the_schema_at_the_history_insert_is_rolled_back(
         "FOR EACH ROW EXECUTE FUNCTION cairn.probe_alter();\n"
     )
     steps = (("probe_alter", text),)
-    root = _pin_steps(tmp_path / "set", steps, postgres_database, monkeypatch)
-    before = _state(postgres_database)
+    root = _pin_steps(tmp_path / "set", steps, postgres_version_1_database, monkeypatch)
+    before = _state(postgres_version_1_database)
     error = _refused(
         "definition_digest_mismatch",
         lambda: pg_migration.apply_baseline(
-            postgres_database.owner.login(), _clock, root=root
+            postgres_version_1_database.owner.login(), _clock, root=root
         ),
     )
     assert error.detail == "after the history was recorded"
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 @pytest.mark.parametrize("autocommit", [False, True], ids=["idle", "autocommit"])
 def test_the_held_steps_refuse_a_connection_outside_a_transaction(
     tmp_path: Path,
-    postgres_database: PostgresDatabase,
+    postgres_version_1_database: PostgresDatabase,
     monkeypatch: pytest.MonkeyPatch,
     autocommit: bool,
 ) -> None:
-    root = _pin_steps(tmp_path / "set", TWO_STEPS, postgres_database, monkeypatch)
-    before = _state(postgres_database)
-    with _held_lease(postgres_database) as lease:
+    root = _pin_steps(
+        tmp_path / "set", TWO_STEPS, postgres_version_1_database, monkeypatch
+    )
+    before = _state(postgres_version_1_database)
+    with _held_lease(postgres_version_1_database) as lease:
         with psycopg.connect(
-            **postgres_database.owner.login().keywords(), autocommit=autocommit
+            **postgres_version_1_database.owner.login().keywords(),
+            autocommit=autocommit,
         ) as raw:
             with pytest.raises(PgMigrationError) as caught:
                 pg_migration.apply_steps_held(raw, lease.holder, 1, _clock, root=root)
     assert caught.value.code == "caller_transaction_required"
-    assert _state(postgres_database) == before
+    assert _state(postgres_version_1_database) == before
 
 
 def test_a_lock_timeout_on_a_fresh_build_is_an_execution_failure(

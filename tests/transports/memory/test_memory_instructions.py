@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from mcp.types import LATEST_PROTOCOL_VERSION
-from memory_support import REALM, Instance, serve
+from memory_support import REALM, SCOPE, Api, Instance, serve
 
 from cairn import __version__
 from cairn.runtime.config import McpConfig
@@ -20,6 +20,7 @@ from cairn.transports.memory.instructions import (
     TEMPLATE,
     connector_instructions,
 )
+from cairn.transports.memory.models import RememberFactBody
 
 DOC = Path(__file__).parents[3] / "docs/operations/browser-connectors.md"
 
@@ -143,3 +144,38 @@ async def test_initialize_reports_the_product_version(tmp_path: Path) -> None:
     result = await _initialize(Instance(tmp_path))
 
     assert result["serverInfo"] == {"name": "cairn-memory", "version": __version__}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_valid_to_does_what_its_description_says(
+    tmp_path: Path, transport: str
+) -> None:
+    schema = RememberFactBody.model_json_schema()["properties"]["valid_to"]
+    example = re.search(r"such as (\S+)\.", schema["description"])
+    assert example is not None
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        identities = {}
+        for body, valid_to in (
+            ("Crane permit runs for now.", example.group(1)),
+            ("Crane permit ran out.", "2020-01-31T00:00:00Z"),
+        ):
+            saved = await api.remember(
+                body, facts=[{"body": body, "valid_to": valid_to}]
+            )
+            assert saved.get("outcome") == "committed", saved
+            identities[body] = saved["result"]["fact_ids"][0]
+        found = await api.call("recall", {"scope": SCOPE, "query": "crane permit"})
+        assert [hit["body"] for hit in found["hits"]] == ["Crane permit runs for now."]
+        kept = await api.call(
+            "history",
+            {"scope": SCOPE, "fact_id": identities["Crane permit ran out."]},
+        )
+        assert "Crane permit ran out." in json.dumps(kept)
+        refused = await api.remember(
+            "x", facts=[{"body": "x", "valid_to": "2027-01-31"}]
+        )
+        assert refused["failure"]["code"] == "invalid_request"

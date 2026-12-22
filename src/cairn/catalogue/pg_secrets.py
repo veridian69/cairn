@@ -68,6 +68,14 @@ KILL_POINTS: Final = (
     "tls:names_removed",
     "tls:marker_removed",
 )
+# The same for a reissue of the server certificate, which replaces the pair
+# in place (``--reissue-server-certificate``). See ``_settle_reissue``.
+REISSUE_KILL_POINTS: Final = (
+    "reissue:written",
+    "reissue:marked",
+    "reissue:key_replaced",
+    "reissue:replaced",
+)
 
 
 class ProvisionError(Exception):
@@ -298,10 +306,17 @@ LEAF_DAYS: Final = 397
 # with less than MIN_LEAF_DAYS left.
 LEAF_MARGIN: Final = timedelta(days=1)
 MIN_LEAF_DAYS: Final = 30
+# The lead time of the expiry warning. The server certificate is
+# expiring when it has less than this left; the CA when it has less than
+# this left before MIN_LEAF_DAYS, after which no certificate can be issued
+# from it (so 90 days before the CA's own end). Sixty days spans two monthly
+# maintenance windows, and is about a sixth of the leaf's lifetime.
+EXPIRY_WARNING: Final = timedelta(days=60)
 DEFAULT_TLS_NAMES: Final = ("postgres", "127.0.0.1")
 _COMPLETE: Final = ".complete"
 _CA_STAGING: Final = ".tls-ca.staging"
 _LEAF_STAGING: Final = ".tls-leaf.staging"
+_REISSUE_STAGING: Final = ".tls-leaf.reissue"
 _BACKDATE: Final = timedelta(minutes=5)
 
 
@@ -384,6 +399,29 @@ def leaf_expiry(ca: x509.Certificate, now: datetime) -> datetime:
     if ca.not_valid_after_utc - now < timedelta(days=MIN_LEAF_DAYS):
         raise ProvisionError("tls_ca_expiring")
     return min(now + timedelta(days=LEAF_DAYS), ca.not_valid_after_utc - LEAF_MARGIN)
+
+
+def ca_expiring(ca: x509.Certificate, now: datetime) -> bool:
+    """Less than ``EXPIRY_WARNING`` left before the CA can issue no more
+    server certificates (``MIN_LEAF_DAYS`` before its end), or past it."""
+    remaining = ca.not_valid_after_utc - now
+    return remaining < EXPIRY_WARNING + timedelta(days=MIN_LEAF_DAYS)
+
+
+def leaf_expiring(leaf: x509.Certificate, now: datetime) -> bool:
+    """Less than ``EXPIRY_WARNING`` left, or expired."""
+    return leaf.not_valid_after_utc - now < EXPIRY_WARNING
+
+
+def leaf_due(ca: x509.Certificate, leaf: x509.Certificate, now: datetime) -> bool:
+    """Whether a reissue would renew ``leaf``: it is expiring and does not
+    already end where any leaf of ``ca`` must (``LEAF_MARGIN`` before it).
+    A leaf at that cap is renewed only by a new CA, which ``ca_expiring``
+    reports by then."""
+    return (
+        leaf_expiring(leaf, now)
+        and leaf.not_valid_after_utc < ca.not_valid_after_utc - LEAF_MARGIN
+    )
 
 
 def _new_leaf(
@@ -573,6 +611,48 @@ def _validate_tls(
     check_leaf(ca, leaf_key, leaf, moment, names)
 
 
+def _shown_time(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _expiry(certificate: x509.Certificate, moment: datetime) -> dict[str, object]:
+    end = certificate.not_valid_after_utc
+    return {"not_after": _shown_time(end), "days_left": (end - moment).days}
+
+
+def tls_expiry(directory: Path, now: datetime | None = None) -> dict[str, object]:
+    """When the CA and the server certificate end, and whether either is
+    expiring (``ca_expiring``, ``leaf_expiring``), as ``cairn store
+    tls-expiry`` reports them. Only the two certificates are read, never a
+    key, and nothing is written, so no lock is taken. ``reissue`` says
+    whether ``--reissue-server-certificate`` would replace the leaf now."""
+    check_directory(directory)
+    moment = now or datetime.now(UTC)
+    return run_secret_operation(lambda: _tls_expiry(directory, moment))
+
+
+def _tls_expiry(directory: Path, moment: datetime) -> dict[str, object]:
+    ca = _load_certificate(directory / CA_CERT)
+    leaf = _load_certificate(directory / SERVER_CERT)
+    try:
+        leaf.verify_directly_issued_by(ca)
+    except (ValueError, TypeError, InvalidSignature):
+        raise ProvisionError("tls_leaf_not_issued_by_ca") from None
+    ca_report = {**_expiry(ca, moment), "expiring": ca_expiring(ca, moment)}
+    leaf_report = {
+        **_expiry(leaf, moment),
+        "expiring": leaf_expiring(leaf, moment),
+        "reissue": leaf_due(ca, leaf, moment),
+    }
+    expiring = bool(ca_report["expiring"] or leaf_report["expiring"])
+    return {
+        "status": "expiring" if expiring else "ok",
+        "operation": "tls-expiry",
+        "warning_days": EXPIRY_WARNING.days,
+        "certificates": {CA_CERT: ca_report, SERVER_CERT: leaf_report},
+    }
+
+
 def _staging_directory(path: Path) -> None:
     found = os.lstat(path)
     if (
@@ -656,6 +736,88 @@ def _generate(directory: Path, staging_name: str, files: dict[str, bytes]) -> No
     fsync_directory(directory)
 
 
+def _settle_reissue(directory: Path) -> None:
+    """Recovery of an interrupted reissue. With its marker, the staged pair
+    is whole and replaces whatever of the old pair is left; without it, the
+    old pair is untouched and the staging is discarded."""
+    staging = directory / _REISSUE_STAGING
+    if not os.path.lexists(staging):
+        return
+    _staging_directory(staging)
+    staged: set[str] = set()
+    with os.scandir(staging) as entries:
+        for entry in entries:
+            if entry.name not in (*LEAF_FILES, _COMPLETE):
+                raise ProvisionError("tls_bundle_inconsistent")
+            found = _staged_stat(entry, "tls_bundle_inconsistent")
+            if found is None or (entry.name == _COMPLETE and found.st_size):
+                raise ProvisionError("tls_bundle_inconsistent")
+            staged.add(entry.name)
+    if _COMPLETE in staged:
+        for name in LEAF_FILES:
+            if name in staged:
+                os.replace(staging / name, directory / name)
+        fsync_directory(directory)
+        os.unlink(staging / _COMPLETE)
+    else:
+        for name in staged:
+            os.unlink(staging / name)
+    os.rmdir(staging)
+    fsync_directory(directory)
+
+
+def _replace_leaf(directory: Path, files: dict[str, bytes]) -> None:
+    """The server's key and certificate, replaced in place: staged whole and
+    marked complete, then each renamed over its old file. Between the two
+    renames the pair does not match; ``_settle_reissue`` finishes it."""
+    staging = directory / _REISSUE_STAGING
+    os.mkdir(staging, 0o700)
+    os.chmod(staging, 0o700)
+    for name in LEAF_FILES:
+        os.close(_write_new(staging / name, files[name]))
+    _kill_point("reissue:written")
+    os.close(_write_new(staging / _COMPLETE, b""))
+    fsync_directory(staging)
+    _kill_point("reissue:marked")
+    os.replace(staging / SERVER_KEY, directory / SERVER_KEY)
+    _kill_point("reissue:key_replaced")
+    os.replace(staging / SERVER_CERT, directory / SERVER_CERT)
+    fsync_directory(directory)
+    _kill_point("reissue:replaced")
+    os.unlink(staging / _COMPLETE)
+    os.rmdir(staging)
+    fsync_directory(directory)
+
+
+def _reissue_leaf(
+    directory: Path, moment: datetime, names: tuple[x509.GeneralName, ...]
+) -> bool:
+    """A new server key and certificate from the CA on disk, when the leaf is
+    due (``leaf_due``); ``ca.key`` and ``ca.crt`` are only read. The CA must
+    pass ``check_ca`` now, so an expired CA or one whose key does not match is
+    refused, and the old leaf must pass ``check_leaf`` in all but its
+    validity: issued by this CA, for exactly ``names``, with its own key."""
+    ca_key = _load_key(directory / CA_KEY)
+    ca = _load_certificate(directory / CA_CERT)
+    check_ca(ca_key, ca, moment)
+    old_key = _load_key(directory / SERVER_KEY)
+    old = _load_certificate(directory / SERVER_CERT)
+    # As at its own start, so that only its expiry is left unchecked.
+    check_leaf(ca, old_key, old, old.not_valid_before_utc, names)
+    del old_key
+    if not leaf_due(ca, old, moment):
+        del ca_key
+        return False
+    leaf_key, leaf = _new_leaf(ca_key, ca, moment, names)
+    del ca_key
+    check_leaf(ca, leaf_key, leaf, moment, names)
+    _replace_leaf(
+        directory, {SERVER_KEY: _private_pem(leaf_key), SERVER_CERT: _pem(leaf)}
+    )
+    del leaf_key
+    return True
+
+
 def _unit_state(directory: Path, names: tuple[str, ...]) -> str:
     present = [os.path.lexists(directory / name) for name in names]
     if all(present):
@@ -674,28 +836,44 @@ def prepare_tls(
     now: datetime | None = None,
     *,
     tls_names: tuple[str, ...] = DEFAULT_TLS_NAMES,
+    reissue: bool = False,
 ) -> list[str]:
     """The CA, then the leaf: each unit made whole if wholly absent, checked
     in memory BEFORE it is published, never rewritten if present. A leaf
-    without its CA, or half a unit, is ``tls_bundle_inconsistent``. The
-    bundle on disk is then validated."""
-    return _prepare_tls_checked(
-        directory, now or datetime.now(UTC), _tls_names(tls_names)
+    without its CA, or half a unit, is ``tls_bundle_inconsistent``. With
+    ``reissue``, a present leaf that is due is then replaced
+    (``_reissue_leaf``). The bundle on disk is then validated. The files
+    made or replaced are returned."""
+    created, reissued = _prepare_tls_checked(
+        directory, now or datetime.now(UTC), _tls_names(tls_names), reissue=reissue
     )
+    return created + reissued
 
 
 def _prepare_tls_checked(
-    directory: Path, moment: datetime, names: tuple[x509.GeneralName, ...]
-) -> list[str]:
-    return run_secret_operation(lambda: _prepare_tls(directory, moment, names))
+    directory: Path,
+    moment: datetime,
+    names: tuple[x509.GeneralName, ...],
+    *,
+    reissue: bool = False,
+) -> tuple[list[str], list[str]]:
+    return run_secret_operation(
+        lambda: _prepare_tls(directory, moment, names, reissue=reissue)
+    )
 
 
 def _prepare_tls(
-    directory: Path, moment: datetime, names: tuple[x509.GeneralName, ...]
-) -> list[str]:
+    directory: Path,
+    moment: datetime,
+    names: tuple[x509.GeneralName, ...],
+    *,
+    reissue: bool = False,
+) -> tuple[list[str], list[str]]:
     created: list[str] = []
+    reissued: list[str] = []
     _settle(directory, _CA_STAGING, CA_FILES)
     _settle(directory, _LEAF_STAGING, LEAF_FILES)
+    _settle_reissue(directory)
     if _unit_state(directory, CA_FILES) == "absent":
         if _unit_state(directory, LEAF_FILES) != "absent":
             raise ProvisionError("tls_bundle_inconsistent")
@@ -720,8 +898,10 @@ def _prepare_tls(
         )
         del leaf_key
         created += LEAF_FILES
+    elif reissue and _reissue_leaf(directory, moment, names):
+        reissued += LEAF_FILES
     _validate_tls(directory, moment, names)
-    return created
+    return created, reissued
 
 
 # --- The lock ----------------------------------------------------------------------
@@ -817,8 +997,12 @@ def prepare_store_secrets(
     tls_names: tuple[str, ...] = DEFAULT_TLS_NAMES,
     database: str | None = None,
     instance_id: UUID | None = None,
+    reissue: bool = False,
 ) -> dict[str, object]:
-    """Prepare credentials and optionally pre-stage an owned database marker."""
+    """Prepare credentials and optionally pre-stage an owned database marker.
+    With ``reissue``, also replace a server certificate that is due, from
+    the existing CA; the result then lists what was replaced as
+    ``reissued``."""
     if (database is None) != (instance_id is None) or (
         database is not None and not valid_database_name(database)
     ):
@@ -848,18 +1032,23 @@ def prepare_store_secrets(
             )
             existing.append(MARKER_NAME)
         passwords, kept = prepare_secrets(directory, roles)
-        tls = _prepare_tls_checked(directory, datetime.now(UTC), names)
+        tls, reissued = _prepare_tls_checked(
+            directory, datetime.now(UTC), names, reissue=reissue
+        )
         created = passwords + tls
         if database is not None and instance_id is not None and not marker_exists:
             run_secret_operation(
                 lambda: _publish_database_marker(directory, database, instance_id)
             )
             created.append(MARKER_NAME)
-        return {
+        result: dict[str, object] = {
             "status": "ok",
             "operation": "secrets",
             "created": created,
             "existing": existing
             + kept
-            + [name for name in TLS_FILES if name not in tls],
+            + [name for name in TLS_FILES if name not in tls + reissued],
         }
+        if reissue:
+            result["reissued"] = reissued
+        return result

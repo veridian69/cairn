@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -457,13 +457,13 @@ async def mcp_call(
             "authorisation_denied",
             {"scope": OTHER_SCOPE},
             "authorisation_denied",
-            "invalid_request",
+            "authorisation_denied",
         ),
         (
             "secret_rejected",
             {"facts": [{"body": f"the key is {AWS_EXAMPLE_KEY}"}]},
             "secret_rejected",
-            "invalid_request",
+            "secret_rejected",
         ),
     ],
 )
@@ -560,20 +560,28 @@ async def test_the_two_transports_label_one_failure_alike(
 
 
 def test_the_two_transports_label_one_failure_code_alike() -> None:
-    """Every stable failure code, mapped both ways, compared.
+    """Every stable failure code, rendered by both transports.
 
-    MCP cannot consult REST's status table — I-88 keeps it REST's alone
-    and P-50 rejects the import — so the two mappings are separate by
-    construction and this is what stops them drifting apart. Consulting
-    both here is legitimate: a test may import what the source may not,
-    and the whole point is to compare them.
+    A refusal is logged under its own code. A failure of the service, a 5xx
+    on REST, is ``unavailable``, as its status alone would say.
     """
-    from cairn.transports.mcp.server import OUTCOME_BY_FAILURE_CODE
-    from cairn.transports.rest.middleware import _outcome_code
-    from cairn.transports.rest.v1.errors import STATUS_BY_FAILURE_CODE
+    from starlette.requests import Request
+
+    from cairn.catalogue.transactions import RetryClass, StableFailure
+    from cairn.transports.mcp.server import failure_result, outcome_of
+    from cairn.transports.rest.middleware import _resolved_outcome
+    from cairn.transports.rest.v1.errors import (
+        STATUS_BY_FAILURE_CODE,
+        failure_response,
+    )
+    from cairn.transports.v1.wire import OUTCOME_BY_FAILURE_CODE, failure_envelope
 
     assert set(OUTCOME_BY_FAILURE_CODE) == set(FailureCode)
     for code in FailureCode:
-        assert OUTCOME_BY_FAILURE_CODE[code] == _outcome_code(
-            STATUS_BY_FAILURE_CODE[code]
-        ), code
+        failure = StableFailure(code, "message", uuid4(), RetryClass.NEVER)
+        scope: dict[str, Any] = {"type": "http", "state": {}}
+        response = failure_response(failure, request=Request(scope))
+        rest = _resolved_outcome(scope, response.status_code)
+        mcp = outcome_of(failure_result(failure_envelope(failure)))
+        expected = "unavailable" if STATUS_BY_FAILURE_CODE[code] >= 500 else code.value
+        assert (rest, mcp) == (expected, expected), code

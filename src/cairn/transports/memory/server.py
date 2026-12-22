@@ -29,7 +29,6 @@ from cairn.transports.mcp.server import (
     rejection_result,
     success_result,
 )
-from cairn.transports.memory.diagnostic_audit import argument_fingerprint
 from cairn.transports.memory.dispatch import MemoryDispatch
 from cairn.transports.memory.instructions import SCOPE_DESCRIPTION
 from cairn.transports.memory.operations import (
@@ -146,31 +145,19 @@ def build_server(
                     result = success_result(value)
             except QuestionShapedQuery:
                 # The same safe denial event as a wire refusal of this read.
-                await dispatch.audit_read_rejection(
-                    actor, cid, argument_fingerprint(arguments), name
-                )
+                await dispatch.audit_read_rejection(actor, cid, name)
                 result = page_failure_result(question_refusal(cid))
             except WireRejection as rejection:
                 if name in AUDITED_READ_TOOL_NAMES:
-                    await dispatch.audit_read_rejection(
-                        actor, cid, argument_fingerprint(arguments), name
-                    )
+                    await dispatch.audit_read_rejection(actor, cid, name)
                 if name in PROPOSAL_TOOL_NAMES:
-                    await dispatch.audit_proposal_rejection(
-                        actor, cid, argument_fingerprint(arguments), name
-                    )
+                    await dispatch.audit_proposal_rejection(actor, cid, name)
                 if name == "suggest":
-                    await dispatch.audit_suggestion_rejection(
-                        actor, cid, argument_fingerprint(arguments)
-                    )
+                    await dispatch.audit_suggestion_rejection(actor, cid)
                 if name == "diagnose":
-                    await dispatch.audit_diagnostic_rejection(
-                        actor, cid, argument_fingerprint(arguments)
-                    )
+                    await dispatch.audit_diagnostic_rejection(actor, cid)
                 elif name in SESSION_TOOL_NAMES:
-                    await dispatch.audit_session_rejection(
-                        actor, cid, argument_fingerprint(arguments), name
-                    )
+                    await dispatch.audit_session_rejection(actor, cid, name)
                 result = rejection_result(rejection, cid)
             state[OUTCOME_STATE_KEY] = outcome_of(result)
             return result

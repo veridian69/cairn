@@ -1,3 +1,4 @@
+import fcntl
 import gc
 import hashlib
 import importlib
@@ -6,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -18,7 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -230,6 +232,291 @@ def test_store_secrets_help_names_the_host_mount_and_renewal_prerequisites(
     assert caught.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert prerequisite in help_text
+
+
+# --- Reissuing the server certificate, and its expiry warning -----------------------
+
+_DAY = timedelta(days=1)
+
+
+def _tls_bundle(tmp_path: Path, made: datetime, name: str = "store") -> Path:
+    """A TLS bundle as ``store secrets`` would have made it at ``made``."""
+    directory = tmp_path / name
+    directory.mkdir(mode=0o700)
+    assert pg_secrets.prepare_tls(directory, now=made) == list(pg_secrets.TLS_FILES)
+    return directory
+
+
+def _cert(directory: Path, name: str) -> x509.Certificate:
+    return x509.load_pem_x509_certificate((directory / name).read_bytes())
+
+
+def _leaf_names(leaf: x509.Certificate) -> list[x509.GeneralName]:
+    return list(
+        leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    )
+
+
+def _bundle_bytes(directory: Path) -> dict[str, bytes]:
+    return {name: (directory / name).read_bytes() for name in pg_secrets.TLS_FILES}
+
+
+def test_a_reissue_keeps_the_ca_and_renews_a_due_server_certificate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 350 * _DAY)
+    before = _bundle_bytes(directory)
+    old = _cert(directory, "server.crt")
+    args = ["store", "secrets", "--dir", str(directory)]
+    assert cli.main([*args, "--reissue-server-certificate"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["reissued"] == list(pg_secrets.LEAF_FILES)
+    assert report["created"] == list(_STORE_FILES[:4])
+    assert report["existing"] == list(pg_secrets.CA_FILES)
+    after = _bundle_bytes(directory)
+    assert after["ca.crt"] == before["ca.crt"]
+    assert after["ca.key"] == before["ca.key"]
+    assert after["server.key"] != before["server.key"]
+    leaf = _cert(directory, "server.crt")
+    ca = _cert(directory, "ca.crt")
+    leaf.verify_directly_issued_by(ca)
+    assert _leaf_names(leaf) == _leaf_names(old)
+    assert leaf.serial_number != old.serial_number
+    assert abs(leaf.not_valid_before_utc - (now - timedelta(minutes=5))) < _DAY
+    assert abs(leaf.not_valid_after_utc - (now + 397 * _DAY)) < _DAY
+    for name in _STORE_FILES:
+        found = (directory / name).stat()
+        assert (found.st_mode & 0o777, found.st_nlink, found.st_uid) == (
+            0o600,
+            1,
+            os.geteuid(),
+        )
+    assert _mode(directory) == 0o700
+    assert sorted(os.listdir(directory)) == sorted(
+        [*_STORE_FILES, pg_secrets.LOCK_NAME]
+    )
+    pg_secrets.validate_tls(directory)
+
+    # Idempotent: the renewed certificate is no longer due.
+    snapshot = _store_snapshot(directory, _STORE_FILES)
+    assert cli.main([*args, "--reissue-server-certificate"]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert (again["created"], again["reissued"]) == ([], [])
+    assert again["existing"] == list(_STORE_FILES)
+    assert _store_snapshot(directory, _STORE_FILES) == snapshot
+    # Without the option, the result has no reissued field.
+    assert cli.main(args) == 0
+    assert "reissued" not in json.loads(capsys.readouterr().out)
+
+
+def _mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def test_a_reissue_leaves_a_certificate_that_is_not_due(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 300 * _DAY)
+    before = _bundle_bytes(directory)
+    assert pg_secrets.prepare_tls(directory, now=now, reissue=True) == []
+    assert _bundle_bytes(directory) == before
+
+
+def test_a_reissue_renews_an_expired_server_certificate(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 400 * _DAY)
+    with pytest.raises(pg_secrets.ProvisionError, match="tls_certificate_expired"):
+        pg_secrets.validate_tls(directory, now)
+    ca_before = (directory / "ca.crt").read_bytes()
+    assert pg_secrets.prepare_tls(directory, now=now, reissue=True) == list(
+        pg_secrets.LEAF_FILES
+    )
+    assert (directory / "ca.crt").read_bytes() == ca_before
+    pg_secrets.validate_tls(directory, now)
+
+
+@pytest.mark.parametrize(
+    ("age_days", "code"),
+    [(826, "tls_certificate_expired"), (800, "tls_ca_expiring")],
+)
+def test_a_reissue_refuses_an_expired_or_ending_ca(
+    tmp_path: Path, age_days: int, code: str
+) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - age_days * _DAY)
+    before = _bundle_bytes(directory)
+    with pytest.raises(pg_secrets.ProvisionError) as caught:
+        pg_secrets.prepare_tls(directory, now=now, reissue=True)
+    assert caught.value.code == code
+    assert _bundle_bytes(directory) == before
+    assert sorted(os.listdir(directory)) == sorted(pg_secrets.TLS_FILES)
+
+
+@pytest.mark.parametrize(
+    ("replaced", "code"),
+    [
+        (("ca.key",), "tls_ca_invalid"),
+        (("ca.key", "ca.crt"), "tls_leaf_not_issued_by_ca"),
+        (("server.key",), "tls_key_mismatch"),
+    ],
+)
+def test_a_reissue_refuses_a_ca_or_server_key_that_does_not_match(
+    tmp_path: Path, replaced: tuple[str, ...], code: str
+) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 350 * _DAY)
+    foreign = _tls_bundle(tmp_path, now - 350 * _DAY, "foreign")
+    for name in replaced:
+        (directory / name).unlink()
+        (directory / name).write_bytes((foreign / name).read_bytes())
+        (directory / name).chmod(0o600)
+    before = _bundle_bytes(directory)
+    with pytest.raises(pg_secrets.ProvisionError) as caught:
+        pg_secrets.prepare_tls(directory, now=now, reissue=True)
+    assert caught.value.code == code
+    assert _bundle_bytes(directory) == before
+
+
+def test_a_reissue_refuses_other_names(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 350 * _DAY)
+    before = _bundle_bytes(directory)
+    with pytest.raises(pg_secrets.ProvisionError, match="tls_leaf_invalid"):
+        pg_secrets.prepare_tls(
+            directory, now=now, reissue=True, tls_names=("db.example.org",)
+        )
+    assert _bundle_bytes(directory) == before
+
+
+class _Interrupted(Exception):
+    pass
+
+
+@pytest.mark.parametrize("point", pg_secrets.REISSUE_KILL_POINTS)
+def test_an_interrupted_reissue_is_discarded_or_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 350 * _DAY)
+    before = _bundle_bytes(directory)
+
+    def interrupt(name: str) -> None:
+        if name == point:
+            raise _Interrupted
+
+    monkeypatch.setattr(pg_secrets, "_kill_point", interrupt)
+    with pytest.raises(pg_secrets.ProvisionError, match="secrets_error"):
+        pg_secrets.prepare_tls(directory, now=now, reissue=True)
+    monkeypatch.undo()
+    assert os.path.isdir(directory / ".tls-leaf.reissue")
+    # An ordinary run settles it before it validates.
+    assert pg_secrets.prepare_tls(directory, now=now) == []
+    after = _bundle_bytes(directory)
+    assert sorted(os.listdir(directory)) == sorted(pg_secrets.TLS_FILES)
+    assert {n: after[n] for n in pg_secrets.CA_FILES} == {
+        n: before[n] for n in pg_secrets.CA_FILES
+    }
+    if point == "reissue:written":
+        assert after == before
+    else:
+        assert after["server.crt"] != before["server.crt"]
+    pg_secrets.validate_tls(directory, now)
+    for name in pg_secrets.TLS_FILES:
+        assert _mode(directory / name) == 0o600
+
+
+def test_a_reissue_staging_holding_another_file_is_refused(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - 350 * _DAY)
+    staging = directory / ".tls-leaf.reissue"
+    staging.mkdir(mode=0o700)
+    (staging / "other").write_bytes(b"x")
+    (staging / "other").chmod(0o600)
+    with pytest.raises(pg_secrets.ProvisionError, match="tls_bundle_inconsistent"):
+        pg_secrets.prepare_tls(directory, now=now)
+
+
+def test_tls_expiry_warns_inside_sixty_days_and_not_outside(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _tls_bundle(tmp_path, datetime.now(UTC))
+    leaf_end = _cert(directory, "server.crt").not_valid_after_utc
+    ca_end = _cert(directory, "ca.crt").not_valid_after_utc
+    warning = pg_secrets.EXPIRY_WARNING
+    assert warning == 60 * _DAY
+
+    outside = pg_secrets.tls_expiry(directory, leaf_end - warning)
+    assert outside["status"] == "ok"
+    leaf = outside["certificates"]["server.crt"]  # type: ignore[index]
+    assert leaf == {
+        "not_after": leaf_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "days_left": 60,
+        "expiring": False,
+        "reissue": False,
+    }
+    inside = pg_secrets.tls_expiry(directory, leaf_end - warning + timedelta(seconds=1))
+    assert inside["status"] == "expiring"
+    leaf = inside["certificates"]["server.crt"]  # type: ignore[index]
+    assert (leaf["expiring"], leaf["reissue"], leaf["days_left"]) == (True, True, 59)
+    assert inside["certificates"]["ca.crt"]["expiring"] is False  # type: ignore[index]
+
+    # The CA warns 60 days before it can issue no more certificates.
+    ca_limit = ca_end - warning - pg_secrets.MIN_LEAF_DAYS * _DAY
+    assert pg_secrets.ca_expiring(_cert(directory, "ca.crt"), ca_limit) is False
+    assert (
+        pg_secrets.ca_expiring(
+            _cert(directory, "ca.crt"), ca_limit + timedelta(seconds=1)
+        )
+        is True
+    )
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    assert cli.main(["store", "tls-expiry", "--dir", str(directory)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert (shown["status"], shown["operation"], shown["warning_days"]) == (
+        "ok",
+        "tls-expiry",
+        60,
+    )
+    assert set(shown["certificates"]) == {"ca.crt", "server.crt"}
+
+
+def test_tls_expiry_exits_1_when_a_certificate_is_expiring(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    directory = _tls_bundle(tmp_path, datetime.now(UTC) - 350 * _DAY)
+    before = _store_snapshot(directory, pg_secrets.TLS_FILES)
+    assert cli.main(["store", "tls-expiry", "--dir", str(directory)]) == 1
+    captured = capsys.readouterr()
+    shown = json.loads(captured.out)
+    assert shown["status"] == "expiring"
+    assert shown["certificates"]["server.crt"]["reissue"] is True
+    assert b"PRIVATE" not in captured.out.encode() + captured.err.encode()
+    assert _store_snapshot(directory, pg_secrets.TLS_FILES) == before
+    assert sorted(os.listdir(directory)) == sorted(pg_secrets.TLS_FILES)
+    (directory / "server.crt").unlink()
+    assert cli.main(["store", "tls-expiry", "--dir", str(directory)]) == 4
+    assert json.loads(capsys.readouterr().err)["code"] == "secret_file_missing"
+
+
+def test_a_leaf_at_its_ca_cap_is_expiring_but_not_due(tmp_path: Path) -> None:
+    """Only a new CA renews it, and the CA warning is on by then."""
+    now = datetime.now(UTC)
+    directory = _tls_bundle(tmp_path, now - (825 - 70) * _DAY)
+    for name in pg_secrets.LEAF_FILES:
+        (directory / name).unlink()
+    assert pg_secrets.prepare_tls(directory, now=now) == list(pg_secrets.LEAF_FILES)
+    later = now + 15 * _DAY
+    report = pg_secrets.tls_expiry(directory, later)
+    certificates = report["certificates"]
+    assert certificates["server.crt"]["expiring"] is True  # type: ignore[index]
+    assert certificates["server.crt"]["reissue"] is False  # type: ignore[index]
+    assert certificates["ca.crt"]["expiring"] is True  # type: ignore[index]
+    before = _bundle_bytes(directory)
+    assert pg_secrets.prepare_tls(directory, now=later, reissue=True) == []
+    assert _bundle_bytes(directory) == before
 
 
 def test_store_secrets_refuses_a_directory_below_a_host_checkout(
@@ -846,6 +1133,47 @@ def test_store_migrate_prints_the_runners_remedy(
     }
 
 
+@pytest.mark.parametrize(
+    ("detail", "again"),
+    [
+        ("owned object", True),
+        ("shared state", True),
+        ("outside schema", True),
+        ("database", True),
+        ("outside privilege", True),
+        ("dependency", False),
+        ("foreign key", False),
+        ("trigger", False),
+    ],
+)
+def test_store_migrate_says_when_running_again_is_the_remedy(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    detail: str,
+    again: bool,
+) -> None:
+    """The first five compare before with after, so another session's change
+    fails one run only. The others would refuse again whoever caused them."""
+    from cairn.catalogue.pg_migration import _RUN_AGAIN
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    monkeypatch.setattr(
+        pg_provisioning,
+        "_check_migration_target",
+        Mock(side_effect=PgMigrationError("migration_leaves_schemas", detail)),
+    )
+    config = _password_file_config(tmp_path)
+    arguments = ["store", "migrate", "--config", str(config)]
+    arguments += ["--owner-password-file", str(tmp_path / "absent-password")]
+    assert cli.main(arguments) == 4
+    assert json.loads(capsys.readouterr().err) == {
+        "status": "error",
+        "code": "migration_leaves_schemas",
+        **({"hint": _RUN_AGAIN} if again else {}),
+    }
+
+
 @pytest.mark.parametrize("command", ["bootstrap", "migrate"])
 @pytest.mark.parametrize("overlap", [False, True], ids=["single", "overlapping"])
 def test_store_provisioning_drops_driver_warning_after_rollback_failure(
@@ -1159,13 +1487,105 @@ raise SystemExit(main(sys.argv[3:]))
 """
 
 
+_KILL_PREFIX = "cairn-store-kill-"
+
+
+@contextmanager
+def _locked_directory(path: Path, operation: int = fcntl.LOCK_EX) -> Iterator[None]:
+    """``path`` under an ``flock``, which the kernel drops when this process
+    ends, however it ends. A link is refused."""
+    held = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(held, operation)
+        yield
+    finally:
+        os.close(held)
+
+
+def _remove_abandoned(cache: Path) -> None:
+    """Remove the kill directories a killed run left in ``cache``, keys and
+    all: this user's, and not one whose lock a running test holds."""
+    for found in cache.glob(f"{_KILL_PREFIX}*"):
+        with (
+            suppress(OSError),
+            _locked_directory(found, fcntl.LOCK_EX | fcntl.LOCK_NB),
+        ):
+            if found.lstat().st_uid == os.getuid():
+                shutil.rmtree(found)
+
+
+@contextmanager
+def _kill_directory(cache: Path) -> Iterator[Path]:
+    # The cache's own lock covers the moment between making a directory and
+    # locking it, when another worker would take it for an abandoned one.
+    with ExitStack() as stack:
+        with _locked_directory(cache):
+            _remove_abandoned(cache)
+            made = Path(tempfile.mkdtemp(prefix=_KILL_PREFIX, dir=cache))
+            stack.enter_context(_locked_directory(made))
+            stack.callback(shutil.rmtree, made)
+        yield made
+
+
 @pytest.fixture
 def store_kill_directory() -> Iterator[Path]:
-    # A caller can set --basetemp below the checkout.
-    with tempfile.TemporaryDirectory(prefix="cairn-store-kill-") as path:
+    # Secrets are refused below a .git. A caller can set --basetemp below the
+    # checkout, and another program can leave a .git in the shared temporary
+    # directory at any moment, so the account's own cache is used where there
+    # is one outside any checkout.
+    cache = (Path.home() / ".cache").resolve()
+    private = os.access(cache, os.W_OK | os.X_OK) and not any(
+        os.path.lexists(above / ".git") for above in (cache, *cache.parents)
+    )
+    with (
+        _kill_directory(cache)
+        if private
+        else tempfile.TemporaryDirectory(prefix=_KILL_PREFIX)
+    ) as path:
         directory = Path(path)
         pg_secrets.check_directory(directory)
         yield directory
+
+
+def test_the_kill_directory_is_clear_of_a_git_in_the_temporary_directory(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = Path.home().resolve()
+    if not os.access(home / ".cache", os.W_OK | os.X_OK) or any(
+        (above / ".git").exists() for above in (home / ".cache", home, *home.parents)
+    ):
+        pytest.skip("this account has no cache directory outside a checkout")
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    # The fixture itself asks the product whether secrets may go there.
+    directory: Path = request.getfixturevalue("store_kill_directory")
+    assert not directory.is_relative_to(tmp_path)
+
+
+def test_only_abandoned_kill_directories_are_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    cache = tmp_path / "cache"
+    for directory in (elsewhere, cache / f"{_KILL_PREFIX}abandoned", cache / "other"):
+        directory.mkdir(parents=True)
+        (directory / "key").write_text("throwaway")
+    link, file = cache / f"{_KILL_PREFIX}link", cache / f"{_KILL_PREFIX}file"
+    link.symlink_to(elsewhere)
+    file.write_text("not a directory")
+    kept = {link, file, cache / "other"}
+    with monkeypatch.context() as patch:
+        user = os.getuid()
+        patch.setattr(os, "getuid", lambda: user + 1)
+        _remove_abandoned(cache)
+    assert (cache / f"{_KILL_PREFIX}abandoned" / "key").exists()
+    # A second worker's start, while the first one's directory is in use.
+    with _kill_directory(cache) as used:
+        assert set(cache.iterdir()) == {*kept, used}
+        with _kill_directory(cache) as second:
+            assert set(cache.iterdir()) == {*kept, used, second}
+    assert set(cache.iterdir()) == kept
+    assert (elsewhere / "key").exists()
 
 
 @pytest.mark.parametrize(
@@ -1707,6 +2127,77 @@ def test_serve_exits_as_uvicorn_did_when_the_start_failed(
     assert raised.value.code == 3
 
 
+@pytest.mark.parametrize("lifespan_started", [True, False])
+def test_serve_names_a_bind_failure_only_after_the_application_started(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    lifespan_started: bool,
+) -> None:
+    """uvicorn exits 3 for any failed start; only the application's own
+    record that it had started makes that a failed bind."""
+    cli = importlib.import_module("cairn.runtime.cli")
+    state = SimpleNamespace(begin_shutdown=Mock())
+    if lifespan_started:
+        state.lifespan_started = True
+    server = Mock(started=False)
+    server.run.side_effect = SystemExit(3)
+    monkeypatch.setattr(cli, "load_config", Mock(return_value=make_config(tmp_path)))
+    monkeypatch.setattr(
+        cli, "build_application", Mock(return_value=SimpleNamespace(state=state))
+    )
+    monkeypatch.setattr(cli.uvicorn, "Config", Mock())
+    monkeypatch.setattr(cli, "_Server", Mock(return_value=server))
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["serve", "--config", str(tmp_path / "config.yaml")])
+    assert raised.value.code == 3
+    printed = capsys.readouterr().err
+    if lifespan_started:
+        assert json.loads(printed) == {"status": "error", "code": "http_bind_failed"}
+    else:
+        assert printed == ""
+
+
+def test_serve_prints_the_refusal_when_the_real_uvicorn_server_refuses_the_start(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn leaves ``run`` by ``sys.exit(3)`` when the lifespan
+    fails, so the refusal was never printed. This runs uvicorn's own server
+    (no stand-in), on an ephemeral port, with the lease refused."""
+    from cairn.runtime import ownership
+    from cairn.runtime.lease import LeaseError
+
+    cli = importlib.import_module("cairn.runtime.cli")
+    _stub_collector(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    config = make_config(tmp_path)
+    config.paths.data.mkdir()
+    config.store.password_file.write_text("fixture-password\n")
+    config.store.password_file.chmod(0o600)
+    config = config.model_copy(
+        update={"http": config.http.model_copy(update={"port": port})}
+    )
+    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
+
+    def refused(self: object) -> None:
+        raise LeaseError("already_locked")
+
+    monkeypatch.setattr(ownership.Owner, "acquire", refused)
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["serve", "--config", str(tmp_path / "config.yaml")])
+
+    assert raised.value.code == 3
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [line for line in lines if "event" not in line] == [
+        {"status": "error", "code": "already_locked"}
+    ]
+
+
 @pytest.mark.postgres
 def test_real_serve_emits_only_safe_json_without_bind_configuration(
     tmp_path: Path,
@@ -1733,7 +2224,8 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
         encoding="utf-8",
     )
     hand_over(data_path)
-    process = subprocess.Popen(
+    # Entered, so that its pipes are closed however the test ends.
+    with subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -1745,30 +2237,31 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-    )
-
-    try:
-        deadline = time.monotonic() + 8
-        while True:
-            if process.poll() is not None:
-                pytest.fail(f"serve exited before health check: {process.returncode}")
-            try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/health/live",
-                    timeout=0.25,
-                ) as response:
-                    assert response.status == 200
-                    break
-            except (OSError, urllib.error.URLError):
-                if time.monotonic() >= deadline:
-                    pytest.fail("serve did not become live within 8 seconds")
-                time.sleep(0.05)
-        process.terminate()
-        stdout, stderr = process.communicate(timeout=8)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=2)
+    ) as process:
+        try:
+            deadline = time.monotonic() + 8
+            while True:
+                if process.poll() is not None:
+                    pytest.fail(
+                        f"serve exited before health check: {process.returncode}"
+                    )
+                try:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/health/live",
+                        timeout=0.25,
+                    ) as response:
+                        assert response.status == 200
+                        break
+                except (OSError, urllib.error.URLError):
+                    if time.monotonic() >= deadline:
+                        pytest.fail("serve did not become live within 8 seconds")
+                    time.sleep(0.05)
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=8)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=2)
 
     assert process.returncode in {0, -signal.SIGTERM}
     assert stdout == ""
@@ -1780,6 +2273,40 @@ def test_real_serve_emits_only_safe_json_without_bind_configuration(
     assert str(port) not in stderr
     assert "127.0.0.1" not in stderr
     assert sentinel not in stderr
+
+
+@pytest.mark.postgres
+def test_serve_prints_a_bind_refusal_when_the_port_is_taken(tmp_path: Path) -> None:
+    """The lifespan starts, uvicorn's own bind then fails and it exits 3:
+    the runbook's row, printed last, the port not named."""
+    config = _serving(tmp_path)
+    hand_over(config.paths.data)
+    status, printed = _runbook_row("Port not bound")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            CONFIG.replace("port: 8000", f"port: {port}")
+            .replace("/tmp/cairn-test/data", str(config.paths.data))
+            .replace("/tmp/cairn-test/credentials", str(config.paths.credentials))
+            + yaml.safe_dump({"store": config.store.model_dump(mode="json")}),
+            encoding="utf-8",
+        )
+        served = subprocess.run(
+            [sys.executable, "-m", "cairn", "serve", "--config", str(config_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert served.returncode == status == 3
+    assert served.stdout == ""
+    lines = served.stderr.splitlines()
+    assert lines[-1] == printed
+    events = [json.loads(line)["event"] for line in lines[:-1]]
+    assert events == ["catalogue_verified", "runtime_started", "runtime_stopped"]
+    assert str(port) not in served.stderr
 
 
 # --- With a PostgreSQL store (plan slice 4, PR D, Steps 1 and 5) --------------------
@@ -2266,7 +2793,7 @@ def test_each_refusal_class_of_serve_is_as_the_runbook_tables_it(
         if failing is not None:
             name, raised = failing
 
-            def fail(*arguments: object) -> None:
+            def fail(*arguments: object, **options: object) -> None:
                 raise raised
 
             monkeypatch.setattr(composition, name, fail)

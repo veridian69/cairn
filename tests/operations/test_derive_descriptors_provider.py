@@ -850,6 +850,11 @@ def test_a_preemptive_response_with_a_reset_is_not_a_request_sent(
     import socket
     import struct
 
+    # A reset that arrives while the client is still in connect() fails the
+    # connect, and the response is never read. So the peer resets only once
+    # the client holds its connected socket.
+    connected = threading.Event()
+
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -861,6 +866,7 @@ def test_a_preemptive_response_with_a_reset_is_not_a_request_sent(
                 connection.sendall(
                     b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"
                 )
+                connected.wait(2)
                 linger = struct.pack("ii", 1, 0)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
 
@@ -870,6 +876,7 @@ def test_a_preemptive_response_with_a_reset_is_not_a_request_sent(
             backend: derive._DeadlineBackend, *args: Any, **kwargs: Any
         ) -> Any:
             stream = connect(backend, *args, **kwargs)
+            connected.set()
             readiness = select.poll()
             readiness.register(stream.get_extra_info("socket"), select.POLLERR)
             assert readiness.poll(1000), "peer reset did not arrive before writing"

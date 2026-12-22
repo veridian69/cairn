@@ -64,6 +64,7 @@ from cairn.transports.memory.translation import (
     recall_page_request,
     recall_page_result,
     recall_result,
+    remember_envelope,
     remember_request,
     remember_result,
     resolve_command,
@@ -89,6 +90,9 @@ class Handler:
     translate: Callable[[dict[str, object]], Any]
     invoke: Callable[[Actor, Any, UUID | None, UUID], Any]
     render: Callable[[Any], WireModel]
+    # A mutation whose envelope depends on its request, from the command and
+    # the outcome. Without one it is the common envelope around ``render``.
+    envelope: Callable[[Any, Any], WireModel] | None = None
 
 
 class MemoryDispatch:
@@ -117,7 +121,9 @@ class MemoryDispatch:
         def diagnostic_command(body: dict[str, object]) -> Diagnose:
             request = validated(DiagnoseRequest, body)
             return Diagnose(
-                _scope(request.scope, "scope"), Classification(request.classification)
+                _scope(request.scope, "scope"),
+                Classification(request.classification),
+                request.include_embedding_drift,
             )
 
         def diagnostic_body(value: DiagnosticSnapshot) -> DiagnoseBody:
@@ -153,9 +159,12 @@ class MemoryDispatch:
                     reauthorise_at_commit=True,
                     supersedes=c[1],
                     descriptors=c[2],
-                    advise=True,
+                    advise=c[3],
+                    index_facts=True,
+                    hide_realm=True,
                 ),
                 remember_result,
+                lambda c, value: remember_envelope(value, full_receipts=c[4]),
             ),
             "recall": Handler(
                 lambda b: recall_command(validated(RecallRequest, b)),
@@ -284,10 +293,10 @@ class MemoryDispatch:
         )
 
     async def audit_proposal_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes, name: str
+        self, actor: Actor, correlation_id: UUID, name: str
     ) -> None:
         assert name in PROPOSAL_TOOL_NAMES
-        await self._audit_wire_rejection(actor, correlation_id, fingerprint, name)
+        await self._audit_wire_rejection(actor, correlation_id, name)
 
     def _suggest(
         self,
@@ -319,9 +328,9 @@ class MemoryDispatch:
         return memory.suggest(actor, command, correlation_id=cid)
 
     async def audit_suggestion_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes
+        self, actor: Actor, correlation_id: UUID
     ) -> None:
-        await self._audit_wire_rejection(actor, correlation_id, fingerprint, "suggest")
+        await self._audit_wire_rejection(actor, correlation_id, "suggest")
 
     def _session_handler(
         self, name: str, model: type[SessionRequest], method: Callable[..., Any]
@@ -356,27 +365,26 @@ class MemoryDispatch:
         )
 
     async def audit_read_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes, name: str
+        self, actor: Actor, correlation_id: UUID, name: str
     ) -> None:
         assert name in AUDITED_READ_TOOL_NAMES
-        await self._audit_wire_rejection(actor, correlation_id, fingerprint, name)
+        await self._audit_wire_rejection(actor, correlation_id, name)
 
     async def audit_diagnostic_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes
+        self, actor: Actor, correlation_id: UUID
     ) -> None:
-        await self._audit_wire_rejection(actor, correlation_id, fingerprint, "diagnose")
+        await self._audit_wire_rejection(actor, correlation_id, "diagnose")
 
     async def audit_session_rejection(
-        self, actor: Actor, correlation_id: UUID, fingerprint: bytes, name: str
+        self, actor: Actor, correlation_id: UUID, name: str
     ) -> None:
         assert name in SESSION_TOOL_NAMES
-        await self._audit_wire_rejection(actor, correlation_id, fingerprint, name)
+        await self._audit_wire_rejection(actor, correlation_id, name)
 
     async def _audit_wire_rejection(
         self,
         actor: Actor,
         correlation_id: UUID,
-        fingerprint: bytes | None,
         name: str,
         *,
         action_code: str | None = None,
@@ -386,7 +394,8 @@ class MemoryDispatch:
 
         Wire admission has not established a safe realm or scope. Use the local
         instance chain, verified actor and a fixed reason; never copy the body,
-        caller-authored field paths or exception prose. Audit errors propagate
+        caller-authored field paths or exception prose, and store no fingerprint:
+        the secret screen has not read the request (I-53). Audit errors propagate
         to the transport's existing closed error handler.
         """
 
@@ -401,7 +410,6 @@ class MemoryDispatch:
                     reason_code,
                     correlation_id,
                     action_kind=ActionKind.DATA,
-                    safe_request_fingerprint=fingerprint,
                 )
             )
 
@@ -426,7 +434,6 @@ class MemoryDispatch:
             await self._audit_wire_rejection(
                 actor,
                 correlation_id,
-                None,
                 name,
                 action_code="invalidate",
                 reason_code="invalid_supersedes",
@@ -458,6 +465,8 @@ class MemoryDispatch:
             value = await anyio.to_thread.run_sync(execute)
         if isinstance(value, Rejected | PageRejected):
             return value
+        if handler.envelope is not None:
+            return handler.envelope(command, value)
         return (
             success_envelope(value, handler.render(value.value))
             if mutation

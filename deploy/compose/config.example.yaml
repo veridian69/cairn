@@ -21,8 +21,10 @@ paths:
   # and nothing is created here for it.
   data: /var/lib/cairn
   # compose.yaml's adapter-credential mount, which the rig creates empty.
-  # The only file read from it with a PostgreSQL store is `openai-api-key`,
-  # and only when `semantic:` is enabled in production mode.
+  # With a PostgreSQL store it holds the providers' files only. With `semantic:`
+  # enabled in production mode that is `openai-api-key`, or for a compatible
+  # provider the files that `credential_file` and `tls_ca_file` name; and the same
+  # two for `descriptor_provider:`, if `cairn derive-descriptors` is used.
   credentials: /var/run/secrets/cairn
 # The Attic keeps evidence payloads and their word search in the PostgreSQL
 # catalogue: no file under `paths.data` and no credential. Payloads are read

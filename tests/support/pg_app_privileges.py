@@ -116,23 +116,31 @@ _UPSERT = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _READ = re.compile(rf"\b(?:FROM|JOIN)\s+{_NAME}", re.IGNORECASE)
-_TABLE_NAME = re.compile(r"CREATE TABLE (cairn(?:_index)?)\.([a-z_]+)")
+_TABLE_NAME = re.compile(
+    r"^(CREATE|DROP) TABLE (cairn(?:_index)?)\.([a-z_]+)", re.MULTILINE
+)
 
 
-def baseline_tables() -> dict[str, str]:
-    """Every table the baseline creates, unqualified, with its schema. A
-    name is unique across the two schemas, since statements name tables
+def head_tables() -> dict[str, str]:
+    """Every table of the packaged head, unqualified, with its schema: what
+    the baseline and then each step create, less what the steps drop. A name
+    is unique across the two schemas, since statements name tables
     unqualified under the store's search path."""
-    baseline = SOURCE / "catalogue" / "pg" / "0001_baseline.sql"
-    found = _TABLE_NAME.findall(baseline.read_text(encoding="utf-8"))
-    tables = {name: schema for schema, name in found}
-    assert len(tables) == len(found), found
+    tables: dict[str, str] = {}
+    for resource in sorted((SOURCE / "catalogue" / "pg").glob("0*.sql")):
+        text = resource.read_text(encoding="utf-8")
+        for verb, schema, name in _TABLE_NAME.findall(text):
+            if verb == "CREATE":
+                assert name not in tables, name
+                tables[name] = schema
+            else:
+                assert tables.pop(name) == schema, name
     return tables
 
 
 def cairn_tables() -> frozenset[str]:
-    """The tables the baseline creates in the ``cairn`` schema, unqualified."""
-    return frozenset(n for n, schema in baseline_tables().items() if schema == SCHEMA)
+    """The packaged head's tables in the ``cairn`` schema, unqualified."""
+    return frozenset(n for n, schema in head_tables().items() if schema == SCHEMA)
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +259,7 @@ class Derived:
 
 
 def derive() -> Derived:
-    schemas = baseline_tables()
+    schemas = head_tables()
     known = frozenset(schemas)
     tables = {name: TableUse() for name in sorted(known)}
     dynamic: dict[tuple[str, str], tuple[str, ...]] = {}
@@ -306,7 +314,7 @@ def derive() -> Derived:
 def derived_table_privileges(derived: Derived) -> dict[str, dict[str, object]]:
     """Per table read or written, the privileges the statements need, in
     the manifest's shape (``privileges`` and column ``UPDATE``)."""
-    schemas = baseline_tables()
+    schemas = head_tables()
     out: dict[str, dict[str, object]] = {}
     for name, use in derived.tables.items():
         privileges = sorted(

@@ -19,6 +19,7 @@ from cairn.client.profiles import (
     load_profile,
 )
 from cairn.client.types import ConnectionDiagnostics, ConnectionStatus
+from cairn.tls import client_context
 
 DiagnosticCall = Callable[
     [MemoryProfile, str, UUID], Coroutine[Any, Any, ConnectionDiagnostics]
@@ -42,6 +43,7 @@ async def _diagnose(
             **load_access_headers(profile),
         },
         timeout=httpx.Timeout(10),
+        verify=client_context(),
         trust_env=False,
         follow_redirects=False,
         transport=transport,

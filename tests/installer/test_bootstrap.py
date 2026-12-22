@@ -15,6 +15,9 @@ class FakeBackend:
     def lifecycle_argv(self, operation: str) -> list[str]:
         return [operation]
 
+    def settle_mint(self, wait: float) -> None:
+        pass
+
 
 def test_completed_capture_is_salvaged_without_second_bootstrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -10,6 +10,7 @@ from uuid import RFC_4122, UUID, uuid5
 from cairn.authority.evidence_window import DEFAULT_BUDGET as WINDOW_BUDGET
 from cairn.authority.evidence_window import MAX_QUERY_BYTES as WINDOW_QUERY_BYTES
 from cairn.authority.evidence_window import MAX_START_BYTE
+from cairn.authority.memory_types import RECALL_DETAILS
 from cairn.authority.retrieval import MAX_BUDGET_BYTES
 from cairn.catalogue.audit import AuditValueError, Classification, Scope, ScopeSegment
 from cairn.catalogue.errors import CatalogueStorageError
@@ -29,7 +30,7 @@ FIELDS = {
     "check": (set(), set()),
     "browse": (set(), set()),
     "arrive": ({"query"}, {"budget", "history_fact_ids"}),
-    "recall": ({"query"}, {"budget", "relevant_only", "as_given"}),
+    "recall": ({"query"}, {"budget", "relevant_only", "as_given", "detail"}),
     "recall-page": (
         set(),
         {
@@ -200,6 +201,7 @@ class Input:
     cursor: str | None = None
     start: int | None = None
     as_given: bool = False
+    detail: str | None = None
 
 
 def proposal_identity(value: object) -> UUID:
@@ -381,7 +383,11 @@ def parse(command: str, stream: BinaryIO) -> Input:
         raise invalid()
     if "as_given" in document and type(document["as_given"]) is not bool:
         raise invalid()
+    detail = document.get("detail")
+    if detail is not None and (type(detail) is not str or detail not in RECALL_DETAILS):
+        raise invalid()
     return Input(
+        detail=detail,
         query=text(document["query"], 8192) if "query" in document else "",
         budget=integer(
             document.get("budget", 16384), 65536 if command == "suggest" else 1048576

@@ -2,13 +2,20 @@
 
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
 import httpx
 import pytest
 
 from cairn.catalogue.audit import Classification, Scope
-from cairn.client import ConnectionStatus, MemoryClient
+from cairn.client import (
+    ConnectionDiagnostics,
+    ConnectionStatus,
+    DiagnosticEmbeddingDrift,
+    MemoryClient,
+)
 
 
 @pytest.fixture
@@ -264,3 +271,97 @@ async def test_upstream_denial_is_not_inferred_from_cairn_shaped_or_other_failur
         result = await client(http).diagnose()
     assert result.status.value == expected
     assert result.failure is not None and result.failure.code == "http_error"
+
+
+HELD: dict[str, object] = {
+    "status": "held",
+    "drift_state": "confirmed",
+    "detected_at": "2026-09-09T11:00:00.000000Z",
+    "similarity": 0.25,
+    "canary": 4,
+}
+
+
+def unheld(status: str) -> dict[str, object]:
+    return {**dict.fromkeys(HELD), "status": status}
+
+
+async def drift_answer(
+    payload: object, *, ask: bool
+) -> tuple[object, ConnectionDiagnostics]:
+    """The request body sent and the result made of ``payload``."""
+    sent: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(
+        base_url="https://cairn.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await client(http).diagnose(include_embedding_drift=ask)
+    return sent[0], result
+
+
+@pytest.mark.anyio
+async def test_the_drift_state_is_asked_for_and_only_then_accepted() -> None:
+    """Unasked, the request is the one every earlier server accepts."""
+    plain = {"scope": {"realm": "acme", "segments": []}, "classification": "internal"}
+    sent, result = await drift_answer(document(), ask=False)
+    assert sent == plain
+    assert result.embedding_drift is None
+    assert result.status is ConnectionStatus.READY
+    sent, result = await drift_answer({**document(), "embedding_drift": HELD}, ask=True)
+    assert sent == {**plain, "include_embedding_drift": True}
+    assert result.status is ConnectionStatus.READY
+    assert result.embedding_drift == DiagnosticEmbeddingDrift(
+        "held", "confirmed", datetime(2026, 9, 9, 11, tzinfo=UTC), 0.25, 4
+    )
+    statuses: tuple[Literal["not_held", "undetermined", "no_check"], ...] = (
+        "not_held",
+        "undetermined",
+        "no_check",
+    )
+    for status in statuses:
+        _, result = await drift_answer(
+            {**document(), "embedding_drift": unheld(status)}, ask=True
+        )
+        assert result.embedding_drift == DiagnosticEmbeddingDrift(status)
+    # Unasked for, or asked for and missing: not an answer to this request.
+    for payload, ask in (
+        ({**document(), "embedding_drift": HELD}, False),
+        (document(), True),
+    ):
+        _, result = await drift_answer(payload, ask=ask)
+        assert result.status is ConnectionStatus.INVALID_RESPONSE
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "drift",
+    [
+        None,
+        True,
+        {k: v for k, v in HELD.items() if k != "canary"},
+        {**HELD, "canary_text": "x"},
+        {**HELD, "status": "suspected"},
+        {**HELD, "status": "not_held"},
+        {**HELD, "drift_state": "suspected"},
+        {**HELD, "detected_at": "2026-09-99T11:00:00.000000Z"},
+        {**HELD, "detected_at": None},
+        {**HELD, "similarity": 1.5},
+        {**HELD, "canary": -1},
+        {**HELD, "canary": 4.5},
+        unheld("held"),
+    ],
+)
+async def test_a_malformed_drift_state_is_an_invalid_response(drift: object) -> None:
+    _, result = await drift_answer({**document(), "embedding_drift": drift}, ask=True)
+    assert result.status is ConnectionStatus.INVALID_RESPONSE
+
+
+@pytest.mark.anyio
+async def test_the_drift_question_is_a_boolean() -> None:
+    async with httpx.AsyncClient(base_url="https://cairn.invalid") as http:
+        with pytest.raises(TypeError):
+            await client(http).diagnose(include_embedding_drift=1)  # type: ignore[arg-type]

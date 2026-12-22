@@ -9,6 +9,7 @@ import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.authority.recall_snapshots import SnapshotStore
+from cairn.transports.memory.models import RecallPageRequest
 
 
 @pytest.fixture
@@ -200,7 +201,7 @@ async def test_wire_rejection_of_recall_page_is_audited(
     assert event["correlation_id"] == refused["failure"]["correlation_id"]
     assert event["principal_id"] == str(principal)
     assert event["requested_scope"] is None
-    assert event["safe_request_fingerprint"] is not None
+    assert event["safe_request_fingerprint"] is None
 
 
 @pytest.mark.anyio
@@ -332,3 +333,81 @@ async def test_snapshot_capacity_is_dependency_unavailable_after_delay(
         == ("memory-recall-page", "deny", "recall_page_capacity")
     ]
     assert [e["correlation_id"] for e in denials] == [failure["correlation_id"]]
+
+
+# Everything the request model has that a continuation may not carry, read
+# from the model so that a field added to it is covered here too.
+INITIAL_ONLY = sorted(
+    RecallPageRequest.model_fields.keys() - {"scope", "cursor", "budget", "limit"}
+)
+
+
+def test_the_initial_only_fields_are_the_documented_ones() -> None:
+    assert INITIAL_ONLY == [
+        "as_given",
+        "order",
+        "query",
+        "relevant_only",
+        "time_basis",
+        "trust_filters",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("field", INITIAL_ONLY)
+async def test_a_continuation_refuses_an_initial_only_field_whatever_its_value(
+    tmp_path: Path, transport: str, field: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    values: list[Any] = [
+        None,
+        True,
+        False,
+        1,
+        "true",
+        "source",
+        "newest",
+        "\ud800",
+        [],
+        ["x"],
+        {},
+    ]
+    if not RecallPageRequest.model_fields[field].is_required():
+        values.append(
+            RecallPageRequest.model_fields[field].get_default(call_default_factory=True)
+        )
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        for value in values:
+            refused = await _call_escaped(
+                api, {"scope": SCOPE, "cursor": "A" * 43, field: value}
+            )
+            assert refused["failure"]["code"] == "invalid_request", value
+            assert refused["failure"]["detail"] == {
+                "field_path": field,
+                "rule": "unknown_field",
+            }, value
+
+
+async def _call_escaped(api: Api, body: dict[str, Any]) -> dict[str, Any]:
+    """``Api.call`` for recall-page, with a lone surrogate sent as its JSON
+    escape, which the HTTP client's own encoder cannot do."""
+    rest = api.transport == "rest"
+    params = {"name": "recall-page", "arguments": body}
+    frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    response = await api.http.post(
+        "/memory/v2/recall-page" if rest else "/memory/v2/mcp",
+        content=json.dumps(body if rest else frame),
+        headers={
+            "Authorization": f"Bearer {api.token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    document = response.json()
+    if not rest:
+        document = json.loads(document["result"]["content"][0]["text"])
+    assert isinstance(document, dict)
+    return document

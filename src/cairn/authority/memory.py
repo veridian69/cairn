@@ -46,6 +46,7 @@ from cairn.authority.custody import (
     validate_reason,
 )
 from cairn.authority.gate import (
+    SECRET_REJECTED_MESSAGE,
     Actor,
     Fetch,
     fetch_from,
@@ -53,16 +54,19 @@ from cairn.authority.gate import (
     instance_id,
     realm_draft,
     realm_exists,
+    secret_detail,
 )
 from cairn.authority.grants import GrantRecord, find_authorising_grant, is_scope_prefix
 from cairn.authority.housekeeping_types import Suggest, SuggestionResult
 from cairn.authority.memory_codec import memory_value
 from cairn.authority.memory_types import (
+    MAX_EXCERPT_SEARCH_BYTES,
     MAX_FACT_SUPERSEDES,
     MAX_HISTORY_RECORDS,
     MAX_HIT_BYTES,
     MAX_OMITTED_FOLDED,
     MIN_HIT_BYTES,
+    RECALL_DETAILS,
     RECALL_INTENTS,
     Disagree,
     History,
@@ -114,6 +118,7 @@ from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
+    FailureDetail,
     MutationOutcome,
     MutationReceipt,
     MutationRejection,
@@ -133,7 +138,7 @@ from cairn.projection.semantic_evidence import (
     StagedEvidenceSource,
 )
 from cairn.runtime.logging import LogEvent, SafeLogger
-from cairn.screening import SecretScreen, first_finding
+from cairn.screening import SecretScreen, audit_reason_code, first_finding
 
 __all__ = [
     "CairnMemory",
@@ -199,25 +204,34 @@ def _min_excerpt_size(hit: MemoryFact, body_bytes: int) -> int:
 
 
 def _cut(
-    hit: MemoryFact, query: str, limit: int | None, room: int
-) -> MemoryFact | None:
-    """``hit`` with its body replaced by the best window when the caller set
-    max_hit_bytes and the body is longer; otherwise ``hit`` unchanged. None
-    when the excerpt could not fit ``room`` bytes whatever window it held, so
-    no window is searched for a hit the budget skips anyway."""
-    if limit is None:
-        return hit
+    hit: MemoryFact, query: str, limit: int, room: int, allowance: int
+) -> tuple[MemoryFact | None, int]:
+    """``hit`` with its body replaced by the best window when the body is
+    longer than ``limit``, otherwise ``hit`` unchanged; and the body bytes
+    the search for that window takes, 0 without one.
+
+    No hit and 0 when the excerpt could not fit ``room`` bytes whatever the
+    query: the budget skips it, and no window is searched. No hit and more
+    than ``allowance`` when the search would take more than that: it is not
+    made, and whether the excerpt would fit is unknown."""
     encoded = hit.fact.body.encode("utf-8")
     if len(encoded) <= limit:
-        return hit
-    if _min_excerpt_size(hit, len(encoded)) > room:
-        return None
+        return hit, 0
+    least = _min_excerpt_size(hit, len(encoded))
+    if least > room or (
+        # Read the body only when its shortest window could decide.
+        least + limit > room
+        and least + lexical.shortest_window(hit.fact.body, limit) > room
+    ):
+        return None, 0
+    if len(encoded) > allowance:
+        return None, len(encoded)
     start, end = lexical.best_window(hit.fact.body, query, limit)
     return replace(
         hit,
         excerpt=MemoryExcerpt(encoded[start:end].decode("utf-8"), start, end),
         body_bytes=len(encoded),
-    )
+    ), len(encoded)
 
 
 def _score(fact: RetrievedFact, now: datetime, query: str, semantic: bool) -> float:
@@ -718,16 +732,19 @@ class CairnMemory:
         reason: str = "memory_authorisation_denied",
         *,
         scope: Scope | None = None,
+        detail: FailureDetail | None = None,
     ) -> MutationRejection:
         # Supply scope only after _access establishes live retrieve standing
         # in this snapshot. No request bodies or hidden object IDs enter denials.
         messages = {
             FailureCode.AUTHORISATION_DENIED: "The requested operation is not authorised.",
             FailureCode.INVALID_REQUEST: "The request is invalid.",
-            FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
+            FailureCode.SECRET_REJECTED: SECRET_REJECTED_MESSAGE,
         }
         return MutationRejection(
-            StableFailure(code, messages[code], correlation_id, RetryClass.NEVER),
+            StableFailure(
+                code, messages[code], correlation_id, RetryClass.NEVER, detail
+            ),
             realm_draft(
                 realm_id=scope.realm,
                 actor=actor,
@@ -807,34 +824,24 @@ class CairnMemory:
         self,
         fetch: Fetch,
         actor: Actor,
+        field_path: str,
         text: str,
         correlation_id: UUID,
         action: str,
         *,
         scope: Scope,
     ) -> None:
-        if (
-            first_finding(
-                self._screen,
-                (
-                    (
-                        "query"
-                        if action in {"memory-recall", "memory-recall-page"}
-                        else "reason",
-                        text,
-                    ),
-                ),
-            )
-            is not None
-        ):
+        finding = first_finding(self._screen, ((field_path, text),))
+        if finding is not None:
             raise self._refuse(
                 fetch,
                 actor,
                 correlation_id,
                 action,
                 FailureCode.SECRET_REJECTED,
-                "memory_secret_rejected",
+                audit_reason_code(finding.rule),
                 scope=scope,
+                detail=secret_detail(finding),
             )
 
     def _prepare_provenance(
@@ -1258,7 +1265,8 @@ class CairnMemory:
                 # grade-only IDs. Valid grades always confer membership.
                 semantic_ids = set(grades)
                 counts: Counter[Scope] = Counter()
-                for identity in advice.candidate_ids:
+                # A repeated ID takes one of its partition's places, not more.
+                for identity in dict.fromkeys(advice.candidate_ids):
                     if identity not in allowed or identity in discard:
                         continue
                     partition = admitted[identity].scope
@@ -1443,6 +1451,9 @@ class CairnMemory:
         # wire; suggest turns them off, as it looks for current facts only.
         if type(_predecessors) is not bool:
             raise ValueError("invalid internal predecessor option")
+        # A brief recall returns hits alone: no relationship records, and no
+        # predecessor ids, which the audit then does not name as disclosed.
+        brief = command.detail == "brief"
         now = self._clock()
         action = "memory-recall"
         try:
@@ -1481,6 +1492,13 @@ class CairnMemory:
                             and command.intent in RECALL_INTENTS
                         )
                     )
+                    or not (
+                        command.detail is None
+                        or (
+                            type(command.detail) is str
+                            and command.detail in RECALL_DETAILS
+                        )
+                    )
                 ):
                     raise self._refuse(
                         fetch,
@@ -1494,6 +1512,7 @@ class CairnMemory:
                 self._screen_text(
                     fetch,
                     actor,
+                    "query",
                     command.query,
                     correlation_id,
                     action,
@@ -1550,12 +1569,16 @@ class CairnMemory:
                 prepared = self._prepare_provenance(
                     fetch, facts_to_build, command.scope, ceiling, now
                 )
-                superseded = _superseded(
-                    fetch,
-                    (f.fact_id for f in facts_to_build),
-                    command.scope,
-                    ceiling,
-                    now,
+                superseded = (
+                    {}
+                    if brief
+                    else _superseded(
+                        fetch,
+                        (f.fact_id for f in facts_to_build),
+                        command.scope,
+                        ceiling,
+                        now,
+                    )
                 )
                 ranked = [
                     replace(
@@ -1572,6 +1595,7 @@ class CairnMemory:
                             supersedes=superseded.get(hit.fact_id, ()),
                         ),
                         superseded_by=hit.superseded_by,
+                        brief=brief,
                     )
                     for hit in ranked_hits
                 ]
@@ -1583,11 +1607,14 @@ class CairnMemory:
                 # shown in history intent is disclosed but not eligible: it
                 # is never counted, and one that does not fit, or whose
                 # successor was not returned, is simply not shown.
-                eligible_count = eligible_returned = budget_skipped = 0
+                eligible_count = eligible_returned = 0
+                budget_skipped = excerpt_skipped = 0
+                search_left = MAX_EXCERPT_SEARCH_BYTES
                 skipped_higher_ranked = False
-                # The best displayed score among eligible budget skips only:
-                # folded facts never enter this loop, and a predecessor that
-                # does not fit is not a skip.
+                # The best displayed score among eligible skips only, by the
+                # budget or at the excerpt search bound: folded facts never
+                # enter this loop, and a predecessor that does not fit is not
+                # a skip.
                 best_skipped_score: float | None = None
                 returned_ids: set[UUID] = set()
                 scope_sizes: dict[Scope, int] = {}
@@ -1604,7 +1631,7 @@ class CairnMemory:
                     room = command.budget - consumed
                     if command.max_hit_bytes is None:
                         hit_scope = hit.fact.scope
-                        scope_size = scope_sizes.get(hit_scope)
+                        scope_size = 0 if brief else scope_sizes.get(hit_scope)
                         if scope_size is None:
                             scope_size = len(_json(memory_value(hit_scope)))
                             scope_sizes[hit_scope] = scope_size
@@ -1614,8 +1641,31 @@ class CairnMemory:
                         cut = hit if scope_size + len(hit.fact.body) <= room else None
                     else:
                         # The budget counts the excerpt if the body is cut.
-                        cut = _cut(hit, command.query, command.max_hit_bytes, room)
+                        cut, searched = _cut(
+                            hit,
+                            command.query,
+                            command.max_hit_bytes,
+                            room,
+                            search_left,
+                        )
+                        if searched > search_left:
+                            # Never a predecessor: those are among the first
+                            # records, which the bound always covers. The
+                            # budget did not skip it, so it is not exhausted.
+                            excerpt_skipped += 1
+                            best_skipped_score = max(
+                                best_skipped_score or 0.0, hit.relevance_score
+                            )
+                            continue
+                        search_left -= searched
                     size = _size(cut) if cut is not None else 0
+                    if brief and cut is not None and size <= room:
+                        # A brief hit shows its flag only when true, so it is
+                        # looked up before the size is final.
+                        (cut,) = _flag_context(
+                            fetch, [cut], command.scope, ceiling, now, [], []
+                        )
+                        size = _size(cut)
                     if cut is None or size > room:
                         exhausted = True
                         if not predecessor:
@@ -1625,7 +1675,7 @@ class CairnMemory:
                                 best_skipped_score = score
                         continue
                     if not predecessor:
-                        skipped_higher_ranked |= budget_skipped > 0
+                        skipped_higher_ranked |= budget_skipped + excerpt_skipped > 0
                         eligible_returned += 1
                     hits.append(cut)
                     returned_ids.add(cut.fact.fact_id)
@@ -1633,7 +1683,7 @@ class CairnMemory:
                 selected = {
                     hit.fact.fact_id: admitted[hit.fact.fact_id] for hit in hits
                 }
-                if _include_relationships:
+                if _include_relationships and not brief:
                     links, resolutions, context_limited = self._links(
                         fetch,
                         selected,
@@ -1664,15 +1714,16 @@ class CairnMemory:
                         exhausted = True
                 # Bounded existential flags remain truthful even when the private
                 # caller opts out of relationship-body expansion.
-                hits = _flag_context(
-                    fetch,
-                    hits,
-                    command.scope,
-                    ceiling,
-                    now,
-                    disclosed_links,
-                    disclosed_resolutions,
-                )
+                if not brief:
+                    hits = _flag_context(
+                        fetch,
+                        hits,
+                        command.scope,
+                        ceiling,
+                        now,
+                        disclosed_links,
+                        disclosed_resolutions,
+                    )
                 # A folded fact is named only when the hit it folded into
                 # is returned, and is then recorded as referenced in the
                 # audit; every folded fact still counts in not_returned.
@@ -1702,6 +1753,7 @@ class CairnMemory:
                         named_folded,
                         len(fused.subject_capped),
                         best_skipped_score,
+                        excerpt_skipped,
                     ),
                     fused.intent,
                 )
@@ -2161,6 +2213,7 @@ class CairnMemory:
                 self._screen_text(
                     transaction.query,
                     actor,
+                    "reason",
                     command.reason,
                     correlation_id,
                     action,

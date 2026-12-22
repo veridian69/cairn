@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,10 +80,15 @@ def future(days: int = 7) -> str:
     return (datetime.now(UTC) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+RESTORED = {"bundle": "/backups/bundle", "manifest_sha256": "a" * 64}
+
+
 def garden_options(**extra: Any) -> dict[str, Any]:
     options: dict[str, Any] = {
         "endpoint": "https://garden.example.test:8443/mcp",
         "port": 8443,
+        "scope": {"realm": "local", "segments": []},
+        "classification": "internal",
         "participants": {"val": "codex"},
         "expires_at": future(),
         "stream": {"max_age": "168h", "max_bytes": 1024**3},
@@ -173,6 +179,12 @@ class CairnHooks:
     def validate_blitz_inventory(self) -> None:
         self.world.hit("validate_blitz")
 
+    def check_blitz(self) -> None:
+        pass
+
+    def prove_blitz(self) -> None:
+        pass
+
     def blitz(self) -> None:
         self.world.hit("blitz")
 
@@ -207,6 +219,9 @@ class GardenHooks:
         self.world.garden_running = False
         self.world.hit("garden_stop")
 
+    def garden_crash(self) -> str | None:
+        return None
+
     def garden_open_endpoint(self) -> None:
         pass
 
@@ -215,6 +230,12 @@ class GardenHooks:
 
     def validate_blitz_inventory(self) -> None:
         self.world.hit("garden_validate_blitz")
+
+    def check_blitz(self) -> None:
+        pass
+
+    def prove_blitz(self) -> None:
+        pass
 
     def blitz(self) -> None:
         self.world.hit("garden_blitz")
@@ -696,17 +717,18 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(workflow, "add_garden", add_garden)
     monkeypatch.setattr(workflow, "remove_garden", remove_garden)
+    env = SimpleNamespace(kept=None)
+    monkeypatch.setattr(workflow, "kept_retention", lambda ctx: env.kept)
     monkeypatch.setattr(
         "builtins.input",
         lambda prompt: pytest.fail(f"unexpected prompt: {prompt}"),
     )
-    return SimpleNamespace(
-        root=tmp_path,
-        source=cli_source(tmp_path),
-        config=config,
-        options=options,
-        calls=calls,
-    )
+    env.root = tmp_path
+    env.source = cli_source(tmp_path)
+    env.config = config
+    env.options = options
+    env.calls = calls
+    return env
 
 
 def add_args(env: SimpleNamespace, state_root: Path, *extra: str) -> list[str]:
@@ -753,7 +775,7 @@ def test_add_refuses_a_nonlocal_restore_before_options_confirmation_or_writes(
     state_root = cli_installation(
         cli_env.root,
         cli_env.source,
-        restored_from={"bundle": "/backups/bundle", "realm": "cairn"},
+        restored_from={**RESTORED, "realm": "cairn"},
     )
     state_path = state_root / "demo" / "state.json"
     before = state_path.read_bytes()
@@ -787,18 +809,26 @@ def test_add_refuses_a_nonlocal_restore_before_options_confirmation_or_writes(
         ("failed", None, "needs a verified installation"),
         (
             "verified",
-            {"options": {}, "origin": "added", "add": {"phase": "recorded"}},
+            {
+                "options": garden_options(),
+                "origin": "added",
+                "add": {"phase": "recorded"},
+            },
             "Garden add is incomplete; run resume --name demo",
         ),
         (
             "verified",
-            {"options": {}, "origin": "added", "add": {"phase": "complete"}},
+            {
+                "options": garden_options(),
+                "origin": "added",
+                "add": {"phase": "complete"},
+            },
             "Garden is already managed",
         ),
         (
             "verified",
             {
-                "options": {},
+                "options": garden_options(),
                 "origin": "added",
                 "add": {"phase": "complete"},
                 "remove": {"phase": "stopping", "delete_data": False},
@@ -873,8 +903,8 @@ def test_add_refuses_a_different_source_like_resume(
     "restored_from",
     [
         None,
-        {"bundle": "/backups/bundle"},
-        {"bundle": "/backups/bundle", "realm": "local"},
+        RESTORED,
+        {**RESTORED, "realm": "local"},
     ],
     ids=["fresh", "old-restore-without-realm", "local-restore"],
 )
@@ -1101,7 +1131,7 @@ def test_resume_completes_an_interrupted_add_without_a_config_file(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     garden_state = {
-        "options": garden.with_add_defaults(garden_options()),
+        "options": garden.with_add_defaults(garden_options(), None),
         "origin": "added",
         "add": {"phase": "recorded"},
         "source": {
@@ -1131,7 +1161,7 @@ def test_resume_with_the_config_file_matches_the_added_defaults(
 ) -> None:
     # Reuse one options dict: garden_options() stamps expires_at from the clock.
     garden_state = {
-        "options": garden.with_add_defaults(dict(cli_env.options)),
+        "options": garden.with_add_defaults(dict(cli_env.options), None),
         "origin": "added",
         "add": {"phase": "recorded"},
     }
@@ -1154,6 +1184,215 @@ def test_resume_with_the_config_file_matches_the_added_defaults(
     code, err = run_cli(resume, cli_env.source, capsys)
     assert code == 2
     assert "Recorded Garden options differ" in err
+
+
+@pytest.mark.parametrize("config", [True, False])
+@pytest.mark.parametrize("origin", ["added", None])
+def test_resume_refuses_a_finished_add_that_lost_its_stream(
+    cli_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: bool,
+    origin: str | None,
+) -> None:
+    options = dict(cli_env.options)
+    del options["stream"], cli_env.options["stream"]
+    garden_state: dict[str, Any] = {"options": options}
+    if origin is not None:
+        garden_state |= {"origin": origin, "add": {"phase": "complete"}}
+    state_root = cli_installation(cli_env.root, cli_env.source, garden=garden_state)
+    state = state_root / "demo" / "state.json"
+    before = state.read_bytes()
+    monkeypatch.setattr(workflow, "run_install", lambda ctx: None)
+    argv = ["resume", "--name", "demo", "--state-root", str(state_root)]
+    if config:
+        argv += ["--garden-config", str(cli_env.config)]
+    code, err = run_cli(argv, cli_env.source, capsys)
+    if origin is None:
+        # install records no stream unless the configuration names one.
+        assert code == 0, err
+        return
+    assert code == 2
+    assert "is damaged (garden.options.stream); nothing was changed" in err
+    assert state.read_bytes() == before
+
+
+UNLIMITED = {"max_age": "0", "max_bytes": 0}
+
+
+@pytest.mark.parametrize(
+    ("kept", "requested", "recorded"),
+    [
+        (UNLIMITED, None, UNLIMITED),
+        (UNLIMITED, UNLIMITED | {"max_age": "0h"}, UNLIMITED | {"max_age": "0h"}),
+        (None, None, garden.ADD_RETENTION),
+    ],
+)
+def test_re_add_records_the_retention_of_kept_data(
+    cli_env: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    kept: dict[str, Any] | None,
+    requested: dict[str, Any] | None,
+    recorded: dict[str, Any],
+) -> None:
+    state_root = cli_installation(cli_env.root, cli_env.source)
+    cli_env.kept = kept
+    del cli_env.options["stream"]
+    if requested is not None:
+        cli_env.options["stream"] = requested
+    code, err = run_cli(add_args(cli_env, state_root, "--yes"), cli_env.source, capsys)
+    assert code == 0, err
+    [(_, options)] = cli_env.calls
+    assert options["stream"] == recorded
+
+
+def test_re_add_refuses_another_retention_for_kept_data_before_any_write(
+    cli_env: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_root = cli_installation(cli_env.root, cli_env.source)
+    cli_env.kept = UNLIMITED
+    state = state_root / "demo" / "state.json"
+    before = state.read_bytes()
+    code, err = run_cli(add_args(cli_env, state_root, "--yes"), cli_env.source, capsys)
+    assert code == 2
+    assert "kept data uses stream max_age 0 and max_bytes 0; garden-add cannot" in err
+    assert cli_env.calls == []
+    assert state.read_bytes() == before
+
+
+@pytest.fixture
+def stuck_add(cli_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """An add an older installer recorded at 168h over a stream without limits."""
+    state_root = cli_installation(
+        cli_env.root,
+        cli_env.source,
+        status="failed",
+        garden={
+            "options": dict(cli_env.options),
+            "options_digest": "of-the-refused-options",
+            "origin": "added",
+            "add": {"phase": "recorded"},
+        },
+    )
+    host = {"gateway": {"listen": "x"}, "stream": dict(garden.ADD_RETENTION)}
+    with open_context(state_root, "demo") as ctx:
+        path = ctx.root / "garden" / "host.json"
+        ctx.write_file(path, json.dumps(host), mode=0o644)
+    cli_env.kept = UNLIMITED
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        workflow,
+        "run_install",
+        lambda ctx: seen.append(copy.deepcopy(ctx.state["garden"])),
+    )
+    resume = ["resume", "--name", "demo", "--state-root", str(state_root)]
+    return SimpleNamespace(
+        state_root=state_root,
+        state=state_root / "demo" / "state.json",
+        host=host,
+        path=path,
+        seen=seen,
+        resume=resume,
+        with_config=[*resume, "--garden-config", str(cli_env.config)],
+    )
+
+
+@pytest.mark.parametrize("requested", ["no config", None, "0", "0h"])
+def test_resume_repairs_an_add_recorded_against_the_kept_retention(
+    cli_env: SimpleNamespace,
+    stuck_add: Any,
+    capsys: pytest.CaptureFixture[str],
+    requested: str | None,
+) -> None:
+    argv = stuck_add.resume if requested == "no config" else stuck_add.with_config
+    kept = dict(UNLIMITED)
+    del cli_env.options["stream"]
+    if requested in ("0", "0h"):
+        kept["max_age"] = requested
+        cli_env.options["stream"] = kept
+    # A second run finds nothing left to repair and accepts the same input.
+    for _ in range(2):
+        code, err = run_cli(argv, cli_env.source, capsys)
+        assert code == 0, err
+        garden_state = stuck_add.seen.pop()
+        assert garden_state["options"]["stream"] == kept
+        assert "options_digest" not in garden_state
+        assert json.loads(stuck_add.path.read_text()) == stuck_add.host | {
+            "stream": kept
+        }
+    # The owned-file record follows the replacement, so later checks accept it.
+    with open_context(stuck_add.state_root, "demo") as ctx:
+        ctx.check_file(stuck_add.path)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({}, "resume cannot change that to max_age 168h"),
+        (
+            {"stream": UNLIMITED, "endpoint": "https://other.example.test/mcp"},
+            "Recorded Garden options differ",
+        ),
+        ({"stream": UNLIMITED, "expired": True}, "expired"),
+    ],
+)
+def test_resume_validates_everything_before_it_repairs_an_add(
+    cli_env: SimpleNamespace,
+    stuck_add: Any,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+    message: str,
+) -> None:
+    if change.pop("expired", False):
+        with open_context(stuck_add.state_root, "demo") as ctx:
+            ctx.state["garden"]["options"]["expires_at"] = future(-1)
+            ctx.save()
+    cli_env.options.update(change)
+    before = stuck_add.state.read_bytes(), stuck_add.path.read_bytes()
+    code, err = run_cli(stuck_add.with_config, cli_env.source, capsys)
+    assert code == 2
+    assert message in err
+    assert stuck_add.seen == []
+    assert (stuck_add.state.read_bytes(), stuck_add.path.read_bytes()) == before
+
+
+def test_resume_finishes_an_interrupted_repair(
+    cli_env: SimpleNamespace,
+    stuck_add: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    replace = os.replace
+
+    def interrupted(source: Any, target: Any) -> None:
+        if Path(target) == stuck_add.path:
+            raise InstallError("injected interruption")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("cairn_install.core.os.replace", interrupted)
+        code, _ = run_cli(stuck_add.resume, cli_env.source, capsys)
+        assert code == 2
+    assert "file_replacements" in stuck_add.state.read_text()
+    code, err = run_cli(stuck_add.resume, cli_env.source, capsys)
+    assert code == 0, err
+    assert json.loads(stuck_add.path.read_text())["stream"] == UNLIMITED
+
+
+@pytest.mark.parametrize("kept", [None, garden.ADD_RETENTION])
+def test_resume_leaves_an_add_its_stream_accepts(
+    cli_env: SimpleNamespace,
+    stuck_add: Any,
+    capsys: pytest.CaptureFixture[str],
+    kept: dict[str, Any] | None,
+) -> None:
+    cli_env.kept = kept
+    del cli_env.options["stream"]
+    host = stuck_add.path.read_bytes()
+    code, err = run_cli(stuck_add.with_config, cli_env.source, capsys)
+    assert code == 0, err
+    assert stuck_add.seen[0]["options"]["stream"] == garden.ADD_RETENTION
+    assert stuck_add.path.read_bytes() == host
 
 
 @pytest.mark.parametrize("mode", ["docker"])
@@ -1191,3 +1430,89 @@ def test_blitz_deletes_an_installation_with_an_added_garden(
     assert "blitz" in fake.world.calls
     # Docker's own blitz takes Garden down with Cairn.
     assert "garden_blitz" not in fake.world.calls
+
+
+CORRECTED = {"max_age": "5m", "max_bytes": 7}
+
+
+@pytest.fixture
+def short_add(cli_env: SimpleNamespace, stuck_add: Any) -> Any:
+    """An add an older installer recorded at 1m, so NATS made no stream."""
+    with open_context(stuck_add.state_root, "demo") as ctx:
+        short = {"max_age": "1m", "max_bytes": 0}
+        ctx.state["garden"]["options"]["stream"] = short
+        ctx.replace_file(
+            stuck_add.path, json.dumps(stuck_add.host | {"stream": short}), mode=0o644
+        )
+    cli_env.kept = None
+    cli_env.options["stream"] = dict(CORRECTED)
+    return stuck_add
+
+
+@pytest.mark.parametrize("requested", [CORRECTED, UNLIMITED, None])
+def test_resume_adopts_a_corrected_max_age_while_no_stream_exists(
+    cli_env: SimpleNamespace,
+    short_add: Any,
+    capsys: pytest.CaptureFixture[str],
+    requested: dict[str, Any] | None,
+) -> None:
+    del cli_env.options["stream"]
+    if requested is not None:
+        cli_env.options["stream"] = dict(requested)
+    # Omitted, it is what garden-add would record.
+    expected = requested or garden.ADD_RETENTION
+    # The second run finds the correction recorded and accepts the same input.
+    for _ in range(2):
+        code, err = run_cli(short_add.with_config, cli_env.source, capsys)
+        assert code == 0, err
+        recorded = short_add.seen.pop()
+        assert recorded["options"]["stream"] == expected
+        assert "options_digest" not in recorded
+        assert json.loads(short_add.path.read_text())["stream"] == expected
+        if requested is None:
+            cli_env.options.pop("stream", None)
+    # From then on the correction is as fixed as any other option.
+    cli_env.options["stream"] = {"max_age": "6m", "max_bytes": 7}
+    code, err = run_cli(short_add.with_config, cli_env.source, capsys)
+    assert code == 2 and "Recorded Garden options differ" in err
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no config", "resume --name demo --garden-config with that file"),
+        ("other option", "Recorded Garden options differ"),
+        ("unreadable", "Cannot read the stream settings"),
+    ],
+)
+def test_resume_corrects_a_short_max_age_only_when_it_is_safe(
+    cli_env: SimpleNamespace,
+    short_add: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    message: str,
+) -> None:
+    if case == "other option":
+        cli_env.options["endpoint"] = "https://other.example.test/mcp"
+    if case == "unreadable":
+
+        def unreadable(ctx: Any) -> None:
+            raise InstallError("Cannot read the stream settings of Garden's kept data")
+
+        monkeypatch.setattr(workflow, "kept_retention", unreadable)
+    argv = short_add.resume if case == "no config" else short_add.with_config
+    before = short_add.state.read_bytes(), short_add.path.read_bytes()
+    code, err = run_cli(argv, cli_env.source, capsys)
+    assert code == 2 and message in err
+    assert short_add.seen == []
+    assert (short_add.state.read_bytes(), short_add.path.read_bytes()) == before
+
+
+def test_resume_prefers_a_kept_stream_to_a_corrected_max_age(
+    cli_env: SimpleNamespace, short_add: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_env.kept = UNLIMITED
+    code, err = run_cli(short_add.with_config, cli_env.source, capsys)
+    assert code == 2 and "resume cannot change that to max_age 5m" in err
+    assert short_add.seen == []

@@ -75,6 +75,7 @@ from cairn.runtime.logging import (
     LogEvent,
     RuntimeFailureCode,
     SafeLogger,
+    StoreCertificate,
     configure_logging,
 )
 from cairn.runtime.ownership import (
@@ -84,6 +85,7 @@ from cairn.runtime.ownership import (
     PackagingError,
     ServingStore,
     open_owner,
+    store_certificate_warnings,
 )
 from cairn.runtime.status import RuntimeStatus
 from cairn.screening import SecretScreen
@@ -551,7 +553,14 @@ def build_application(
         ),
         memory=memory,
         pages=CairnMemoryPages(memory, snapshots),
-        diagnostics=CairnDiagnostics(store, transactions, clock),
+        diagnostics=CairnDiagnostics(
+            store,
+            transactions,
+            clock,
+            embedding_drift=(
+                index.drift_state if isinstance(index, PostgresIndex) else None
+            ),
+        ),
         product_version=__version__,
         contract_digest=memory_digest,
         mcp_contract_digest=memory_mcp_digest,
@@ -682,7 +691,9 @@ def build_application(
             )
             handle.bind(owned.store)
             report = await _settled(
-                lambda: verify_store(owned.store, config.instance_id),
+                lambda: verify_store(
+                    owned.store, config.instance_id, stored_text="skip"
+                ),
                 limiter=limiter,
                 on_cancel=begin_shutdown,
             )
@@ -1004,6 +1015,16 @@ def build_application(
                                 instance_id=config.instance_id,
                                 dependency=Dependency.CATALOGUE,
                             )
+                            # A warning only: bounded, and it never fails
+                            # the start (store_certificate_warnings).
+                            await anyio.to_thread.run_sync(
+                                _report_store_certificates,
+                                logger,
+                                config.instance_id,
+                                owner,
+                                clock(),
+                                abandon_on_cancel=True,
+                            )
                             logger.emit(
                                 LogEvent.RUNTIME_STARTED,
                                 transport=None,
@@ -1018,6 +1039,9 @@ def build_application(
                                 heartbeat_group.start_soon(heartbeat, owned)
                                 delivery_released.set()
                                 started = True
+                                # For ``serve``: a server that then exits
+                                # without starting could not bind its socket.
+                                application.state.lifespan_started = True
                                 if freeze_after_start:
                                     _freeze_collector()
                                 try:
@@ -1517,6 +1541,34 @@ def _start_failure(error: BaseException) -> _StartFailure:
             RuntimeFailureCode.DATA_UNAVAILABLE, "data_unavailable", catalogue=True
         )
     return _UNAVAILABLE
+
+
+def _report_store_certificates(
+    logger: SafeLogger, instance_id: UUID, owner: Owner, now: datetime
+) -> None:
+    """One warning line per store TLS certificate that is expiring or could
+    not be read (``store_certificate_warnings``)."""
+    for role, certificate in store_certificate_warnings(owner.login, now):
+        which = StoreCertificate(role)
+        if certificate is None:
+            logger.emit(
+                LogEvent.STORE_CERTIFICATE_UNCHECKED,
+                level=logging.WARNING,
+                transport=None,
+                instance_id=instance_id,
+                certificate=which,
+            )
+            continue
+        end = certificate.not_valid_after_utc
+        logger.emit(
+            LogEvent.STORE_CERTIFICATE_EXPIRING,
+            level=logging.WARNING,
+            transport=None,
+            instance_id=instance_id,
+            certificate=which,
+            not_after=end,
+            days_left=(end - now).days,
+        )
 
 
 def _lease_failure_code(error: LeaseError) -> RuntimeFailureCode:

@@ -12,7 +12,7 @@ UTF-8 text columns) or a matching cairn.octets select item.
 The authority, administration, conformance and selected evidence tests
 also check fixture admissions or, when serving, admissions by the served
 application on the test's behalf. The inventory marks tests that expect
-no admissions or use no real store.
+no admissions or use no real store. A case handed a catalogue may not skip.
 
 CAIRN_TEST_PG_STATEMENT_LOG enables a session-private statement capture.
 """
@@ -25,14 +25,14 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache, wraps
 from inspect import unwrap
 from pathlib import Path, PosixPath, WindowsPath
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 import psycopg
@@ -358,6 +358,8 @@ class Catalogue:
     # The handle of every application composed on one of these databases
     # (``support.served``), with the catalogue's name.
     _served: list[tuple[str, Any]] = field(default_factory=list)
+    # Held while ``store`` looks for a store and builds a missing one.
+    _building: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def admissions(self) -> int:
@@ -440,6 +442,12 @@ class Catalogue:
         return self._databases[name]
 
     def store(self, name: str) -> CheckedStore:
+        """The catalogue's one store, built when first asked for: threads
+        that ask together get the same one."""
+        with self._building:
+            return self._store(name)
+
+    def _store(self, name: str) -> CheckedStore:
         found = self._stores.get(name)
         if found is not None:
             return found
@@ -577,8 +585,8 @@ class Catalogue:
 
     @property
     def schema_version(self) -> int:
-        """The packaged PostgreSQL baseline version."""
-        return 1
+        """The packaged PostgreSQL head version."""
+        return 2
 
     def verify(self, name: str, instance_id: UUID) -> VerificationReport:
         return verify_store(self.store(name), instance_id)
@@ -623,20 +631,42 @@ class Catalogue:
         )
 
     def close(self) -> None:
+        """Every step, each drop among them, whether or not an earlier one
+        failed; then the first failure is raised, the later ones noted on it.
+        A database that could not be dropped is kept for another close."""
+        failures: list[Exception] = []
+
+        def attempt(step: Callable[..., object], *args: object) -> bool:
+            try:
+                step(*args)
+            except Exception as error:  # noqa: BLE001 - raised below
+                failures.append(error)
+                return False
+            return True
+
         for name in list(self._stores):
-            self._close(name)
-        for path in [*self.root.iterdir(), *self._adopted.values()]:
-            store_factory.unregister(path)
+            attempt(self._close, name)
+        paths = [*self._adopted.values()]
+        attempt(lambda: paths.extend(self.root.iterdir()))
+        for path in paths:
+            attempt(store_factory.unregister, path)
         for broken in self._broken:
-            broken.close()
+            attempt(broken.close)
         self._broken.clear()
         for timed in self._timed:
-            timed.close()
+            attempt(timed.close)
         self._timed.clear()
-        self._leases.close()
-        for database in self._databases.values():
-            self.server.drop_database(database.dbname)
-        self._databases.clear()
+        attempt(self._leases.close)
+        for name, database in list(self._databases.items()):
+            if attempt(self.server.drop_database, database.dbname):
+                del self._databases[name]
+        if failures:
+            first, *others = failures
+            for other in others:
+                first.add_note(
+                    f"also failed in clean-up: {type(other).__name__}: {other}"
+                )
+            raise first
 
 
 def _collection_record(item: pytest.Item) -> dict[str, Any]:
@@ -1008,6 +1038,45 @@ def admission_problem(
     return None
 
 
+_SKIPPED = pytest.StashKey[bool]()
+_PROBLEM = pytest.StashKey[bool]()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Record for the catalogue fixture's teardown that the case skipped or
+    xfailed, in a later fixture's set-up or in its body; and keep a problem
+    the teardown found a failure where an xfail mark made it expected."""
+    report = yield
+    if report.when == "teardown" and _PROBLEM in item.stash:
+        report.outcome = "failed"
+        if hasattr(report, "wasxfail"):
+            del report.wasxfail
+    elif report.skipped:
+        item.stash[_SKIPPED] = True
+    return report
+
+
+def fail_case(item: Node, problem: str) -> NoReturn:
+    """Fail a case from a fixture's teardown, whatever marks it carries."""
+    item.stash[_PROBLEM] = True
+    pytest.fail(problem, pytrace=False)
+
+
+def skip_problem(name: str) -> str:
+    """What is wrong with a checked case that skipped after the fixture gave
+    it a catalogue. PostgreSQL is there, so the skip is the case's own, and
+    neither its admissions nor a ``sends-nothing`` mark shows that it ran.
+    Without a server the fixture skips before it hands anything over, and
+    its teardown, which asks this, never runs."""
+    return (
+        f"{name}: it was handed a PostgreSQL catalogue and skipped or xfailed; "
+        "a checked case must run to its end"
+    )
+
+
 def require_postgres_mark(item: Node) -> None:
     if item.get_closest_marker("postgres") is None:
         pytest.fail(
@@ -1039,11 +1108,12 @@ def catalogue(
         catalogue_rows.leave(built)
         built.close()
     if checked(request.node.path):
-        problem = admission_problem(
-            identity(request.node.nodeid), built.admissions, built.applications
-        )
+        name = identity(request.node.nodeid)
+        if request.node.stash.get(_SKIPPED, False):
+            fail_case(request.node, skip_problem(name))
+        problem = admission_problem(name, built.admissions, built.applications)
         if problem is not None:
-            pytest.fail(problem, pytrace=False)
+            fail_case(request.node, problem)
 
 
 @pytest.fixture(autouse=True)
@@ -1070,4 +1140,4 @@ def _store_free_refused(request: pytest.FixtureRequest) -> Iterator[None]:
         patch.setattr(psycopg.Connection, "connect", refuse)
         yield
     if refused:
-        pytest.fail(refused[0], pytrace=False)
+        fail_case(request.node, refused[0])

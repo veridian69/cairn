@@ -36,6 +36,7 @@ from cairn.client.profiles import (
 from cairn.client.rendering import render_result
 from cairn.client.turn_receipts import ReceiptJournal, TurnMemory
 from cairn.client.types import ConnectionStatus
+from cairn.tls import client_context
 
 _AUTH_BYTES = 65536
 _AUTH_LOCK_NAME = ".cairn-chat-auth.lock"
@@ -1071,6 +1072,7 @@ async def _load_assessment_context(
                 **load_access_headers(profile),
             },
             timeout=httpx.Timeout(10),
+            verify=client_context(),
             trust_env=False,
             follow_redirects=False,
         ) as http:

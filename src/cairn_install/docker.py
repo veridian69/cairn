@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -20,12 +21,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import garden
-from .bootstrap import document
+from .bootstrap import MINT_FINISH_SECONDS, document
 from .core import (
     Context,
     InstallError,
     _fsync_directory,
     atomic_write,
+    defer_spawn_signals,
     installation_realm,
     read_owned,
     recorded_store,
@@ -177,6 +179,31 @@ stage.rename(data)
 os.sync()
 """
 
+# Where the pinned NATS server keeps a stream's own settings, as JSON. Only a
+# path that is not there means no stream: Path.exists() is also false, from
+# Python 3.14, for one that may not be looked at.
+_GARDEN_STREAM_CODE = """\
+import json
+from pathlib import Path
+stream = Path('/src/data/jetstream/$G/streams/GARDEN')
+try:
+    stream.stat()
+except FileNotFoundError:
+    saved = None
+else:
+    config = json.loads((stream / 'meta.inf').read_bytes())
+    saved = {key: config[key] for key in ('max_age', 'max_bytes')}
+print(json.dumps(saved))
+"""
+_TERMINAL_SEQUENCE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]"
+)
+# Docker showed a crash within 0.11 s of the dropped connection, and Garden's
+# refusal to start takes well under half a second (measured December 2026).
+_CRASH_LOOKS = 2
+_CRASH_INTERVAL = 0.5
+# How long Docker may take to remove a minting one-off.
+_MINT_REMOVAL_SECONDS = 15
 _GARDEN_SNAPSHOT_LIST_CODE = """\
 import re, stat, sys
 from pathlib import Path
@@ -231,6 +258,7 @@ _RESTORE_ERRORS = {
         "checks the database offline first.",
     ),
 }
+_FACT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CLOSED_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
@@ -251,9 +279,37 @@ def _closed_refusal(stderr: str) -> dict[str, str]:
     return {}
 
 
+def _unreadable_facts(stderr: str) -> str:
+    """What restore's last refusal says of its unreadable texts: counts and
+    fact ids, each checked for its form."""
+    try:
+        found = json.loads(stderr.splitlines()[-1])["unreadable_texts"]
+        counts = [found[key] for key in ("bodies", "reasons", "facts")]
+        ids = found["fact_ids"]
+        if all(type(count) is int for count in counts) and all(
+            _FACT_ID.fullmatch(fact) for fact in ids
+        ):
+            return (
+                f"{counts[0]} fact bodies and {counts[1]} invalidation reasons, in "
+                f"{counts[2]} facts, among them: {', '.join(ids)}"
+            )
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    return "restore's list could not be read"
+
+
 def _restore_stopped(stderr: str) -> InstallError:
     refusal = _closed_refusal(stderr)
     code = refusal.get("code")
+    if code == "stored_text_unreadable":
+        return InstallError(
+            "The bundle holds texts that are not valid UTF-8 and cannot be read "
+            f"({_unreadable_facts(stderr)}). Restore loaded it and did not activate "
+            "it. To restore everything else and keep those texts as they are, resume "
+            "for the blitz command, then install again with --restore-from and "
+            "--accept-unreadable-texts.",
+            "restore_target_dirty",
+        )
     if code == "digest_mismatch":
         return InstallError(
             "The bundle's archive does not match its confirmed manifest "
@@ -507,7 +563,10 @@ class Backend:
             "x86_64",
             "amd64",
         }:
-            raise InstallError("Docker mode supports Linux x86_64 only")
+            raise self._final_refusal(
+                "Docker mode supports Linux x86_64 only",
+                "install on a Linux x86_64 host",
+            )
         docker_version = self._command(
             [
                 "docker",
@@ -530,7 +589,10 @@ class Backend:
             ["docker", "info", "--format", "{{.OSType}} {{.Architecture}}"]
         ).strip()
         if daemon not in {"linux x86_64", "linux amd64"}:
-            raise InstallError("Docker daemon must be Linux x86_64")
+            raise self._final_refusal(
+                "Docker daemon must be Linux x86_64",
+                "install again on a Linux x86_64 Docker daemon",
+            )
         if not (self.ctx.source / "Dockerfile").is_file():
             raise InstallError("Source checkout has no Dockerfile")
         self._preflight_store()
@@ -538,6 +600,26 @@ class Backend:
             _check_loopback_port(self.ctx.port)
             if "garden" in self.ctx.state:
                 self._check_garden_listener()
+
+    def _final_refusal(
+        self, message: str, remedy: str, code: str = "installation_failed"
+    ) -> InstallError:
+        """A preflight refusal that resume only meets again.
+
+        Blitz is advised only before the first prepare: from then on the
+        installation may hold data, and the usual advice stands.
+        """
+        if "prepare" in self.ctx.state["steps"]:
+            return InstallError(message, code)
+        from .restore import installer_command
+
+        blitz = installer_command("blitz", self.ctx.name, self.ctx.directory.parent)
+        return InstallError(
+            message,
+            code,
+            recovery="nothing was installed, and resume would be refused again. "
+            f"Remove the record with {blitz}, then {remedy}.",
+        )
 
     def _preflight_store(self) -> None:
         """What a PostgreSQL store needs before anything is prepared."""
@@ -563,26 +645,30 @@ class Backend:
             for option in options
             for part in option.split(",")
         ):
-            raise InstallError(
+            raise self._final_refusal(
                 "The PostgreSQL store needs rootful Docker without user-namespace "
                 "remapping; this daemon is rootless or remaps user namespaces. "
                 "PostgreSQL is the only store: install on a rootful Docker "
                 "daemon without user-namespace remapping",
+                "install again on a rootful Docker daemon without "
+                "user-namespace remapping",
                 "unsupported_docker",
             )
         secrets = self.store_secrets_path
         if _UNSAFE_MOUNT_PATH.search(str(self.ctx.root)):
-            raise InstallError(
+            raise self._final_refusal(
                 "The installation path holds a character Docker bind mounts "
-                f"cannot carry; choose another --state-root: {self.ctx.root}"
+                f"cannot carry; choose another --state-root: {self.ctx.root}",
+                "install again with another --state-root",
             )
         # The shipped command can only check paths visible in its container.
         resolved = self.ctx.root.resolve()
         for candidate in (resolved, *resolved.parents):
             if os.path.lexists(candidate / ".git"):
-                raise InstallError(
+                raise self._final_refusal(
                     "PostgreSQL secrets must not live inside a Git work tree; "
-                    f"choose a --state-root outside {candidate}: {secrets}"
+                    f"choose a --state-root outside {candidate}: {secrets}",
+                    f"install again with a --state-root outside {candidate}",
                 )
         image = self._postgres_image_pin()
         recorded = self._docker.get("postgres_image")
@@ -981,9 +1067,12 @@ class Backend:
         restored = self.ctx.state["restored_from"]
         if record.get("restore") == "complete":
             return
-        if "restore" in record and self._restore_probe(network):
+        found = self._restore_probe(network) if "restore" in record else None
+        if found is not None:
             record["restore"] = "complete"
             restored["restore_run_id"] = None
+            if "unreadable_texts" in found:
+                restored["unreadable_texts"] = found["unreadable_texts"]
             self.ctx.save()
             return
         manifest = self._confirmed_manifest()
@@ -1001,6 +1090,7 @@ class Backend:
                     "--owner-password-file",
                     f"{_STORE_MOUNT}/cairn_owner",
                     "--attest-trusted-source",
+                    *self._accepted_texts(),
                 ],
                 network=network,
                 writable=False,
@@ -1035,7 +1125,16 @@ class Backend:
             raise InstallError("restore reported no run ID; resume")
         record["restore"] = "complete"
         restored["restore_run_id"] = value["run_id"]
+        if "unreadable_texts" in value:
+            restored["unreadable_texts"] = value["unreadable_texts"]
         self.ctx.save()
+
+    def _accepted_texts(self) -> list[str]:
+        """The option of ``cairn restore`` and ``cairn verify`` for a restore
+        whose operator accepted texts that cannot be read."""
+        restored = self.ctx.state.get("restored_from") or {}
+        accepted = restored.get("accept_unreadable_texts") is True
+        return ["--accept-unreadable-texts"] if accepted else []
 
     def _confirmed_manifest(self) -> Path:
         """A private copy of the bundle's manifest, if it is the one confirmed.
@@ -1062,23 +1161,22 @@ class Backend:
         atomic_write(copy, raw)
         return copy
 
-    def _restore_probe(self, network: str) -> bool:
-        """Whether an earlier attempt activated this catalogue.
+    def _restore_probe(self, network: str) -> dict[str, Any] | None:
+        """Verify's answer if an earlier attempt activated this catalogue.
 
-        True if it verifies, False if the database holds no catalogue.
+        None if the database holds no catalogue.
         Anything else stops here and changes nothing recorded, so resume asks
         again.
         """
         try:
             output = self._store_command(
-                ["verify", "--config", _CONFIG_PATH],
+                ["verify", "--config", _CONFIG_PATH, *self._accepted_texts()],
                 network=network,
                 writable=False,
                 config=True,
                 names=("ca.crt", "cairn_app"),
             )
-            document(output, "verify", self.ctx.instance_id)
-            return True
+            return document(output, "verify", self.ctx.instance_id)
         except InstallError as error:
             if error.code == "interrupted":
                 raise
@@ -1088,7 +1186,7 @@ class Backend:
         if refusal.get("code") != "catalogue_unavailable":
             detail = ""
         if detail == "catalogue_not_migrated":
-            return False
+            return None
         guide = "docs/operations/guided-installation.md"
         if detail == "store_not_activated":
             from .restore import installer_command
@@ -1203,7 +1301,9 @@ class Backend:
             # The runtime refuses it; provision_store migrates instead.
             raise InstallError("A PostgreSQL catalogue is migrated by store migrate")
         compose = self._compose
+        name: list[str] = []
         if operation in {"bootstrap", "recover"}:
+            name = ["--name", self._mint_name]
             # These one-offs print the administrator token to attached stdout.
             # Keep that stream for the private capture and disable daemon logging.
             override = self.ctx.root / "compose.mint.yaml"
@@ -1215,13 +1315,107 @@ class Backend:
             *compose,
             "run",
             "--rm",
+            *name,
             # The catalogue is a dependency: Compose starts the postgres
             # service and waits until it is healthy.
             "cairn",
             operation,
             "--config",
             _CONFIG_PATH,
+            *(self._accepted_texts() if operation == "verify" else []),
         ]
+
+    @property
+    def _mint_name(self) -> str:
+        # One name for both operations: Docker then refuses a second one-off
+        # while the first still exists.
+        return f"{self.project}-mint"
+
+    def settle_mint(self, wait: float, *, ignore_foreign: bool = False) -> None:
+        """Return once no minting one-off is left that could add a principal.
+
+        It may finish by itself for wait seconds; then it is removed. An
+        interrupt ends the wait, not the removal, and is reported after it.
+        """
+        try:
+            self._settle_mint(wait, ignore_foreign)
+            return
+        except (KeyboardInterrupt, InstallError) as error:
+            if not wait or getattr(error, "code", "interrupted") != "interrupted":
+                raise
+            with defer_spawn_signals():
+                self._settle_mint(0, ignore_foreign)
+            if isinstance(error, KeyboardInterrupt):
+                raise
+        raise InstallError(
+            "Command interrupted or timed out; state retained. Run the installer "
+            "command again.",
+            "interrupted",
+        )
+
+    def _settle_mint(self, wait: float, ignore_foreign: bool) -> None:
+        finish = time.monotonic() + wait
+        failure: InstallError | None = None
+        noted = False
+        while True:
+            try:
+                identifiers = self._ids(
+                    "container",
+                    ["--filter", f"name=^/{self._mint_name}$"],
+                    extra=["--all"],
+                )
+            except InstallError as error:
+                raise self._mint_left(error) from error
+            if not identifiers:
+                return
+            now = time.monotonic()
+            if now >= finish + _MINT_REMOVAL_SECONDS:
+                raise self._mint_left(failure) from failure
+            # Docker lets only one container hold the name.
+            [identifier] = identifiers
+            try:
+                labels = self._inspect_labels("container", identifier)
+            except InstallError as error:
+                if wait and error.code == "interrupted":
+                    raise
+                # Its own --rm may have won; the listing decides.
+                failure = error
+                time.sleep(0.5)
+                continue
+            try:
+                self._require_owned(labels, "Docker container", self._mint_name)
+            except InstallError:
+                if ignore_foreign:
+                    return
+                raise
+            if now >= finish:
+                try:
+                    self._command(
+                        ["docker", "container", "rm", "--force", identifier],
+                        timeout=30,
+                    )
+                except InstallError as error:
+                    if wait and error.code == "interrupted":
+                        raise
+                    failure = error
+            elif not noted:
+                noted = True
+                self.ctx.note(
+                    f"Waiting up to {wait:g} seconds for {self._mint_name}, which an "
+                    "interrupted run left minting an administrator credential, to "
+                    "finish. It is removed after that, or if you interrupt."
+                )
+            time.sleep(0.5)
+
+    def _mint_left(self, cause: InstallError | None) -> InstallError:
+        return InstallError(
+            f"The one-off container {self._mint_name} may still be running and add "
+            "an administrator credential"
+            + (f" ({cause})" if cause else "")
+            + f". Remove it with docker rm --force {self._mint_name}, then run the "
+            "installer command again.",
+            cause.code if cause else "installation_failed",
+        )
 
     def validate_ownership(self, *, require_garden_image: bool = False) -> None:
         if require_garden_image and self._blitz_image_id(garden=True) is None:
@@ -1299,10 +1493,7 @@ class Backend:
                 volumes[short_name] = volume_id
         missing_volumes = sorted(set(recorded_volumes) - set(volumes))
         if missing_volumes:
-            raise InstallError(
-                "recorded Docker volume is missing; refusing to create an empty "
-                f"replacement: {', '.join(missing_volumes)}"
-            )
+            raise self._missing_volumes(missing_volumes)
 
         images = [("image", self.image)]
         if self._garden_layout_active:
@@ -1395,6 +1586,52 @@ class Backend:
             raise InstallError("Recorded retained Garden data ownership is malformed")
         return name
 
+    def _missing_volumes(self, missing: Sequence[str]) -> InstallError:
+        """Refuse absent volumes; name a way on only if Garden's alone are gone.
+
+        If Cairn's own are absent too, this is more likely another Docker host
+        than lost data, so no command to replace them is printed.
+        """
+        names = [f"{self.project}_{short_name}" for short_name in missing]
+        refusal = (
+            "recorded Docker volume is missing; refusing to create an empty "
+            f"replacement: {', '.join(names)}. First check that Docker's context and "
+            "DOCKER_HOST are those the installation was made with."
+        )
+        if not set(missing) <= {"garden-data", "garden-tls"}:
+            return InstallError(refusal)
+        # With these labels a volume passes every later ownership check.
+        commands = []
+        for short_name, name in zip(missing, names, strict=True):
+            labels = self._owner_labels | {
+                "com.docker.compose.project": self.project,
+                "com.docker.compose.volume": short_name,
+            }
+            command = ["docker", "volume", "create"]
+            for key, value in labels.items():
+                command += ["--label", f"{key}={value}"]
+            commands.append(shlex.join([*command, name]))
+        lost = (
+            "garden-data held Garden's messages. If it is really gone and you "
+            "accept that the messages are lost"
+            if "garden-data" in missing
+            else "garden-tls held only copies of Garden's TLS files. If it is really gone"
+        )
+        return InstallError(
+            f"{refusal} {lost}, create each missing volume empty as follows, then "
+            "run the installer command again:\n" + "\n".join(commands)
+        )
+
+    def _missing_garden_data(self) -> InstallError:
+        """garden-data is absent; look for the other recorded volumes too."""
+        others = [
+            short_name
+            for short_name, name in self._docker.get("volumes", {}).items()
+            if short_name != "garden-data"
+            and not self._ids("volume", ["--filter", f"name=^{name}$"])
+        ]
+        return self._missing_volumes(sorted(["garden-data", *others]))
+
     def _check_retained_garden_data(self, volumes: dict[str, str]) -> None:
         """Kept Garden data stays owned until garden-attach reuses it.
 
@@ -1407,10 +1644,7 @@ class Backend:
             return
         identifiers = self._ids("volume", ["--filter", f"name=^{name}$"])
         if not identifiers:
-            raise InstallError(
-                "retained Garden data volume is missing; refusing to create an empty "
-                "replacement"
-            )
+            raise self._missing_garden_data()
         for identifier in identifiers:
             labels = self._inspect_labels("volume", identifier)
             self._require_owned(labels, "Docker volume", name)
@@ -1443,7 +1677,7 @@ class Backend:
                 "gateway": config,
                 "stream": garden.retention(
                     self.ctx.state["garden"]["options"],
-                    {"max_age": "0", "max_bytes": 0},
+                    garden.INSTALL_RETENTION,
                 ),
             },
             mode=0o644,
@@ -1482,20 +1716,89 @@ class Backend:
             timeout=120,
         )
         self._check_garden_namespace()
-        self._command(
-            [
-                *self._all_compose,
-                "up",
-                "--detach",
-                "--no-deps",
-                "--no-recreate",
-                "--no-build",
-                "--wait",
-                "garden",
-            ],
-            timeout=120,
-        )
+        try:
+            self._command(
+                [
+                    *self._all_compose,
+                    "up",
+                    "--detach",
+                    "--no-deps",
+                    "--no-recreate",
+                    "--no-build",
+                    "--wait",
+                    "garden",
+                ],
+                timeout=120,
+            )
+        except InstallError as error:
+            garden.explain_crash(error, self.garden_crash)
+            raise
         self._check_garden_namespace()
+
+    def garden_crash(self) -> str | None:
+        """Why Garden's container is stopping, or None while it stays up.
+
+        A client may see the connection drop before Docker records the exit, so
+        watch briefly. A restart that is already over proves nothing.
+        """
+        container = self._docker["containers"].get("garden")
+        if not container:
+            return None
+        inspect = ["docker", "container", "inspect", "--format"]
+        first = None
+        for attempt in range(_CRASH_LOOKS):
+            if attempt:
+                time.sleep(_CRASH_INTERVAL)
+            state = self._command(
+                [*inspect, "{{.State.Status}} {{.RestartCount}}", container]
+            ).split()
+            first = first or state
+            if state[:1] != ["running"] or state != first:
+                break
+        else:
+            return None
+        # Garden logs to stderr, which a command's result does not carry.
+        logs = self._command(
+            ["sh", "-c", 'exec docker logs --tail 20 "$1" 2>&1', "sh", container]
+        )
+        plain = _TERMINAL_SEQUENCE.sub("", logs)
+        lines = [
+            text
+            for line in plain.splitlines()
+            if (text := "".join(filter(str.isprintable, line)).strip())
+        ]
+        reason = self.ctx.redact(lines[-1])[:500] if lines else "its log is empty"
+        return f"Garden's container keeps stopping: {reason}"
+
+    def garden_kept_retention(self) -> dict[str, Any] | None:
+        """Read the settings of the stream in this installation's Garden volume.
+
+        Garden may be removed, half added or restarting, so this checks the
+        volume itself and mounts it read-only.
+        """
+        name = f"{self.project}_garden-data"
+        identifiers = self._ids("volume", ["--filter", f"name=^{name}$"])
+        if not identifiers:
+            if self._docker.get(
+                "retained_garden_data"
+            ) is not None or "garden-data" in self._docker.get("volumes", {}):
+                raise self._missing_garden_data()
+            return None
+        for identifier in identifiers:
+            labels = self._inspect_labels("volume", identifier)
+            self._require_owned(labels, "Docker volume", name)
+        unreadable = (
+            "Cannot read the stream settings of Garden's kept data; nothing was changed"
+        )
+        try:
+            return garden.stored_retention(
+                self._command([*self._data_one_shot(), "-c", _GARDEN_STREAM_CODE])
+            )
+        except InstallError as error:
+            error.args = (f"{unreadable}: {error}",)
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise InstallError(f"{unreadable}: {error!r}") from error
 
     def _check_garden_namespace(self) -> None:
         self.validate_ownership()
@@ -1539,16 +1842,29 @@ class Backend:
             raise InstallError("Garden is not attached to this Docker installation")
         self.validate_ownership()
 
-    def _check_garden_image(self, receipt: dict[str, str]) -> str | None:
-        reference = receipt.get("reference", "")
-        if reference != self._legacy_garden_image and not re.fullmatch(
-            re.escape(f"{self.project}-garden:g-") + r"[0-9a-f]{22}", reference
+    def _garden_reference(self, receipt: dict[str, str]) -> str:
+        """The reference of a well-formed Garden receipt; asks Docker nothing."""
+        reference = receipt.get("reference")
+        if not isinstance(reference, str) or (
+            reference != self._legacy_garden_image
+            and not re.fullmatch(
+                re.escape(f"{self.project}-garden:g-") + r"[0-9a-f]{22}", reference
+            )
         ):
             raise InstallError("Recorded Garden image reference is malformed")
         recorded = receipt.get("id")
+        if not recorded and receipt.get("intent") != "build":
+            raise InstallError("Recorded Garden image identity is missing")
+        if recorded and not (
+            isinstance(recorded, str) and recorded.startswith("sha256:")
+        ):
+            raise InstallError("Recorded Garden image identity is malformed")
+        return reference
+
+    def _check_garden_image(self, receipt: dict[str, str]) -> str | None:
+        reference = self._garden_reference(receipt)
+        recorded = receipt.get("id")
         if not recorded:
-            if receipt.get("intent") != "build":
-                raise InstallError("Recorded Garden image identity is missing")
             observed = self._optional_image_details(reference)
             if observed is None:
                 return None
@@ -1579,11 +1895,15 @@ class Backend:
 
     def _garden_one_shot(self, *, writable: bool = False) -> list[str]:
         self._garden_hook()
-        if self._blitz_image_id() is None:
-            raise InstallError("Owned Cairn image is missing")
         volume = f"{self.project}_garden-data"
         if self._docker.get("volumes", {}).get("garden-data") != volume:
             raise InstallError("Owned Garden data volume is missing")
+        return self._data_one_shot(writable=writable)
+
+    def _data_one_shot(self, *, writable: bool = False) -> list[str]:
+        if self._blitz_image_id() is None:
+            raise InstallError("Owned Cairn image is missing")
+        volume = f"{self.project}_garden-data"
         labels = [
             arg
             for key, value in self._owner_labels.items()
@@ -1594,6 +1914,10 @@ class Backend:
             "run",
             "--rm",
             "--network",
+            "none",
+            # The capture streams the volume on stdout; keep that stream for
+            # the installer and out of any daemon logging driver.
+            "--log-driver",
             "none",
             "--read-only",
             "--user",
@@ -2439,6 +2763,9 @@ class Backend:
         self._docker["rollback_intent"] = "remove_containers_and_network"
         self.ctx.save()
         self._cleanup_recorded_bridge_preflight()
+        # `down` leaves a one-off alone, and it would hold the network.
+        # A stranger's container under that name does not stop a rollback.
+        self.settle_mint(MINT_FINISH_SECONDS, ignore_foreign=True)
         self.validate_ownership()
         if self._project_container_ids() or self._ids(
             "network", ["--filter", f"name=^{self.project}_default$"]
@@ -2459,6 +2786,41 @@ class Backend:
         )
         self.ctx.save()
 
+    def check_blitz(self) -> None:
+        """Refuse receipts blitz cannot prove, before anything is changed.
+
+        Reads the record alone, through the checks blitz itself makes.
+        """
+        if self._docker.get("blitz") == "complete":
+            return
+        if not self._blitz_may_have_resources():
+            return
+        self._bridge_receipt()
+        self._image_receipt()
+        if self.garden_enabled:
+            self._image_receipt(garden=True)
+        for receipt in self._retained_garden_receipts():
+            self._garden_reference(receipt)
+        self._expected_volume_receipts()
+
+    def prove_blitz(self) -> None:
+        """Compare the receipts with Docker as blitz will; removes nothing."""
+        self.check_blitz()
+        if self._docker.get("blitz") == "complete":
+            return
+        if not self._blitz_may_have_resources():
+            return
+        self._blitz_inventory()
+        if self.garden_enabled:
+            self._blitz_image_id(garden=True)
+        for receipt in self._retained_garden_receipts():
+            self._check_garden_image(receipt)
+
+    def _retained_garden_receipts(self) -> list[dict[str, str]]:
+        receipts = list(self._docker.get("garden_builds", {}).values())
+        receipts.extend(self._docker.get("garden_images", {}).values())
+        return receipts
+
     def blitz(self) -> None:
         """Remove every still-provable Docker resource owned by this instance."""
         if self._docker.get("blitz") == "complete":
@@ -2475,8 +2837,11 @@ class Backend:
         containers, networks, volumes, image_id = self._blitz_inventory()
         images = [("image", self.image, image_id)]
         if self.garden_enabled:
+            # The image in use: an interrupted upgrade has not yet published it
+            # as garden_image, and would otherwise see it removed twice.
+            reference, _ = self._image_receipt(garden=True)
             images.append(
-                ("garden_image", self.garden_image, self._blitz_image_id(garden=True))
+                ("garden_image", reference, self._blitz_image_id(garden=True))
             )
             containers.sort(
                 key=lambda identifier: (
@@ -2486,9 +2851,7 @@ class Backend:
                     == "cairn"
                 )
             )
-        retained = list(self._docker.get("garden_builds", {}).values())
-        retained.extend(self._docker.get("garden_images", {}).values())
-        for receipt in retained:
+        for receipt in self._retained_garden_receipts():
             image_id = self._check_garden_image(receipt)
             if not any(reference == receipt["reference"] for _, reference, _ in images):
                 images.append(("garden_builds", receipt["reference"], image_id))
@@ -2654,15 +3017,39 @@ class Backend:
             expected["retained-garden-data"] = self._retained_garden_volume(retained)
         return expected
 
-    def _blitz_image_id(self, *, garden: bool = False) -> str | None:
+    def _image_receipt(self, *, garden: bool = False) -> tuple[str, dict[str, Any]]:
+        """The current image's reference and receipt; asks Docker nothing."""
         reference = self.garden_image if garden else self.image
         key = "garden_image" if garden else "image"
         receipt = self._docker.get(key, {"reference": reference})
         if garden and self._docker.get("garden_images", {}).get("current"):
             reference = self._docker["garden_images"]["current"]["reference"]
             receipt = self._docker["garden_images"]["current"]
-        if not isinstance(receipt, dict) or receipt.get("reference") != reference:
+        elif (
+            garden
+            and isinstance(receipt, dict)
+            and receipt.get("status") == "removed"
+            and receipt.get("reference") != reference
+        ):
+            # Garden was upgraded, removed and added again, but not attached yet:
+            # the receipt still names the removed release. Deletion then proves
+            # that image gone or ours, as it does for any other receipt.
+            reference = self._garden_reference(receipt)
+        recorded = receipt.get("id") if isinstance(receipt, dict) else None
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("reference") != reference
+            or not (
+                recorded is None
+                or (isinstance(recorded, str) and recorded.startswith("sha256:"))
+            )
+        ):
             raise InstallError("Recorded Docker image ownership is malformed")
+        return reference, receipt
+
+    def _blitz_image_id(self, *, garden: bool = False) -> str | None:
+        key = "garden_image" if garden else "image"
+        reference, receipt = self._image_receipt(garden=garden)
         recorded_id = receipt.get("id")
         if recorded_id is None:
             by_reference = self._optional_image_details(reference)
@@ -2706,10 +3093,10 @@ class Backend:
             raise InstallError(f"Recorded Docker image identity changed: {recorded_id}")
         return recorded_id
 
-    def _cleanup_recorded_bridge_preflight(self) -> None:
+    def _bridge_receipt(self) -> dict[str, Any] | None:
         receipt = self._docker.get("bridge_preflight")
         if receipt is None:
-            return
+            return None
         if not isinstance(receipt, dict):
             raise InstallError("Recorded Docker bridge preflight receipt is malformed")
         token, network, server, client = self._bridge_names()
@@ -2723,6 +3110,13 @@ class Backend:
             raise InstallError(
                 "Recorded Docker bridge preflight ownership is malformed"
             )
+        return receipt
+
+    def _cleanup_recorded_bridge_preflight(self) -> None:
+        receipt = self._bridge_receipt()
+        if receipt is None:
+            return
+        token, network, server, client = self._bridge_names()
         self._remove_probe_container(client, token)
         self._remove_probe_container(server, token)
         self._remove_probe_network(network, token)

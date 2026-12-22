@@ -100,7 +100,8 @@ func openStream(url string, opts *StreamOptions, dialTimeout time.Duration) (*St
 		if existing.MaxAge != opts.MaxAge || existing.MaxBytes != maxBytes ||
 			existing.Storage != jetstream.FileStorage || existing.Retention != jetstream.LimitsPolicy ||
 			len(existing.Subjects) != 1 || existing.Subjects[0] != Subject || existing.Duplicates != cfg.Duplicates {
-			err = errors.New("existing stream settings differ; explicit stream migration is required")
+			err = fmt.Errorf("existing stream settings differ (saved max_age %s max_bytes %d, configured max_age %s max_bytes %d); explicit stream migration is required",
+				existing.MaxAge, existing.MaxBytes, opts.MaxAge, maxBytes)
 		}
 	}
 	if err != nil {

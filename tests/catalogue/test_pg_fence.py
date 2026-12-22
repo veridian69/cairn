@@ -22,6 +22,7 @@ import psycopg
 import pytest
 from support import pg_catalogue
 from support.postgres import PostgresDatabase
+from support.served import lease_free
 from test_store_postgres import (
     AT,
     INSERT_REALM,
@@ -625,7 +626,8 @@ def test_the_runner_is_refused_while_another_process_owns_the_database(
     assert time.monotonic() - started < 3
     assert admin.execute("SELECT count(*) FROM cairn.audit_heads").fetchone() == before
     lease.release()
-    assert pg_migration.apply_baseline(owner, lambda: NOW) == Current(1)
+    lease_free(database)
+    assert pg_migration.apply_baseline(owner, lambda: NOW) == Current(2)
 
 
 def test_no_lease_is_taken_while_the_runner_works(
@@ -671,7 +673,7 @@ def test_the_runner_holds_the_lease_while_it_creates_a_catalogue(
     created = pg_migration.apply_baseline(
         postgres_empty_database.owner.login(), lambda: NOW
     )
-    assert created == Created(1)
+    assert created == Created(2)
     assert seen == ["already_locked"]
 
 
@@ -699,7 +701,7 @@ def test_the_runner_waits_for_a_write_admitted_before_its_owner_lost_the_lease(
         assert thread.is_alive() and not finished
         connection.commit()
     thread.join(10)
-    assert finished == [Current(1)]
+    assert finished == [Current(2)]
     assert _realms(admin) == ["mid"]
 
 

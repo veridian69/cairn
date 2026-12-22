@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import socket
-import ssl
 import subprocess
 import threading
 import time
@@ -163,7 +162,7 @@ def test_managed_enrolment_tls_host_restart_and_retained_history(
                 token = ctx.read_secret(
                     Path(ctx.state["garden"]["agents"]["val"]["token_file"])
                 )
-                tls = ssl.create_default_context(cafile=str(cert))
+                tls = garden.client_tls(str(cert))
 
                 def call(name: str, arguments: dict[str, object]) -> dict[str, Any]:
                     connection = garden._LocalTLS(

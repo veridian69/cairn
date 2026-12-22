@@ -438,7 +438,10 @@ exit
 
 Leaving the throwaway shell stops the server, removes the disposable
 PostgreSQL container with the catalogue, and deletes the temporary directory,
-including the credentials and saved outputs.
+including the credentials and saved outputs. The PostgreSQL helper also
+removes, when it starts, any test container that your user started with it and
+whose process it can prove gone, such as one a killed run left. One from before
+a reboot is kept and named. It removes no other container.
 
 ## What this does and does not show
 

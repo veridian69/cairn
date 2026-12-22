@@ -28,6 +28,9 @@
 #   GARDEN_DOMAIN CAIRN_BUILD_JOBS
 set -euo pipefail
 set -E  # the ERR trap below must fire inside functions too
+# curl, and children that use TLS, would write their session secrets to the
+# file this names.
+unset -v SSLKEYLOGFILE
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 : "${PRE_BLIND_STAGES:=preflight prereqs matrix isolation removal}"
@@ -151,7 +154,9 @@ preflight() {
   record "no cairn-install user units" "" "$(systemctl --user list-unit-files 'cairn-install-*' --no-legend 2>/dev/null | awk '{print $1}' | tr '\n' ' ' || true)"
   record "no cairn containers" "" "$(docker ps -a --format '{{.Names}}' | grep -E '^cairn' | tr '\n' ' ' || true)"
   record "local sudo for /etc/hosts" yes "$(sudo -n true 2>/dev/null && echo yes || echo no)"
-  record "garden address resolved" nonempty "$([[ -n $GARDEN_ADDRESS ]] && echo nonempty || echo empty)"
+  if any_garden_configured; then
+    record "garden address resolved" nonempty "$([[ -n $GARDEN_ADDRESS ]] && echo nonempty || echo empty)"
+  fi
   record "clean checkout for image provenance" "" "$(git status --porcelain --untracked-files=all | head -3 | tr '\n' ' ')"
   block "$CLIENT_GUIDE" "Pin the contract" 1 | run_script doc-pin-contract || true
   block "$DEPLOYMENT_GUIDE" "Image and contract boundary" 1 | run_script doc-release-image-boundary || true

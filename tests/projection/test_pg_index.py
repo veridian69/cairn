@@ -83,12 +83,18 @@ from cairn.catalogue.transactions import (
     CommitAmbiguity,
 )
 from cairn.projection.adapter import (
+    EmbeddingDriftState,
     FactProjected,
     ProjectedFactState,
     ProjectionFailed,
+    ProviderFault,
     QueryEmbeddingError,
 )
-from cairn.projection.delivery import DeliveryReport, deliver_projection_outbox
+from cairn.projection.delivery import (
+    DeliveryPosition,
+    DeliveryReport,
+    deliver_projection_outbox,
+)
 from cairn.projection.embedding import (
     EMBEDDING_CANARIES,
     QUERY_SECONDS,
@@ -134,6 +140,7 @@ from cairn.projection.semantic_evidence import (
     question_representation_sha256,
 )
 from cairn.runtime.config import SemanticConfig
+from cairn.runtime.delivery import _drain_once
 from cairn.runtime.logging import QUERY_EMBEDDING_WAITS, LogEvent, QueryEmbeddingCode
 from cairn.screening import SecretScreen
 
@@ -179,6 +186,7 @@ class Stub:
     ) -> None:
         self.vectors = vectors
         self.fail: str | None = None
+        self.fault: ProviderFault | None = None
         self.hold_from: int | None = None
         self.calls, self.running, self.most = 0, 0, 0
         self.texts: list[str] = []
@@ -208,7 +216,7 @@ class Stub:
                 if self.late:
                     raise RuntimeError(f"provider echoed {texts}")
             if self.fail is not None and any(self.fail in text for text in texts):
-                raise EmbeddingError("embedding_unavailable")
+                raise EmbeddingError("embedding_unavailable", fault=self.fault)
             return [self.vectors(text) for text in texts]
         finally:
             with self.lock:
@@ -1143,7 +1151,7 @@ def test_staged_rebuild_replaces_work_before_clear_and_drains_in_order(
         DeliveryReport(delivered=2, failed=0, remaining=3)
     )
     (fetch,) = [
-        sql for _, sql, _ in recording.sent if sql.startswith("SELECT p.work_id")
+        sql for _, sql, _ in recording.sent if sql.startswith("SELECT p.sequence")
     ]
     confirms = [
         sql
@@ -1153,7 +1161,7 @@ def test_staged_rebuild_replaces_work_before_clear_and_drains_in_order(
     assert len(confirms) == 2
     plans: tuple[tuple[str, tuple[object, ...], str], ...] = (
         (scan, bind, "ix_facts_recorded_fact"),
-        (fetch, (2,), "projection_outbox_pkey"),
+        (fetch, (0, 2), "projection_outbox_pkey"),
         (confirms[0], (work_id, 0), "projection_outbox_work_id_key"),
     )
     world.admin("SET enable_seqscan = off")
@@ -1248,9 +1256,7 @@ def test_staged_rebuild_delivery_retries_after_a_lost_confirmation(
         commit=lose_second_confirmation,
     )
     with pytest.raises(CatalogueTransactionError) as error:
-        deliver_projection_outbox(
-            transactions, index, clock=lambda: NOW, chunk_size=3, limit=3
-        )
+        deliver_projection_outbox(transactions, index, clock=lambda: NOW, limit=3)
     assert error.value.code == "commit_outcome_unknown"
     remaining = [third] if persisted else [second, third]
     assert world.outbox() == [(str(fact), 0, None) for fact in remaining] + [
@@ -3831,12 +3837,23 @@ def test_an_unanswered_confirmation_keeps_the_mismatch_until_a_round_answers(
         )
 
 
-@pytest.mark.parametrize("code", ["embedding_unavailable", "embedding_invalid"])
+@pytest.mark.parametrize(
+    ("code", "fault"),
+    [
+        ("embedding_unavailable", None),
+        ("embedding_unavailable", "unreachable"),
+        ("embedding_unavailable", "content"),
+        ("embedding_invalid", None),
+    ],
+)
 def test_a_provider_failure_is_unavailable_and_never_drift(
-    monkeypatch: pytest.MonkeyPatch, code: EmbeddingCode
+    monkeypatch: pytest.MonkeyPatch, code: EmbeddingCode, fault: ProviderFault | None
 ) -> None:
-    """An outage or a short or malformed answer leaves search as it was."""
-    rounds = _Rounds(_canary_round(), _canary_round(), EmbeddingError(code))
+    """An outage or a short or malformed answer leaves search as it was,
+    whatever the failure tells delivery about the next request."""
+    rounds = _Rounds(
+        _canary_round(), _canary_round(), EmbeddingError(code, fault=fault)
+    )
     with _drift_index(monkeypatch, rounds) as index:
         assert index.start() is None
         result = index.check_drift()
@@ -4155,6 +4172,172 @@ def _drift_held(world: World) -> list[tuple[Any, ...]]:
 def _indexed_vector(world: World, index: PostgresIndex) -> None:
     """One fact with a vector of the index's space, written past it."""
     world.rows(index, world.fact("quartz"), "quartz", _axis(0))
+
+
+_NOT_HELD = EmbeddingDriftState("not_held")
+
+
+def _shown(index: PostgresIndex, recording: Recording) -> EmbeddingDriftState:
+    """What diagnose shows: it costs no read and agrees with the held gauge."""
+    reads = recording.reads
+    state = index.drift_state()
+    assert recording.reads == reads
+    assert (state.status == "held") is index.drift_hold
+    return state
+
+
+def test_the_drift_state_diagnose_shows_is_the_holding_row_from_memory(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Undetermined before a start, not held once it matched. After a drift
+    confirmed at a start, held with the confirmed row as stored; a restart
+    shows the same values and asks the provider nothing. ``rebuild-index``
+    lifts it for the next start."""
+    recording = Recording(world.store, world.gate)
+    first = _stored_index(
+        world,
+        monkeypatch,
+        _Rounds(_canary_round(), _canary_round()),
+        store=recording,
+    )
+    assert _shown(first, recording) == EmbeddingDriftState("undetermined")
+    assert first.start() is None
+    _indexed_vector(world, first)
+    assert _shown(first, recording) == _NOT_HELD
+    far = _canary_round(document_tilt=math.radians(5))
+    changed = _stored_index(world, monkeypatch, _Rounds(far, far), store=recording)
+    assert changed.start() == pg_index.EMBEDDING_DRIFT
+    ((_, state, detected, similarity, canary),) = _drift_held(world)
+    assert (state, detected, canary) == ("confirmed", AT, 4)
+    assert similarity == pytest.approx(math.cos(math.radians(5)))
+    stored = EmbeddingDriftState("held", "confirmed", detected, similarity, canary)
+    assert _shown(changed, recording) == stored
+    reverted = _Rounds(_canary_round(), _canary_round())
+    restarted = _stored_index(world, monkeypatch, reverted, store=recording)
+    assert restarted.start() == pg_index.EMBEDDING_DRIFT
+    assert reverted.calls == 0
+    assert _shown(restarted, recording) == stored
+    restarted.clear(None)
+    lifted = _stored_index(world, monkeypatch, reverted, store=recording)
+    assert lifted.start() is None
+    assert _shown(lifted, recording) == _NOT_HELD
+
+
+def test_the_drift_state_shows_a_pending_row_found_at_start_and_a_start_s_own(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending row an earlier run left is held, as pending. So is a start
+    whose own mismatch is unresolved, until a matching retry settles it. A
+    mismatch awaiting confirmation while serving holds nothing."""
+    recording = Recording(world.store, world.gate)
+    first = _stored_index(
+        world,
+        monkeypatch,
+        _Rounds(_canary_round(), _canary_round()),
+        store=recording,
+    )
+    assert first.start() is None
+    _indexed_vector(world, first)
+    world.admin(
+        "INSERT INTO embedding_drift VALUES (?, 'pending', ?, 0.5, 1)", first.space, AT
+    )
+    held = _stored_index(world, monkeypatch, _Rounds(), store=recording)
+    assert held.start() == pg_index.EMBEDDING_DRIFT
+    assert _shown(held, recording) == EmbeddingDriftState("held", "pending", AT, 0.5, 1)
+    world.admin("DELETE FROM embedding_drift")
+    far = _canary_round(tilt=math.radians(30))
+    rounds = _Rounds(far, EmbeddingError("embedding_unavailable"), _canary_round())
+    own = _stored_index(world, monkeypatch, rounds, store=recording)
+    assert own.start() == "embedding_unavailable"
+    ((_, state, detected, similarity, canary),) = _drift_held(world)
+    assert state == "pending"
+    assert _shown(own, recording) == EmbeddingDriftState(
+        "held", "pending", detected, similarity, canary
+    )
+    assert own.start() is None
+    assert _drift_held(world) == [] and _shown(own, recording) == _NOT_HELD
+    serving = _stored_index(
+        world,
+        monkeypatch,
+        _Rounds(_canary_round(), far, EmbeddingError("embedding_unavailable")),
+        store=recording,
+    )
+    assert serving.start() is None
+    assert serving.check_drift().outcome == "suspected"
+    assert [r[1] for r in _drift_held(world)] == ["pending"]
+    assert _shown(serving, recording) == _NOT_HELD
+
+
+@pytest.mark.parametrize("refusal", ["index_store_failed", "embedding_unavailable"])
+def test_the_drift_state_is_undetermined_while_a_start_is_refused_otherwise(
+    world: World, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    """Semantic search is refused, but not for drift: never ``not_held``,
+    which would say that it answers."""
+    index = _stored_index(
+        world, monkeypatch, _Rounds(EmbeddingError("embedding_unavailable"))
+    )
+    if refusal == "index_store_failed":
+
+        def fail() -> object:
+            raise pg_index.PostgresIndexError("index_store_failed")
+
+        monkeypatch.setattr(index, "_read_drift_store", fail)
+    assert index.start() == refusal
+    assert index.drift_state() == EmbeddingDriftState("undetermined")
+    assert not index.drift_hold
+
+
+def test_a_mismatch_open_at_a_refused_start_is_held_whatever_the_reason(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The confirming round is answered, but not validly, which no retry
+    mends: the pending row is stored and the next start holds it, so this
+    one shows it as held too. A refusal for rows that do not read back is
+    about something else."""
+    first = _stored_index(world, monkeypatch, _Rounds(_canary_round(), _canary_round()))
+    assert first.start() is None
+    far = _canary_round(tilt=math.radians(30))
+    index = _stored_index(
+        world, monkeypatch, _Rounds(far, EmbeddingError("embedding_invalid"))
+    )
+    assert index.start() == "embedding_invalid"
+    ((_, kind, detected, similarity, canary),) = _drift_held(world)
+    shown = EmbeddingDriftState("held", "pending", detected, similarity, canary)
+    assert kind == "pending"
+    assert index.drift_state() == shown and index.drift_hold
+    index.refusal = pg_index.REBUILD_REQUIRED
+    assert index.drift_state() == EmbeddingDriftState("undetermined")
+    restarted = _stored_index(world, monkeypatch, _Rounds())
+    assert restarted.start() == pg_index.EMBEDDING_DRIFT
+    assert restarted.drift_state() == shown
+
+
+def test_a_mismatch_becoming_drift_is_shown_as_held_throughout(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start is held by its open mismatch; its retry confirms it. At no
+    attribute the retry writes does ``diagnose`` show anything but held."""
+    first = _stored_index(world, monkeypatch, _Rounds(_canary_round(), _canary_round()))
+    assert first.start() is None
+    far = _canary_round(tilt=math.radians(30))
+    index = _stored_index(
+        world,
+        monkeypatch,
+        _Rounds(far, EmbeddingError("embedding_unavailable"), far, far),
+    )
+    assert index.start() == "embedding_unavailable"
+    seen: list[str] = []
+
+    class Watched(PostgresIndex):
+        def __setattr__(self, name: str, value: object) -> None:
+            super().__setattr__(name, value)
+            if name in ("_hold", "_suspect", "refusal"):
+                seen.append(self.drift_state().status)
+
+    index.__class__ = Watched
+    assert index.start() == pg_index.EMBEDDING_DRIFT
+    assert len(seen) >= 3 and set(seen) == {"held"}
 
 
 def test_references_are_stored_at_the_first_start_and_a_restart_matches_them(
@@ -5260,6 +5443,52 @@ def test_a_question_write_that_fails_or_loses_its_acknowledgement_is_safe_on_ret
         assert pair.projection.texts[-2:] == [q.replace("\n", " ") for q in QUESTIONS]
     assert len(_asked(world, fact)) == 2
     assert index.coverage_audit(key()).defective == frozenset()
+
+
+@pytest.mark.parametrize("fault", [None, "unreachable", "content"])
+@pytest.mark.parametrize("refused", ["The kiln", "kiln?"], ids=["body", "questions"])
+def test_a_failed_embedding_tells_delivery_what_the_provider_said(
+    world: World, refused: str, fault: ProviderFault | None
+) -> None:
+    index, pair, _ = _questioned(world)
+    pair.projection.fail, pair.projection.fault = refused, fault
+    fact = _described(world)
+
+    failure = index.project(state(fact, KILN))
+
+    assert failure == ProjectionFailed("embedding_unavailable", fault)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 10, 100])
+@pytest.mark.parametrize(("fault", "requests"), [("unreachable", 1), (None, 3)])
+def test_a_pass_stops_at_the_same_request_whatever_the_chunk_size(
+    world: World, fault: ProviderFault | None, requests: int, chunk_size: int
+) -> None:
+    """The next pass goes on after the last fact attempted."""
+    pair = Pair()
+    pair.projection.fail, pair.projection.fault = "poison", fault
+    index = world.index(pair)
+    facts = [world.fact(f"poison {number}") for number in range(100)]
+    for fact in facts:
+        world.enqueue(fact)
+    position = DeliveryPosition()
+
+    for calls in (requests, 2 * requests):
+        asyncio.run(
+            _drain_once(
+                world.transactions(),
+                attic=None,
+                index=index,
+                clock=lambda: NOW,
+                chunk_size=chunk_size,
+                metrics=None,
+                logger=None,
+                position=position,
+            )
+        )
+        assert pair.projection.calls == calls
+        attempted = {row[0] for row in world.outbox() if row[1]}
+        assert attempted == {str(fact) for fact in facts[:calls]}
 
 
 def test_a_failed_question_embedding_keeps_the_body_and_the_row(

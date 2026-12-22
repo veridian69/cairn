@@ -20,6 +20,7 @@ from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority, IngestAssertion
 from cairn.authority.session_codec import encode
 from cairn.authority.sessions import CairnSessions
+from cairn.catalogue import session_verification
 from cairn.catalogue.audit import (
     ActionKind,
     Classification,
@@ -31,7 +32,7 @@ from cairn.catalogue.session_verification import (
     SessionVerificationError,
     verify_sessions,
 )
-from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.store import CatalogueStore, StoreConnection
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -215,6 +216,31 @@ def test_rejects_session_context_and_preparation_corruption(
     catalogue.verify("c", f.INSTANCE_ID)
     with catalogue.tamper("c", "data") as c:
         _apply(c, edit)
+    _refused(catalogue)
+
+
+@pytest.mark.parametrize(
+    "document",
+    ["[" * 100_000 + "]" * 100_000, "[" + "1" * 5_000 + "]"],
+    ids=["deep", "huge"],
+)
+def test_an_unparsable_session_scope_is_the_session_phases_own(
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, document: str
+) -> None:
+    """Stored JSON the parser itself gives up on, with RecursionError and
+    with ValueError. The value is put in the row as it is read: no one
+    tamper mode defeats both the column's CHECK and its trigger."""
+    _seed(catalogue)
+    real = session_verification._rows
+
+    def rows(connection: StoreConnection, table: str) -> list[dict[str, Any]]:
+        found = real(connection, table)
+        if table == "memory_sessions":
+            for row in found:
+                row["scope_segments"] = document
+        return found
+
+    monkeypatch.setattr(session_verification, "_rows", rows)
     _refused(catalogue)
 
 
@@ -810,22 +836,29 @@ def _custody_gap(
 
 
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "code"),
     [
-        "DELETE FROM idempotency_records WHERE operation='ingest'",
-        "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
+        (
+            "DELETE FROM idempotency_records WHERE operation='ingest'",
+            "idempotency_invalid",
+        ),
+        (
+            "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
+            "session_integrity_invalid",
+        ),
     ],
 )
 def test_audited_custody_gap_cannot_lose_its_ingest_record(
     catalogue: Catalogue,
     monkeypatch: pytest.MonkeyPatch,
     damage: str,
+    code: str,
 ) -> None:
     sid, tid = _custody_gap(catalogue, monkeypatch)
     assert catalogue.verify("c", f.INSTANCE_ID).fact_count == 2
     with catalogue.tamper("c", "data") as c:
         c.execute(damage)
-    with pytest.raises(VerificationError, match="session_integrity_invalid"):
+    with pytest.raises(VerificationError, match=code):
         # Recovery verifies first. If verification accepts the damaged
         # history, the recovery call would create two more facts.
         catalogue.verify("c", f.INSTANCE_ID)
@@ -914,14 +947,20 @@ def test_matching_ingest_before_preparation_can_be_replayed(
 
 
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "code"),
     [
-        "DELETE FROM idempotency_records WHERE operation='ingest'",
-        "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
+        (
+            "DELETE FROM idempotency_records WHERE operation='ingest'",
+            "idempotency_invalid",
+        ),
+        (
+            "UPDATE idempotency_records SET operation='other-operation' WHERE operation='ingest'",
+            "session_integrity_invalid",
+        ),
     ],
 )
 def test_duplicate_custody_after_bypassed_verification_stays_invalid(
-    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, damage: str
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch, damage: str, code: str
 ) -> None:
     sid, tid = _custody_gap(catalogue, monkeypatch)
     with catalogue.tamper("c", "data") as c:
@@ -931,4 +970,5 @@ def test_duplicate_custody_after_bypassed_verification_stays_invalid(
     _call(_service(catalogue.store("c")), "commit", api.CommitTurn(SCOPE, sid, tid))
     with catalogue.tamper("c") as c:
         assert c.execute("SELECT count(*) FROM facts").fetchone() == (4,)
-    _refused(catalogue)
+    with pytest.raises(VerificationError, match=code):
+        catalogue.verify("c", f.INSTANCE_ID)

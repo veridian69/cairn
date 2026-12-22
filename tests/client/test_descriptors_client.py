@@ -58,7 +58,8 @@ async def test_real_client_round_trips_descriptors(
         )
         assert described.status is PersistenceStatus.COMMITTED
         assert described.result is not None
-        assert described.result["advice"] == ()
+        # The client does not set advise, so no advice comes back.
+        assert "advice" not in described.result
         fact_ids = described.result["fact_ids"]
         assert isinstance(fact_ids, tuple)
         (fact_id,) = fact_ids

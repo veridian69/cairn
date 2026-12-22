@@ -64,6 +64,8 @@ type Remote struct {
 	nudge    chan struct{}
 	// heartbeat overrides heartbeatEvery in tests; zero means the default.
 	heartbeat time.Duration
+	// idleWait overrides deliveryWait in tests; zero means the default.
+	idleWait time.Duration
 
 	// instructionSink receives refreshed instructions for an OpenCode session; nil for Claude.
 	instructionSink func(string)
@@ -75,8 +77,12 @@ type Remote struct {
 	changed chan struct{}
 	// failure is the reason the harness last could not inject a delivery; empty when none is pending.
 	failure string
-	// held is true while this session holds the gateway lease for its identity.
-	held    bool
+	// held is true once the gateway has granted this session the lease for its identity, until
+	// another consumer takes the identity over. A missed renewal does not clear it.
+	held bool
+	// taken is set when another consumer has taken the identity over, and never cleared: the
+	// session is status-only until a new connection takes the lease again.
+	taken   bool
 	probeAt time.Time
 }
 
@@ -165,6 +171,9 @@ func connectedTools(who bool) []Tool {
 }
 
 func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (any, error) {
+	if name != "status" && r.isTaken() {
+		return nil, r.refusedCall()
+	}
 	status, err := r.status(ctx)
 	if err != nil {
 		return nil, err
@@ -178,7 +187,7 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 		if strictJSON(args, &empty) != nil {
 			return nil, ErrRejected
 		}
-		if !r.harness {
+		if !r.harness && !r.isTaken() {
 			return status, nil
 		}
 		state, note := r.deliveryStatus()
@@ -188,6 +197,9 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 		if !r.harness || strictJSON(args, &empty) != nil {
 			return nil, ErrRejected
 		}
+		if _, taken := r.lease(); taken {
+			return nil, r.refusedCall()
+		}
 		who, err := r.api.Who(ctx)
 		if err != nil {
 			return nil, remoteError(err)
@@ -195,7 +207,7 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 		return who, nil
 	case "send_message":
 		var a garden.SendArgs
-		if strictJSON(args, &a) != nil {
+		if strictJSON(args, &a) != nil || a.ConsumerID != "" {
 			return nil, ErrRejected
 		}
 		if r.resolve && len(a.Recipients) > 0 {
@@ -205,9 +217,19 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 			}
 			a.Recipients = recipients
 		}
-		result, err := r.api.Send(ctx, a)
-		if err != nil {
-			return nil, remoteError(err)
+		result, err := fencedCall(r, func(consumer string) (garden.SendResult, error) {
+			a.ConsumerID = consumer
+			return r.api.Send(ctx, a)
+		})
+		switch {
+		case err == nil:
+		case errors.Is(err, garden.ErrArgumentsRefused):
+			return nil, &SafeError{Message: "Garden refused this message before posting it, so nothing was sent. If a second attempt is refused too, restart this session."}
+		case errors.Is(err, ErrUnavailable):
+			// The gateway may have stored the message before the answer was lost.
+			return nil, &SafeError{Message: "Garden did not confirm this message: it may or may not have been posted. Check Garden history before sending it again."}
+		default:
+			return nil, err
 		}
 		if !r.binding(result.Binding) {
 			return nil, ErrUncertain
@@ -219,12 +241,15 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 		return result, nil
 	case "read_messages":
 		var a garden.ReadArgs
-		if strictJSON(args, &a) != nil {
+		if strictJSON(args, &a) != nil || a.ConsumerID != "" {
 			return nil, ErrRejected
 		}
-		result, err := r.api.Read(ctx, a)
+		result, err := fencedCall(r, func(consumer string) (garden.ReadResult, error) {
+			a.ConsumerID = consumer
+			return r.api.Read(ctx, a)
+		})
 		if err != nil {
-			return nil, remoteError(err)
+			return nil, err
 		}
 		for _, m := range result.Messages {
 			if !r.binding(m.Binding) {
@@ -237,7 +262,13 @@ func (r *Remote) Call(ctx context.Context, name string, args json.RawMessage) (a
 	}
 }
 
+// Poll leases the next pending message, or renews the lease while one is being delivered. It
+// returns nothing when the gateway has no message, and errNotDeliverable without asking the
+// gateway when this session cannot receive one.
 func (r *Remote) Poll(ctx context.Context, consumer string) (*Pending, error) {
+	if r.isTaken() {
+		return nil, &SafeError{Message: r.takenOver()}
+	}
 	if _, err := r.status(ctx); err != nil {
 		return nil, err
 	}
@@ -246,7 +277,11 @@ func (r *Remote) Poll(ctx context.Context, consumer string) (*Pending, error) {
 		// Take the wake-up before checking, so a change between the check and the wait is not missed.
 		wake := r.wakeup()
 		if !r.canPoll() {
-			timer := time.NewTimer(deliveryWait)
+			wait := r.idleWait
+			if wait <= 0 {
+				wait = deliveryWait
+			}
+			timer := time.NewTimer(wait)
 			defer timer.Stop()
 			select {
 			case <-wake:
@@ -254,18 +289,30 @@ func (r *Remote) Poll(ctx context.Context, consumer string) (*Pending, error) {
 			case <-ctx.Done():
 				return nil, nil
 			}
+			if r.isTaken() {
+				return nil, &SafeError{Message: r.takenOver()}
+			}
 			if !r.canPoll() {
-				return nil, nil
+				return nil, errNotDeliverable
 			}
 		}
 	}
-	result, err := r.api.Poll(ctx, garden.PollArgs{ConsumerID: consumer, WaitSeconds: 20})
+	holder, taken := r.lease()
+	if taken {
+		return nil, &SafeError{Message: r.takenOver()}
+	}
+	result, err := r.api.Poll(ctx, garden.PollArgs{ConsumerID: consumer, WaitSeconds: 20, Renew: holder != ""})
 	if err != nil {
-		if errors.Is(remoteError(err), ErrBusy) {
-			// Another session took the lease: stop polling until a heartbeat wins it back.
-			r.setHeld(false)
+		if err = remoteError(err); errors.Is(err, ErrBusy) && r.leaseRefused() {
+			return nil, &SafeError{Message: r.takenOver()}
 		}
-		return nil, remoteError(err)
+		return nil, err
+	}
+	// A --profile connection has no heartbeat: it holds the lease from its first accepted poll.
+	r.leaseGranted(consumer)
+	if r.isTaken() {
+		// An older gateway does not fence polls. The message stays pending, unacknowledged.
+		return nil, &SafeError{Message: r.takenOver()}
 	}
 	if result.Message == nil {
 		return nil, nil
@@ -280,8 +327,47 @@ func (r *Remote) Poll(ctx context.Context, consumer string) (*Pending, error) {
 	return &Pending{Event: Event{ID: result.Message.ID, Sender: result.Message.AuthorName, Recipient: r.profile.Participant, Payload: content, Generation: result.Generation}, Receipt: result.Receipt, Generation: result.Generation}, nil
 }
 
+// Ack acknowledges a delivery the host has accepted. The gateway refuses it once the lease has
+// expired, even if nobody else took the identity, and does not say why. So a refused session renews
+// its lease, which the gateway grants only while the inbox still names this consumer, and
+// acknowledges once more. The gateway checks consumer and receipt on each acknowledgement, so one
+// that a takeover overtakes is refused again, and one already stored is accepted again.
 func (r *Remote) Ack(ctx context.Context, consumer, receipt string) error {
-	return remoteError(r.api.Acknowledge(ctx, garden.AckArgs{ConsumerID: consumer, Receipt: receipt}))
+	for attempt := 1; ; attempt++ {
+		if r.isTaken() {
+			return &SafeError{Message: r.takenOver()}
+		}
+		err := remoteError(r.api.Acknowledge(ctx, garden.AckArgs{ConsumerID: consumer, Receipt: receipt}))
+		if !errors.Is(err, ErrRejected) {
+			return err
+		}
+		renewErr := r.renewAfterRefusal(ctx, consumer)
+		if r.isTaken() {
+			return &SafeError{Message: r.takenOver()}
+		}
+		if errors.Is(renewErr, ErrUnavailable) {
+			return renewErr // nothing is decided yet: the runner acknowledges again later
+		}
+		if renewErr != nil || attempt == 2 {
+			return err
+		}
+	}
+}
+
+// renewAfterRefusal asks for the lease as this kind of session renews it: a --profile session has
+// no heartbeat and polls. What that poll returns stays pending for the runner's next poll.
+func (r *Remote) renewAfterRefusal(ctx context.Context, consumer string) error {
+	if r.gated() {
+		return r.renewLease(ctx)
+	}
+	if holder, _ := r.lease(); holder == "" {
+		return ErrRejected // it never held a lease that could have expired
+	}
+	_, err := r.api.Poll(ctx, garden.PollArgs{ConsumerID: consumer, Renew: true})
+	if err = remoteError(err); errors.Is(err, ErrBusy) {
+		r.leaseRefused()
+	}
+	return err
 }
 
 // gated reports whether this session must earn deliverability before it polls.
@@ -299,13 +385,118 @@ func (r *Remote) isHeld() bool {
 	return r.held
 }
 
-func (r *Remote) setHeld(held bool) {
+// leaseGranted records that the gateway accepted consumer as the lease holder. An answer that
+// arrives after a takeover was seen changes nothing.
+func (r *Remote) leaseGranted(consumer string) {
 	r.mu.Lock()
-	if r.held != held {
-		r.held = held
-		r.notifyLocked()
+	defer r.mu.Unlock()
+	if r.taken || r.held {
+		return
 	}
-	r.mu.Unlock()
+	r.consumer, r.held = consumer, true
+	r.notifyLocked()
+}
+
+// leaseRefused handles a refusal because another consumer holds the identity. For a session that
+// held the lease this is a takeover, and the session becomes status-only. A session that never
+// held the lease is only waiting for it. It reports whether the identity has been taken over.
+func (r *Remote) leaseRefused() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.held {
+		r.held, r.taken = false, true
+		r.notifyLocked()
+		select {
+		case r.nudge <- struct{}{}: // keepLease refreshes the instructions and ends
+		default:
+		}
+	}
+	return r.taken
+}
+
+func (r *Remote) isTaken() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.taken
+}
+
+// lease returns, in one step, the consumer that a call names to the gateway and whether the
+// identity has been taken over. Callers ask immediately before the gateway call and make none
+// once it is taken. The consumer is empty only for a session that has never held the lease: the
+// gateway treats a call without one as the CLI's and does not fence it.
+func (r *Remote) lease() (consumer string, taken bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.held {
+		consumer = r.consumer
+	}
+	return consumer, r.taken
+}
+
+// fencedCall makes a read or send with the consumer that holds the lease, and none once the
+// identity has been taken over. If the gateway refused the arguments, nothing was done and the
+// client has looked again at what the gateway accepts, so the call is repeated once, after
+// checking the lease again.
+func fencedCall[T any](r *Remote, call func(consumer string) (T, error)) (T, error) {
+	var none T
+	for attempt := 1; ; attempt++ {
+		consumer, taken := r.lease()
+		if taken {
+			return none, r.refusedCall()
+		}
+		out, err := call(consumer)
+		if errors.Is(err, garden.ErrArgumentsRefused) {
+			if attempt == 1 {
+				continue
+			}
+			return none, err
+		}
+		if err = remoteError(err); errors.Is(err, ErrBusy) && r.leaseRefused() {
+			return none, r.refusedCall()
+		}
+		return out, err
+	}
+}
+
+// takenOver says what happened to a status-only session and how to reconnect it.
+func (r *Remote) takenOver() string {
+	name := r.profile.Participant
+	text := "The Garden identity " + name + " was taken over by another session or machine, so this session can no longer read or send as " + name + ". To reconnect, end the other session, wait up to 2 minutes for its lease to expire, then restart this session or its Garden MCP server."
+	if r.harness {
+		text += " To keep both, restart this one with GARDEN_IDENTITY=<name> set to another identity."
+	}
+	return text
+}
+
+// refusedCall is the error of a tool call that did nothing because the identity was taken over.
+func (r *Remote) refusedCall() error {
+	return &SafeError{Message: "Refused; nothing was read or sent. " + r.takenOver()}
+}
+
+// DeliveryEnded explains the error that ended delivery when the identity was taken over. An
+// uncertain delivery stays reported as uncertain.
+func (r *Remote) DeliveryEnded(err error) error {
+	if err == nil || !r.isTaken() {
+		return err
+	}
+	if errors.Is(err, ErrUncertain) {
+		return &SafeError{Message: ErrUncertain.Error() + ". " + r.takenOver()}
+	}
+	return &SafeError{Message: r.takenOver()}
+}
+
+// StandDown takes the error that ended delivery. If another consumer has taken the identity over,
+// it keeps the session up as status-only until ctx or stop ends, and returns nil. Any other
+// error is returned at once.
+func (r *Remote) StandDown(ctx context.Context, err error, stop <-chan struct{}) error {
+	if err == nil || ctx.Err() != nil || !r.isTaken() {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+	case <-stop:
+	}
+	return nil
 }
 
 // wakeup returns the channel that closes on the next deliverability or lease change. Callers
@@ -336,7 +527,21 @@ func (r *Remote) takeLease(ctx context.Context) error {
 	if _, err := r.api.Heartbeat(ctx, garden.HeartbeatArgs{ConsumerID: r.consumer, Deliverable: false}); err != nil {
 		return remoteError(err)
 	}
-	r.setHeld(true)
+	r.leaseGranted(r.consumer)
+	return nil
+}
+
+// resumeLease carries on a live lease under the consumer that this home presented before consumers
+// were bound to their home, and the session then keeps that consumer. Renew makes the gateway
+// refuse unless the inbox still names it, so an expired lease of another session is never taken
+// this way. The gateway cannot tell who took the lease: if a copy made before the upgrade did, the
+// two act as one. Claim.ForgetFormer ends that for good after the first lease that this home gets
+// under its own consumer.
+func (r *Remote) resumeLease(ctx context.Context, former string) error {
+	if _, err := r.api.Heartbeat(ctx, garden.HeartbeatArgs{ConsumerID: former, Deliverable: false, Renew: true}); err != nil {
+		return remoteError(err)
+	}
+	r.leaseGranted(former)
 	return nil
 }
 
@@ -415,17 +620,11 @@ func (r *Remote) OnInstructions(sink func(string)) {
 	r.instructionSink = sink
 }
 
-// refreshInstructions re-reads the roster and publishes the text for the current lease state.
-// Deliverability is not part of that text, so only lease changes trigger a refresh.
-func (r *Remote) refreshInstructions(ctx context.Context) {
-	if r.instructionSink == nil || !r.awaitSession {
-		return
+// refreshInstructions tells an OpenCode session that its identity has been taken over.
+func (r *Remote) refreshInstructions() {
+	if r.instructionSink != nil && r.awaitSession {
+		r.instructionSink(harnessInstructions(r.profile.Participant, nil, false, true))
 	}
-	roster, err := r.rosterLabels(ctx)
-	if err != nil {
-		return
-	}
-	r.instructionSink(harnessInstructions(r.profile.Participant, roster, r.isHeld(), true))
 }
 
 // StartDelivery starts the lease heartbeat and, for a gated Claude session, sends the startup probe.
@@ -471,9 +670,22 @@ func (r *Remote) repeatProbe(ctx context.Context, server *Stdio, every time.Dura
 	}
 }
 
-// keepLease renews the session lease on a timer and whenever deliverability changes. A
-// refusal because another consumer holds the lease stops polling; an unavailable gateway
-// is retried on the next tick. If the lease is free again, the next heartbeat wins it back.
+// renewLease makes one renewing heartbeat, unless the identity has already been taken over.
+func (r *Remote) renewLease(ctx context.Context) error {
+	if r.isTaken() {
+		return ErrBusy
+	}
+	_, err := r.api.Heartbeat(ctx, garden.HeartbeatArgs{ConsumerID: r.consumer, Deliverable: r.isDeliverable(), Renew: true})
+	if err = remoteError(err); errors.Is(err, ErrBusy) {
+		r.leaseRefused()
+	}
+	return err
+}
+
+// keepLease renews the session lease on a timer and whenever deliverability changes. An
+// unavailable gateway is retried on the next tick, and a lease that ran out meanwhile is renewed
+// if nobody else took it. A refusal because another consumer took the identity over ends it:
+// the session is status-only until it reconnects.
 func (r *Remote) keepLease(ctx context.Context) {
 	every := r.heartbeat
 	if every <= 0 {
@@ -481,18 +693,11 @@ func (r *Remote) keepLease(ctx context.Context) {
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
-	held := r.isHeld()
 	for {
-		_, err := r.api.Heartbeat(ctx, garden.HeartbeatArgs{ConsumerID: r.consumer, Deliverable: r.isDeliverable()})
-		switch {
-		case err == nil:
-			r.setHeld(true)
-		case errors.Is(remoteError(err), ErrBusy):
-			r.setHeld(false)
-		}
-		if now := r.isHeld(); now != held {
-			held = now
-			r.refreshInstructions(ctx)
+		_ = r.renewLease(ctx)
+		if r.isTaken() {
+			r.refreshInstructions()
+			return
 		}
 		select {
 		case <-ctx.Done():
@@ -512,11 +717,11 @@ type statusReport struct {
 
 // deliveryStatus names the session's delivery state and, when the operator must act, says what to do.
 func (r *Remote) deliveryStatus() (state, note string) {
+	if r.isTaken() {
+		return "lease_lost", r.takenOver()
+	}
 	if r.legacy {
 		return "direct", "Garden predates heartbeat, so this session polls directly without a delivery confirmation."
-	}
-	if !r.isHeld() {
-		return "lease_lost", "Another session or machine holds the Garden lease for " + r.profile.Participant + ", so this session has stopped polling. Connect as another identity with GARDEN_IDENTITY=<name> if this is not expected."
 	}
 	if r.toolsOnly {
 		return "tools_only", "This generic MCP session has no delivery channel: Garden messages queued for delivery to " + r.profile.Participant + " stay pending at the gateway while the stream retains them, and are not pushed here. Call read_messages to see them in Garden history."

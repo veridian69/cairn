@@ -3,7 +3,8 @@
 Blind acceptance executes the public documentation literally, so a fenced
 block nobody runs before release is a finding waiting to happen. Each block
 in the guides below must be executed verbatim by the pre-blind rehearsal
-(``scripts/pre-blind`` extracts it through ``scripts/doc_blocks.py``), be
+(``scripts/pre-blind`` extracts it through ``scripts/doc_blocks.py``) or by
+``scripts/rehearse-compose-guide``, be
 executed by another repository test, or carry an explicit reason here. A new
 block therefore fails this test until someone decides how it is proved.
 """
@@ -24,13 +25,17 @@ _doc_blocks = importlib.util.module_from_spec(_spec)
 sys.modules["doc_blocks"] = _doc_blocks
 _spec.loader.exec_module(_doc_blocks)
 shell_blocks = _doc_blocks.shell_blocks
-REHEARSAL = ROOT / "scripts" / "pre-blind"
+REHEARSALS = (
+    ROOT / "scripts" / "pre-blind",
+    ROOT / "scripts" / "rehearse-compose-guide",
+)
 GUIDES = (
     "docs/install.md",
     "docs/clients.md",
     "docs/operations/guided-installation.md",
     "docs/operations/managed-garden.md",
     "docs/operations/deployment.md",
+    "docs/operations/compose-deployment.md",
 )
 
 EXAMPLE = "example command with a placeholder name; the rehearsal runs the same subcommand for every configuration"
@@ -45,6 +50,11 @@ EXECUTED_ELSEWHERE: dict[tuple[str, str, int], str] = {}
 
 # Blocks deliberately not executed, each with the reason.
 EXCUSED = {
+    (
+        "docs/operations/compose-deployment.md",
+        "Variant B: OpenAI",
+        2,
+    ): "asks for a real OpenAI key; the rehearsal checks the start without one",
     **{
         ("docs/clients.md", section, 1): NO_SEMANTIC_PROVIDER
         for section in (
@@ -123,6 +133,11 @@ EXCUSED = {
     ): EXAMPLE,
     (
         "docs/operations/managed-garden.md",
+        "Add Garden to an existing installation",
+        2,
+    ): "needs an add an older installer left unfinished; rehearsed by hand",
+    (
+        "docs/operations/managed-garden.md",
         "Configure HTTPS and participants",
         1,
     ): "example invocation; the rehearsal runs the helper for each Garden shape",
@@ -139,11 +154,15 @@ EXCUSED = {
 
 
 def _rehearsal_blocks() -> set[tuple[str, str, int]]:
-    """Blocks the rehearsal extracts: `block "$GUIDE_VAR" "Heading" N ...`."""
-    text = REHEARSAL.read_text()
+    """Blocks a rehearsal extracts: `block "$GUIDE_VAR" "Heading" N ...`."""
+    return {found for rehearsal in REHEARSALS for found in _extracted(rehearsal)}
+
+
+def _extracted(rehearsal: Path) -> set[tuple[str, str, int]]:
+    text = rehearsal.read_text()
     guides = dict(re.findall(r"^([A-Z_]+_GUIDE|GUIDED)=(\S+\.md)$", text, re.MULTILINE))
     calls = re.findall(r'block "\$([A-Z_]+)" "([^"]+)" (\d+)', text)
-    assert calls, "the rehearsal extracts no documented blocks"
+    assert calls, f"{rehearsal.name} extracts no documented blocks"
     return {
         (guides[variable], heading, int(index)) for variable, heading, index in calls
     }

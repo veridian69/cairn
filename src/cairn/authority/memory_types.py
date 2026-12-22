@@ -48,10 +48,17 @@ MAX_OMITTED_FOLDED = 16
 # The bounds of recall's optional per-hit cap, in UTF-8 bytes of the body.
 MIN_HIT_BYTES = 256
 MAX_HIT_BYTES = 65536
+# The most body bytes one recall with max_hit_bytes searches for excerpts: 64
+# bodies of the largest size. Work, not time, so equal requests get equal
+# answers. It must hold the first 51 records of a recall at their largest (three
+# hits and 16 predecessors of each), so that no predecessor is left out here.
+MAX_EXCERPT_SEARCH_BYTES = 4 * 1024 * 1024
 # The custody limit on a fact body, which bounds an excerpt's offsets.
 BODY_MAX_BYTES = _BODY_MAX_BYTES
 # Recall's intent hint: how the query is read (recall_pipeline.read_query).
 RECALL_INTENTS = frozenset({"current", "history", "lookup"})
+# Recall's detail option: how much of each hit is returned. Absent is whole.
+RECALL_DETAILS = frozenset({"brief"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +70,7 @@ class Recall:
     relevant_only: bool = True
     max_hit_bytes: int | None = None
     intent: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +130,8 @@ class MemoryFact:
     # Recall in history intent only: this hit is a predecessor shown after
     # the hit that replaced it, whose id this is. Absent on every other fact.
     superseded_by: UUID | None = None
+    # Recall with detail "brief" only: disclose the short record.
+    brief: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,10 +149,13 @@ class RecallOmitted:
     """What a recall did not return, over the caller's eligible facts only.
 
     ``not_returned`` eligible facts were not returned; ``budget_skipped`` of
-    them did not fit the byte budget; ``skipped_higher_ranked`` is true when
-    one of those ranked above a fact that was returned.
+    them did not fit the byte budget; ``excerpt_skipped`` others were left out
+    because choosing their excerpt would have passed
+    ``MAX_EXCERPT_SEARCH_BYTES``, so whether they fit is not known.
+    ``skipped_higher_ranked`` is true when one of either ranked above a fact
+    that was returned.
     ``best_skipped_score`` is the highest displayed ``relevance_score`` among
-    the budget skips, None when there are none. Displayed scores never rise
+    both kinds of skip, None when there are none. Displayed scores never rise
     down the ranking, so when a hit is returned and ``skipped_higher_ranked``
     is false it is at most the lowest returned hit's score.
 
@@ -157,6 +170,7 @@ class RecallOmitted:
     folded: tuple[UUID, ...] = ()
     subject_capped: int = 0
     best_skipped_score: float | None = None
+    excerpt_skipped: int = 0
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,5 +1,5 @@
 {
- "definition_digest": "b0842806bd4d2cecefed4a06be7e5707b93ff803240d19a776a2cd2286a47831",
+ "definition_digest": "09aaac4729111aeefcc08741195fc75bceb9212794c5945f7eb02091561aeeee",
  "effects": {
   "cairn.assertions": {
    "insert": {
@@ -2279,8 +2279,8 @@
    ],
    "reads": [],
    "sites": [
-    "src/cairn/bootstrap/procedures.py::bootstrap_realm.<locals>.work#12",
-    "src/cairn/bootstrap/procedures.py::recover_realm.<locals>.work#7"
+    "src/cairn/bootstrap/procedures.py::bootstrap_realm.<locals>.work#11",
+    "src/cairn/bootstrap/procedures.py::recover_realm.<locals>.work#6"
    ],
    "support": [
     "pg_catalog.bttextcmp(text,text)",
@@ -4176,8 +4176,7 @@
    "reads": [],
    "sites": [
     "src/cairn/administration/commands.py::CairnAdministration.create_principal.<locals>.mutation#1",
-    "src/cairn/bootstrap/procedures.py::bootstrap_realm.<locals>.work#11",
-    "src/cairn/bootstrap/procedures.py::recover_realm.<locals>.work#6"
+    "src/cairn/bootstrap/procedures.py::_insert_principal#1"
    ],
    "support": [
     "pg_catalog.bttextcmp(text,text)",
@@ -7182,14 +7181,18 @@
    "writes": {}
   },
   {
+   "collation_exception": "encode()'s result has the database's collation; it is hexadecimal digits, and the pattern's ranges are of ASCII digits and letters, which the server compares by code point under any collation",
    "functions": [
     "cairn.octets(bytea)",
     "pg_catalog.byteaeq(bytea,bytea)",
-    "pg_catalog.texteq(text,text)"
+    "pg_catalog.encode(bytea,text)",
+    "pg_catalog.texteq(text,text)",
+    "pg_catalog.textregexeq(text,text)"
    ],
    "node_kinds": [
     "ALIAS",
     "BOOLEXPR",
+    "CONST",
     "FROMEXPR",
     "FUNCEXPR",
     "OPEXPR",
@@ -7202,6 +7205,12 @@
     "VAR"
    ],
    "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
     {
      "type": "text"
     },
@@ -7227,10 +7236,11 @@
     "pg_catalog.hashtext(text)",
     "pg_catalog.hashtextextended(text,bigint)",
     "pg_catalog.hashvarlena(internal)",
-    "pg_catalog.hashvarlenaextended(internal,bigint)"
+    "pg_catalog.hashvarlenaextended(internal,bigint)",
+    "pg_catalog.textin(cstring)"
    ],
    "text": [
-    "SELECT cairn.octets(p.body)=cairn.octets(s.body) FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?"
+    "SELECT cairn.octets(p.body)=cairn.octets(s.body), encode(p.body, 'hex') ~ ?, encode(s.body, 'hex') ~ ? FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?"
    ],
    "verb": "select",
    "writes": {}
@@ -9073,6 +9083,122 @@
    "text": [
     "SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id IN ",
     ""
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "collation_exception": "encode()'s result has the database's collation; it is hexadecimal digits, and the pattern's ranges are of ASCII digits and letters, which the server compares by code point under any collation",
+   "functions": [
+    "pg_catalog.encode(bytea,text)",
+    "pg_catalog.text_gt(text,text)",
+    "pg_catalog.textregexeq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.facts"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_body_page#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)",
+    "pg_catalog.textin(cstring)"
+   ],
+   "text": [
+    "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "collation_exception": "encode()'s result has the database's collation; it is hexadecimal digits, and the pattern's ranges are of ASCII digits and letters, which the server compares by code point under any collation",
+   "functions": [
+    "pg_catalog.encode(bytea,text)",
+    "pg_catalog.text_gt(text,text)",
+    "pg_catalog.textregexeq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.fact_invalidations"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_reason_page#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)",
+    "pg_catalog.textin(cstring)"
+   ],
+   "text": [
+    "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -11049,6 +11175,7 @@
   },
   {
    "functions": [
+    "pg_catalog.int8gt(bigint,bigint)",
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
@@ -11068,6 +11195,9 @@
    "parameters": [
     {
      "type": "bigint"
+    },
+    {
+     "type": "bigint"
     }
    ],
    "reads": [
@@ -11076,7 +11206,7 @@
     "cairn.projection_outbox"
    ],
    "sites": [
-    "src/cairn/projection/delivery.py::_fetch_batch#1"
+    "src/cairn/projection/delivery.py::_fetch_after#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -11096,7 +11226,7 @@
     "pg_catalog.int8lt(bigint,bigint)"
    ],
    "text": [
-    "SELECT p.work_id, p.attempts, f.fact_id, f.realm_id, f.scope_segments, f.body, f.classification, f.trust, f.recorded_at, f.valid_from, f.valid_to, i.invalidated_at FROM projection_outbox p JOIN facts f ON f.fact_id = p.fact_id LEFT JOIN fact_invalidations i ON i.fact_id = f.fact_id ORDER BY p.sequence ASC LIMIT ?"
+    "SELECT p.sequence, p.work_id, p.attempts, f.fact_id, f.realm_id, f.scope_segments, f.body, f.classification, f.trust, f.recorded_at, f.valid_from, f.valid_to, i.invalidated_at FROM projection_outbox p JOIN facts f ON f.fact_id = p.fact_id LEFT JOIN fact_invalidations i ON i.fact_id = f.fact_id WHERE p.sequence > ? ORDER BY p.sequence ASC LIMIT ?"
    ],
    "verb": "select",
    "writes": {}

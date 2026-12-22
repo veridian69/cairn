@@ -49,6 +49,7 @@ from cairn.catalogue.transactions import (
     RetryClass,
     StableFailure,
 )
+from cairn.screening import POLICY_VERSION, SecretFinding
 
 _REALM_ID_PATTERN = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _LABEL_PATTERN = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -553,6 +554,14 @@ def denial(
         correlation_id=correlation_id,
     )
     return MutationRejection(failure, draft)
+
+
+def secret_detail(finding: SecretFinding) -> FailureDetail:
+    """What a secret refusal may tell its caller (I-72): the policy, the rule
+    and the field path. ``finding`` does not hold the text."""
+    return FailureDetail(
+        policy=POLICY_VERSION, rule=finding.rule, field_path=finding.field_path
+    )
 
 
 def instance_id(fetch: Fetch) -> str:

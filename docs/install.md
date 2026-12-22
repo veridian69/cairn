@@ -49,6 +49,13 @@ v2.0.x SQLite backup; v3.0.0 cannot restore it.
 
 Garden's own state database is not affected.
 
+## Upgrade between v3 releases
+
+A release with a later schema version refuses the catalogue until it has been
+migrated. v3.2.0 is the first such release after v3.0.x and v3.1.x. Follow
+[Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version),
+which covers the Compose project, a guided installation and going back.
+
 ## Upgrade from Cairn v2
 
 Cairn v3.0.0 runs on Linux with Docker Compose and PostgreSQL. This guide
@@ -60,10 +67,11 @@ offers two routes for a v2.0.x PostgreSQL catalogue on the released baseline:
   for catalogue custody and Attic only, with no semantic search. Use this
   route for installer-managed deployments with a compatible bundle.
 
-Cairn v3.0.0 has no public procedure for preparing a fresh operator-managed
-Compose target, including one with semantic search. If you need semantic
-search or your bundle does not meet the guided restore requirements,
-upgrade your existing PostgreSQL Compose deployment in place.
+If you need semantic search, or your bundle has pgvector outside `public`,
+upgrade in place, or restore the bundle into a fresh deployment of your own:
+[Set up your own Compose deployment](operations/compose-deployment.md#step-9-restore-into-a-new-deployment).
+Such a restore has been rehearsed with bundles of the release that restores
+them, not yet with a v2.0.x bundle.
 
 Before switching the server, upgrade consumers of the Python client to v3
 and check the [client upgrade order](clients.md#upgrade-order-for-memory-predecessors)
@@ -83,8 +91,11 @@ it. The memory MCP `diagnose` tool reports the running release as
 
 Pause writers and background jobs that can change the source. Take and
 verify a PostgreSQL bundle with the source release using its backup and
-restore instructions. Keep it separately with the original image,
-Compose configuration and credential files until you accept v3.
+restore instructions. v2.0.0 to v2.0.2 cannot take one: their `cairn backup`
+refuses with `not_supported_on_postgres`. From those, move to v2.0.3 or a
+later v2.0.x first, which has the same catalogue schema, and take the bundle
+there. Keep it separately with the original image, Compose configuration and
+credential files until you accept v3.
 
 ### Keep the PostgreSQL database
 
@@ -113,11 +124,14 @@ docker compose run --rm --no-deps -T \
   cairn verify --config /etc/cairn/config.yaml
 ```
 
-The PostgreSQL owner password is only needed for the migration. Expect
-`status: ok`, `outcome: current` and `schema_version: 1` from that command.
-There is no schema step. The migration adds `INSERT` on
-`cairn.fact_derived_descriptors` for `cairn_app`. Compare the offline verify
-result with v2, including custody counts and search health.
+The PostgreSQL owner password is only needed for the migration. With
+v3.0.0, expect `status: ok`, `outcome: current` and `schema_version: 1` from
+that command: v3.0.0 has no schema step. A release that packages one reports
+`outcome: migrated` and its own
+[schema version](operations/postgres-store.md#schema-versions), and the
+same-volume return below is then no longer possible. The migration adds
+`INSERT` on `cairn.fact_derived_descriptors` for `cairn_app`. Compare the
+offline verify result with v2, including custody counts and search health.
 
 If semantic search is enabled, run `cairn repair-index --config
 /etc/cairn/config.yaml --dry-run` in a one-off container as for `verify`,
@@ -149,15 +163,18 @@ return hold independent leases under the same instance ID.
 - **Same volume.** This return was rehearsed with ordinary v3 writes from
   a v2.0.3 upgrade on a restored production-shaped store and from a v2.0.6
   upgrade on a synthetic store. It requires the unchanged catalogue
-  baseline and no derived descriptors. Keep `cairn derive-descriptors` off
+  baseline and no derived descriptors, so it is not possible once
+  `cairn store migrate` has reported `outcome: migrated`: v2 refuses the
+  store. Do not recreate that database, whatever v2's error suggests; use
+  the separate target below. Keep `cairn derive-descriptors` off
   while you need this option. Restore the saved v2 Compose configuration,
   image selection and credential mounts. With the v2 Compose options, run
   `cairn verify` offline, then run the v2 owner migration using the
   read-only password mount above to restore v2 grants. Verify again and run
   `docker compose up -d --no-deps --force-recreate cairn` with the saved v2
   options.
-- **Separate empty target.** If any derived descriptor was written, or v2
-  cannot verify the volume, keep the v3 volume and its service fenced.
+- **Separate empty target.** If a schema step was applied, any derived
+  descriptor was written, or v2 cannot verify the volume, keep the v3 volume and its service fenced.
   Restore the pre-upgrade bundle with the original v2 image and the
   PostgreSQL restore procedure from that release (see the
   [v2.0.6 procedure](https://github.com/veridian69/cairn/blob/v2.0.6/docs/operations/backup-restore.md#the-target-a-dedicated-empty-database)
@@ -172,7 +189,8 @@ that cannot read `cairn.audit/v2` before resuming callers.
 ### Restore into a new guided installation
 
 Use the v3 `cairn-install install --restore-from` with a verified v2.0.x
-PostgreSQL 17 bundle that matches the v3 catalogue baseline and records
+PostgreSQL 17 bundle on the v3 catalogue baseline (schema version 1, which a
+later release migrates during the restore) that records
 `pgvector_version: "0.8.7"` and `pgvector_schema: "public"` in
 `manifest.json`. The guided installer provisions that version and schema.
 
@@ -236,7 +254,9 @@ blitz an installation recorded in that mode with the `cairn-install` from
 Cairn 2.x. Its `disposable` and `native` modes and its macOS support were
 removed in v3.0.0 too
 ([guided installation](operations/guided-installation.md#disposable-and-native-modes-were-removed)).
-Use the guided installer for a fresh Attic-only deployment.
+Use the guided installer for a fresh Attic-only deployment. For semantic
+search, or to run the Compose project yourself, follow
+[Set up your own Compose deployment](operations/compose-deployment.md) instead.
 
 For centrally hosted agent chat, add the optional
 [managed Garden component](operations/managed-garden.md) with `--garden-config`.
@@ -295,6 +315,8 @@ confirm, and it cannot be undone. Retry `blitz` if deletion is interrupted. Take
 Cairn v3.0.0 removed the manual procedures: the persistent native systemd
 installation, the manual disposable script and the manual Docker Compose
 procedure. They ran on SQLite, which v3.0.0 refuses. Cairn v2.0.x keeps them.
+The Compose procedure on PostgreSQL that replaces the last one is
+[Set up your own Compose deployment](operations/compose-deployment.md).
 To develop Cairn, follow the [full developer validation](#full-developer-validation);
 it does not install a persistent service.
 
@@ -443,7 +465,8 @@ policy to conceal a failed namespace check. Ask the host administrator for a
 supported test environment.
 
 On Ubuntu, the extra build tools are provided by `build-essential`, `golang-go`
-and `bubblewrap`. Check that the packaged Go version meets 1.22; otherwise use
+and `bubblewrap`. An older packaged Go, from 1.21, downloads the Go 1.26.12
+toolchain that both modules name, unless `GOTOOLCHAIN` forbids it; otherwise use
 the [Go installation instructions](https://go.dev/doc/install). Docker/Compose
 installation is described above.
 

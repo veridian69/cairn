@@ -11,6 +11,7 @@ from cairn.authority.gate import (
     AUTHORISATION_DENIED_MESSAGE,
     INVALID_REQUEST_MESSAGE,
     NOT_FOUND_MESSAGE,
+    SECRET_REJECTED_MESSAGE,
     Actor,
     fetch_from,
     instance_denial_draft,
@@ -30,6 +31,7 @@ from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
+    FailureDetail,
     Rejected,
     RetryClass,
     StableFailure,
@@ -67,6 +69,10 @@ class _Verified:
     grant_id: UUID
 
 
+# Audit reason, public code and, for a secret refusal only, its detail.
+type AdmitRefusal = tuple[str, FailureCode, FailureDetail | None]
+
+
 @dataclass(frozen=True, slots=True)
 class _Refused:
     """A refusal, decided with or without a read open and audited with none.
@@ -80,6 +86,7 @@ class _Refused:
     retry: RetryClass
     grant_id: UUID | None
     instance: str | None
+    detail: FailureDetail | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +115,7 @@ _MESSAGES = {
     FailureCode.EVIDENCE_PENDING: "Evidence delivery is pending.",
     FailureCode.EVIDENCE_CORRUPT: "Evidence integrity check failed.",
     FailureCode.DEPENDENCY_UNAVAILABLE: "Dependency unavailable.",
-    FailureCode.SECRET_REJECTED: "The request contains prohibited secret material.",
+    FailureCode.SECRET_REJECTED: SECRET_REJECTED_MESSAGE,
 }
 
 
@@ -120,7 +127,7 @@ def _admit_read(
     *,
     clock: Callable[[], datetime],
     enabled: bool,
-    admit: Callable[[], tuple[str, FailureCode] | None] | None,
+    admit: Callable[[], AdmitRefusal | None] | None,
     hide_realm: bool,
 ) -> _Refused | _Admitted:
     """Every catalogue decision of an evidence read, in one read: scope
@@ -161,16 +168,18 @@ def _admit_read(
         grant_id = covering[0].grant_id
 
         def refused(
-            reason: str, code: FailureCode = FailureCode.INVALID_REQUEST
+            reason: str,
+            code: FailureCode = FailureCode.INVALID_REQUEST,
+            detail: FailureDetail | None = None,
         ) -> _Refused:
-            return _Refused(reason, code, RetryClass.NEVER, grant_id, None)
+            return _Refused(reason, code, RetryClass.NEVER, grant_id, None, detail)
 
         if type(evidence_id) is not UUID or evidence_id.version != 4:
             return refused("invalid_evidence_id")
         if admit is not None:
             decided = admit()
             if decided is not None:
-                return refused(decided[0], decided[1])
+                return refused(*decided)
         if not enabled:
             return refused("evidence_disabled")
         row = connection.execute(
@@ -245,7 +254,7 @@ def _read_verified(
     attic: AtticAdapter | None,
     metrics: Metrics | None = None,
     logger: SafeLogger | None = None,
-    admit: Callable[[], tuple[str, FailureCode] | None] | None = None,
+    admit: Callable[[], AdmitRefusal | None] | None = None,
     hide_realm: bool = False,
 ) -> _Verified | Rejected:
     """Catalogue-first verified fetch shared by evidence readers.
@@ -298,6 +307,7 @@ def _read_verified(
                 safe_message=_MESSAGES[refusal.code],
                 correlation_id=correlation_id,
                 retry=refusal.retry,
+                detail=refusal.detail,
             ),
         )
 

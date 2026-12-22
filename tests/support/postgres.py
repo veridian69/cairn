@@ -14,12 +14,14 @@ holding the extension alone.
 
 Clean-up inside the run is best effort. What guarantees that no test
 container outlives its run indefinitely is the stale sweep: before a
-controller creates its own container, it removes any labelled container
-whose owning process it can prove gone. Everything it cannot prove is
-kept and named.
+controller creates its own container, it removes any container this user
+started with this tool, from any checkout, whose owning process it can prove
+gone. Those it cannot prove gone, such as one from before a reboot, are kept
+and named; another user's are not looked at.
 
 Without Docker or the pinned image the fixtures skip with a closed reason;
-with ``CAIRN_REQUIRE_POSTGRES=1`` they fail with the same text instead.
+with ``CAIRN_REQUIRE_POSTGRES=1`` they fail with the same text instead, and
+a run in which no test that was given a server passed or failed is refused.
 """
 
 from __future__ import annotations
@@ -40,8 +42,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import IO, TYPE_CHECKING, Any, Literal, NoReturn
 
 import pytest
@@ -67,6 +70,11 @@ LABEL_PREFIX = "invalid.example.cairn.test-postgres"
 TOOL_LABEL = f"{LABEL_PREFIX}.tool"
 RUN_LABEL = f"{LABEL_PREFIX}.run"
 OWNER_LABEL = f"{LABEL_PREFIX}.owner"
+UID_LABEL = f"{LABEL_PREFIX}.uid"
+# What the stale sweep asks for, exactly: this tool's containers, started by
+# this user. Not the checkout: a worktree is removed once its change has merged,
+# and nothing would then clear up after a run killed in it.
+SWEEP_LABELS = (f"{TOOL_LABEL}=1", f"{UID_LABEL}={os.getuid()}")
 NAME_PREFIX = "cairn-test-"
 REQUIRE_ENV = "CAIRN_REQUIRE_POSTGRES"
 # A test seam: an outer test names the inner run it starts.
@@ -84,7 +92,13 @@ MAINTENANCE_DB = "postgres"
 TEMPLATE = "cairn_template"
 BUILDING = "cairn_template_building"
 FIXTURES = frozenset(
-    {"catalogue", "postgres_server", "postgres_database", "postgres_empty_database"}
+    {
+        "catalogue",
+        "postgres_server",
+        "postgres_database",
+        "postgres_empty_database",
+        "postgres_version_1_database",
+    }
 )
 
 Reason = Literal["docker_unavailable", "image_absent", "start_failed", "not_ready"]
@@ -409,7 +423,64 @@ def find_docker(*, environment: dict[str, str] | None = None) -> Docker | Unavai
         return Unavailable("image_absent", type(error).__name__)
     if image.returncode != 0:
         return Unavailable("image_absent", f"{IMAGE} is not present locally")
+    # A test that finds Docker itself starts a server of its own from here.
+    _GIVEN.note()
     return docker
+
+
+class _Given:
+    """Which tests were really given a server in this process: the running
+    one when a server is handed over, and every one that uses a fixture
+    whose set-up was given one, though an earlier test asked for it. The
+    ``postgres`` mark says only that a test may ask."""
+
+    def __init__(self) -> None:
+        self.item: pytest.Item | None = None
+        self.setting_up: list[pytest.FixtureDef[Any]] = []
+        self.fixtures: set[pytest.FixtureDef[Any]] = set()
+
+    def note(self) -> None:
+        if self.item is not None:
+            self.item.stash[_USED] = True
+        self.fixtures.update(self.setting_up)
+
+    @contextlib.contextmanager
+    def set_up(
+        self, fixture: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+    ) -> Iterator[None]:
+        self.fixtures.discard(fixture)
+        self.setting_up.append(fixture)
+        try:
+            yield
+        finally:
+            self.setting_up.pop()
+        # One that takes ``request`` may have asked for a fixture set up
+        # before it, which pytest reports to nobody: it counts as given a
+        # server if any fixture of the test was. A run that used one must not
+        # be refused.
+        if "request" in fixture.argnames and self._any_active(request):
+            self.fixtures.add(fixture)
+
+    def _any_active(self, request: Any) -> bool:
+        # The fixtures active for the test, those asked for at run time too.
+        active = getattr(request, "_fixture_defs", {}).values()
+        return any(fixture in self.fixtures for fixture in active)
+
+    def to(self, item: pytest.Item) -> bool:
+        return item.stash.get(_USED, False) or self._any_active(
+            getattr(item, "_request", None)
+        )
+
+
+_USED = pytest.StashKey[bool]()
+_GIVEN = _Given()
+
+
+def own_server() -> None:
+    """Called by a marked test that starts a server of its own and never asks
+    this module for one, or for Docker (``find_docker``): it counts as given
+    a server, so that a run of it alone satisfies the gate."""
+    _GIVEN.note()
 
 
 # --- Owners and the stale sweep ------------------------------------------
@@ -570,9 +641,9 @@ def sweep(
     kill: Callable[[int, int], None] = os.kill,
     stat: Callable[[int], ProcessState | None] = process_state,
 ) -> None:
-    """Removes labelled containers whose owner is provably gone."""
+    """Removes this user's containers whose owner is provably gone."""
     try:
-        rows = docker.labelled(TOOL_LABEL)
+        rows = docker.labelled(*SWEEP_LABELS)
     except (OSError, subprocess.TimeoutExpired) as error:
         say(f"stale sweep skipped: {error}")
         return
@@ -768,8 +839,7 @@ class Controller:
             "never",
             "--name",
             self.name,
-            "--label",
-            f"{TOOL_LABEL}=1",
+            *(part for label in SWEEP_LABELS for part in ("--label", label)),
             "--label",
             f"{RUN_LABEL}={self.run_id}",
             "--label",
@@ -1130,7 +1200,11 @@ _SERVER = pytest.StashKey["Server | Unavailable"]()
 _ITEM = pytest.StashKey["pytest.Item | None"]()
 _REPORTS = pytest.StashKey[list[bool]]()
 _CRASHED = pytest.StashKey[bool]()
+_EVIDENCE = pytest.StashKey["_Evidence"]()
 _SELECTED = "cairn_postgres_selected"
+# Set on every report of a marked test that was given a server; xdist carries
+# it to the controller.
+_CASE = "cairn_postgres_case"
 _ORDINAL = "cairn_postgres_ordinal"
 
 
@@ -1145,6 +1219,27 @@ def _distributes(config: pytest.Config) -> bool:
         and config.getoption("dist", "no") != "no"
         and bool(config.getoption("tx", None))
     )
+
+
+class _Evidence:
+    """Whether a test that was given a server (``_Given``) ran, from the
+    reports: under xdist the workers', which reach the controller through
+    the same hook. One that passed or failed ran; one that skipped, or
+    xfailed, proves nothing."""
+
+    def __init__(self) -> None:
+        self.started = False
+        self.ran = False
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtestloop(self) -> None:
+        self.started = True
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if getattr(report, _CASE, False) and (
+            report.failed or (report.when == "call" and report.passed)
+        ):
+            self.ran = True
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -1169,6 +1264,8 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     controller = Controller(config)
     config.stash[_CONTROLLER] = controller
+    config.stash[_EVIDENCE] = evidence = _Evidence()
+    config.pluginmanager.register(evidence)
     if _distributes(config):
         # workerinput is the only channel to the workers, and they do not
         # exist yet.
@@ -1206,10 +1303,37 @@ def _gate_message() -> str:
     return f"{REQUIRE_ENV}=1, but the selection holds no test marked {MARKER}"
 
 
+def _not_run_message() -> str:
+    return (
+        f"{REQUIRE_ENV}=1, but no test marked {MARKER} ran on a server: each "
+        "one selected was skipped, xfailed or never asked for one"
+    )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if item.get_closest_marker(MARKER) is not None and _GIVEN.to(item):
+        setattr(report, _CASE, True)
+    return report
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(
+    fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+) -> Generator[None, object, object]:
+    with _GIVEN.set_up(fixturedef, request):
+        return (yield)
+
+
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Under ``CAIRN_REQUIRE_POSTGRES=1`` the PostgreSQL tests must run, not
     merely fail when asked: a selector inherited from PYTEST_ADDOPTS that
     deselects all of them would otherwise let the gate pass without them.
+    A selection that holds some is judged again when the session ends, by
+    what ran (``pytest_sessionfinish``).
 
     Serially this refuses the run at once. A worker reports instead, through
     ``workeroutput``: raising there breaks xdist's scheduling, so the
@@ -1236,9 +1360,11 @@ def pytest_testnodedown(node: Any, error: Any) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Refuses an xdist run only on explicit reports that no worker had a
-    PostgreSQL test, and only when the run otherwise completed: an
-    interrupted or broken run keeps its own status."""
+    """Refuses an xdist run on explicit reports that no worker had a
+    PostgreSQL test, when the run otherwise completed; and any run that
+    would pass although no PostgreSQL test ran (``_Evidence``). An
+    interrupted or broken run keeps its own status, and so does one that
+    ran no tests by design, such as ``--collect-only``."""
     config = session.config
     if _is_worker(config) or os.environ.get(REQUIRE_ENV) != "1":
         return
@@ -1258,15 +1384,25 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     ):
         _say(config, _gate_message())
         session.exitstatus = pytest.ExitCode.USAGE_ERROR
+        return
+    evidence = config.stash[_EVIDENCE]
+    if (
+        session.exitstatus == pytest.ExitCode.OK
+        and evidence.started
+        and not evidence.ran
+        and not config.getoption("collectonly")
+    ):
+        _say(config, _not_run_message())
+        session.exitstatus = pytest.ExitCode.USAGE_ERROR
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
-    item.config.stash[_ITEM] = item
+    item.config.stash[_ITEM] = _GIVEN.item = item
     try:
         return (yield)
     finally:
-        item.config.stash[_ITEM] = None
+        item.config.stash[_ITEM] = _GIVEN.item = None
 
 
 def _require_marker(config: pytest.Config, fixture: str) -> None:
@@ -1322,6 +1458,7 @@ def _available(config: pytest.Config) -> Server:
     server = _server(config)
     if isinstance(server, Unavailable):
         refuse(server)
+    _GIVEN.note()
     return server
 
 
@@ -1374,6 +1511,29 @@ def postgres_empty_database(
     name = server.create_empty_database(empty)
     try:
         yield server.database(name)
+    finally:
+        server.drop_database(name)
+
+
+@pytest.fixture
+def postgres_version_1_database(
+    pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[PostgresDatabase]:
+    """A database as a release whose head is schema version 1 leaves it: the
+    baseline and that version's grants, with no instance. The template holds
+    the packaged head, so this one is built without it."""
+    from cairn.catalogue.pg_migration import apply_baseline
+    from cairn.catalogue.pg_privileges import apply_privileges
+
+    _require_marker(pytestconfig, "postgres_version_1_database")
+    server = _available(pytestconfig)
+    root = _pg_catalogue.write_version_1(tmp_path_factory.mktemp("version-1"))
+    name = server.create_empty_database(EmptyDatabase())
+    try:
+        database = server.database(name)
+        apply_baseline(database.owner.login(), lambda: datetime.now(UTC), root=root)
+        apply_privileges(database.owner.login(), root=root)
+        yield database
     finally:
         server.drop_database(name)
 

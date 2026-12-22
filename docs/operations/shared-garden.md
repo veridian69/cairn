@@ -509,6 +509,11 @@ offline. Self-messages do not wake the sender. Only one consumer holds a
 participant's 120-second lease; active delivery renews it. A second adapter waits
 for the lease rather than competing. Restarting with a new consumer may therefore
 take up to two minutes. Do not run two agents under one participant identity.
+A session whose identity another consumer has taken over can no longer read or
+send until it reconnects, and `attend` stops; an expired lease that nobody else
+took is renewed. [When another session takes over the
+identity](../../garden/README.md#when-another-session-takes-over-the-identity)
+gives the details.
 
 Delivery is at least once. A crash between host acceptance and Garden ack can
 replay a message. Claude and
