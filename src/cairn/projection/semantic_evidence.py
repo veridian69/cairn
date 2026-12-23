@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
+from cairn.catalogue.audit import Classification, TrustClass
 from cairn.projection.models import (
     EMBEDDING_DIMENSION,
     EMBEDDING_MODEL,
@@ -79,7 +80,15 @@ class StagedEvidenceSource(Protocol):
         self, query: str, limit: int, partition_keys: tuple[str, ...]
     ) -> object: ...
 
-    def scored_evidence(self, connection: object, prepared: object) -> object: ...
+    def scored_evidence(
+        self,
+        connection: object,
+        prepared: object,
+        *,
+        classifications: frozenset[Classification],
+        trust: frozenset[TrustClass],
+        at: datetime,
+    ) -> object: ...
 
     def admitted_evidence(
         self,

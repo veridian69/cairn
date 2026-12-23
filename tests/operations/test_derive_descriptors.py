@@ -20,6 +20,7 @@ import pytest
 from support import catalogue_rows
 from support.memory_catalogue import current, hand_over, store_for
 from support.store import catalogue_store
+from support.tamper import connect as pg_connect
 
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
@@ -247,9 +248,7 @@ def _superuser(data: Path) -> psycopg.Connection[Any]:
     catalogue = current()
     name = catalogue.name_of(data)
     assert name is not None
-    return psycopg.connect(
-        catalogue.database(name).conninfo().reveal(), autocommit=True
-    )
+    return pg_connect(catalogue.database(name).conninfo(), autocommit=True)
 
 
 def test_selection_is_stable_bounded_and_resumes(data: Path) -> None:
@@ -556,6 +555,40 @@ def test_the_verifier_refuses_an_event_that_differs_from_the_row(
     with pytest.raises(VerificationError) as caught:
         _verify(data)
     assert caught.value.code == "custody_reference_invalid"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_scope", Scope(REALM, ())),
+        ("target_scope", Scope(REALM, ())),
+        ("affected_grant_ids", (GRANT_ID,)),
+        ("idempotency_key", STRANGER_ID),
+        ("mutation_id", STRANGER_ID),
+    ],
+)
+def test_the_verifier_refuses_an_event_with_a_field_the_pass_leaves_empty(
+    data: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    _ingest(data, "A kiln fact.")
+    _altered_draft(monkeypatch, **{field: value})
+    assert _run(data, Stub()).described == 1
+    with pytest.raises(VerificationError) as caught:
+        _verify(data)
+    assert caught.value.code == "custody_reference_invalid"
+
+
+def test_a_stored_row_with_an_unreadable_character_still_verifies(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Written by a release that took such text in."""
+    _ingest(data, "A kiln fact.")
+    monkeypatch.setattr(derive, "_unreadable", lambda _: False)
+    answer = _answer("the \u202ekiln", questions=["Where is\x01 the kiln?"])
+    assert _run(data, Stub(derive.Answer(content=answer))).described == 1
+    ((_, _, _, descriptor, _),) = _derived(data)
+    assert "\u202e" in bytes(descriptor).decode("utf-8")
+    _verify(data)
 
 
 def test_a_failure_between_the_event_and_the_row_rolls_both_back(

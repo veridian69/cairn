@@ -19,6 +19,7 @@ import pytest
 from psycopg import sql
 from support.postgres import EmptyDatabase, PostgresDatabase
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue import pg_lease
 from cairn.catalogue.pg_lease import (
@@ -64,7 +65,7 @@ def make(database: PostgresDatabase) -> Iterator[Make]:
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -139,9 +140,7 @@ def test_one_lease_at_a_time(make: Make, database: PostgresDatabase) -> None:
 def test_the_lease_is_per_database(make: Make, database: PostgresDatabase) -> None:
     """Advisory locks belong to a database: a lease held on another does
     not refuse this one."""
-    with psycopg.connect(
-        database.conninfo("postgres").reveal(), autocommit=True
-    ) as other:
+    with pg_connect(database.conninfo("postgres"), autocommit=True) as other:
         other.execute("BEGIN")
         assert other.execute(
             "SELECT pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
@@ -161,7 +160,7 @@ def test_a_lease_survives_the_roles_timeouts(
             )
         )
     # The defaults do end a transaction that leaves them alone.
-    plain = psycopg.connect(database.app.conninfo().reveal(), autocommit=True)
+    plain = pg_connect(database.app.conninfo(), autocommit=True)
     plain.execute("BEGIN")
     time.sleep(0.6)
     with pytest.raises(psycopg.Error) as ended:
@@ -299,7 +298,7 @@ def test_publication_is_refused_when_another_session_holds_the_lease(
     assert raw is not None
     raw.execute("ROLLBACK")
     raw.execute("BEGIN")
-    with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as other:
+    with pg_connect(database.app.conninfo(), autocommit=True) as other:
         other.execute("BEGIN")
         assert other.execute(
             "SELECT pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
@@ -314,7 +313,7 @@ def test_publication_waits_for_a_write_in_flight(
     lease = make()
     lease.acquire()
     done: list[Ownership] = []
-    with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as writer:
+    with pg_connect(database.app.conninfo(), autocommit=True) as writer:
         writer.execute("BEGIN")
         writer.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         thread = threading.Thread(
@@ -347,7 +346,7 @@ def test_a_publication_queued_for_the_gate_is_refused_if_its_lease_died_meanwhil
         except LeaseError as error:
             codes.append(error.code)
 
-    with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as holder:
+    with pg_connect(database.app.conninfo(), autocommit=True) as holder:
         holder.execute("BEGIN")
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         thread = threading.Thread(target=publish, daemon=True)
@@ -715,7 +714,7 @@ def test_publication_gives_up_at_its_bound_and_ends_the_lease(
 ) -> None:
     lease = make(publish_wait_ms=200)
     lease.acquire()
-    with psycopg.connect(database.app.conninfo().reveal(), autocommit=True) as writer:
+    with pg_connect(database.app.conninfo(), autocommit=True) as writer:
         writer.execute("BEGIN")
         writer.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         assert _code(lease.publish) == "data_unavailable"
@@ -793,7 +792,7 @@ def test_a_role_default_that_changes_current_user_is_refused(
     login_role = f"cairn_test_login_{uuid4().hex[:12]}"
     other = f"cairn_test_become_{uuid4().hex[:12]}"
     password = uuid4().hex
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(database.conninfo(), autocommit=True) as admin:
         verifier = admin.pgconn.encrypt_password(
             password.encode(), login_role.encode(), b"scram-sha-256"
         )
@@ -858,7 +857,7 @@ def _fence(session: psycopg.Connection[Any], ownership: Ownership) -> bool:
 
 
 def _session(database: PostgresDatabase) -> psycopg.Connection[Any]:
-    return psycopg.connect(database.app.conninfo().reveal(), autocommit=True)
+    return pg_connect(database.app.conninfo(), autocommit=True)
 
 
 def test_the_fence_reads_the_gate_and_the_lease(
@@ -911,7 +910,7 @@ def test_a_lease_held_by_another_role_never_matches(
     """``cairn_app`` is shown no start time of another role's backend, so a
     fence cannot match a lease it did not take, whatever identity it is
     handed."""
-    with psycopg.connect(database.owner.conninfo().reveal()) as holder:
+    with pg_connect(database.owner.conninfo()) as holder:
         assert holder.execute(
             "SELECT pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
         ).fetchone() == (True,)
@@ -1044,11 +1043,9 @@ def test_a_lease_refuses_what_it_cannot_put_in_a_statement(
         PostgresLease(database.app.login(), **options)
 
 
-def test_a_lease_takes_a_login_not_a_connection_string(
-    database: PostgresDatabase,
-) -> None:
+def test_a_lease_takes_a_login_not_a_connection_string() -> None:
     with pytest.raises(TypeError):
-        PostgresLease(database.app.conninfo().reveal(), run_id=uuid4())  # type: ignore[arg-type]
+        PostgresLease("host=127.0.0.1 dbname=cairn", run_id=uuid4())  # type: ignore[arg-type]
 
 
 # --- The lease's own statements -----------------------------------------------------

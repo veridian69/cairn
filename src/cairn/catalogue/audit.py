@@ -15,9 +15,21 @@ from cairn.catalogue.timestamps import parse_timestamp as _catalogue_parse_times
 
 AUDIT_SCHEMA = "cairn.audit/v1"
 AUDIT_SCHEMA_V2 = "cairn.audit/v2"
+AUDIT_SCHEMA_V3 = "cairn.audit/v3"
 ZERO_HASH = bytes(32)
 _HASH_DOMAIN = b"cairn.audit/v1\x00"
 _HASH_DOMAIN_V2 = b"cairn.audit/v2\x00"
+_HASH_DOMAIN_V3 = b"cairn.audit/v3\x00"
+
+# The memory reads that may name referenced fact IDs.
+REFERENCE_ACTIONS = frozenset(
+    {"memory-recall", "memory-recall-page", "memory-history", "memory-suggest"}
+)
+# The mutations that write assertion, fact or invalidation rows, and the
+# system event that binds a realm's earlier rows, which no event binds.
+CUSTODY_ACTIONS = frozenset({"ingest", "promote", "invalidate"})
+CUSTODY_CHECKPOINT_ACTION = "bind-custody"
+CUSTODY_CHECKPOINT_REASON = "custody_bound"
 
 # The canonical definition of the scope-path depth bound. ``Scope`` is where a
 # scope path is constituted, so this is the bound every other in-process copy
@@ -68,6 +80,7 @@ _EVENT_FIELDS = frozenset(
     }
 )
 _EVENT_FIELDS_V2 = _EVENT_FIELDS | {"parent_mutation_id", "referenced_fact_ids"}
+_EVENT_FIELDS_V3 = _EVENT_FIELDS_V2 | {"custody_digest"}
 
 
 class AuditValueError(ValueError):
@@ -219,10 +232,18 @@ class AuditDraft:
     # each correction it made. The link is inside the hash, so a verifier
     # can count an ingest's corrections without trusting its stored receipt.
     parent_mutation_id: UUID | None = None
+    # A digest over the rows a committed mutation wrote and its stored
+    # result; on a checkpoint, over the realm's earlier writes that no event
+    # binds.
+    custody_digest: bytes | None = None
 
     @property
-    def version_two(self) -> bool:
-        return bool(self.referenced_fact_ids) or self.parent_mutation_id is not None
+    def schema(self) -> str:
+        if self.custody_digest is not None:
+            return AUDIT_SCHEMA_V3
+        if self.referenced_fact_ids or self.parent_mutation_id is not None:
+            return AUDIT_SCHEMA_V2
+        return AUDIT_SCHEMA
 
     def __post_init__(self) -> None:
         if type(self.chain_kind) is not ChainKind:
@@ -268,13 +289,7 @@ class AuditDraft:
             self.chain_kind is not ChainKind.REALM
             or self.action_kind is not ActionKind.DATA
             or self.outcome is not Outcome.ALLOW
-            or self.action_code
-            not in {
-                "memory-recall",
-                "memory-recall-page",
-                "memory-history",
-                "memory-suggest",
-            }
+            or self.action_code not in REFERENCE_ACTIONS
             or not self.affected_fact_ids
         ):
             raise AuditValueError("referenced_fact_ids_forbidden")
@@ -288,6 +303,15 @@ class AuditDraft:
             or self.replay_of_mutation_id is not None
         ):
             raise AuditValueError("parent_mutation_id_forbidden")
+        _validate_optional_digest(self.custody_digest)
+        if self.custody_digest is not None and not _may_bind_custody(self):
+            raise AuditValueError("custody_digest_forbidden")
+        if (
+            self.custody_digest is None
+            and self.action_kind is ActionKind.SYSTEM
+            and self.action_code == CUSTODY_CHECKPOINT_ACTION
+        ):
+            raise AuditValueError("custody_digest_required")
         if (
             self.classification_transition is not None
             and type(self.classification_transition) is not ClassificationTransition
@@ -345,7 +369,11 @@ def canonical_audit_bytes(event: AuditEvent) -> bytes:
 
 
 def hash_audit_event(event: AuditEvent) -> bytes:
-    domain = _HASH_DOMAIN_V2 if event.draft.version_two else _HASH_DOMAIN
+    domain = {
+        AUDIT_SCHEMA: _HASH_DOMAIN,
+        AUDIT_SCHEMA_V2: _HASH_DOMAIN_V2,
+        AUDIT_SCHEMA_V3: _HASH_DOMAIN_V3,
+    }[event.draft.schema]
     return hashlib.sha256(domain + canonical_audit_bytes(event)).digest()
 
 
@@ -369,9 +397,12 @@ def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
     except (ValueError, RecursionError) as error:
         raise AuditValueError("invalid_event_json") from error
 
-    version_two = isinstance(raw, dict) and raw.get("schema") == AUDIT_SCHEMA_V2
-    document = _require_object(raw, _EVENT_FIELDS_V2 if version_two else _EVENT_FIELDS)
-    if not version_two and _required_string(document, "schema") != AUDIT_SCHEMA:
+    schema = raw.get("schema") if isinstance(raw, dict) else None
+    version_three = schema == AUDIT_SCHEMA_V3
+    linked = version_three or schema == AUDIT_SCHEMA_V2
+    fields = _EVENT_FIELDS_V2 if linked else _EVENT_FIELDS
+    document = _require_object(raw, _EVENT_FIELDS_V3 if version_three else fields)
+    if not linked and _required_string(document, "schema") != AUDIT_SCHEMA:
         raise AuditValueError("invalid_event_schema")
     draft = AuditDraft(
         chain_kind=_chain_kind(document["chain_kind"]),
@@ -403,10 +434,14 @@ def parse_canonical_audit_bytes(data: bytes) -> AuditEvent:
         replay_of_mutation_id=_optional_uuid(document["replay_of_mutation_id"]),
         safe_request_fingerprint=_optional_digest(document["safe_request_fingerprint"]),
         referenced_fact_ids=_uuid_array(document["referenced_fact_ids"])
-        if version_two
+        if linked
         else (),
         parent_mutation_id=_optional_uuid(document["parent_mutation_id"])
-        if version_two
+        if linked
+        else None,
+        # Required, not optional: a version-three event always has one.
+        custody_digest=_required_digest(document["custody_digest"])
+        if version_three
         else None,
     )
     sequence = document["sequence"]
@@ -455,19 +490,25 @@ def _event_document(event: AuditEvent) -> dict[str, JsonValue]:
         "replay_of_mutation_id": _uuid_string(draft.replay_of_mutation_id),
         "requested_scope": _scope_document(draft.requested_scope),
         "safe_request_fingerprint": _digest_hex(draft.safe_request_fingerprint),
-        "schema": AUDIT_SCHEMA_V2 if draft.version_two else AUDIT_SCHEMA,
+        "schema": draft.schema,
         "sequence": event.sequence,
         "source_scope": _scope_document(draft.source_scope),
         "target_scope": _scope_document(draft.target_scope),
         "trust_transition": _trust_document(draft.trust_transition),
         # A version-two event carries both of its keys; the one that does
-        # not apply is empty or null. An event with neither is version one.
+        # not apply is empty or null. A version-three event carries them too,
+        # beside its digest. An event with none of the three is version one.
         **(
             {
                 "parent_mutation_id": _uuid_string(draft.parent_mutation_id),
                 "referenced_fact_ids": _uuid_strings(draft.referenced_fact_ids),
             }
-            if draft.version_two
+            if draft.schema != AUDIT_SCHEMA
+            else {}
+        ),
+        **(
+            {"custody_digest": draft.custody_digest.hex()}
+            if draft.custody_digest is not None
             else {}
         ),
     }
@@ -572,6 +613,41 @@ def _validate_digest(value: bytes) -> None:
 def _validate_optional_digest(value: bytes | None) -> None:
     if value is not None:
         _validate_digest(value)
+
+
+def commits_custody(draft: AuditDraft) -> bool:
+    """Whether the event records a committed mutation that writes assertion,
+    fact or invalidation rows. A replay, a denial and an error wrote none."""
+    return (
+        draft.chain_kind is ChainKind.REALM
+        and draft.action_kind is ActionKind.DATA
+        and draft.action_code in CUSTODY_ACTIONS
+        and draft.outcome is Outcome.ALLOW
+        and draft.mutation_id is not None
+        and draft.replay_of_mutation_id is None
+    )
+
+
+def _may_bind_custody(draft: AuditDraft) -> bool:
+    """Whether the event may carry ``custody_digest``: a committed mutation
+    that writes custody rows, or the realm's checkpoint. That a mutation must
+    carry one is not a rule of this value, because versions one and two hold
+    those that do not."""
+    # The checkpoint lists no IDs: what it covers follows from the chain.
+    return commits_custody(draft) or (
+        draft.chain_kind is ChainKind.REALM
+        and draft.outcome is Outcome.ALLOW
+        and draft.replay_of_mutation_id is None
+        and draft.action_kind is ActionKind.SYSTEM
+        and draft.action_code == CUSTODY_CHECKPOINT_ACTION
+        and draft.target_scope == Scope(draft.chain_identity, ())
+        and draft.source_scope is None
+        and draft.requested_scope is None
+        and not draft.affected_assertion_ids
+        and not draft.affected_fact_ids
+        and not draft.affected_evidence_ids
+        and not draft.affected_grant_ids
+    )
 
 
 def _validate_evidence_fields(

@@ -29,6 +29,7 @@ class Binding:
     time_basis: TimeBasis | None
     relevant_only: bool
     trust_filters: frozenset[TrustClass]
+    source_principals: frozenset[UUID]
     query_fingerprint: bytes
     policy: str
     semantic_degraded: bool

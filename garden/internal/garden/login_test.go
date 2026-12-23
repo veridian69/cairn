@@ -38,7 +38,7 @@ func loginRequest(t *testing.T, harness string) login.StartRequest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return login.StartRequest{PublicKey: login.EncodeKey(key.PublicKey()), Harness: harness}
+	return login.StartRequest{Protocol: login.Protocol, PublicKey: login.EncodeKey(key.PublicKey()), Harness: harness}
 }
 
 func postLogin(s *Server, path string, body any, change func(*http.Request)) enrolReply {
@@ -99,7 +99,7 @@ func TestLoginRequestGuards(t *testing.T) {
 		})
 	}
 	for _, value := range []string{"bad", valid.PublicKey + "=", strings.Repeat("A", 43), strings.Repeat("A", 42) + "B"} {
-		requireEnrolError(t, postLogin(s, "/login", login.StartRequest{PublicKey: value, Harness: "codex"}, nil), 400, "invalid_request")
+		requireEnrolError(t, postLogin(s, "/login", login.StartRequest{Protocol: login.Protocol, PublicKey: value, Harness: "codex"}, nil), 400, "invalid_request")
 	}
 	for _, body := range []string{
 		`{"Public_key":"` + valid.PublicKey + `","harness":"codex"}`,
@@ -108,7 +108,7 @@ func TestLoginRequestGuards(t *testing.T) {
 	} {
 		requireEnrolError(t, postLogin(s, "/login", body, nil), 400, "invalid_request")
 	}
-	reply := postLogin(s, "/login", login.StartRequest{PublicKey: valid.PublicKey, Harness: "unknown"}, nil)
+	reply := postLogin(s, "/login", login.StartRequest{Protocol: login.Protocol, PublicKey: valid.PublicKey, Harness: "unknown"}, nil)
 	var rules login.StartResponse
 	if reply.status != 400 || json.Unmarshal(reply.body, &rules) != nil || !slices.Equal(rules.Harnesses, invite.Harnesses) || rules.NameRule != invite.NameRule {
 		t.Fatalf("unsupported harness: HTTP %d %s", reply.status, reply.body)
@@ -117,6 +117,22 @@ func TestLoginRequestGuards(t *testing.T) {
 	// The server has no Cairn client, stream or database. A request that touched any of them
 	// would fail here. An unauthenticated POST can still deposit a pending request.
 	requireLoginStarted(t, s, valid)
+}
+
+func TestLoginRefusesOtherProtocolsBeforeStoringARequest(t *testing.T) {
+	s := loginGatewayFixture(t)
+	key := loginRequest(t, "codex").PublicKey
+	for _, body := range []string{
+		`{"public_key":"` + key + `","harness":"codex"}`,
+		`{"public_key":"` + key + `","harness":"unknown"}`,
+		`{"protocol":1,"public_key":"` + key + `","harness":"codex"}`,
+		`{"protocol":3,"public_key":"` + key + `","harness":"codex"}`,
+	} {
+		requireEnrolError(t, postLogin(s, "/login", body, nil), http.StatusUpgradeRequired, "upgrade_required")
+	}
+	if entries, err := os.ReadDir(s.cfg.LoginsDir); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused protocol left %d requests: %v", len(entries), err)
+	}
 }
 
 func TestLoginRoutesDisabledWithoutDirectory(t *testing.T) {

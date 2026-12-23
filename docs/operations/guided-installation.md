@@ -339,7 +339,10 @@ store is prepared.
 
 The store's TLS server certificate is valid for 397 days and its CA for 825.
 The installer does not renew them: once the server certificate expires, Cairn
-can no longer connect to its store. Note the date of installation.
+can no longer connect to its store. Note the date of installation,
+[reissue the server certificate](postgres-store.md#reissuing-the-server-certificate)
+in time and [replace the CA](#replace-the-stores-certificate-authority) before
+it expires.
 
 ### bootstrap — Verify catalogue and retain administrator credential
 
@@ -569,6 +572,157 @@ success. It does not submit another verification write.
 
 Retained bootstrap captures must agree with the administrator token; contradictory
 or missing captures require credential recovery rather than a new bootstrap.
+
+## Replace the store's certificate authority
+
+The private certificate authority (CA) of the installation's PostgreSQL store
+cannot be renewed, only replaced. [Replacing the CA](postgres-store.md#replacing-the-ca)
+says when to do it, and what to add if a file was lost or leaked. Cairn and
+Garden stop for a few minutes. Facts, passwords, credentials and Garden's own
+certificate stay as they are.
+
+`./cairn-install status --name NAME` must show `verified`, `rolled_back`, or
+`failed` because `resume` could not start Cairn with an expired certificate:
+finish any other operation first. You also need the checkout that the
+installation was made from, unchanged, because the procedure ends with
+`resume`. The commands work with every 3.x release. Unless the certificate has
+already expired, take a [backup](backup-restore.md#in-a-guided-installation)
+first.
+
+Work in Bash, in that checkout, as the user who installed, with the same
+`DOCKER_HOST` and Docker context. Set the name, and change `state_root` if you
+installed with `--state-root`. In a new shell, repeat this block:
+
+```bash
+NAME=notes
+state_root="$HOME/.local/state/cairn-install"
+INSTANCE="$state_root/$NAME/instance"
+image="$(sed -n '/^  cairn:$/,/^    image:/s/^    image: "\(.*\)"$/\1/p' "$INSTANCE/compose.yaml")"
+installation() {
+  docker compose --project-directory "$INSTANCE" \
+    --env-file "$INSTANCE/compose.env" -f "$INSTANCE/compose.yaml" \
+    -p "cairn-install-$NAME" --profile garden "$@"
+}
+```
+
+Set the old files aside:
+
+```bash
+if [ ! -d "${INSTANCE:?first run the block that sets the name}/postgres/secrets" ]; then
+  echo "Stop: there is no $INSTANCE/postgres/secrets" >&2; false
+elif [ -d "$INSTANCE/retired-tls" ]; then
+  echo "Stop: $INSTANCE/retired-tls exists, so nothing was set aside now:" \
+    "finish that replacement first" >&2; false
+else
+  installation stop && install -d -m 0700 "$INSTANCE/retired-tls.new" &&
+    (for name in ca.key ca.crt server.key server.crt \
+      .tls-ca.staging .tls-leaf.staging .tls-leaf.reissue; do
+      [ ! -e "$INSTANCE/postgres/secrets/$name" ] ||
+        mv "$INSTANCE/postgres/secrets/$name" "$INSTANCE/retired-tls.new/" || exit 1
+    done) &&
+    mv "$INSTANCE/retired-tls.new" "$INSTANCE/retired-tls" && echo "Set aside"
+fi
+```
+
+You should see `Set aside`. `Stop: ... retired-tls exists` has two meanings. If
+you were interrupted in this replacement, go on with the next block. If an
+earlier replacement was never finished, **nothing has been replaced for this
+incident**: finish the earlier one with the two blocks after this one first,
+then run this block again. After any other error, correct the cause and run it
+again. Do not run `resume` by itself now: it cannot start PostgreSQL without
+the files.
+
+The next block makes a new CA and certificate, gives Cairn the new `ca.crt`, and
+starts the installation:
+
+```bash
+if [ ! -d "${INSTANCE:?first run the block that sets the name}/retired-tls" ]; then
+  echo "Stop: first run the block that sets the old files aside" >&2; false
+else
+  installation stop &&
+    docker run --rm --network none --user "$(id -u):$(id -g)" \
+      --mount "type=bind,source=$INSTANCE/postgres/secrets,target=/secrets" \
+      "$image" store secrets --dir /secrets &&
+    installation run --rm --no-deps -T --entrypoint sh store-secret-init -euc \
+      'install -o 65532 -g 0 -m 0400 /source/ca.crt /target/ca.crt' </dev/null &&
+    ./cairn-install resume --non-interactive --name "$NAME" --state-root "$state_root"
+fi
+```
+
+You should see `"created"` with exactly `ca.key`, `ca.crt`, `server.key` and
+`server.crt`, and at the end `Status: verified`. If the block stops, or you are
+not sure that it finished, run it again: `"created"` then lists only what was
+still missing. An empty `"created"` at the **first** run means that nothing was
+replaced: go back to the block that sets the files aside. Mode `0400` matters:
+the installer refuses the file with any other. `resume` also gives Garden a new
+container, which it needs after every restart of Cairn, and checks its
+endpoint.
+
+If one of the new files is lost before the old ones are deleted, delete all four
+new ones in `$INSTANCE/postgres/secrets` (never those in `retired-tls`) and run this block again.
+
+Take a backup again. When that works, the next block checks the replacement and
+deletes the old files. Run it the same day:
+
+```bash
+if [ ! -d "${INSTANCE:?first run the block that sets the name}/retired-tls" ]; then
+  echo "Stop: there are no old files to delete" >&2; false
+elif ! ls "$INSTANCE/postgres/secrets/ca.key" "$INSTANCE/postgres/secrets/ca.crt" \
+  "$INSTANCE/postgres/secrets/server.key" "$INSTANCE/postgres/secrets/server.crt" >/dev/null; then
+  echo "Stop: the new files are not complete" >&2; false
+elif cmp -s "$INSTANCE/retired-tls/ca.crt" "$INSTANCE/postgres/secrets/ca.crt"; then
+  echo "Stop: the CA in use is still the old one" >&2; false
+else
+  docker run --rm --network none --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets,target=/secrets" \
+    "$image" store secrets --dir /secrets &&
+    installation exec -T cairn cat /var/run/secrets/cairn-store/ca.crt </dev/null |
+    cmp - "$INSTANCE/postgres/secrets/ca.crt" &&
+    started="$(docker inspect \
+      --format '{{.State.StartedAt}}' "$(installation ps --quiet cairn)")" &&
+    log="$(installation logs --no-log-prefix --since "$started" cairn)" &&
+    grep -F '"runtime_started"' <<<"$log" &&
+    rm -r "$INSTANCE/retired-tls" &&
+    echo "Old files deleted. In use: the CA made on $(date -r "$INSTANCE/postgres/secrets/ca.crt")"
+fi
+```
+
+It refuses if the CA did not change, if the new files are incomplete or
+invalid, if Cairn's copy of `ca.crt` is another one, or if Cairn has not
+started completely; it then deletes nothing. You should see a `runtime_started`
+line and then `Old files deleted`, with the time of **this** replacement, not
+of an earlier one. If it refuses, correct the cause and run the block before it
+again.
+
+**The way back** exists only until the old files are deleted, and must not be
+used after a leak. This block first checks that the old files are complete and
+still valid, and changes nothing if they are not; then go forward instead, with
+the block that makes the new files. If it is interrupted, run **this** block
+again, not that one: the files may be a mixture until it finishes.
+
+```bash
+old="${INSTANCE:?first run the block that sets the name}/retired-tls"
+if ! ls "$old/ca.key" "$old/ca.crt" "$old/server.key" "$old/server.crt" >/dev/null ||
+  ! docker run --rm --network none --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$old,target=/old,readonly" --entrypoint python \
+    "$image" -c 'from pathlib import Path
+from cairn.catalogue.pg_secrets import validate_tls
+validate_tls(Path("/old"))'; then
+  echo "Stop: the old files are not complete and valid; nothing was changed" >&2; false
+else
+  installation stop && rm -rf "$INSTANCE/postgres/secrets/".tls-* &&
+    cp -p "$old/ca.key" "$old/ca.crt" "$old/server.key" "$old/server.crt" \
+      "$INSTANCE/postgres/secrets/" &&
+    installation run --rm --no-deps -T --entrypoint sh store-secret-init -euc \
+      'install -o 65532 -g 0 -m 0400 /source/ca.crt /target/ca.crt' </dev/null &&
+    ./cairn-install resume --non-interactive --name "$NAME" --state-root "$state_root" &&
+    rm -r "$old" && echo "The old CA is in use again"
+fi
+```
+
+You should see `The old CA is in use again`. The new files and `retired-tls`
+are gone, so a later replacement begins with the block that sets the files
+aside.
 
 ## Preserving rollback
 
@@ -881,9 +1035,8 @@ an answer it cannot read changes nothing.
   blitz, install again with `--accept-unreadable-texts` beside
   `--restore-from`: everything is restored, and `status` shows how many
   texts cannot be read under `restored_from.unreadable_texts`. Cairn then
-  starts, but while a fact body cannot be read, `recall` answers
-  `internal_error` to every query whose scope covers that fact, and
-  projection delivery stops when it reaches a queued entry of that fact.
+  starts. While a fact body cannot be read, `recall` leaves that fact out and
+  counts it in `omitted.unreadable`, and a `history` of it fails.
 - `needs_credential_recovery`: no complete `cairn recover` capture
   survives and the offline check shows that recover added a principal, so
   `restored-admin` may exist without a saved token. Resume cannot fix it.

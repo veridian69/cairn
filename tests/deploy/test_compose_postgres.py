@@ -58,8 +58,8 @@ def _mount(service: dict[str, Any], target: str) -> dict[str, Any]:
     return mount
 
 
-def test_it_is_an_overlay_of_the_base_adding_one_service() -> None:
-    assert set(OVERLAY["services"]) == {"cairn", "postgres"}
+def test_it_is_an_overlay_of_the_base_adding_postgres_and_a_one_off() -> None:
+    assert set(OVERLAY["services"]) == {"cairn", "postgres", "store-secret-init"}
     assert "name" not in OVERLAY, "the project is named on every command"
     base = yaml.safe_load(BASE_FILE.read_text(encoding="utf-8"))
     assert set(base["services"]) == {"cairn"}
@@ -72,8 +72,7 @@ def test_it_is_an_overlay_of_the_base_adding_one_service() -> None:
 def test_no_service_is_given_another_user() -> None:
     """D3: the unmodified 65532:0 Cairn image, and the postgres image's own
     entrypoint user."""
-    for name, service in OVERLAY["services"].items():
-        assert "user" not in service, name
+    assert "user" not in CAIRN and "user" not in POSTGRES
     assert "user" not in yaml.safe_load(BASE_FILE.read_text())["services"]["cairn"]
 
 
@@ -89,6 +88,28 @@ def test_cairn_reads_its_store_secrets_from_a_read_only_volume() -> None:
     assert OVERLAY["volumes"]["store-secrets"] == {
         "labels": {RIG_LABEL: "store-secrets", ID_LABEL: RIG_ID}
     }
+
+
+def test_the_one_off_sees_two_files_and_the_volume_and_nothing_else() -> None:
+    """Root, to give the files to 65532, so everything else is taken away. It
+    has a profile, so `up` and `create` leave it out."""
+    init = OVERLAY["services"]["store-secret-init"]
+    assert init["profiles"] == ["store-init"]
+    assert init["image"].startswith("${CAIRN_IMAGE:?")
+    assert (init["user"], init["network_mode"]) == ("0:0", "none")
+    assert init["read_only"] is True and init["cap_drop"] == ["ALL"]
+    assert init["cap_add"] == ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+    assert init["security_opt"] == ["no-new-privileges:true"]
+    assert [m["target"] for m in init["volumes"]] == [
+        "/source/ca.crt",
+        "/source/cairn_app",
+        "/target",
+    ]
+    for name in ("ca.crt", "cairn_app"):
+        mount = _mount(init, f"/source/{name}")
+        assert mount["source"].endswith(f"}}/{name}")
+        assert mount["read_only"] is True
+        assert mount["bind"] == {"create_host_path": False}
 
 
 def test_the_image_is_the_tests_pin_through_images_lock() -> None:
@@ -215,7 +236,7 @@ def test_every_resource_carries_the_rig_and_its_identity() -> None:
     assert OVERLAY["networks"] == {
         "default": {"labels": {RIG_LABEL: "default", ID_LABEL: RIG_ID}}
     }
-    for service in ("cairn", "postgres"):
+    for service in ("cairn", "postgres", "store-secret-init"):
         assert OVERLAY["services"][service]["labels"] == {
             RIG_LABEL: service,
             ID_LABEL: RIG_ID,

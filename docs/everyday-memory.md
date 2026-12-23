@@ -390,8 +390,16 @@ Invalidated facts are not listed (use `history`). One listing snapshot holds
 at most 4096 facts; beyond that the header shows `selection incomplete`, so
 search to narrow it. A search uses relevance order with `relevant_only: true`.
 Each row shows a trust marker (`[C]` candidate, `[V]` validated, `[F]` failed
-approach), the recorded time and the body's first line; `^` marks a fact
+approach), followed by `!` for a fact with a disagreement or an invalidated
+one, the recorded time and the body's first line; `^` marks a fact
 inherited from an ancestor scope, and `*` the marked fact.
+
+On a terminal with colour, validated rows are green and failed approaches red;
+a candidate keeps the terminal's own colour. A row marked `!`, and the detail
+or history line that explains it, is magenta in place of the trust colour. The `*` mark is
+bold cyan, failures and unresolved writes are bold red, and the heading of a
+confirm screen is bold magenta. Colour never says anything that the text does
+not. Set `NO_COLOR=1` to turn it off.
 
 | Key | List | Detail | Evidence |
 | --- | --- | --- | --- |
@@ -418,8 +426,8 @@ inherited from an ancestor scope, and `*` the marked fact.
 
 Ctrl-C quits from any view. The trust filter is applied by the client to the
 pages already fetched; it fetches up to ten further pages per keypress to fill
-the view. The memory API accepts trust filters, but the everyday client does
-not expose them yet.
+the view. The memory API accepts trust and author filters, but the everyday client
+does not expose them yet.
 
 Detail shows the whole body wrapped, `fact_id`, trust, classification, scope,
 source type and principal, recorded and source-claimed times, validity,
@@ -536,8 +544,9 @@ and sends nothing. The browser never repeats a write by itself.
 
 - `x` corrects the selected or open fact through `correct`: Cairn invalidates
   it and keeps its history. `X` does the same with `superseded_by` set to the
-  marked fact. The browser corrects one fact at a time (the command accepts
-  up to 100), only at the profile's exact scope, and not a fact that is
+  marked fact. The reason screen for `x` says so, and names the marked fact
+  when there is one. The browser corrects one fact at a time (the command
+  accepts up to 100), only at the profile's exact scope, and not a fact that is
   already invalidated. Both need `invalidate`.
 - `d` records a disagreement through `disagree` between the marked fact (left)
   and the selected or open fact (right). Both must be at the profile's exact

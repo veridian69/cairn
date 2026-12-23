@@ -788,8 +788,10 @@ def test_audit_action_and_scope_roles_match_the_actual_operation(
             for e in (parse_canonical_audit_bytes(raw),)
         }
         event = next(e for e in events.values() if e.draft.action_code == action)
+        # An administration event carries no custody digest.
+        changes = {"custody_digest": None, field: value}
         events[str(event.event_id)] = replace(
-            event, draft=replace(event.draft, **{field: value})
+            event, draft=replace(event.draft, **changes)
         )
         with pytest.raises(SessionVerificationError):
             verify_sessions(c, f.INSTANCE_ID, events)

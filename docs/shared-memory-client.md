@@ -255,9 +255,10 @@ them with `recall-page`: neither a larger budget nor dropping
 Recall and history budgets count UTF-8 bytes of canonical JSON records,
 including attribution and charged relationship context. Envelope
 punctuation is excluded. With `max_hit_bytes`, an oversized body returns
-its best content-word window as `excerpt` and its full length as
-`body_bytes`. Excerpt metadata can offset the bytes saved, so a smaller
-body cap can change how many hits fit in either direction. For the full
+its best content-word window as `excerpt`, cut at sentence
+boundaries where they are near, and its full length as `body_bytes`. Excerpt
+metadata can offset the bytes saved, so a smaller body cap can change how many
+hits fit in either direction. For the full
 fact, call `history` with a budget comfortably above `body_bytes` and
 retry with more bytes if needed. `detail: "brief"` returns only the ID, body
 and trust of each hit, and a marker when the fact is restricted, disputed,
@@ -265,6 +266,21 @@ replaced or limited in time. The same hits take about half the bytes. An answer
 that the budget cuts short holds more hits instead: lower `budget` to save
 context. The [memory contract](specs/cairn-v0.1-contract.md)
 specifies ranking, eligibility, excerpt selection and folding.
+
+`relevance_score` is relative to the best hits of this request, is not
+comparable between queries, and is no sign that an answer is stored.
+
+To read what one author wrote, send `source_principal_ids`: up to 16 distinct
+principal IDs, as shown in `source_principal_id` on a hit or in `history`.
+Only their facts are ranked, so other authors' facts take no place in the
+result. No name or label matches. An empty list allows every author. An
+unknown ID and an author whose assertion you may not see give the same empty
+result, so an empty result does not say that the ID exists. In `history`
+intent a predecessor is shown only if a listed author wrote it and a listed
+author, the same or another, wrote the hit that replaced it. The field
+needs a v3.3.0 server; an older one refuses it as `invalid_request`. The
+Python client and the `cairn` CLI do not expose it, as they do not expose
+`trust_filters`; use the MCP tool or the HTTP operation.
 
 ## Ordered recall (`recall-page`)
 
@@ -280,8 +296,8 @@ for the next page; if that record would be the page's first, it refuses with
 `page_budget_too_small`. Its `relevance` order is the fused order without
 folding or predecessors; `newest` and `oldest` sort the same eligible set by
 time. Paging covers at most the first 4,096 eligible facts (see
-`selection_complete`), and every page re-checks grants, clearance, validity
-and trust before disclosure.
+`selection_complete`), and every page re-checks grants, clearance, validity,
+trust and the author filter before disclosure.
 
 ```json
 {
@@ -303,9 +319,10 @@ and trust before disclosure.
 | `limit` | 1-100, default 20. |
 | `budget` | 1-1,048,576 canonical-record byte units, default 16,384. |
 | `trust_filters` | As for `recall`; empty is not the core API's validated-only rule. |
+| `source_principal_ids` | As for `recall`: up to 16 distinct author IDs; empty allows every author. |
 
 A continuation sends only `scope`, `cursor`, `budget` and optional `limit`. The query,
-order, time basis, relevance and trust settings were bound when the cursor was
+order, time basis, relevance, trust and author settings were bound when the cursor was
 issued and cannot change. The scope must match the original exactly. `cursor`
 is an opaque 43-character URL-safe token; do not parse it.
 
@@ -334,19 +351,23 @@ Besides the `recall` fields, a page carries:
   claims completion. Repeat the first page's request without the cursor.
 - `context_incomplete`: permitted disagreement or resolution context was omitted
   by its bounds. Use `history` for the rest.
-- `selection_complete`: false when more eligible matches existed than a
-  snapshot holds. It says nothing about recall quality or whole-archive
+- `selection_complete`: false when a memory was left out because its stored
+  text is damaged (from v3.3.0; `recall` counts these in `omitted.unreadable`,
+  and the operator's `cairn verify` names them), or when more eligible matches
+  existed than a snapshot holds. It says nothing about recall quality or whole-archive
   completeness. To try to shrink the eligible set, repeat the first page's request
   at the same scope without the cursor and change one thing only: set
   `relevant_only` true if it was false; or, to narrow by trust, drop at least
-  one of the trust classes already allowed while keeping at least one. That
+  one of the trust classes already allowed while keeping at least one; or name
+  fewer authors in `source_principal_ids` while keeping at least one, or some
+  if none was named (an empty list allows every author). That
   is a fresh search with a stricter filter: on fused/v2 a word's 20 percent
   limit is counted over the facts allowed, so the eligible set can shrink,
   stay the same or grow. Keep `trust_filters` as it was otherwise: omitting it, or sending an empty list,
   allows every class. Rewording the query does not shrink the set while
   `relevant_only` is false, and a different query is a new search, which can
   admit other memories as well as leave some out. With `relevant_only`
-  already true and only one trust class allowed, the selection cannot be
+  already true, one trust class allowed and one author named, the selection cannot be
   narrowed further from that request. Report that the selection is incomplete.
 
 `budget_exhausted` reports budget and context omissions, not the page count.
@@ -532,9 +553,9 @@ checkpoint semantics.
 identifier or a word with the query, or qualifies as a semantic member (on
 PostgreSQL, one of the body-vector list's 256 places). On PostgreSQL's fused/v2
 ranking the shared word must be a content token held by at most 20 percent of
-the facts the caller may read that pass `trust_filters` (or by at most 50 of
-them in a small scope), counted over body and descriptors, so a word that
-most facts hold does not make them all eligible. On the other paths a common
+the facts the caller may read that pass `trust_filters` and
+`source_principal_ids` (or by at most 50 of them in a small scope), counted
+over body and descriptors, so a word that most facts hold does not make them all eligible. On the other paths a common
 word such as "the" counts only when a grading semantic source answered;
 otherwise a shared content token is needed. The filter is still broad: the
 ranking and the byte budget decide what a caller sees. Keep the default for ordinary recall and pass

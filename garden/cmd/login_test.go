@@ -32,11 +32,45 @@ import (
 type loginFixture struct {
 	*invFixture
 	loginsDir string
+	unit      string
+}
+
+// loginTerminal stands in for the requester's controlling terminal.
+type loginTerminal struct{ typed, shown bytes.Buffer }
+
+func (l *loginTerminal) Read(p []byte) (int, error)  { return l.typed.Read(p) }
+func (l *loginTerminal) Write(p []byte) (int, error) { return l.shown.Write(p) }
+func (l *loginTerminal) Close() error                { return nil }
+
+func newLoginTerminal(t *testing.T) *loginTerminal {
+	t.Helper()
+	terminal := &loginTerminal{}
+	setOpenTerminal(t, func() (io.ReadWriteCloser, error) { return terminal, nil })
+	return terminal
+}
+
+func setOpenTerminal(t *testing.T, open func() (io.ReadWriteCloser, error)) {
+	t.Helper()
+	previous := openTerminal
+	openTerminal = open
+	t.Cleanup(func() { openTerminal = previous })
+}
+
+// answerFrom reads the answer code from the output of garden approve.
+func answerFrom(t *testing.T, out string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(out, "\nAnswer code: ")
+	answer, last, _ := strings.Cut(rest, "\n")
+	code, err := login.ParseCode(answer)
+	if !ok || err != nil || code != answer || last != "Read the answer code to the person who gave you the login code.\n" {
+		t.Fatalf("no answer code in the approval output: %q", out)
+	}
+	return answer
 }
 
 func newLoginFixture(t *testing.T, overrides func(*garden.Config)) *loginFixture {
 	t.Helper()
-	fx := &loginFixture{invFixture: newInvFixture(t)}
+	fx := &loginFixture{invFixture: newInvFixture(t), unit: "garden-mcp.service"}
 	fx.loginsDir = filepath.Join(fx.root, "logins")
 	mustMkdir(t, fx.loginsDir, 0700)
 	fx.writeConfig(func(c *garden.Config) {
@@ -85,15 +119,15 @@ func (fx *loginFixture) noCairn() {
 func TestApproveRefusesUnknownExpiredAndMappedNamesAndCanDeny(t *testing.T) {
 	fx := newLoginFixture(t, nil)
 	expired := fx.pending("cli", time.Now().Add(-login.Lifetime))
-	_, _, err := fx.approve(expired.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath)
-	if err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+	_, _, err := fx.approve(expired.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath)
+	if err == nil || !strings.Contains(err.Error(), `no pending login matches this code for the name "zen"`) {
 		t.Fatalf("expired request: %v", err)
 	}
-	if _, _, err := fx.approve("0000-0000-0000", "--deny", expired.Code()); err == nil {
+	if _, _, err := fx.approve("0000-0000-0000", "--deny", expired.ID); err == nil {
 		t.Fatal("deny accepted a positional code as well")
 	}
 	_, _, err = fx.approve("0000-0000-0000", "--name", "zen", "--admin-token-file", fx.tokenPath)
-	if err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+	if err == nil || !strings.Contains(err.Error(), `no pending login matches this code for the name "zen"`) {
 		t.Fatalf("unknown request: %v", err)
 	}
 	request := fx.pending("opencode", time.Now())
@@ -101,18 +135,26 @@ func TestApproveRefusesUnknownExpiredAndMappedNamesAndCanDeny(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, term := range []string{request.Code(), "harness opencode", "age ", request.ExpiresAt.Format(time.RFC3339), "source 127.0.0.1:12345"} {
+	if strings.Contains(list, request.Code("zen")) || strings.Contains(list, request.Code("")) {
+		t.Fatalf("pending list shows a confirmation code: %q", list)
+	}
+	for _, term := range []string{request.ID, "harness opencode", "age ", request.ExpiresAt.Format(time.RFC3339), "source 127.0.0.1:12345"} {
 		if !strings.Contains(list, term) {
 			t.Fatalf("pending list lacks %q: %q", term, list)
 		}
 	}
-	_, _, err = fx.approve(request.Code(), "--name", "kay", "--admin-token-file", fx.tokenPath)
+	_, _, err = fx.approve(request.Code("kay"), "--name", "kay", "--admin-token-file", fx.tokenPath)
 	if err == nil || !strings.Contains(err.Error(), "--reissue") {
 		t.Fatalf("mapped name: %v", err)
 	}
-	rawCode := strings.ToLower(strings.ReplaceAll(request.Code(), "-", ""))
-	if _, _, err := fx.approve("--deny", rawCode); err != nil {
-		t.Fatal(err)
+	if _, _, err := fx.approve("--deny", request.Code("zen")); err == nil || !strings.Contains(err.Error(), "full request ID") {
+		t.Fatalf("deny by code: %v", err)
+	}
+	if _, _, err := fx.approve("--deny", expired.ID); err == nil || !strings.Contains(err.Error(), "no pending Garden login has this request ID") {
+		t.Fatalf("deny an unknown request ID: %v", err)
+	}
+	if out, _, err := fx.approve("--deny", request.ID); err != nil || out != "denied Garden login "+request.ID+"\n" {
+		t.Fatalf("deny by request ID: %q, %v", out, err)
 	}
 	if _, err := login.Find(fx.loginsDir, request.ID, fx.caDigest, time.Now()); err != login.ErrMissing {
 		t.Fatalf("denied request still available: %v", err)
@@ -130,7 +172,7 @@ func TestApproveRefusesAmbiguousCode(t *testing.T) {
 	// search for a 60-bit collision.
 	other := request
 	other.ID = "other"
-	if _, err := matchLogin([]login.Request{request, other}, request.Code()); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	if _, err := matchLogin([]login.Request{request, other}, request.Code("zen"), "zen"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("ambiguous code: %v", err)
 	}
 }
@@ -140,7 +182,7 @@ func TestApproveRevokesAfterIssuanceFailureAndLeavesRequestPending(t *testing.T)
 	request := fx.pending("cli", time.Now())
 	fx.fake.ingestOff = true
 	before := fx.configBytes()
-	out, errOut, err := fx.approve(request.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath)
+	out, errOut, err := fx.approve(request.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath)
 	if err == nil || !strings.Contains(err.Error(), "check credential") {
 		t.Fatalf("approval with invalid credential: %v", err)
 	}
@@ -264,7 +306,7 @@ func TestApproveWithdrawsAfterLedgerWriteFails(t *testing.T) {
 			wantEntries, wantCalls := 0, 5
 			if reissue {
 				first := fx.pending("opencode", time.Now())
-				if _, _, err := fx.approve(first.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath, "--reload-unit", ""); err != nil {
+				if _, _, err := fx.approve(first.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath, "--reload-unit", ""); err != nil {
 					t.Fatal(err)
 				}
 				wantEntries, wantCalls = 1, 7
@@ -310,8 +352,8 @@ func TestApproveReloadFailureKeepsCommittedApproval(t *testing.T) {
 	fx.reloadErr = errors.New("fixture reload failure")
 	now := time.Now().UTC().Truncate(time.Second)
 	request := fx.pending("opencode", now)
-	out, errOut, err := fx.approve(request.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath)
-	if err != nil || !strings.Contains(out, "approved Garden login") || !strings.Contains(errOut, "login remains pending on the client until the gateway is reloaded") {
+	out, errOut, err := fx.approve(request.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath)
+	if err != nil || !strings.Contains(out, "approved Garden login") || answerFrom(t, out) == "" || !strings.Contains(errOut, "login remains pending on the client until the gateway is reloaded") {
 		t.Fatalf("approval with reload failure: %q, %q, %v", out, errOut, err)
 	}
 	current, err := login.Find(fx.loginsDir, request.ID, fx.caDigest, now)
@@ -334,7 +376,7 @@ func (fx *loginFixture) approveAt(request login.Request, clock func() time.Time,
 	cmd.SetContext(fx.t.Context())
 	cmd.SetOut(&out)
 	cmd.SetErr(io.Discard)
-	err := runApprove(cmd, inviteOptions{name: "zen", gatewayConfig: fx.configPath, adminTokenFile: fx.tokenPath, reissue: reissue}, request.Code(), false, clock)
+	err := runApprove(cmd, inviteOptions{name: "zen", gatewayConfig: fx.configPath, adminTokenFile: fx.tokenPath, reissue: reissue}, request.Code("zen"), false, clock)
 	return out.String(), err
 }
 
@@ -375,7 +417,7 @@ func requireApprovalRevocations(t *testing.T, fx *loginFixture, want int) {
 func TestApproveReissueUsesExistingPrincipalAndLedger(t *testing.T) {
 	fx := newLoginFixture(t, nil)
 	first := fx.pending("opencode", time.Now())
-	if _, _, err := fx.approve(first.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath); err != nil {
+	if _, _, err := fx.approve(first.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath); err != nil {
 		t.Fatal(err)
 	}
 	initial, err := invite.ReadLedger(invite.LedgerPath(fx.configPath))
@@ -383,7 +425,7 @@ func TestApproveReissueUsesExistingPrincipalAndLedger(t *testing.T) {
 		t.Fatalf("first approval ledger: %d entries, %v", len(initial), err)
 	}
 	second := fx.pending("opencode", time.Now())
-	if _, _, err := fx.approve(second.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath, "--reissue", "--expires", "24h"); err != nil {
+	if _, _, err := fx.approve(second.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath, "--reissue", "--expires", "24h"); err != nil {
 		t.Fatal(err)
 	}
 	ledger, err := invite.ReadLedger(invite.LedgerPath(fx.configPath))
@@ -463,7 +505,12 @@ func (fx *loginFixture) serveLogin() (*httptest.Server, *bytes.Buffer) {
 	t.Cleanup(func() { _ = central.Close() })
 	handler = central.Handler()
 	server.StartTLS()
+	// Two fixtures share this global, so each answers only for its own unit.
+	next := runCommand
 	runCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[len(args)-1] != fx.unit {
+			return next(ctx, name, args...)
+		}
 		*fx.reloads = append(*fx.reloads, append([]string{name}, args...))
 		reloaded, err := garden.LoadConfig(fx.configPath)
 		if err != nil {
@@ -497,8 +544,9 @@ func TestLoginAndApproveInstallTheSameHomeAsJoin(t *testing.T) {
 			t.Setenv("GARDEN_HOME", home)
 			fx.passphraseErr = nil
 
+			terminal := newLoginTerminal(t)
 			var output loginOutput
-			var operatorLog string
+			var operatorLog, answer string
 			output.onWaiting = func() {
 				fx.noCairn()
 				pending, err := login.List(fx.loginsDir, fx.caDigest, time.Now())
@@ -506,10 +554,10 @@ func TestLoginAndApproveInstallTheSameHomeAsJoin(t *testing.T) {
 					t.Fatalf("pending logins: %d, %v", len(pending), err)
 				}
 				request := pending[0]
-				if !strings.Contains(output.String(), request.Code()) || !strings.Contains(output.String(), fx.caDigest) {
+				if !strings.Contains(output.String(), request.Code("zen")) || !strings.Contains(output.String(), fx.caDigest) {
 					t.Fatal("client did not show the gateway's confirmation code and CA digest")
 				}
-				out, errOut, err := fx.approve(request.Code(), "--name", "zen", "--admin-token-file", fx.tokenPath)
+				out, errOut, err := fx.approve(request.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -517,6 +565,8 @@ func TestLoginAndApproveInstallTheSameHomeAsJoin(t *testing.T) {
 					t.Fatal("approval asked the operator for a passphrase")
 				}
 				operatorLog = out + errOut
+				answer = answerFrom(t, out)
+				terminal.typed.WriteString(answer + "\n")
 				collectWithoutClientKey(t, fx, server, request.ID)
 			}
 
@@ -529,7 +579,10 @@ func TestLoginAndApproveInstallTheSameHomeAsJoin(t *testing.T) {
 			if !strings.Contains(output.String(), "joined Garden as zen") {
 				t.Fatalf("no installed identity reported: %s", output.String())
 			}
-			requireLoginNoCleartext(t, fx, output.String()+operatorLog+serverLog.String())
+			if !strings.Contains(terminal.shown.String(), "Type the answer code the operator reads to you.") || strings.Contains(terminal.shown.String()+output.String()+serverLog.String(), answer) {
+				t.Fatal("login did not ask for the answer code, or showed it")
+			}
+			requireLoginNoCleartext(t, fx, output.String()+terminal.shown.String()+operatorLog+serverLog.String())
 			if len(*fx.reloads) != 1 || !slices.Equal((*fx.reloads)[0], []string{"systemctl", "reload", "garden-mcp.service"}) {
 				t.Fatalf("approval reloads: %v", *fx.reloads)
 			}
@@ -589,23 +642,192 @@ func TestLoginAndApproveInstallTheSameHomeAsJoin(t *testing.T) {
 	}
 }
 
-func TestLoginRefusesApprovalForDifferentName(t *testing.T) {
+func TestApproveRefusesAnotherNameBeforeAnyCairnCall(t *testing.T) {
 	fx := newLoginFixture(t, nil)
 	server, _ := fx.serveLogin()
 	home := filepath.Join(fx.root, "client")
-	_, err := attention.Login(t.Context(), home, server.URL+"/mcp", "alice", "opencode", func(info attention.LoginConfirmation) {
-		if _, _, err := fx.approve(info.Code, "--name", "zen", "--admin-token-file", fx.tokenPath); err != nil {
-			t.Fatal(err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := attention.Login(ctx, home, server.URL+"/mcp", "alice", "opencode", "", func(info attention.LoginConfirmation) {
+		out, _, err := fx.approve(info.Code, "--name", "zen", "--admin-token-file", fx.tokenPath)
+		if err == nil || !strings.Contains(err.Error(), `no pending login matches this code for the name "zen"`) || out != "" {
+			t.Errorf("approval under another name: %q, %v", out, err)
 		}
-	}, func(string) ([]byte, error) {
-		t.Fatal("login requested a passphrase for an unexpected name")
-		return nil, nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "the gateway approved zen; the requested identity is alice") {
-		t.Fatalf("approval under an unexpected name: %v", err)
+		fx.noCairn()
+		if pending, err := login.List(fx.loginsDir, fx.caDigest, time.Now()); err != nil || len(pending) != 1 {
+			t.Errorf("the refused approval left %d pending requests: %v", len(pending), err)
+		}
+		cancel()
+	}, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("login after a refused approval: %v", err)
 	}
 	if _, err := os.Lstat(home); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("login created a home for the unexpected name: %v", err)
+		t.Fatalf("login created a home: %v", err)
+	}
+}
+
+// The requester reaches a complete impostor gateway whose own approval opens correctly under the
+// right name. Only the answer code tells it from the real gateway: the control case, where the
+// requester types the impostor's answer, installs the impostor's credential.
+func TestLoginRefusesImpostorGateway(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// answers returns what the requester types, given the client's request at the impostor.
+		answers func(t *testing.T, real *loginFixture, realURL string, client login.Request, impostorAnswer string) string
+		wantErr string
+	}{
+		{"no answer", func(*testing.T, *loginFixture, string, login.Request, string) string {
+			return ""
+		}, "cannot read the answer code"},
+		{"operator approved the impostor's own request", func(t *testing.T, real *loginFixture, realURL string, _ login.Request, _ string) string {
+			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.Repeat(real.approveKey(realURL, login.EncodeKey(key.PublicKey()))+"\n", 3)
+		}, "the answer code does not match"},
+		{"client key relayed to the real gateway", func(t *testing.T, real *loginFixture, realURL string, client login.Request, _ string) string {
+			return strings.Repeat(real.approveKey(realURL, client.PublicKey)+"\n", 3)
+		}, "the answer code does not match"},
+		{"control: the impostor's answer", func(_ *testing.T, _ *loginFixture, _ string, _ login.Request, impostorAnswer string) string {
+			return impostorAnswer + "\n"
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			real, impostor := newLoginFixture(t, nil), newLoginFixture(t, nil)
+			impostor.unit = "garden-impostor.service"
+			realServer, _ := real.serveLogin()
+			impostorServer, _ := impostor.serveLogin()
+			home := filepath.Join(t.TempDir(), "client")
+			t.Setenv("GARDEN_HOME", home)
+			// The fixture created last supplies the passphrase prompt.
+			impostor.passphraseErr = nil
+			terminal := newLoginTerminal(t)
+			var output loginOutput
+			output.onWaiting = func() {
+				pending, err := login.List(impostor.loginsDir, impostor.caDigest, time.Now())
+				if err != nil || len(pending) != 1 {
+					t.Fatalf("pending logins at the impostor: %d, %v", len(pending), err)
+				}
+				out, _, err := impostor.approve(pending[0].Code("zen"), "--name", "zen", "--admin-token-file", impostor.tokenPath, "--reload-unit", impostor.unit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal.typed.WriteString(tc.answers(t, real, realServer.URL, pending[0], answerFrom(t, out)))
+			}
+			command := newLoginCommand()
+			command.SetArgs([]string{impostorServer.URL + "/mcp", "--name", "zen", "--harness", "cli"})
+			command.SetOut(&output)
+			command.SilenceUsage, command.SilenceErrors = true, true
+			err := command.Execute()
+			if !strings.Contains(terminal.shown.String(), "The gateway reports an approval.") {
+				t.Fatalf("the impostor's approval did not reach the answer prompt: %v", err)
+			}
+			if tc.wantErr == "" {
+				if err != nil || len(impostor.prompts) != 1 {
+					t.Fatalf("control: %d passphrase prompts, %v", len(impostor.prompts), err)
+				}
+				data, err := os.ReadFile(filepath.Join(home, "identities", "zen.sealed"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if token, err := identityseal.Open("zen", data, impostor.passphrase); err != nil || token != impostor.fake.plaintext {
+					t.Fatalf("control did not install the impostor's credential: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || len(real.prompts)+len(impostor.prompts) != 0 {
+				t.Fatalf("impostor login: %d passphrase prompts, %v", len(real.prompts)+len(impostor.prompts), err)
+			}
+			if _, err := os.Lstat(home); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("the impostor login created a home: %v", err)
+			}
+		})
+	}
+}
+
+// approveKey requests a login for publicKey over HTTPS, approves it as zen and returns the answer.
+func (fx *loginFixture) approveKey(origin, publicKey string) string {
+	t := fx.t
+	t.Helper()
+	body, err := json.Marshal(login.StartRequest{Protocol: login.Protocol, PublicKey: publicKey, Harness: "cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DisableKeepAlives: true}}
+	reply, err := client.Post(origin+"/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reply.Body.Close()
+	var started login.StartResponse
+	if err := json.NewDecoder(reply.Body).Decode(&started); err != nil || reply.StatusCode != http.StatusOK {
+		t.Fatalf("start at the real gateway: HTTP %d, %v", reply.StatusCode, err)
+	}
+	request, err := login.Find(fx.loginsDir, started.RequestID, fx.caDigest, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := fx.approve(request.Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath, "--reload-unit", fx.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answerFrom(t, out)
+}
+
+func TestLoginWithoutATerminal(t *testing.T) {
+	fx := newLoginFixture(t, nil)
+	server, _ := fx.serveLogin()
+	home := filepath.Join(fx.root, "client")
+	t.Setenv("GARDEN_HOME", home)
+	setOpenTerminal(t, func() (io.ReadWriteCloser, error) { return nil, errors.New("no tty") })
+	run := func(out io.Writer, in io.Reader, args ...string) error {
+		command := newLoginCommand()
+		command.SetArgs(append([]string{server.URL + "/mcp", "--name", "zen"}, args...))
+		command.SetOut(out)
+		command.SetIn(in)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		command.SetContext(ctx)
+		command.SilenceUsage, command.SilenceErrors = true, true
+		return command.Execute()
+	}
+	for _, tc := range []struct {
+		want string
+		args []string
+	}{
+		{"use --answer-stdin, or ask for an invite", []string{"--harness", "opencode"}},
+		{"a cli login needs a terminal", []string{"--harness", "cli"}},
+		{"a cli login needs a terminal", []string{"--harness", "cli", "--answer-stdin"}},
+		{"--ca-digest is empty", []string{"--harness", "opencode", "--answer-stdin", "--ca-digest", ""}},
+	} {
+		if err := run(io.Discard, strings.NewReader(""), tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+	}
+	if pending, err := login.List(fx.loginsDir, fx.caDigest, time.Now()); err != nil || len(pending) != 0 {
+		t.Fatalf("a refused login reached the gateway: %d requests, %v", len(pending), err)
+	}
+
+	var output loginOutput
+	var input bytes.Buffer
+	output.onWaiting = func() {
+		pending, err := login.List(fx.loginsDir, fx.caDigest, time.Now())
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("pending logins: %d, %v", len(pending), err)
+		}
+		out, _, err := fx.approve(pending[0].Code("zen"), "--name", "zen", "--admin-token-file", fx.tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input.WriteString("\n0000-0000-0000\n" + answerFrom(t, out) + "\n")
+	}
+	if err := run(&output, &input, "--harness", "opencode", "--answer-stdin", "--ca-digest", fx.caDigest); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "Type the answer code") || !strings.Contains(output.String(), "joined Garden as zen") {
+		t.Fatalf("login with --answer-stdin: %s", output.String())
 	}
 }
 

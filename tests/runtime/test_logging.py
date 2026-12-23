@@ -1,8 +1,10 @@
+import inspect
 import json
 import logging
 import re
 from datetime import UTC, datetime
 from io import StringIO
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -10,15 +12,16 @@ import pytest
 
 from cairn.operations.metrics import DriftCheckOutcome, Metrics
 from cairn.projection.embedding import EMBEDDING_CANARIES
+from cairn.runtime import logging as runtime_logging
 from cairn.runtime.logging import (
     CANARY_POSITIONS,
     QUERY_EMBEDDING_WAITS,
-    BulkDemotionShape,
     Dependency,
     LogEvent,
     Operation,
     OutcomeCode,
     RuntimeFailureCode,
+    SafeLogger,
     StoreCertificate,
     Transport,
     configure_logging,
@@ -184,12 +187,6 @@ def test_logging_configuration_silences_the_dependency_namespaces(
             f"{SENTINEL}.py:42",
             id="unsafe-stack-basename",
         ),
-        pytest.param("failure_shape", SENTINEL, id="unsafe-failure-shape"),
-        pytest.param(
-            "failure_shape",
-            "password123",
-            id="secret-shaped-failure-shape",
-        ),
     ],
 )
 def test_safe_logger_rejects_unsafe_allowed_field_before_writing(
@@ -227,7 +224,6 @@ def test_safe_logger_accepts_all_safe_field_forms() -> None:
         retry_attempt=0,
         exception_type="RuntimeError",
         stack_location="middleware.py:42",
-        failure_shape=BulkDemotionShape.ANSWER_LENGTH_MISMATCH,
     )
 
     payload = json.loads(stream.getvalue())
@@ -243,7 +239,17 @@ def test_safe_logger_accepts_all_safe_field_forms() -> None:
     assert payload["retry_attempt"] == 0
     assert payload["exception_type"] == "RuntimeError"
     assert payload["stack_location"] == "middleware.py:42"
-    assert payload["failure_shape"] == "answer_length_mismatch"
+
+
+def test_every_log_event_has_an_emitter_and_the_retired_fields_are_gone() -> None:
+    package = Path(runtime_logging.__file__).parents[1]
+    named: set[str] = set()
+    for path in package.rglob("*.py"):
+        if path != Path(runtime_logging.__file__):
+            named |= set(re.findall(r"\bLogEvent\.(\w+)", path.read_text("utf-8")))
+    assert set(LogEvent.__members__) - named == set()
+    accepted = inspect.signature(SafeLogger.emit).parameters
+    assert not {"chunk_size", "failure_shape"} & set(accepted)
 
 
 @pytest.mark.parametrize(
@@ -573,6 +579,50 @@ def test_the_drift_reporter_reports_each_confirmation_and_failure_once() -> None
     text = metrics.render()[0].decode()
     assert 'cairn_embedding_drift_checks_total{outcome="drift"} 1.0' in text
     assert "cairn_embedding_drift_held 1.0" in text
+
+
+def test_the_checkpoint_event_carries_its_realm_counts_and_time() -> None:
+    stream = StringIO()
+    counts: dict[str, Any] = {"covered_writes": 2, "covered_rows": 5}
+    configure_logging(stream).emit(
+        LogEvent.CUSTODY_CHECKPOINT_WRITTEN,
+        transport=None,
+        duration_ms=1.5,
+        realm="local",
+        **counts,
+    )
+    payload = json.loads(stream.getvalue())
+    del payload["time"]
+    assert payload == {
+        "event": "custody_checkpoint_written",
+        "duration_ms": 1.5,
+        "realm": "local",
+        **counts,
+    }
+
+
+@pytest.mark.parametrize(
+    ("event", "fields"),
+    [
+        (LogEvent.CUSTODY_CHECKPOINT_WRITTEN, {}),
+        (LogEvent.CUSTODY_CHECKPOINT_WRITTEN, {"realm": "A secret"}),
+        (LogEvent.CUSTODY_CHECKPOINT_WRITTEN, {"realm": "local", "covered_rows": -1}),
+        (
+            LogEvent.CUSTODY_CHECKPOINT_WRITTEN,
+            {"realm": "local", "covered_writes": "x"},
+        ),
+        (LogEvent.RUNTIME_STARTED, {"realm": "local"}),
+        (LogEvent.RUNTIME_STARTED, {"covered_rows": 1}),
+        (LogEvent.RUNTIME_STARTED, {"covered_writes": 1}),
+    ],
+)
+def test_the_checkpoint_fields_are_refused_when_malformed_or_elsewhere(
+    event: LogEvent, fields: dict[str, Any]
+) -> None:
+    stream = StringIO()
+    with pytest.raises(TypeError):
+        configure_logging(stream).emit(event, transport=None, **fields)
+    assert stream.getvalue() == ""
 
 
 def test_the_store_certificate_events_carry_their_role_end_and_days() -> None:

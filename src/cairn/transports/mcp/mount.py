@@ -158,9 +158,9 @@ class McpTransport:
     A class rather than a closure, and registered as a ``Route`` rather
     than a ``Mount``, both for the same reason — the endpoint is exactly
     one path. A Starlette ``Mount`` matches by prefix and its pattern
-    requires a following separator, so ``/v1/mcp`` itself does not match
-    and the router answers 307 to ``/v1/mcp/``: the trailing slash would
-    become the canonical spelling of an endpoint I-84 fixed without one.
+    requires a following separator, so ``/v1/mcp`` itself does not match:
+    the trailing slash would become the only spelling of an endpoint I-84
+    fixed without one.
     A ``Route`` matches the literal path, and Starlette treats a
     non-function endpoint as a raw ASGI application, which is what the
     SDK's session manager needs.

@@ -55,6 +55,7 @@ from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
+    MutationRejection,
     Rejected,
     RetryClass,
     StableFailure,
@@ -107,41 +108,46 @@ def read_audit_events(
     now = clock()
     requested_scope = Scope(command.realm_id, command.scope_prefix)
 
-    with store.read() as connection:
-        fetch = _fetch_from(connection)
-        if not _realm_exists(fetch, command.realm_id):
-            return _reject_unknown_realm(
-                transactions, fetch, actor, command.realm_id, correlation_id
-            )
+    # A denial is raised out of the read, which has closed before it is
+    # appended: one store connection at a time.
+    try:
+        with store.read() as connection:
+            fetch = _fetch_from(connection)
+            if not _realm_exists(fetch, command.realm_id):
+                raise _unknown_realm_denial(
+                    fetch, actor, command.realm_id, correlation_id
+                )
 
-        grants = sorted(
-            _grants_for_principal(fetch, actor.principal_id, command.realm_id),
-            key=lambda grant: str(grant.grant_id),
-        )
-        authorising = find_authorising_grant(
-            grants,
-            realm_id=command.realm_id,
-            segments=command.scope_prefix,
-            operation=GrantOperation.AUDIT_READ,
-            at=now,
-        )
-        if authorising is None:
-            return _reject_denied(
-                transactions, command.realm_id, actor, requested_scope, correlation_id
+            grants = sorted(
+                _grants_for_principal(fetch, actor.principal_id, command.realm_id),
+                key=lambda grant: str(grant.grant_id),
             )
+            authorising = find_authorising_grant(
+                grants,
+                realm_id=command.realm_id,
+                segments=command.scope_prefix,
+                operation=GrantOperation.AUDIT_READ,
+                at=now,
+            )
+            if authorising is None:
+                raise _grant_denial(
+                    command.realm_id, actor, requested_scope, correlation_id
+                )
 
-        candidates = _candidate_sequences(
-            fetch, command.realm_id, command.scope_prefix, command.after_sequence
-        )
-        matched: list[AuditEvent] = []
-        for sequence in candidates:
-            event = parse_canonical_audit_bytes(
-                _load_canonical(fetch, command.realm_id, sequence)
+            candidates = _candidate_sequences(
+                fetch, command.realm_id, command.scope_prefix, command.after_sequence
             )
-            if _matches_prefix(event, command.scope_prefix):
-                matched.append(event)
-                if len(matched) > command.limit:
-                    break
+            matched: list[AuditEvent] = []
+            for sequence in candidates:
+                event = parse_canonical_audit_bytes(
+                    _load_canonical(fetch, command.realm_id, sequence)
+                )
+                if _matches_prefix(event, command.scope_prefix):
+                    matched.append(event)
+                    if len(matched) > command.limit:
+                        break
+    except MutationRejection as refused:
+        return transactions.reject(refused.denial_draft, refused.failure)
 
     if len(matched) > command.limit:
         page_events = tuple(matched[: command.limit])
@@ -273,13 +279,12 @@ def _reject_shape(
     return transactions.reject(draft, failure)
 
 
-def _reject_unknown_realm(
-    transactions: CatalogueTransactions,
+def _unknown_realm_denial(
     fetch: _Fetch,
     actor: Actor,
     attempted_realm_id: str,
     correlation_id: UUID,
-) -> Rejected:
+) -> MutationRejection:
     draft = _instance_denial_draft(
         _instance_id(fetch),
         actor,
@@ -295,16 +300,15 @@ def _reject_unknown_realm(
         correlation_id=correlation_id,
         retry=RetryClass.NEVER,
     )
-    return transactions.reject(draft, failure)
+    return MutationRejection(failure, draft)
 
 
-def _reject_denied(
-    transactions: CatalogueTransactions,
+def _grant_denial(
     realm_id: str,
     actor: Actor,
     requested_scope: Scope,
     correlation_id: UUID,
-) -> Rejected:
+) -> MutationRejection:
     draft = _admin_draft(
         realm_id=realm_id,
         actor=actor,
@@ -322,4 +326,4 @@ def _reject_denied(
         correlation_id=correlation_id,
         retry=RetryClass.NEVER,
     )
-    return transactions.reject(draft, failure)
+    return MutationRejection(failure, draft)

@@ -1,7 +1,10 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
 from test_memory import _memory, _seed
@@ -11,16 +14,19 @@ from test_retrieval import (
     _SCOPE,
     _agent_actor,
     _authority,
+    _retrieved_fact,
 )
 
+from cairn.authority import source_time
 from cairn.authority.credentials import CLEARANCE_ORDER
-from cairn.authority.custody import FactDraft, SourceType
+from cairn.authority.custody import FactDraft, PromotedProvenance, SourceType
 from cairn.authority.gate import fetch_from
 from cairn.authority.memory_page_types import SourceTimeStatus
 from cairn.authority.mutations import IngestAssertion, PromoteFacts
 from cairn.authority.retrieval import _load_candidates
 from cairn.authority.source_time import SourceProjection, project_sources
 from cairn.catalogue.audit import Classification, Scope, TrustClass
+from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.transactions import Committed
 
 _RESTRICTED = CLEARANCE_ORDER[Classification.RESTRICTED]
@@ -165,3 +171,34 @@ def test_projection_agrees_with_legacy_provenance_disclosure(
                 assert (
                     projections[fact.fact_id].observed_at is not None
                 ) <= origin_disclosed
+
+
+def test_damaged_evidence_fails_the_walk_only_where_the_parent_does_not_decide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent, evidence = _retrieved_fact(uuid4(), recorded_at=_NOW), uuid4()
+    promoted = replace(
+        _retrieved_fact(uuid4(), recorded_at=_NOW),
+        provenance=PromotedProvenance(parent.fact_id, uuid4(), evidence),
+    )
+    damaged = (str(evidence), _SCOPE.realm, "[]", "internal", "not a time")
+    stored: tuple[Any, ...] = ()
+    monkeypatch.setattr(
+        source_time, "_load_facts", lambda fetch, ids: (stored, frozenset(), ())
+    )
+
+    def walk() -> dict[UUID, UUID]:
+        return source_time._origins(
+            lambda sql, parameters: (damaged,),
+            {promoted.fact_id: promoted},
+            _SCOPE,
+            _INTERNAL,
+            _NOW,
+        )
+
+    assert walk() == {}
+    stored = (replace(parent, classification=Classification.RESTRICTED),)
+    assert walk() == {}
+    stored = (parent,)
+    with pytest.raises(CatalogueStorageError, match="timestamp_malformed"):
+        walk()

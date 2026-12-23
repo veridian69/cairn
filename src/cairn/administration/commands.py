@@ -232,27 +232,34 @@ class CairnAdministration:
         new_principal_id = self._uuid_factory()
         requested_scope = Scope(command.realm_id, ())
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, command.realm_id):
-                return self._reject_unknown_realm(
-                    fetch, actor, "create-principal", command.realm_id, correlation_id
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                if not _realm_exists(fetch, command.realm_id):
+                    raise self._unknown_realm_denial(
+                        fetch,
+                        actor,
+                        "create-principal",
+                        command.realm_id,
+                        correlation_id,
+                    )
+                manager = _root_grant_manage(
+                    fetch, actor.principal_id, command.realm_id, now
                 )
-            manager = _root_grant_manage(
-                fetch, actor.principal_id, command.realm_id, now
-            )
-            if manager is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "create-principal",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "grant_manage_not_held",
-                    correlation_id,
-                )
+                if manager is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "create-principal",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "grant_manage_not_held",
+                        correlation_id,
+                    )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         digest = _digest(
             "create-principal",
@@ -377,56 +384,63 @@ class CairnAdministration:
         minted = mint_token(new_credential_id, self._entropy)
         requested_scope = Scope(command.realm_id, ())
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, command.realm_id):
-                return self._reject_unknown_realm(
-                    fetch, actor, "issue-credential", command.realm_id, correlation_id
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                if not _realm_exists(fetch, command.realm_id):
+                    raise self._unknown_realm_denial(
+                        fetch,
+                        actor,
+                        "issue-credential",
+                        command.realm_id,
+                        correlation_id,
+                    )
+                manager = _root_grant_manage(
+                    fetch, actor.principal_id, command.realm_id, now
                 )
-            manager = _root_grant_manage(
-                fetch, actor.principal_id, command.realm_id, now
-            )
-            if manager is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "issue-credential",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "grant_manage_not_held",
-                    correlation_id,
-                )
-            if _principal_kind(fetch, command.principal_id) is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    manager.grant_id,
-                    "issue-credential",
-                    requested_scope,
-                    FailureCode.NOT_FOUND,
-                    _NOT_FOUND_MESSAGE,
-                    "principal_not_found",
-                    correlation_id,
-                )
-            live_realms = _principal_live_realms(fetch, command.principal_id, now)
-            for live_realm in live_realms:
-                if (
-                    _root_grant_manage(fetch, actor.principal_id, live_realm, now)
-                    is None
-                ):
-                    return self._reject_realm(
+                if manager is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "issue-credential",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "grant_manage_not_held",
+                        correlation_id,
+                    )
+                if _principal_kind(fetch, command.principal_id) is None:
+                    raise self._realm_denial(
                         command.realm_id,
                         actor,
                         manager.grant_id,
                         "issue-credential",
                         requested_scope,
-                        FailureCode.AUTHORISATION_DENIED,
-                        _AUTHORISATION_DENIED_MESSAGE,
-                        "cross_realm_principal",
+                        FailureCode.NOT_FOUND,
+                        _NOT_FOUND_MESSAGE,
+                        "principal_not_found",
                         correlation_id,
                     )
+                live_realms = _principal_live_realms(fetch, command.principal_id, now)
+                for live_realm in live_realms:
+                    if (
+                        _root_grant_manage(fetch, actor.principal_id, live_realm, now)
+                        is None
+                    ):
+                        raise self._realm_denial(
+                            command.realm_id,
+                            actor,
+                            manager.grant_id,
+                            "issue-credential",
+                            requested_scope,
+                            FailureCode.AUTHORISATION_DENIED,
+                            _AUTHORISATION_DENIED_MESSAGE,
+                            "cross_realm_principal",
+                            correlation_id,
+                        )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         digest = _digest(
             "issue-credential",
@@ -555,70 +569,79 @@ class CairnAdministration:
         now = self._clock()
         requested_scope = Scope(command.realm_id, ())
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, command.realm_id):
-                return self._reject_unknown_realm(
-                    fetch, actor, "revoke-credential", command.realm_id, correlation_id
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                if not _realm_exists(fetch, command.realm_id):
+                    raise self._unknown_realm_denial(
+                        fetch,
+                        actor,
+                        "revoke-credential",
+                        command.realm_id,
+                        correlation_id,
+                    )
+                manager = _root_grant_manage(
+                    fetch, actor.principal_id, command.realm_id, now
                 )
-            manager = _root_grant_manage(
-                fetch, actor.principal_id, command.realm_id, now
-            )
-            if manager is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "revoke-credential",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "grant_manage_not_held",
-                    correlation_id,
+                if manager is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "revoke-credential",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "grant_manage_not_held",
+                        correlation_id,
+                    )
+                target_principal_id = _credential_principal(
+                    fetch, command.credential_id
                 )
-            target_principal_id = _credential_principal(fetch, command.credential_id)
-            if target_principal_id is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    manager.grant_id,
-                    "revoke-credential",
-                    requested_scope,
-                    FailureCode.NOT_FOUND,
-                    _NOT_FOUND_MESSAGE,
-                    "credential_not_found",
-                    correlation_id,
-                )
-            # NOTE: "already revoked" is deliberately NOT checked here. A
-            # replay of the very call that revoked this credential must still
-            # reach mutate_idempotent and return the cached result; checking
-            # this in the outer gate would reject that legitimate replay
-            # before it ever got a chance to match its idempotency record.
-            # It is checked inside the transaction instead, where it only
-            # runs on a genuine first attempt (mutate_idempotent skips the
-            # callback entirely for replays) and also guards against a
-            # concurrent caller revoking the same credential first.
-            #
-            # Unlike issue_credential's P-02 check, this one is deliberately
-            # outer-only with no in-transaction re-check — not the round-2 bug
-            # fixed there. It tests membership of a fixed, already-resolved
-            # principal rather than re-deriving a growing set, and it only
-            # ever denies a revocation, never grants access; going stale in
-            # the race window therefore fails open toward revoking, the safe
-            # direction for incident response.
-            live_realms = _principal_live_realms(fetch, target_principal_id, now)
-            if live_realms and command.realm_id not in live_realms:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    manager.grant_id,
-                    "revoke-credential",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "cross_realm_principal",
-                    correlation_id,
-                )
+                if target_principal_id is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        manager.grant_id,
+                        "revoke-credential",
+                        requested_scope,
+                        FailureCode.NOT_FOUND,
+                        _NOT_FOUND_MESSAGE,
+                        "credential_not_found",
+                        correlation_id,
+                    )
+                # NOTE: "already revoked" is deliberately NOT checked here. A
+                # replay of the very call that revoked this credential must still
+                # reach mutate_idempotent and return the cached result; checking
+                # this in the outer gate would reject that legitimate replay
+                # before it ever got a chance to match its idempotency record.
+                # It is checked inside the transaction instead, where it only
+                # runs on a genuine first attempt (mutate_idempotent skips the
+                # callback entirely for replays) and also guards against a
+                # concurrent caller revoking the same credential first.
+                #
+                # Unlike issue_credential's P-02 check, this one is deliberately
+                # outer-only with no in-transaction re-check — not the round-2 bug
+                # fixed there. It tests membership of a fixed, already-resolved
+                # principal rather than re-deriving a growing set, and it only
+                # ever denies a revocation, never grants access; going stale in
+                # the race window therefore fails open toward revoking, the safe
+                # direction for incident response.
+                live_realms = _principal_live_realms(fetch, target_principal_id, now)
+                if live_realms and command.realm_id not in live_realms:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        manager.grant_id,
+                        "revoke-credential",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "cross_realm_principal",
+                        correlation_id,
+                    )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         digest = _digest(
             "revoke-credential",
@@ -746,56 +769,61 @@ class CairnAdministration:
         new_grant_id = self._uuid_factory()
         requested_scope = Scope(command.realm_id, proposal.segments)
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, command.realm_id):
-                return self._reject_unknown_realm(
-                    fetch, actor, "create-grant", command.realm_id, correlation_id
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                if not _realm_exists(fetch, command.realm_id):
+                    raise self._unknown_realm_denial(
+                        fetch, actor, "create-grant", command.realm_id, correlation_id
+                    )
+                # Checked before the principal lookup below: an actor holding no
+                # grant-manage grant at all in this realm is denied identically
+                # whether or not the target principal exists, so existence is
+                # never disclosed to an actor with zero standing to act on it.
+                if not _holds_any_grant_manage(
+                    fetch, actor.principal_id, command.realm_id
+                ):
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "create-grant",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "grant_manage_not_held",
+                        correlation_id,
+                    )
+                kind = _principal_kind(fetch, proposal.principal_id)
+                if kind is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "create-grant",
+                        requested_scope,
+                        FailureCode.NOT_FOUND,
+                        _NOT_FOUND_MESSAGE,
+                        "principal_not_found",
+                        correlation_id,
+                    )
+                authorising, reason = _delegating_grant(
+                    fetch, actor.principal_id, command.realm_id, proposal, kind, now
                 )
-            # Checked before the principal lookup below: an actor holding no
-            # grant-manage grant at all in this realm is denied identically
-            # whether or not the target principal exists, so existence is
-            # never disclosed to an actor with zero standing to act on it.
-            if not _holds_any_grant_manage(fetch, actor.principal_id, command.realm_id):
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "create-grant",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "grant_manage_not_held",
-                    correlation_id,
-                )
-            kind = _principal_kind(fetch, proposal.principal_id)
-            if kind is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "create-grant",
-                    requested_scope,
-                    FailureCode.NOT_FOUND,
-                    _NOT_FOUND_MESSAGE,
-                    "principal_not_found",
-                    correlation_id,
-                )
-            authorising, reason = _delegating_grant(
-                fetch, actor.principal_id, command.realm_id, proposal, kind, now
-            )
-            if authorising is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "create-grant",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    reason,
-                    correlation_id,
-                )
+                if authorising is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "create-grant",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        reason,
+                        correlation_id,
+                    )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         digest = _digest(
             "create-grant",
@@ -917,66 +945,71 @@ class CairnAdministration:
         now = self._clock()
         requested_scope = Scope(command.realm_id, ())
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            if not _realm_exists(fetch, command.realm_id):
-                return self._reject_unknown_realm(
-                    fetch, actor, "revoke-grant", command.realm_id, correlation_id
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                if not _realm_exists(fetch, command.realm_id):
+                    raise self._unknown_realm_denial(
+                        fetch, actor, "revoke-grant", command.realm_id, correlation_id
+                    )
+                target = _grant_by_id(fetch, command.grant_id)
+                is_self_issuer = (
+                    target is not None
+                    and target.realm_id == command.realm_id
+                    and target.issued_by == actor.principal_id
                 )
-            target = _grant_by_id(fetch, command.grant_id)
-            is_self_issuer = (
-                target is not None
-                and target.realm_id == command.realm_id
-                and target.issued_by == actor.principal_id
-            )
-            # Checked before the not-found branch below: an actor who is
-            # neither the target's self-issuer (GRANT-08, safe regardless —
-            # they already know their own issued grant ids) nor a holder of
-            # any grant-manage grant in this realm is denied identically
-            # whether or not the target grant exists, so existence is never
-            # disclosed to an actor with zero standing to act on it.
-            if not is_self_issuer and not _holds_any_grant_manage(
-                fetch, actor.principal_id, command.realm_id
-            ):
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "revoke-grant",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "grant_manage_not_held",
-                    correlation_id,
+                # Checked before the not-found branch below: an actor who is
+                # neither the target's self-issuer (GRANT-08, safe regardless —
+                # they already know their own issued grant ids) nor a holder of
+                # any grant-manage grant in this realm is denied identically
+                # whether or not the target grant exists, so existence is never
+                # disclosed to an actor with zero standing to act on it.
+                if not is_self_issuer and not _holds_any_grant_manage(
+                    fetch, actor.principal_id, command.realm_id
+                ):
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "revoke-grant",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "grant_manage_not_held",
+                        correlation_id,
+                    )
+                if target is None or target.realm_id != command.realm_id:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "revoke-grant",
+                        requested_scope,
+                        FailureCode.NOT_FOUND,
+                        _NOT_FOUND_MESSAGE,
+                        "grant_not_found",
+                        correlation_id,
+                    )
+                # NOTE: "already revoked" is deliberately NOT checked here — see
+                # the identical note in revoke_credential. A replay of the call
+                # that revoked this grant must still reach mutate_idempotent.
+                authority = _revoking_authority(
+                    fetch, actor, command.realm_id, target, now
                 )
-            if target is None or target.realm_id != command.realm_id:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "revoke-grant",
-                    requested_scope,
-                    FailureCode.NOT_FOUND,
-                    _NOT_FOUND_MESSAGE,
-                    "grant_not_found",
-                    correlation_id,
-                )
-            # NOTE: "already revoked" is deliberately NOT checked here — see
-            # the identical note in revoke_credential. A replay of the call
-            # that revoked this grant must still reach mutate_idempotent.
-            authority = _revoking_authority(fetch, actor, command.realm_id, target, now)
-            if authority is None:
-                return self._reject_realm(
-                    command.realm_id,
-                    actor,
-                    None,
-                    "revoke-grant",
-                    requested_scope,
-                    FailureCode.AUTHORISATION_DENIED,
-                    _AUTHORISATION_DENIED_MESSAGE,
-                    "revocation_not_authorised",
-                    correlation_id,
-                )
+                if authority is None:
+                    raise self._realm_denial(
+                        command.realm_id,
+                        actor,
+                        None,
+                        "revoke-grant",
+                        requested_scope,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        "revocation_not_authorised",
+                        correlation_id,
+                    )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         authorising_grant_id = authority if isinstance(authority, UUID) else None
         digest = _digest(
@@ -1086,6 +1119,9 @@ class CairnAdministration:
         )
 
     # --- outer-gate rejection helpers (bypass mutate_idempotent entirely) --
+    #
+    # The two denials are raised out of the outer gate's read, so that it has
+    # closed before the denial is appended: one store connection at a time.
 
     def _reject(
         self,
@@ -1133,14 +1169,14 @@ class CairnAdministration:
             draft, FailureCode.INVALID_REQUEST, _INVALID_REQUEST_MESSAGE, correlation_id
         )
 
-    def _reject_unknown_realm(
+    def _unknown_realm_denial(
         self,
         fetch: _Fetch,
         actor: Actor,
         action_code: str,
         attempted_realm_id: str,
         correlation_id: UUID,
-    ) -> Rejected:
+    ) -> MutationRejection:
         draft = _instance_denial_draft(
             _instance_id(fetch),
             actor,
@@ -1152,11 +1188,15 @@ class CairnAdministration:
                 attempted_realm_id.encode()
             ).digest(),
         )
-        return self._reject(
-            draft, FailureCode.NOT_FOUND, _NOT_FOUND_MESSAGE, correlation_id
+        failure = StableFailure(
+            code=FailureCode.NOT_FOUND,
+            safe_message=_NOT_FOUND_MESSAGE,
+            correlation_id=correlation_id,
+            retry=RetryClass.NEVER,
         )
+        return MutationRejection(failure, draft)
 
-    def _reject_realm(
+    def _realm_denial(
         self,
         realm_id: str,
         actor: Actor,
@@ -1167,19 +1207,19 @@ class CairnAdministration:
         message: str,
         reason_code: str,
         correlation_id: UUID,
-    ) -> Rejected:
-        draft = _admin_draft(
+    ) -> MutationRejection:
+        return _denial(
+            code,
+            message,
+            correlation_id,
             realm_id=realm_id,
             actor=actor,
             grant_id=grant_id,
             action_kind=ActionKind.ADMINISTRATION,
             action_code=action_code,
             requested_scope=requested_scope,
-            outcome=Outcome.DENY,
             reason_code=reason_code,
-            correlation_id=correlation_id,
         )
-        return self._reject(draft, code, message, correlation_id)
 
 
 # --- an expiry that has already passed -------------------------------------

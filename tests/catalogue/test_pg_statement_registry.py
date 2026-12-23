@@ -24,6 +24,7 @@ from uuid import UUID
 import pytest
 from support import pg_statements as tool
 from support.catalogue_fixture import Catalogue, install_miss_capture
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.pg_statements import (
     MAX_VALUES,
@@ -426,9 +427,8 @@ def test_postgres_captures_the_producer_at_a_refused_call(
 
 @pytest.fixture
 def resolver(postgres_database: Any) -> Iterator[tool.Resolver]:
-    import psycopg
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         try:
             yield tool.Resolver(connection)
         finally:
@@ -921,10 +921,43 @@ def test_an_upsert_is_refused(resolver: tool.Resolver) -> None:
 
 
 @pytest.mark.postgres
-def test_the_registry_is_fresh(postgres_database: Any) -> None:
-    import psycopg
+def test_only_a_listed_insert_may_write_from_a_select(resolver: tool.Resolver) -> None:
+    """And its source is walked under the whole policy all the same."""
+    into = "INSERT INTO text_hashes (fact_id, text, sha256) "
+    listed = [json.loads(key) for key in tool.ASSIGNMENT_EXCEPTIONS if into in key]
+    assert len(listed) == 2
+    policy = resolver.policy
+    for segments in listed:
+        resolver.policy = policy
+        shape = Shape(tuple(segments))
+        assert resolver.resolve(shape)["verb"] == "insert"
+        resolver.policy = dataclasses.replace(policy, assignment_exceptions={})
+        with pytest.raises(tool.PolicyRefusal) as refused:
+            resolver.resolve(shape)
+        assert (refused.value.rule, refused.value.detail) == (
+            "assignment",
+            "INSERT reads a range-table entry",
+        )
+    select = "SELECT fact_id, 'body'::text, "
+    for source, rule in (
+        (select + "convert_to(fact_id, 'UTF8') FROM facts", "function"),
+        (select + "sha256(body) FROM facts FOR UPDATE", "row_lock"),
+        (select + "sha256(body) FROM (SELECT * FROM facts) AS f", "range_table_entry"),
+        (select + "md5(body)::bytea FROM facts", "type"),
+    ):
+        shape = normalise(into + source)[0]
+        resolver.policy = dataclasses.replace(
+            policy, assignment_exceptions={tool.shape_key(shape): "a test"}
+        )
+        with pytest.raises(tool.PolicyRefusal) as refused:
+            resolver.resolve(shape)
+        assert refused.value.rule == rule, source
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+
+@pytest.mark.postgres
+def test_the_registry_is_fresh(postgres_database: Any) -> None:
+
+    with pg_connect(postgres_database.conninfo()) as connection:
         document, refused = tool.build_document(
             connection, tool.registered_shapes(DOCUMENT)
         )
@@ -1008,7 +1041,7 @@ def test_every_expression_kind_is_used_by_the_baseline(
         assert kinds == tool.CONTEXT_KINDS[context], context
         walked[context] = len(rows)
     assert walked == {
-        "check": 174,
+        "check": 176,
         "index": 1,
         "predicate": 0,
         "generated": 0,
@@ -1307,7 +1340,6 @@ def test_a_mixed_length_body_that_changes_is_refused(resolver: tool.Resolver) ->
 def test_a_candidate_of_several_commands_is_refused_before_anything_is_sent(
     resolver: tool.Resolver, postgres_database: Any, sql: str
 ) -> None:
-    import psycopg
 
     recorded = _Recording(resolver.connection)
     resolver.connection = recorded
@@ -1315,7 +1347,7 @@ def test_a_candidate_of_several_commands_is_refused_before_anything_is_sent(
         resolver.resolve(Shape((sql,)))
     assert refused.value.rule == "scan"
     assert recorded.queries == []
-    with psycopg.connect(postgres_database.conninfo().reveal()) as other:
+    with pg_connect(postgres_database.conninfo()) as other:
         assert other.execute("SELECT to_regclass('public.c1_leak')").fetchone() == (
             None,
         )
@@ -1339,7 +1371,7 @@ def test_the_server_refuses_two_commands_from_the_resolver(
         resolver.connection.info.transaction_status
         == psycopg.pq.TransactionStatus.INTRANS
     )
-    with psycopg.connect(postgres_database.conninfo().reveal()) as other:
+    with pg_connect(postgres_database.conninfo()) as other:
         assert other.execute("SELECT to_regclass('public.c1_leak')").fetchone() == (
             None,
         )
@@ -1447,7 +1479,6 @@ def test_row_security_on_a_table_only_read_is_refused(
 def test_generation_checks_the_tables_only_read(
     postgres_database: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import psycopg
 
     seen: list[set[str]] = []
     effects = tool.effects
@@ -1457,7 +1488,7 @@ def test_generation_checks_the_tables_only_read(
         return effects(connection, writes, reads)
 
     monkeypatch.setattr(tool, "effects", recording)
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         tool.build_document(
             connection, {normalise("SELECT realm_id FROM realms")[0]: {"s"}}
         )
@@ -1595,7 +1626,7 @@ def _line_of(source: str) -> Iterator[int]:
 
 # The producer sites above the seam: execute and executemany calls whose
 # SQL is their own.
-PRODUCER_SITES = 163
+PRODUCER_SITES = 174
 
 _INDEX = "src/cairn/projection/pg_index.py::PostgresIndex."
 # Each vector statement at its one producer site.
@@ -1646,12 +1677,12 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
     ): ["src/cairn/catalogue/verification.py::_descriptor_page#2"],
     json.dumps(
         [
-            "SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id <= ? ORDER BY fact_id"
+            "SELECT k.fact_id, d.descriptor FROM fact_descriptors k LEFT JOIN fact_descriptors d ON d.fact_id = k.fact_id AND CAST(octet_length(d.descriptor) AS bigint) <= ? WHERE k.fact_id <= ? ORDER BY k.fact_id"
         ]
     ): ["src/cairn/catalogue/verification.py::_descriptor_range#1"],
     json.dumps(
         [
-            "SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id > ? AND fact_id <= ? ORDER BY fact_id"
+            "SELECT k.fact_id, d.descriptor FROM fact_descriptors k LEFT JOIN fact_descriptors d ON d.fact_id = k.fact_id AND CAST(octet_length(d.descriptor) AS bigint) <= ? WHERE k.fact_id > ? AND k.fact_id <= ? ORDER BY k.fact_id"
         ]
     ): ["src/cairn/catalogue/verification.py::_descriptor_range#2"],
     json.dumps(
@@ -1664,6 +1695,64 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
             "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
         ]
     ): ["src/cairn/catalogue/verification.py::_reason_page#1"],
+    json.dumps(
+        [
+            "SELECT assertion_id, realm_id, scope_segments, classification, source_type, principal_id, observed_at, metadata, recorded_at FROM assertions WHERE assertion_id IN ",
+            "",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::_assertions#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, realm_id, scope_segments, cairn.octets(sha256(body)), trust, classification, assertion_id, derived_from, promoted_by, evidence_id, valid_from, valid_to, recorded_at FROM facts WHERE fact_id IN ",
+            "",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::_facts#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, invalidated_at, principal_id, superseded_by, cairn.octets(sha256(reason)) FROM fact_invalidations WHERE fact_id IN ",
+            "",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::_invalidations#1"],
+    json.dumps(
+        [
+            "INSERT INTO text_hashes (fact_id, text, sha256) SELECT f.fact_id, 'body'::text, sha256(f.body) FROM facts AS f WHERE f.fact_id IN ",
+            " AND NOT EXISTS (SELECT 1 FROM text_hashes AS k WHERE k.fact_id = f.fact_id AND k.text = 'body')",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::_keep_bodies#1"],
+    json.dumps(
+        [
+            "INSERT INTO text_hashes (fact_id, text, sha256) SELECT i.fact_id, 'reason'::text, sha256(i.reason) FROM fact_invalidations AS i WHERE i.fact_id IN ",
+            " AND NOT EXISTS (SELECT 1 FROM text_hashes AS k WHERE k.fact_id = i.fact_id AND k.text = 'reason')",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::_keep_reasons#1"],
+    json.dumps(
+        ["SELECT fact_id, text, sha256 FROM text_hashes WHERE fact_id IN ", ""]
+    ): ["src/cairn/catalogue/custody_binding.py::kept_text_hashes#1"],
+    json.dumps(
+        [
+            "SELECT mutation_id, operation, result_schema, cairn.octets(sha256(result_bytes)) FROM idempotency_records WHERE mutation_id IN ",
+            "",
+        ]
+    ): ["src/cairn/catalogue/custody_binding.py::read_results#1"],
+    json.dumps(
+        [
+            "SELECT event_hash, canonical_event FROM audit_events WHERE chain_kind = ? AND chain_identity = ? AND sequence > ? ORDER BY sequence"
+        ]
+    ): ["src/cairn/catalogue/verification.py::verify_written_checkpoint#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, sha256 FROM text_hashes WHERE text = ? AND fact_id > ? ORDER BY fact_id LIMIT ?"
+        ]
+    ): ["src/cairn/catalogue/verification.py::_hash_page#1"],
+    json.dumps(
+        ["SELECT fact_id, encode(body, 'hex') ~ ? FROM facts WHERE fact_id IN ", ""]
+    ): ["src/cairn/catalogue/verification.py::_bodies_valid#1"],
+    json.dumps(
+        [
+            "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations WHERE fact_id IN ",
+            "",
+        ]
+    ): ["src/cairn/catalogue/verification.py::_reasons_valid#1"],
     json.dumps(
         [
             "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, descriptor, recorded_at) VALUES (?, ?, ?, ?, ?)"
@@ -2431,9 +2520,8 @@ def test_whole_row_excluded_outside_its_own_target_list_is_refused(
 def test_the_resolver_pins_standard_conforming_strings(postgres_database: Any) -> None:
     """The scanner assumes the setting on; the resolver sets it for its
     transaction whatever the session holds, and reads it back."""
-    import psycopg
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         connection.execute("SET standard_conforming_strings = off")
         connection.commit()
         try:
@@ -2480,9 +2568,8 @@ def test_a_refusal_after_prepare_leaves_no_prepared_statement(
 ) -> None:
     """A prepared statement outlives the rollback: a refused candidate's
     must not collide with the next resolver's ``p1`` on the connection."""
-    import psycopg
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         resolver = tool.Resolver(connection)
         assert (
             _rule(resolver, "SELECT pg_catalog.set_config('c1.x', 'y', false)")
@@ -2526,7 +2613,7 @@ def test_a_server_error_after_prepare_propagates_and_leaves_nothing_prepared(
                     raise
             return super().execute(query, *args, **kwargs)
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         resolver = tool.Resolver(Failing(connection))
         with pytest.raises(psycopg.errors.DivisionByZero) as failed:
             resolver.resolve(normalise("SELECT realm_id FROM realms")[0])
@@ -3642,10 +3729,22 @@ def test_the_vector_candidates_resolve_and_are_packaged_at_their_producer_sites(
     # Each grade binds the identity, stored width and query vector together.
     grade = [text, {"type": "bigint"}, text]
     scope_filter = [text, scopes, text]
+    # Clearance and trust lists, then the reading time four times.
+    readable = [scopes, scopes, *[text] * 4]
     for key, parameters in (
-        ("S1", [*grade, *scope_filter]),
-        ("S2", [*grade, *scope_filter, *grade, {"type": "double precision"}, *grade]),
-        ("S3", [*grade, *scope_filter]),
+        ("S1", [*grade, *scope_filter, *readable]),
+        (
+            "S2",
+            [
+                *grade,
+                *scope_filter,
+                *grade,
+                {"type": "double precision"},
+                *grade,
+                *readable,
+            ],
+        ),
+        ("S3", [*grade, *scope_filter, *readable]),
     ):
         assert {f for f in entries[key]["functions"] if "vector:" in f} == {
             _COSINE,
@@ -4129,12 +4228,11 @@ def _facts(database: Any) -> dict[str, str]:
     EDGE (identity B, the edge vector), the three score-1 controls that
     differ from GOOD in identity, scope or realm alone, and SCOPE (the
     marked scope)."""
-    import psycopg
 
     facts = {
         name: str(UUID(int=0x60000 + n, version=4)) for n, name in enumerate(_FACTS)
     }
-    with psycopg.connect(database.conninfo().reveal()) as admin:
+    with pg_connect(database.conninfo()) as admin:
         admin.execute("SET session_replication_role = replica")
         for name, fact in facts.items():
             admin.execute(
@@ -4156,10 +4254,9 @@ def _tag(scope: str) -> str:
 
 
 def _move_pgvector(database: Any, schema: str) -> None:
-    import psycopg
     from psycopg import sql
 
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(database.conninfo(), autocommit=True) as admin:
         place = sql.Identifier(schema)
         admin.execute(sql.SQL("CREATE SCHEMA {}").format(place))
         admin.execute(sql.SQL("ALTER EXTENSION vector SET SCHEMA {}").format(place))
@@ -4209,7 +4306,6 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
     scope or realm. R1, R2, A1 and A2 return
     their rows; a vector reads back bit for bit, the edge values and
     negative zero included; C1 then C2 leave no state and no chunk."""
-    import psycopg
 
     from cairn.catalogue.pg_migration import initialise_instance
     from cairn.catalogue.postgres_store import SEARCH_PATH, PostgresStore
@@ -4226,7 +4322,7 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
     ):
         if schema != "public":
             _move_pgvector(postgres_database, schema)
-        with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+        with pg_connect(postgres_database.conninfo()) as connection:
             document, refused = tool.build_document(connection, shapes)
         assert (refused, len(document["statements"])) == ({}, len(VECTORS))
         found = (document["statements"], document["effects"])
@@ -4252,7 +4348,7 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
             _write(store, facts["NO_CHUNK"], _A, _E1)
             _write(store, facts["BELOW"], _A, _E1, _E1, _BELOW)
             # The zero vectors, past any validation, by the superuser.
-            with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+            with pg_connect(postgres_database.conninfo()) as admin:
                 admin.execute(f"SET search_path = {SEARCH_PATH.format(quoted)}")
                 admin.execute(
                     "UPDATE cairn_index.fact_chunk SET embedding = %s WHERE "
@@ -4266,12 +4362,14 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
             query = _vector(_E0)
             binding = (_A, _DIM, query)
             pooled = (*binding, _REALM, _SCOPE, _A)
-            searched = (*pooled, *binding, 0.60, *binding)
-            graded = pooled
+            at = "2026-11-30T00:00:00.000000Z"
+            readable = ("internal", "validated", *[at] * 4)
+            searched = (*pooled, *binding, 0.60, *binding, *readable)
+            graded = (*pooled, *readable)
             with store.read() as r:
                 s1 = sorted(r.execute(VECTORS["S1"], graded).fetchall())
                 s2 = sorted(r.execute(VECTORS["S2"], searched).fetchall())
-                s3 = sorted(r.execute(VECTORS["S3"], pooled).fetchall())
+                s3 = sorted(r.execute(VECTORS["S3"], graded).fetchall())
                 r1 = r.execute(VECTORS["R1"], (facts["MIXED"],)).fetchall()
                 r2 = r.execute(VECTORS["R2"], (facts["MIXED"],)).fetchall()
                 a1 = sorted(r.execute(VECTORS["A1"], (_REALM, _SCOPE)).fetchall())
@@ -4297,12 +4395,12 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
             assert s2 == sorted([returned("GOOD", 1.0), returned("MIXED", score)])
             (zero_pooled,) = [row for row in s3 if row[0] == facts["ZERO"]]
             assert zero_pooled[:3] == returned("ZERO") and math.isnan(zero_pooled[3])
-            assert zero_pooled[4] == "x"
+            assert zero_pooled[4] == b"x"
             s3.remove(zero_pooled)
             assert s3 == sorted(
-                [(*row, "x") for row in s2]
+                [(*row, b"x") for row in s2]
                 + [
-                    returned(name, value, "x")
+                    returned(name, value, b"x")
                     for name, value in (
                         ("EXACT", 0.60),
                         ("NO_CHUNK", 0.50),
@@ -4318,7 +4416,7 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
             assert a1 == sorted(
                 (
                     facts[name],
-                    "x",
+                    b"x",
                     identity,
                     identity,
                     _fingerprint(facts[name]),
@@ -4332,7 +4430,7 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
                 for name, (_, count) in stated.items()
                 if count  # a fact with no chunk has no group
             )
-            with psycopg.connect(postgres_database.app.conninfo().reveal()) as app:
+            with pg_connect(postgres_database.app.conninfo()) as app:
                 app.execute(f"SET search_path = {SEARCH_PATH.format(quoted)}")
                 row = app.execute(
                     "SELECT vector_send(embedding) FROM cairn_index.fact_chunk "
@@ -4355,7 +4453,7 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
                 ]
                 assert r.execute(VECTORS["M1"], (_A,)).fetchall() == []
             # Every row of both tables, as the superuser sees them.
-            with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+            with pg_connect(postgres_database.conninfo()) as admin:
                 assert admin.execute(
                     "SELECT (SELECT count(*) FROM cairn_index.fact_state), "
                     "(SELECT count(*) FROM cairn_index.fact_chunk)"
@@ -4365,9 +4463,8 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
 
 
 def psycopg_connection(database: Any) -> Any:
-    import psycopg
 
-    return psycopg.connect(database.conninfo().reveal())
+    return pg_connect(database.conninfo())
 
 
 _RECORD = re.compile(r"^\S+ \S+ \S+ \[(\d+)\] ([A-Z]+):  (.*)$")
@@ -4443,6 +4540,7 @@ def test_what_a_vector_error_carries_and_what_the_server_logs(
     since = (datetime.now(UTC) - timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     w3, w4, s2 = (to_numbered(VECTORS[k])[0] for k in ("W3", "W4", "S2"))
     score = (_A, _DIM, malformed)
+    readable = ("internal", "validated", *["2026-11-30T00:00:00.000000Z"] * 4)
     cases = [
         (
             "W3",
@@ -4474,7 +4572,7 @@ def test_what_a_vector_error_carries_and_what_the_server_logs(
         ),
         (
             "S2",
-            (*score, _REALM, scope, _A, *score, 0.60, *score),
+            (*score, _REALM, scope, _A, *score, 0.60, *score, *readable),
             StoreError,
             ("22P02 store_statement_failed",),
             {},

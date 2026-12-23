@@ -600,7 +600,47 @@ def key_name(key: int | str) -> str | None:
     return None
 
 
-def _draw(screen: curses.window, lines: list[Line]) -> None:
+# Foreground on the terminal's own background, from the eight basic colours,
+# with bold where the colour alone is weak on a light or a dark theme.
+_TONES = {
+    "validated": (curses.COLOR_GREEN, 0),
+    "failed": (curses.COLOR_RED, 0),
+    "warn": (curses.COLOR_MAGENTA, 0),
+    "mark": (curses.COLOR_CYAN, curses.A_BOLD),
+    "error": (curses.COLOR_RED, curses.A_BOLD),
+    "confirm": (curses.COLOR_MAGENTA, curses.A_BOLD),
+}
+
+
+def tone_attributes() -> dict[str, int]:
+    """Attributes per tone, or none when the display stays as it is without
+    colour: NO_COLOR non-empty, no colour support or a failing set-up."""
+    if os.environ.get("NO_COLOR"):
+        return {}
+    try:
+        # Asked before start_color, which on a terminal that cannot restore its
+        # own colours would leave the whole display white on black.
+        if not curses.has_colors() or not (
+            curses.tigetstr("op") or curses.tigetstr("oc")
+        ):
+            return {}
+        curses.start_color()
+        curses.use_default_colors()
+        attributes = {}
+        for pair, (tone, (colour, extra)) in enumerate(_TONES.items(), 1):
+            curses.init_pair(pair, colour, -1)
+            attributes[tone] = curses.color_pair(pair) | extra
+        return attributes
+    except curses.error:
+        return {}
+
+
+def _draw(
+    screen: curses.window,
+    lines: list[Line],
+    tones: Mapping[str, int] | None = None,
+) -> None:
+    tones = tones or {}
     styles = {
         "normal": curses.A_NORMAL,
         "selected": curses.A_REVERSE,
@@ -610,8 +650,14 @@ def _draw(screen: curses.window, lines: list[Line]) -> None:
     }
     screen.erase()
     for row, line in enumerate(lines):
+        style = styles[line.style]
+        text = line.text
         try:
-            screen.addstr(row, 0, line.text, styles[line.style])
+            if line.marked and "mark" in tones:
+                screen.addstr(row, 0, text[:2], style | tones["mark"])
+                screen.addstr(row, 2, text[2:], style | tones.get(line.tone or "", 0))
+            else:
+                screen.addstr(row, 0, text, style | tones.get(line.tone or "", 0))
         except curses.error:
             pass
     screen.refresh()
@@ -634,10 +680,12 @@ async def run_terminal(controller: BrowseController) -> None:
         except curses.error:
             pass
 
+        tones = tone_attributes()
+
         def redraw() -> None:
             height, width = screen.getmaxyx()
             controller.resize(height, width)
-            _draw(screen, controller.render())
+            _draw(screen, controller.render(), tones)
 
         controller.on_busy = redraw
         await controller.start()

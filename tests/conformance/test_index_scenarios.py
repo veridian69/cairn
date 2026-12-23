@@ -68,7 +68,7 @@ class HostileIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         self.searches.append((query, limit, partition_keys))
         # Duplicated deliberately as well as widened: I-79 must collapse
@@ -404,7 +404,7 @@ class FailingIndex(HostileIndex):
     ruling 5)."""
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         self.searches.append((query, limit, partition_keys))
         raise TimeoutError("index wait elapsed")

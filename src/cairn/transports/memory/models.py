@@ -12,6 +12,7 @@ from cairn.authority.memory_types import (
     MAX_EXCERPT_SEARCH_BYTES,
     MAX_HIT_BYTES,
     MAX_OMITTED_FOLDED,
+    MAX_SOURCE_PRINCIPALS,
     MIN_HIT_BYTES,
 )
 from cairn.authority.retrieval import MAX_BUDGET_BYTES
@@ -194,6 +195,23 @@ AS_GIVEN_DESCRIPTION = (
 )
 
 
+def _distinct_uuids(schema: dict[str, Any]) -> None:
+    schema["uniqueItems"] = True
+    schema["items"]["format"] = "uuid"
+
+
+def _source_principals_field() -> Any:
+    return Field(
+        default_factory=list,
+        max_length=MAX_SOURCE_PRINCIPALS,
+        json_schema_extra=_distinct_uuids,
+        description=(
+            "Only facts by these authors: IDs as shown in source_principal_id, "
+            "never names. Empty allows every author."
+        ),
+    )
+
+
 class RecallRequest(WireModel):
     scope: ScopeBody
     query: str
@@ -210,6 +228,7 @@ class RecallRequest(WireModel):
     trust_filters: list[str] = Field(
         default_factory=list, json_schema_extra=vocabulary_items(TrustClass)
     )
+    source_principal_ids: list[str] = _source_principals_field()
     # Optional, but never null: absent means no cap and no hint.
     max_hit_bytes: int | None = Field(
         default=None,
@@ -302,11 +321,6 @@ def _uuid_only(schema: dict[str, Any]) -> None:
     """``_array_only`` for an optional fact ID, published with UUID format."""
     _array_only(schema)
     schema["format"] = "uuid"
-
-
-def _distinct_uuids(schema: dict[str, Any]) -> None:
-    schema["uniqueItems"] = True
-    schema["items"]["format"] = "uuid"
 
 
 class AdviceBody(WireModel):
@@ -518,7 +532,9 @@ class RecallExcerptHitBody(WireModel):
             "the most distinct content tokens of the query (common words "
             "dropped, endings folded), the earliest on a tie; with no match, "
             "the earliest run that fits, which need not open the body, since a "
-            "word longer than the cap is in no run. A fact can be eligible "
+            "word longer than the cap is in no run. Each edge of that run then "
+            "moves to a sentence, paragraph or list line boundary if one is "
+            "near, keeping those tokens and the cap. A fact can be eligible "
             "without a content token of the query. "
             "Only when no word fits: the first word cut at a "
             "character boundary, or for a whitespace-only body its opening "
@@ -579,7 +595,8 @@ class RecallExcerptHitBody(WireModel):
 
 class OmittedBody(WireModel):
     """What this recall left out, counted over eligible facts: those in scope
-    that the caller may read and that pass trust_filters and relevant_only.
+    that the caller may read and that pass trust_filters, source_principal_ids
+    and relevant_only.
     With relevant_only false, facts that do not match the query are eligible
     too, whatever their age. A predecessor shown in history intent is not an
     eligible fact and is never counted here."""
@@ -656,6 +673,19 @@ class OmittedBody(WireModel):
             "budget_skipped and do not set budget_exhausted. Only a request with "
             "max_hit_bytes can have any. Neither a larger budget nor a recall without "
             "max_hit_bytes brings them back: read them with recall-page."
+        ),
+    )
+    unreadable: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description=(
+            "Present only when above 0; absent means none. How many facts in "
+            "scope that you may read and that pass trust_filters and "
+            "source_principal_ids were left out because their stored text "
+            "is damaged. Whether they match the query is not known, and no "
+            "other count includes them. No request brings them back: tell "
+            "the operator, whose cairn verify names them."
         ),
     )
 
@@ -739,7 +769,8 @@ class RecallBody(WireModel):
             "Always present. An eligible fact not returned is not absent from "
             "memory: raise the budget, or read further eligible facts in whole "
             "records with recall-page "
-            "under the same query, trust_filters and relevant_only (whose "
+            "under the same query, trust_filters, source_principal_ids and "
+            "relevant_only (whose "
             "recall-page default is true)."
         )
     )
@@ -804,6 +835,7 @@ class RecallPageRequest(WireModel):
     trust_filters: list[str] = Field(
         default_factory=list, json_schema_extra=vocabulary_items(TrustClass)
     )
+    source_principal_ids: list[str] = _source_principals_field()
     as_given: bool = Field(
         default=False,
         description=AS_GIVEN_DESCRIPTION + " Initial request only.",

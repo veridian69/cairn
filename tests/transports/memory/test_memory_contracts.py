@@ -107,6 +107,17 @@ def test_published_supersedes_description_does_not_promise_complete_history() ->
         assert expected in json.dumps(document)
 
 
+def test_recall_says_what_its_score_is_relative_to() -> None:
+    expected = (
+        "relevance_score is relative to the best hits of this request, is not "
+        "comparable between queries, and is no sign that an answer is stored"
+    )
+    (tool,) = (t for t in manifest_document()["tools"] if t["name"] == "recall")
+    recall = openapi_document()["paths"]["/memory/v2/recall"]["post"]
+    assert expected in tool["description"]
+    assert expected in recall["summary"]
+
+
 def test_operations_returning_other_principals_text_call_it_untrusted() -> None:
     from cairn.transports.memory.operations import OPERATIONS
 

@@ -228,6 +228,7 @@ def _audit_seeded_ingests(path: Path) -> None:
             draft,
             action_code="ingest",
             reason_code="assertion_ingested",
+            affected_assertion_ids=(_REPLACEMENT_ASSERTION_ID, h._SOURCE_ASSERTION_ID),
             affected_fact_ids=(h._SOURCE_FACT_ID, _REPLACEMENT_ID),
         ),
         principal_id=draft.principal_id,

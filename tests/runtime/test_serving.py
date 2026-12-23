@@ -53,7 +53,9 @@ from support.pg_custody import canary_in, diagnostics_probe
 from support.pg_tools import postgres_tools
 from support.postgres import MAINTENANCE_DB, PostgresDatabase, PostgresLogin
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 
+import cairn.projection.embedding as embedding_module
 import cairn.projection.pg_index as pg_index_module
 import cairn.runtime.composition as composition
 from cairn.authority import recall_pipeline
@@ -64,6 +66,7 @@ from cairn.catalogue.migration_common import Current
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import LEASE_KEY, initialise_instance
 from cairn.catalogue.pg_privileges import apply_privileges
+from cairn.catalogue.pg_statements import packaged_registry
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.store import StoreError, StoreFenced
 from cairn.catalogue.transactions import CatalogueTransactions
@@ -254,7 +257,7 @@ def database(postgres_database: PostgresDatabase) -> PostgresDatabase:
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -439,9 +442,7 @@ async def test_readiness_answers_not_ready_while_the_store_cannot_be_reached(
     name = database.app.login().dbname
 
     # From another database: a session cannot shut its own database.
-    maintenance = psycopg.connect(
-        database.conninfo(MAINTENANCE_DB).reveal(), autocommit=True
-    )
+    maintenance = pg_connect(database.conninfo(MAINTENANCE_DB), autocommit=True)
 
     def connections(allowed: bool) -> None:
         maintenance.execute(
@@ -1432,8 +1433,7 @@ def _runner_close(
     loop_factory: Any, *, outcome: str
 ) -> tuple[list[object], int, BaseException | None]:
     """A caller of ``_settled`` left pending when a real ``asyncio.Runner``
-    closes, as uvicorn's forced exit leaves the lifespan (review 603 r1,
-    finding 2). The runner cancels every pending task at once; the worker is
+    closes (review 603 r1, finding 2). The runner cancels every pending task at once; the worker is
     let go 0.3 s later. Returns what happened in order, the token count
     after the close, and what the close raised."""
     started = threading.Event()
@@ -1915,6 +1915,12 @@ async def test_a_delivery_pass_paused_before_its_admission_is_fenced_when_resume
 
 # The catalogue's name: the leakage probe's server-log control writes on it.
 ATTIC_CATALOGUE = "main"
+# The site of the read's pending lookup, from the packaged registry.
+_PENDING_LOOKUP = packaged_registry().lookup(
+    "SELECT 1 FROM evidence_outbox WHERE evidence_id = ? LIMIT 1"
+)
+assert _PENDING_LOOKUP is not None
+(_PENDING_SITE,) = _PENDING_LOOKUP[0].sites
 # What a served custody exercise must show ran, by producer site: delivery
 # in one transaction, the Attic's statements, and the read's admission,
 # pending lookup and fetch.
@@ -1933,7 +1939,7 @@ _CUSTODY_SITES = {
     "src/cairn/evidence/pg_attic.py::PostgresAttic.store_in#2",
     "src/cairn/evidence/pg_attic.py::PostgresAttic.fetch#1",
     "src/cairn/authority/evidence_read.py::_admit_read#3",
-    "src/cairn/authority/evidence_read.py::_read_verified#1",
+    _PENDING_SITE,
 }
 # The Attic's fetch as the store sends it; delivery's lookup in store_in
 # has the same text.
@@ -3080,7 +3086,7 @@ def unactivated_database(
         "--exit-on-error",
     )
     apply_privileges(target.owner.login())
-    with psycopg.connect(target.owner.conninfo().reveal()) as owner:
+    with pg_connect(target.owner.conninfo()) as owner:
         owner.execute("INSERT INTO cairn.instance_gate VALUES (1, 0, NULL)")
         assert owner.execute(
             "SELECT instance_id FROM cairn.catalogue_metadata"
@@ -3144,7 +3150,7 @@ def test_a_loaded_catalogue_refuses_serving_and_offline_commands_until_activatio
         lease_free(target)
         assert cli.main([command, "--config", semantic]) == 3
         assert capsys.readouterr() == ("", refused + "\n")
-    with psycopg.connect(target.conninfo().reveal()) as admin:
+    with pg_connect(target.conninfo()) as admin:
         assert _gate(admin) == (1, 0, None)
     _free(target)
 
@@ -3155,11 +3161,11 @@ def test_reprovisioning_a_loaded_catalogue_leaves_it_unactivated(
 ) -> None:
     target = unactivated_database
     login = target.owner.login()
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(target.conninfo(), autocommit=True) as admin:
         migrated = pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW)
-        assert migrated == Current(2)
+        assert migrated == Current(4)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
-        assert initialise_instance(login, INSTANCE, NOW) == Current(2)
+        assert initialise_instance(login, INSTANCE, NOW) == Current(4)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
         apply_privileges(login)
         assert admin.execute("SELECT * FROM cairn.store_activation").fetchall() == []
@@ -3174,7 +3180,7 @@ def test_restore_can_verify_an_unactivated_catalogue_under_its_own_identity(
     target = unactivated_database
     config = _config(tmp_path, target.app)
     wrong = config.model_copy(update={"instance_id": uuid.uuid4()})
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(target.conninfo(), autocommit=True) as admin:
         owner = ownership.open_owner(wrong, allow_unactivated=True)
         with pytest.raises(LeaseError) as refused:
             owner.acquire()
@@ -3866,7 +3872,7 @@ async def test_compatible_startup_retries_only_transient_failures(
         return httpx2.Response(status, stream=httpx2.ByteStream(b""))
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 0.05)
     config = _compatible_config(tmp_path, database.app)
@@ -3948,7 +3954,7 @@ async def test_compatible_drift_while_serving_degrades_recall_and_holds_projecti
                 await anyio.sleep(0.05)
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     # An interval far longer than the sooner check after a suspicion.
@@ -4160,7 +4166,7 @@ async def test_diagnose_shows_the_embedding_drift_state(
         return _compatible_reply([vector + [0.0] * 6 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
@@ -4255,7 +4261,7 @@ async def test_compatible_references_are_stored_and_a_change_while_stopped_is_dr
         return _compatible_reply([vector + [0.0] * 6 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
@@ -4326,6 +4332,52 @@ async def test_compatible_references_are_stored_and_a_change_while_stopped_is_dr
 
 @pytest.mark.postgres
 @pytest.mark.anyio
+async def test_a_start_retry_does_not_log_the_references_taken_again(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    logged: Recorded,
+) -> None:
+    """The first start stores the references, and the store then fails it.
+    The retry, on the same index, reads them and takes none."""
+    monkeypatch.setattr(
+        embedding_module,
+        "_http_transport",
+        lambda **_: httpx2.MockTransport(
+            lambda request: _compatible_reply(
+                [[1.0] + [0.0] * 7 for _ in json.loads(request.content)["input"]]
+            )
+        ),
+    )
+    monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
+    monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 0.05)
+    agreements: list[float | None] = []
+    probe = PostgresIndex._probe_embedding
+
+    def failing_once(index: PostgresIndex) -> None:
+        probe(index)
+        agreements.append(index.reference_agreement)
+        if len(agreements) == 1:
+            raise pg_index_module.PostgresIndexError("index_store_failed")
+
+    monkeypatch.setattr(PostgresIndex, "_probe_embedding", failing_once)
+    config = _compatible_config(tmp_path, database.app)
+    _bootstrap(config, database)
+    application = await _serving(config, database)
+    async with LifespanManager(application):
+        await _soon(lambda: logged.named("semantic_index_recovered"))
+    assert agreements == [1.0, 1.0]
+    assert admin.execute(
+        "SELECT count(*) FROM cairn_index.embedding_reference"
+    ).fetchall() == [(8,)]
+    (taken,) = logged.named("embedding_references_taken")
+    assert taken["similarity"] == 1.0
+    await anyio.to_thread.run_sync(lease_free, database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
 async def test_compatible_drift_confirmed_by_a_retry_during_shutdown_is_reported(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -4344,7 +4396,7 @@ async def test_compatible_drift_confirmed_by_a_retry_during_shutdown_is_reported
         return _compatible_reply([vector + [0.0] * 6 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
@@ -4407,7 +4459,7 @@ async def test_compatible_pending_write_refused_at_start_is_logged_and_never_con
         return _compatible_reply([vector + [0.0] * 6 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 60.0)
@@ -4474,7 +4526,7 @@ async def _changed_provider_store(
         return _compatible_reply([vector + [0.0] * 6 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     config = _compatible_config(tmp_path, database.app)
@@ -4741,9 +4793,9 @@ class _Paused:
     ) -> tuple[bool, list[str]]:
         """Cancel ``task`` natively while the worker is held, or, with
         ``everything``, every task the test did not have at once, as a closing
-        ``asyncio.Runner`` does (uvicorn's forced exit leaves the lifespan to
-        it); what had happened 0.3 s later (whether the task had ended, the
-        events); then let the worker go and wait for the task."""
+        ``asyncio.Runner`` does; what had happened 0.3 s later (whether the
+        task had ended, the events); then let the worker go and wait for the
+        task."""
         try:
             with anyio.fail_after(10):
                 await self.entered.wait()
@@ -4918,7 +4970,7 @@ async def test_an_anyio_cancellation_of_the_start_sends_no_further_canary(
     if cancelled_in == "verification":
         monkeypatch.setattr(composition, "verify_store", verifying)
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     application = await _serving(config, database)
     scope = anyio.CancelScope()
@@ -5182,7 +5234,7 @@ async def test_a_cancelled_start_that_stored_references_logs_their_agreement_onc
         return _compatible_reply([[1.0] + [0.0] * 7 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     monkeypatch.setattr(pg_index_module, "CANARY_REQUEST_SECONDS", 0.0)
     paused = _Paused(monkeypatch)
@@ -5253,7 +5305,7 @@ async def test_a_lost_lease_during_a_watcher_check_requests_close_first(
         return _compatible_reply([[1.0] + [0.0] * 7 for _ in texts])
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     permits: anyio.abc.ObjectSendStream[None]
     permits, waiting = anyio.create_memory_object_stream[None](10)
@@ -5326,7 +5378,9 @@ async def test_shutdown_during_semantic_startup_retry_wait_releases_resources(
             closed.append(self)
             super().close()
 
-    monkeypatch.setattr(httpx2, "HTTPTransport", lambda **_: Transport(reply))
+    monkeypatch.setattr(
+        embedding_module, "_http_transport", lambda **_: Transport(reply)
+    )
     monkeypatch.setattr(delivery, "INDEX_START_RETRY_SECONDS", 30.0)
     config = _compatible_config(tmp_path, database.app)
     _bootstrap(config, database)
@@ -5389,7 +5443,7 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
         )
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module, "_http_transport", lambda **_: httpx2.MockTransport(reply)
     )
     config = _compatible_config(tmp_path, database.app, floor=0.85)
     token = _bootstrap(config, database)
@@ -5507,16 +5561,20 @@ async def test_configured_width_serves_and_rebuilds_on_postgres(
     search = PostgresIndex.search
 
     def record_search(
-        self: PostgresIndex, query: str, limit: int, partition_keys: tuple[str, ...]
+        self: PostgresIndex,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        **readable: Any,
     ) -> tuple[UUID, ...]:
-        hits = search(self, query, limit, partition_keys)
+        hits = search(self, query, limit, partition_keys, **readable)
         ranked[query] = [str(hit) for hit in hits]
         return hits
 
     monkeypatch.setattr(PostgresIndex, "search", record_search)
     monkeypatch.setattr(
-        httpx2,
-        "HTTPTransport",
+        embedding_module,
+        "_http_transport",
         lambda **_: httpx2.MockTransport(reply),
     )
     config = _compatible_config(tmp_path, database.app, width)
@@ -5643,9 +5701,8 @@ def test_shutdown_stops_the_embedder_at_the_signal_and_replays_after_restart(
     tmp_path: Path, database: PostgresDatabase, admin: psycopg.Connection[Any]
 ) -> None:
     """Ruling 7 and design note 2b, decision 1, on a real ``cairn serve``.
-    A fact's first batch makes a single simulated stall of 10 s (the
-    provider's timers are per operation, so a real batch has no whole-batch
-    maximum); a recall is in flight, its body not yet sent, so that
+    A fact's first batch makes a single simulated stall of 10 s (as long as
+    one provider request can take; a batch can make several); a recall is in flight, its body not yet sent, so that
     uvicorn's drain cannot finish; SIGTERM. The stalled batch ends while
     the drain is still held, and the embedder receives no further batch for
     that fact: exit asked for, the index starts no provider call. The recall
@@ -5684,16 +5741,20 @@ def test_shutdown_stops_the_embedder_at_the_signal_and_replays_after_restart(
             headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
         ).json()
         (fact,) = remembered["result"]["fact_ids"]
-        _wait(calls.exists)
+        _wait(lambda: calls.exists() and calls.read_text().endswith("\n"))
         body = json.dumps(_recall("teal")).encode()
         recall = socket.create_connection(("127.0.0.1", port))
         recall.sendall(
             b"POST /memory/v2/recall HTTP/1.1\r\nHost: cairn\r\n"
             + f"Authorization: Bearer {token}\r\n".encode()
             + b"Content-Type: application/json\r\nAccept: application/json\r\n"
+            + b"Expect: 100-continue\r\n"
             + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body[:8]
         )
+        # The server has the request: a signal before that would drop it.
+        recall.settimeout(30)
+        assert recall.recv(65536).startswith(b"HTTP/1.1 100")
+        recall.sendall(body[:8])
         signalled = time.monotonic()
         server.send_signal(signal.SIGTERM)
         stalled_until = float(calls.read_text().split()[0]) + 10
@@ -5727,6 +5788,138 @@ def test_shutdown_stops_the_embedder_at_the_signal_and_replays_after_restart(
             await _soon(lambda: fact in _indexed(admin))
 
     anyio.run(restart)
+    lease_free(database)
+
+
+# Run in a child process: ``cairn serve`` with a delivery pass held on its
+# thread, in the embedder's batch for a fact holding "slow", until CONTROL/go
+# exists. The pass then gives a teardown that did not wait for it one second
+# to release the store before it ends. CONTROL/events has the order.
+_SERVE_WITH_A_HELD_PASS = """
+import os, sys, threading, time
+from pathlib import Path
+from cairn.projection import pg_index
+from cairn.runtime import cli, ownership
+
+control = Path(os.environ["CONTROL"])
+released = threading.Event()
+embed = pg_index.DeterministicEmbedder.create_batch
+release = ownership.Owner.release
+
+def note(event):
+    with (control / "events").open("a") as log:
+        log.write(event + "\\n")
+
+async def create_batch(self, texts, /):
+    if any("slow" in text for text in texts):
+        note("pass held")
+        while not (control / "go").exists():
+            time.sleep(0.02)
+        released.wait(1)
+        note("pass ended")
+    return await embed(self, texts)
+
+def recorded_release(self):
+    note("store released")
+    released.set()
+    release(self)
+
+pg_index.DeterministicEmbedder.create_batch = create_batch
+ownership.Owner.release = recorded_release
+sys.exit(cli.main(["serve", "--config", sys.argv[1]]))
+"""
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("first", "status"), [(signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, 0)]
+)
+def test_a_forced_exit_still_tears_down_after_the_delivery_pass(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    first: signal.Signals,
+    status: int,
+) -> None:
+    """A SIGINT while uvicorn drains connections forces the exit, on a real
+    ``cairn serve``. After either first signal the lifespan still tears
+    down, and releases the store only once the delivery pass has left its
+    thread. The request in flight holds the drain, so only the SIGINT ends
+    it: the 100 shows that the application is waiting for its body, the
+    closed listener that uvicorn has begun its shutdown."""
+    control = tmp_path / "control"
+    control.mkdir()
+    events = control / "events"
+    events.touch()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = _semantic_config(tmp_path, database.app).model_copy(
+        update={"http": HttpConfig(host="127.0.0.1", port=port)}
+    )
+    token = _bootstrap(config, database)
+    base = f"http://127.0.0.1:{port}"
+
+    def refused() -> bool:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        except ConnectionError:
+            return True
+        return False
+
+    log = (tmp_path / "server.log").open("w")
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _SERVE_WITH_A_HELD_PASS,
+            _config_file(config, tmp_path),
+        ],
+        env={**os.environ, "CONTROL": str(control)},
+        stdout=log,
+        stderr=log,
+    )
+    try:
+        _wait(lambda: _ready(base))
+        httpx.post(
+            f"{base}/memory/v2/remember",
+            json={
+                "scope": MEMORY_SCOPE,
+                "classification": "internal",
+                "facts": [{"body": "The slow colour is teal."}],
+            },
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Idempotency-Key": str(uuid.uuid4()),
+            },
+        ).raise_for_status()
+        _wait(lambda: "pass held" in events.read_text())
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as recall:
+            recall.sendall(
+                b"POST /memory/v2/recall HTTP/1.1\r\nHost: cairn\r\n"
+                + f"Authorization: Bearer {token}\r\n".encode()
+                + b"Content-Type: application/json\r\n"
+                + b"Expect: 100-continue\r\nContent-Length: 100\r\n\r\n"
+            )
+            assert recall.recv(65536).startswith(b"HTTP/1.1 100")
+            server.send_signal(first)
+            _wait(refused)
+            server.send_signal(signal.SIGINT)
+            (control / "go").touch()
+            returned = server.wait(60)
+    finally:
+        server.kill()
+        server.wait()
+        log.close()
+    logged = (tmp_path / "server.log").read_text()
+    assert events.read_text().splitlines() == [
+        "pass held",
+        "pass ended",
+        "store released",
+    ], logged
+    assert '"event": "runtime_stopped"' in logged
+    assert returned == status
+    assert len(_rows(admin)) == 1  # interrupted, and still owed
     lease_free(database)
 
 
@@ -5829,6 +6022,42 @@ def test_staging_refuses_while_a_server_holds_the_lease(
         if "status" in line
     ]
     assert refusals == [{"status": "error", "code": "already_locked"}]
+
+
+@pytest.mark.postgres
+def test_the_index_commands_run_on_custody_that_verification_refuses(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """They repair derived state and do not verify the catalogue, so a finding
+    there does not stop them."""
+    config = _semantic_config(tmp_path, database.app)
+    token = _bootstrap(config, database)
+
+    async def index_one() -> None:
+        application = await _serving(config, database)
+        async with LifespanManager(application), _client(application) as client:
+            facts.extend(await _remember(client, token, "rest", "colour sky"))
+            await _soon(lambda: _indexed(admin) == set(facts))
+        await anyio.to_thread.run_sync(lease_free, database)
+
+    facts: list[str] = []
+    anyio.run(index_one)
+    admin.execute("SET session_replication_role = replica")
+    admin.execute(
+        "UPDATE cairn.facts SET trust = 'validated' WHERE fact_id = %s", (facts[0],)
+    )
+    path = _config_file(config, tmp_path)
+    capsys.readouterr()
+    assert cli.main(["verify", "--config", path]) == 4
+    refused = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert refused["code"] == "custody_binding_mismatch"
+    assert cli.main(["rebuild-index", "--config", path]) == 0
+    assert json.loads(capsys.readouterr().out)["queued"] == 1
+    assert [row[0] for row in _rows(admin)] == facts
+    assert cli.main(["repair-index", "--config", path]) == 0
 
 
 @pytest.mark.postgres

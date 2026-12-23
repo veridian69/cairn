@@ -39,10 +39,11 @@ from unittest.mock import MagicMock, Mock
 from uuid import UUID, uuid4
 
 import httpx2
-import psycopg
 import pytest
+from support.tamper import connect as pg_connect
 
 import cairn.authority.memory as memory_module
+import cairn.projection.embedding as embedding_module
 import cairn.projection.pg_index as pg_index
 from cairn.authority import descriptor_cache, recall_pipeline, semantic_ranking
 from cairn.authority.gate import Actor
@@ -57,7 +58,10 @@ from cairn.authority.memory_page_types import (
 )
 from cairn.authority.memory_pages import CairnMemoryPages
 from cairn.authority.memory_types import Recall, RecallOmitted, RecallResult
+from cairn.authority.mutations import CairnAuthority
 from cairn.authority.recall_snapshots import SnapshotStore
+from cairn.authority.retrieval import RetrievalResult, Retrieve
+from cairn.catalogue import descriptors as descriptor_rules
 from cairn.catalogue.audit import (
     Classification,
     Outcome,
@@ -102,6 +106,7 @@ from cairn.projection.embedding import (
     CompatibleEmbedding,
     EmbeddingCode,
     EmbeddingError,
+    Forbidden,
     OpenAIEmbedding,
 )
 from cairn.projection.fact_vectors import FactVectorError, quantize_unit
@@ -335,9 +340,7 @@ class World:
     def admin(self, sql: str, *parameters: Any) -> list[tuple[Any, ...]]:
         """The bootstrap superuser, triggers off, each statement committed."""
         if self.connection is None:
-            self.connection = psycopg.connect(
-                self.database.conninfo().reveal(), autocommit=True
-            )
+            self.connection = pg_connect(self.database.conninfo(), autocommit=True)
             self.connection.execute("SET session_replication_role = replica")
             path = SEARCH_PATH.format("public")
             self.connection.execute(f"SET search_path = {path}")
@@ -497,7 +500,7 @@ def test_a_fact_without_rows_is_missed_while_its_partition_stays_graded(
         assert index.project(state(fact, body)) == FactProjected()
     ((valid, count, grades),) = graded(index, "colour").values()
     assert (valid, count, set(grades)) == (True, 2, {sky, sea})
-    assert set(index.search("colour", 10, (key(),))) == {sky, sea}
+    assert set(index.search("colour", 10, (key(),), **_CURRENT)) == {sky, sea}
     # The missing fact would be found: indexed, it joins the same envelope.
     assert index.project(state(sun, bodies[2])) == FactProjected()
     assert graded(index, "colour")[key()][:2] == (True, 3)
@@ -553,7 +556,10 @@ def test_a_stalled_query_raises_within_the_wait_and_its_call_ends_by_itself(
     def graded_search(query: str, limit: int, keys: tuple[str, ...]) -> object:
         return index.search_with_evidence(query, limit, keys, frozenset())
 
-    for n, search in enumerate((graded_search, index.search)):
+    def plain_search(query: str, limit: int, keys: tuple[str, ...]) -> object:
+        return index.search(query, limit, keys, **_CURRENT)
+
+    for n, search in enumerate((graded_search, plain_search)):
         started = time.monotonic()
         with pytest.raises((SemanticEvidenceError, PostgresIndexError)) as raised:
             search("stalled", 10, (key(),))
@@ -614,21 +620,21 @@ def test_each_query_wait_is_recorded_for_the_request_and_nothing_else(
     token = QUERY_EMBEDDING_WAITS.set(waits)
     try:
         with pytest.raises(PostgresIndexError, match="query_embedding_unavailable"):
-            index.search("stalled", 10, (key(),))
+            index.search("stalled", 10, (key(),), **_CURRENT)
         index._query_wait = 30.0  # answered at once: released in the wait
-        assert index.search("answered", 10, (key(),)) == ()
+        assert index.search("answered", 10, (key(),), **_CURRENT) == ()
         for thread in index._query_threads:
             thread.join(5)
         index._query_slots = threading.BoundedSemaphore(1)
         index._query_slots.acquire()  # no place free: refused before a wait
         with pytest.raises(PostgresIndexError, match="query_embedding_busy"):
-            index.search("busy", 10, (key(),))
+            index.search("busy", 10, (key(),), **_CURRENT)
     finally:
         QUERY_EMBEDDING_WAITS.reset(token)
     assert waits == [250.0, 125.0]
     assert order == ["clock", "wait", "woke", "clock"] * 2
     index._query_slots.release()
-    assert index.search("outside a request", 10, (key(),)) == ()
+    assert index.search("outside a request", 10, (key(),), **_CURRENT) == ()
     assert waits == [250.0, 125.0]
 
 
@@ -665,7 +671,7 @@ def test_a_vector_ready_before_the_wait_is_still_recorded_as_a_wait(
     waits: list[float] = []
     token = QUERY_EMBEDDING_WAITS.set(waits)
     try:
-        assert index.search("ready", 10, (key(),)) == ()
+        assert index.search("ready", 10, (key(),), **_CURRENT) == ()
     finally:
         QUERY_EMBEDDING_WAITS.reset(token)
     assert ready == [True]
@@ -702,7 +708,7 @@ def test_with_four_calls_outstanding_a_fifth_query_falls_back_at_once(
     for _ in range(2):  # while the four wait, and after they gave up
         started = time.monotonic()
         with pytest.raises(PostgresIndexError, match="query_embedding_busy"):
-            index.search("fifth", 10, (key(),))
+            index.search("fifth", 10, (key(),), **_CURRENT)
         assert time.monotonic() - started < 0.1
         for thread in threads:
             thread.join(5)
@@ -712,7 +718,7 @@ def test_with_four_calls_outstanding_a_fifth_query_falls_back_at_once(
     pair.query.release.set()
     for _ in range(4):
         assert released.acquire(timeout=5)
-    assert index.search("released", 10, (key(),)) == ()
+    assert index.search("released", 10, (key(),), **_CURRENT) == ()
 
 
 def test_close_closes_the_embedder_only_after_a_held_query_ends(world: World) -> None:
@@ -741,7 +747,7 @@ def test_a_thread_that_cannot_start_gives_its_place_back_once(
     with monkeypatch.context() as patched:
         patched.setattr(threading.Thread, "start", _refuse_start)
         with pytest.raises(PostgresIndexError) as refused:
-            index.search("refused", 10, (key(),))
+            index.search("refused", 10, (key(),), **_CURRENT)
     assert (refused.value.args, pair.query.calls) == (
         ("query_embedding_unavailable",),
         0,
@@ -754,7 +760,7 @@ def test_a_thread_that_cannot_start_gives_its_place_back_once(
         thread.start()
     pair.query.wait_running(4)  # four places were free
     with pytest.raises(PostgresIndexError) as busy:
-        index.search("fifth", 10, (key(),))
+        index.search("fifth", 10, (key(),), **_CURRENT)
     assert busy.value.args == ("query_embedding_busy",)  # and no fifth
     pair.query.release.set()
     for thread in [*threads, *index._query_threads]:
@@ -788,7 +794,7 @@ def test_a_query_arriving_while_close_joins_is_refused_as_closed(
         closing.start()
         assert joining.wait(5)
         with pytest.raises(PostgresIndexError) as refused:
-            index.search("arrives during close", 10, (key(),))
+            index.search("arrives during close", 10, (key(),), **_CURRENT)
         assert (refused.value.args, pair.query.calls) == (("index_closed",), 1)
         pair.query.release.set()
         closing.join(5)
@@ -821,7 +827,7 @@ def test_close_returns_only_after_a_late_worker_has_exited(
     index = world.index(pair)
     answers: list[object] = []
     caller = threading.Thread(
-        target=lambda: answers.append(index.search("late", 10, (key(),))),
+        target=lambda: answers.append(index.search("late", 10, (key(),), **_CURRENT)),
         daemon=True,
     )
     caller.start()
@@ -865,9 +871,9 @@ def test_close_waits_for_an_older_worker_after_a_newer_one_has_run(
     monkeypatch.setattr(pg_index, "_QueryCall", FirstHeldCall)
     pair = Pair()
     index = world.index(pair)
-    assert index.search("first", 10, (key(),)) == ()
+    assert index.search("first", 10, (key(),), **_CURRENT) == ()
     assert answered.wait(5)
-    assert index.search("second", 10, (key(),)) == ()
+    assert index.search("second", 10, (key(),), **_CURRENT) == ()
     first, second = workers
     second.join(5)
     assert (first.is_alive(), second.is_alive()) == (True, False)
@@ -886,7 +892,7 @@ def _refuse_start(thread: threading.Thread) -> None:
 
 def _ignore(index: PostgresIndex, query: str) -> None:
     with contextlib.suppress(PostgresIndexError):
-        index.search(query, 10, (key(),))
+        index.search(query, 10, (key(),), **_CURRENT)
 
 
 # --- Ruling 7: the shutdown check (design note 2b, decision 1) -----------------
@@ -970,7 +976,7 @@ def test_same_space_stale_or_wrong_width_rows_are_not_scored(world: World) -> No
         world.rows(index, world.fact(body), body, vector, identity=identity)
 
     assert index.start() is None
-    assert index.search("query", 10, (key(),)) == (good,)
+    assert index.search("query", 10, (key(),), **_CURRENT) == (good,)
     evidence = index.search_with_evidence("query", 10, (key(),), everyone())
     assert evidence.candidate_ids == (good,)
     assert [
@@ -1360,7 +1366,7 @@ def test_another_identity_is_not_scored_and_is_repaired(world: World) -> None:
     assert test_index.project(state(theirs, "harbour walls")) == FactProjected()
     assert production.project(state(ours, "harbour lights")) == FactProjected()
     assert graded(production, "harbour") == {key(): (True, 1, [ours])}
-    assert production.search("harbour", 10, (key(),)) == (ours,)
+    assert production.search("harbour", 10, (key(),), **_CURRENT) == (ours,)
     assert graded(test_index, "harbour") == {key(): (True, 1, [theirs])}
     audit = production.coverage_audit(key())
     assert audit.present == {str(ours), str(theirs)}
@@ -1560,6 +1566,29 @@ def test_recall_restricted_pooled_hits_cannot_use_visible_slots(
     ] == [(visible, 1_000_000)]
 
 
+@contextmanager
+def _scoring_all(world: World, index: PostgresIndex) -> Iterator[list[int]]:
+    """The index scoring every fact in scope: each scoring statement is sent
+    without its clearance, trust and time conditions, by the superuser. What
+    a caller then sees is decided by the authority's admission alone. Yields
+    each statement's row count."""
+    graded, counted = index._graded, []
+
+    class Whole:
+        def execute(self, sql: str, parameters: tuple[Any, ...]) -> Any:
+            whole, cut, _ = sql.partition(" AND f.classification IN ")
+            assert cut
+            rows = world.admin(whole, *parameters[: whole.count("?")])
+            counted.append(len(rows))
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            index, "_graded", lambda _, *rest: graded(cast(Any, Whole()), *rest)
+        )
+        yield counted
+
+
 _EXCLUSIONS = ["clearance", "trust", "future", "expired", "invalidated", "recorded"]
 
 
@@ -1709,14 +1738,80 @@ def test_excluded_grades_cannot_displace_a_readable_grade_from_a_saturated_pool(
         world.rows(index, fact, "antenna", E0, pooled=ZERO)
         excluded.append(fact)
     # The excluded facts are graded, and outscore the readable one, when
-    # nothing is excluded; the request's admitted set leaves it alone.
-    unfiltered = index.search_with_evidence(query, 256, (key(),), everyone())
-    assert unfiltered.partitions[0].eligible_count == crowd + 1
-    assert readable not in {g.fact_id for g in unfiltered.partitions[0].grades}
-    crowded, crowded_audit = answers()
-    assert crowded == alone
-    assert repr(crowded) == repr(alone)
-    assert crowded_audit == audited
+    # nothing is excluded; the request's admitted set leaves it alone, even
+    # when the statements score them.
+    with _scoring_all(world, index):
+        unfiltered = index.search_with_evidence(query, 256, (key(),), everyone())
+        assert unfiltered.partitions[0].eligible_count == crowd + 1
+        assert readable not in {g.fact_id for g in unfiltered.partitions[0].grades}
+        admitted_alone = answers()
+    for crowded, crowded_audit in (admitted_alone, answers()):
+        assert crowded == alone
+        assert repr(crowded) == repr(alone)
+        assert crowded_audit == audited
+
+
+def _asserted(world: World, fact: UUID, author: UUID) -> None:
+    """The assertion ``fact`` came from, by ``author``."""
+    world.admin(
+        "INSERT INTO assertions (assertion_id, realm_id, scope_segments, "
+        "classification, source_type, principal_id, recorded_at) "
+        "SELECT assertion_id, realm_id, scope_segments, classification, "
+        "'agent-claim', ?, recorded_at FROM facts WHERE fact_id = ?",
+        str(author), str(fact),
+    )  # fmt: skip
+
+
+def test_another_authors_grades_cannot_displace_a_listed_authors_fact(
+    world: World, recall_actor: Actor
+) -> None:
+    """The author filter comes before the vector cut: more than
+    ``GRADE_LIMIT`` better graded facts of another author hide the wanted
+    fact without it, and change nothing at all with it."""
+    index = _fixed(world)
+    wanted, author, other = world.fact("téléscope"), uuid4(), uuid4()
+    _asserted(world, wanted, author)
+    world.rows(index, wanted, "téléscope", NEAR, pooled=ZERO)
+    memory = CairnMemory(
+        world.store,
+        world.transactions(),
+        lambda: NOW,
+        uuid4,
+        SecretScreen(),
+        semantic_evidence=index,
+    )
+    scope, query, cid = Scope(REALM, ()), "orbital", uuid4()
+
+    def answers(*authors: UUID) -> tuple[RecallResult, RecallPageResult]:
+        listed = frozenset(authors)
+        found = memory.recall(
+            recall_actor,
+            Recall(scope, query, source_principals=listed),
+            correlation_id=cid,
+        )
+        page = CairnMemoryPages(memory, SnapshotStore()).recall_page(
+            recall_actor,
+            RecallPage(scope, query, source_principals=listed),
+            correlation_id=cid,
+        )
+        assert isinstance(found, RecallResult) and not found.semantic_degraded
+        assert isinstance(page, RecallPageResult) and not page.semantic_degraded
+        return found, page
+
+    alone = answers(author)
+    assert [h.fact.fact_id for h in alone[0].hits] == [wanted]
+    assert [h.memory.fact.fact_id for h in alone[1].hits] == [wanted]
+    for _ in range(GRADE_LIMIT + 44):
+        fact = world.fact("antenna")
+        _asserted(world, fact, other)
+        world.rows(index, fact, "antenna", E0, pooled=ZERO)
+    whole = memory.recall(
+        recall_actor, Recall(scope, query, budget=1 << 20), correlation_id=cid
+    )
+    assert isinstance(whole, RecallResult)
+    assert len(whole.hits) + whole.omitted.not_returned == GRADE_LIMIT
+    assert wanted not in {h.fact.fact_id for h in whole.hits}
+    assert answers(author) == alone
 
 
 @pytest.mark.parametrize("crowd", [GRADE_LIMIT, 600])
@@ -1794,12 +1889,15 @@ def test_excluded_pooled_grades_and_words_move_no_visible_score_or_order(
         fact = _excluded(world, "orbital orbital orbital", exclusion)
         world.rows(index, fact, "orbital orbital orbital", E0, pooled=E0)
         excluded.append(fact)
-    # Unfiltered, the excluded facts take every pooled place.
-    unfiltered = index.search_with_evidence(query, 256, (key(),), everyone())
-    assert {g.fact_id for g in unfiltered.pooled} <= set(excluded)
-    crowded, crowded_audit = answers()
-    assert crowded == alone
-    assert crowded_audit == audited
+    # Unfiltered, the excluded facts take every pooled place, and admission
+    # still leaves them out when the statements score them.
+    with _scoring_all(world, index):
+        unfiltered = index.search_with_evidence(query, 256, (key(),), everyone())
+        assert {g.fact_id for g in unfiltered.pooled} <= set(excluded)
+        admitted_alone = answers()
+    for crowded, crowded_audit in (admitted_alone, answers()):
+        assert crowded == alone
+        assert crowded_audit == audited
 
 
 def _described_with_rows(
@@ -1908,7 +2006,9 @@ def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order
             _unit(cosine),
         )  # fmt: skip
         readable.append(fact)
-    _derived_row(world, readable[2], "recipe-a", "satellite note", ("Which note?",))
+    _derived_row(
+        world, readable[2], "descriptors/v1", "satellite note", ("Which note?",)
+    )
     memory = CairnMemory(
         world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
         semantic_evidence=index,
@@ -1977,7 +2077,7 @@ def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order
             ("Which orbital satellite orbital is meant?",), E0, ("orbital-7",),
         )  # fmt: skip
         _derived_row(
-            world, fact, "recipe-a", "orbital satellite orbital",
+            world, fact, "descriptors/v1", "orbital satellite orbital",
             ("Where is the orbital satellite?",), ("orbital-7",),
         )  # fmt: skip
         excluded.append(fact)
@@ -2039,7 +2139,7 @@ def test_parsed_descriptors_are_cached_without_changing_any_answer(
     )  # fmt: skip
     world.admin(
         "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, "
-        "descriptor, recorded_at) VALUES (?, 'recipe-a', ?, ?, ?)",
+        "descriptor, recorded_at) VALUES (?, 'descriptors/v1', ?, ?, ?)",
         str(facts[1]), str(recall_actor.principal_id),
         canonical_bytes(document("orbital note", ("Where is the orbital note?",), None)),
         AT,
@@ -2120,7 +2220,9 @@ def test_descriptors_are_read_and_rank_on_the_fused_v2_path_alone(
         world, index, facts[0], "orbital satellite", ("Which orbital satellite?",),
         _unit(0.5), ("svc-7", "ISSUE 7"),
     )  # fmt: skip
-    _derived_row(world, facts[0], "recipe-a", "satellite orbit", (), ("orbital-7",))
+    _derived_row(
+        world, facts[0], "descriptors/v1", "satellite orbit", (), ("orbital-7",)
+    )
     sources: dict[str, dict[str, Any]] = {
         "fused/v2": {"semantic_evidence": index},
         "no source": {},
@@ -2176,11 +2278,16 @@ def test_descriptors_are_read_and_rank_on_the_fused_v2_path_alone(
 
 
 def test_a_source_repeating_another_adds_no_descriptor_text(
-    world: World, recall_actor: Actor
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A derived descriptor whose subject and questions equal the author's
     counts once: every answer equals the answer without the copy. One that
     differs does count, so the comparison can tell."""
+    monkeypatch.setattr(
+        descriptor_rules,
+        "DERIVED_RECIPES",
+        frozenset({"descriptors/v1", "descriptors/v2"}),
+    )
     index = _fixed(world)
     facts = []
     for n, body in enumerate(("first plain body", "second plain body")):
@@ -2205,12 +2312,63 @@ def test_a_source_repeating_another_adds_no_descriptor_text(
 
     alone = answers()
     _derived_row(
-        world, facts[0], "recipe-a", "orbital satellite",
+        world, facts[0], "descriptors/v1", "orbital satellite",
         ("Which orbital satellite?",), ("orbital-9",),
     )  # fmt: skip
     assert answers() == alone
-    _derived_row(world, facts[0], "recipe-b", "orbital orbital", ("Which orbital?",))
+    _derived_row(
+        world, facts[0], "descriptors/v2", "orbital orbital", ("Which orbital?",)
+    )
     assert answers() != alone
+
+
+def test_ranking_reads_derived_rows_of_known_recipes_only(
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row of a recipe this release does not know moves no answer, as the
+    verifier refuses it; with known recipes alone, every answer equals the
+    one that reading every recipe gives."""
+    index = _fixed(world)
+    facts = []
+    for n, body in enumerate(("first plain body", "second plain body")):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(0.3 + n / 10))
+        facts.append(fact)
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    cid = UUID(int=543, version=4)
+
+    def answers() -> str:
+        return repr([
+            memory.recall(recall_actor, Recall(Scope(REALM, ()), q), correlation_id=cid)
+            for q in ("orbital", "orbital satellite", "orbital-7")
+        ])  # fmt: skip
+
+    class EveryRecipe:
+        def __contains__(self, _: object) -> bool:
+            return True
+
+    def reading_every_recipe() -> str:
+        with monkeypatch.context() as patch:
+            patch.setattr(descriptor_rules, "DERIVED_RECIPES", EveryRecipe())
+            return answers()
+
+    bare = answers()
+    _derived_row(
+        world, facts[0], "descriptors/v1", "orbital satellite",
+        ("Which orbital satellite?",), ("orbital-7",),
+    )  # fmt: skip
+    known = answers()
+    assert known != bare
+    assert known == reading_every_recipe()
+    _derived_row(
+        world, facts[1], "made-up/v9", "orbital satellite orbital",
+        ("Where is the orbital satellite?",), ("orbital-7",),
+    )  # fmt: skip
+    assert answers() == known
+    assert reading_every_recipe() != known
 
 
 def test_without_an_admitted_set_the_index_fails_closed(world: World) -> None:
@@ -2223,6 +2381,308 @@ def test_without_an_admitted_set_the_index_fails_closed(world: World) -> None:
     (envelope,) = index.search_with_evidence("q", 256, (key(),), frozenset()).partitions
     assert envelope == PartitionGrades(key(), True, 0, ())
     assert graded(index, "q") == {key(): (True, 1, [fact])}
+
+
+# Every classification and trust class, current at the tests' own time.
+_CURRENT: dict[str, Any] = {
+    "classifications": frozenset(Classification),
+    "trust": frozenset(TrustClass),
+    "at": NOW,
+}
+_LATER = "2026-11-30T12:00:00.000001Z"
+
+
+def _mixed(world: World, index: PostgresIndex) -> tuple[list[UUID], list[UUID]]:
+    """Facts a reader cleared for internal, asking for validated ones, may
+    read at ``NOW``, and facts each excluded for one reason alone, times on
+    their boundaries. Every excluded fact outscores every readable one."""
+    now = canonical_timestamp(NOW)
+    readable: list[UUID] = []
+    hidden: list[UUID] = []
+
+    def add(admitted: bool, *change: str, level: str = "internal") -> UUID:
+        body = f"orbital note {world.numbered}"
+        fact = world.fact(body, classification=level)
+        for column, value in zip(change[::2], change[1::2], strict=True):
+            world.admin(
+                f"UPDATE facts SET {column} = ? WHERE fact_id = ?", value, str(fact)
+            )
+        vector = _unit(0.8 - world.numbered / 100) if admitted else E0
+        world.rows(index, fact, body, vector, pooled=vector)
+        (readable if admitted else hidden).append(fact)
+        return fact
+
+    def invalidate(fact: UUID, at: str) -> None:
+        world.admin(
+            "INSERT INTO fact_invalidations (fact_id, invalidated_at, "
+            "principal_id, superseded_by, reason) VALUES (?, ?, ?, NULL, ?)",
+            str(fact), at, str(uuid4()), b"withdrawn",
+        )  # fmt: skip
+
+    add(True)
+    add(True, level="public")
+    add(True, "recorded_at", now)
+    add(True, "valid_from", now)
+    add(True, "valid_to", _LATER)
+    invalidate(add(True), _LATER)
+    add(False, level="restricted")
+    add(False, "trust", "candidate")
+    add(False, "trust", "failed-approach")
+    add(False, "recorded_at", _LATER)
+    add(False, "valid_from", _LATER)
+    add(False, "valid_to", now)
+    invalidate(add(False), now)
+    return readable, hidden
+
+
+_VALIDATED = frozenset({TrustClass.VALIDATED})
+
+
+def test_only_facts_the_caller_may_read_are_scored(
+    world: World, recall_actor: Actor
+) -> None:
+    """Both scoring statements return exactly the facts the authority's own
+    rule admits, so none that it refuses costs a distance, and the chunk
+    subquery, which computes them, runs once for each admitted fact."""
+    index = _fixed(world)
+    readable, hidden = _mixed(world, index)
+    recording, memory = _recording_memory(world, index)
+    result = memory.recall(
+        recall_actor,
+        Recall(Scope(REALM, ()), "q", trust_filters=_VALIDATED, relevant_only=False),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    assert {hit.fact.fact_id for hit in result.hits} == set(readable)
+    scoring = [(q, p) for q, p in recording.bound if q.startswith(_SCORING)]
+    assert len(scoring) == 2
+    for sql, parameters in scoring:
+        rows = world.admin(sql, *parameters)
+        assert {row[0] for row in rows} == {str(fact) for fact in readable}
+    ((plan,),) = world.admin(
+        f"EXPLAIN (ANALYZE, FORMAT JSON) {scoring[0][0]}", *scoring[0][1]
+    )
+    nodes, loops = [plan[0]["Plan"]], []
+    while nodes:
+        node = nodes.pop()
+        nodes += node.get("Plans", [])
+        if node.get("Parent Relationship") == "SubPlan" and "Aggregate" in str(
+            node["Node Type"]
+        ):
+            loops.append(node["Actual Loops"])
+    assert loops == [len(readable)] and hidden
+
+
+@pytest.mark.parametrize("trust", [_VALIDATED, frozenset[TrustClass]()])
+def test_scoring_readable_facts_alone_changes_no_answer(
+    world: World, recall_actor: Actor, trust: frozenset[TrustClass]
+) -> None:
+    """Recall's and recall-page's whole answers, order and scores included,
+    equal those over statements that score every fact in scope, and hold no
+    fact the caller may not read either way: admission alone decides."""
+    index = _fixed(world)
+    readable, hidden = _mixed(world, index)
+    allowed = set(readable) | ({hidden[1], hidden[2]} if not trust else set())
+    _, memory = _recording_memory(world, index)
+
+    def answers() -> str:
+        found: list[Any] = []
+        cid = UUID(int=77, version=4)
+        for query in ("q", "orbital note"):
+            for relevant_only in (True, False):
+                common: dict[str, Any] = {
+                    "trust_filters": trust, "relevant_only": relevant_only,
+                }  # fmt: skip
+                recalled = memory.recall(
+                    recall_actor,
+                    Recall(Scope(REALM, ()), query, **common),
+                    correlation_id=cid,
+                )
+                assert isinstance(recalled, RecallResult)
+                assert not recalled.semantic_degraded
+                assert {hit.fact.fact_id for hit in recalled.hits} == allowed
+                paged = CairnMemoryPages(memory, SnapshotStore()).recall_page(
+                    recall_actor,
+                    RecallPage(Scope(REALM, ()), query, **common),
+                    correlation_id=cid,
+                )
+                assert isinstance(paged, RecallPageResult)
+                found += [recalled, paged]
+        return repr(found)
+
+    filtered = answers()
+    with _scoring_all(world, index) as scored:
+        assert answers() == filtered
+    assert set(scored) == {len(readable) + len(hidden)}
+
+
+def _retrieving(
+    world: World, index: PostgresIndex, now: datetime = NOW
+) -> CairnAuthority:
+    return CairnAuthority(
+        world.store,
+        world.transactions(),
+        lambda: now,
+        uuid4,
+        exact_evidence_enabled=False,
+        screen=SecretScreen(),
+        index=index,
+    )
+
+
+@pytest.mark.parametrize("historic", [False, True], ids=["now", "as-of"])
+@pytest.mark.parametrize("exclusion", _EXCLUSIONS)
+def test_excluded_facts_cannot_take_a_place_in_retrieve(
+    world: World, recall_actor: Actor, exclusion: str, historic: bool
+) -> None:
+    """More excluded facts than the limit, all scoring above a readable fact
+    that only its vector finds: ``retrieve`` answers and audits as it does
+    without them. The time is the request's ``as_of``, not the clock."""
+    index = _fixed(world)
+    authority = _retrieving(world, index, NOW + timedelta(days=60 * historic))
+    readable = world.fact("téléscope")
+    world.rows(index, readable, "téléscope", NEAR)
+    budget, excluded = 16, list[UUID]()
+
+    def answer() -> tuple[object, list[Any]]:
+        (since,) = world.admin("SELECT coalesce(max(sequence), 0) FROM audit_events")[0]
+        found = authority.retrieve(
+            recall_actor,
+            Retrieve(
+                Scope(REALM, ()), "orbital", budget, as_of=NOW if historic else None
+            ),
+            correlation_id=uuid4(),
+        )
+        return found, _disclosed(world, since, [readable, *excluded])
+
+    alone = answer()
+    assert isinstance(alone[0], RetrievalResult)
+    assert [hit.fact_id for hit in alone[0].hits] == [readable]
+    for _ in range(budget + 1):
+        fact = _excluded(world, "antenna", exclusion)
+        world.rows(index, fact, "antenna", E0)
+        excluded.append(fact)
+    assert answer() == alone
+
+
+def test_retrieve_search_compares_an_early_year_at_the_stored_width(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Times are compared as text: the year 999 is before 2026, and a fact
+    recorded in 998 is its only candidate, also where Python writes the year
+    without its zero, as it does before 3.14."""
+    monkeypatch.setattr(
+        "cairn.projection.pg_index.canonical_timestamp",
+        lambda value: canonical_timestamp(value).lstrip("0"),
+    )
+    index = _fixed(world)
+    recent, early = world.fact("antenna"), world.fact("téléscope")
+    world.rows(index, recent, "antenna", E0)
+    world.rows(index, early, "téléscope", NEAR)
+    world.admin(
+        "UPDATE facts SET recorded_at = ? WHERE fact_id = ?",
+        "0998-01-01T00:00:00.000000Z",
+        str(early),
+    )
+    asked = _CURRENT | {"at": datetime(999, 1, 1, tzinfo=UTC)}
+    assert index.search("q", 10, (key(),), **asked) == (early,)
+
+
+def test_retrieve_search_cuts_over_readable_facts_in_an_unchanged_order(
+    world: World,
+) -> None:
+    """At every limit the search returns the readable facts best first, as
+    it does once the excluded ones, which all outscore them, are gone."""
+    index = _fixed(world)
+    readable, hidden = _mixed(world, index)
+
+    def found() -> list[tuple[UUID, ...]]:
+        return [
+            index.search(
+                "q",
+                limit,
+                (key(),),
+                classifications=frozenset(
+                    {Classification.PUBLIC, Classification.INTERNAL}
+                ),
+                trust=_VALIDATED,
+                at=NOW,
+            )
+            for limit in range(1, len(readable) + 2)
+        ]
+
+    crowded = found()
+    assert crowded == [tuple(readable[:n]) for n in range(1, len(readable) + 2)]
+    for fact in hidden:
+        world.admin("DELETE FROM fact_state WHERE fact_id = ?", str(fact))
+    assert found() == crowded
+
+
+@pytest.mark.parametrize("change", ["raised", "lowered"])
+def test_a_clearance_that_changes_before_retrieve_searches(
+    world: World,
+    recall_actor: Actor,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The search is told the admitting read's clearance and the disclosure
+    read decides. One raised in between brings no fact by its vector until
+    the next request; one lowered discloses nothing above it, and the next
+    search no longer proposes such a fact."""
+    grant = str(uuid4())
+
+    def raise_clearance() -> None:
+        world.admin(
+            "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
+            "operations, read_clearance, write_classifications, created_at) "
+            "VALUES (?, ?, ?, '[]', '[\"retrieve\"]', 'restricted', '[]', ?)",
+            grant, str(recall_actor.principal_id), REALM, AT,
+        )  # fmt: skip
+
+    def lower_clearance() -> None:
+        world.admin(
+            "INSERT INTO grant_revocations (grant_id, revoked_at, reason_code) "
+            "VALUES (?, ?, 'test_revocation')",
+            grant, AT,
+        )  # fmt: skip
+
+    pending = [raise_clearance if change == "raised" else lower_clearance]
+    if change == "lowered":
+        raise_clearance()
+
+    def embedded(_: str) -> list[float]:
+        while pending:
+            pending.pop()()
+        return E0
+
+    index = world.index(Pair(query=Stub(embedded)))
+    internal = world.fact("téléscope")
+    restricted = world.fact("antenna", classification="restricted")
+    world.rows(index, internal, "téléscope", NEAR)
+    world.rows(index, restricted, "antenna", E0)
+
+    proposed: list[tuple[UUID, ...]] = []
+    search = index.search
+
+    def recorded(*args: Any, **kwargs: Any) -> tuple[UUID, ...]:
+        proposed.append(search(*args, **kwargs))
+        return proposed[-1]
+
+    monkeypatch.setattr(index, "search", recorded)
+
+    def hits() -> list[UUID]:
+        found = _retrieving(world, index).retrieve(
+            recall_actor,
+            Retrieve(Scope(REALM, ()), "orbital", 1000),
+            correlation_id=uuid4(),
+        )
+        assert isinstance(found, RetrievalResult)
+        return [hit.fact_id for hit in found.hits]
+
+    assert hits() == [internal] and not pending
+    assert hits() == ([internal, restricted] if change == "raised" else [internal])
+    before, after = (internal,), (restricted, internal)
+    assert proposed == ([before, after] if change == "raised" else [after, before])
 
 
 class _NoOffset(tzinfo):
@@ -2248,7 +2708,7 @@ def test_recorded_times_must_be_known_instants(world: World) -> None:
     world.rows(index, other, "antenna", NEAR, pooled=ZERO)
     prepared = index.prepare_evidence("q", 256, (key(),))
     with index._transactions.store.read() as connection:
-        scored = index.scored_evidence(connection, prepared)
+        scored = index.scored_evidence(connection, prepared, **_CURRENT)
     admitted = frozenset({fact, other})
     good = index.admitted_evidence(scored, admitted, {fact: NOW, other: NOW})
     assert [g.fact_id for g in good.pooled] == [fact]
@@ -2408,7 +2868,7 @@ def test_a_recall_loads_its_facts_once(
     )
     assert (
         sum(
-            sql.startswith("SELECT fact_id, realm_id, scope_segments, body")
+            sql.startswith("SELECT fact_id, realm_id, scope_segments, cairn.octets")
             for sql in sent
         )
         == 1
@@ -2587,15 +3047,13 @@ def test_a_scoring_statement_cancelled_by_the_server_answers_lexically(
     fact = world.fact("orbital relay")
     world.rows(index, fact, "orbital relay", E0, pooled=E0)
     recording, memory = _recording_memory(world, index)
-    locker = psycopg.connect(world.database.conninfo().reveal())
+    locker = pg_connect(world.database.conninfo())
     cancelled: list[bool] = []
     try:
         locker.execute("LOCK TABLE cairn_index.fact_chunk IN ACCESS EXCLUSIVE MODE")
 
         def cancel() -> None:
-            watcher = psycopg.connect(
-                world.database.conninfo().reveal(), autocommit=True
-            )
+            watcher = pg_connect(world.database.conninfo(), autocommit=True)
             try:
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline and not cancelled:
@@ -2826,8 +3284,11 @@ def test_one_envelope_per_requested_partition_within_realm_scope_and_identity(
     }
     empty = key('[{"id":"c3","kind":"project"}]')
     assert graded(index, "q", empty) == {empty: (True, 0, [])}
-    assert index.search("q", 1, (*partitions, empty)) == (root_winner, child_winner)
-    assert index.search("q", 2, (key(),)) == tuple(pooled[:2])
+    assert index.search("q", 1, (*partitions, empty), **_CURRENT) == (
+        root_winner,
+        child_winner,
+    )
+    assert index.search("q", 2, (key(),), **_CURRENT) == tuple(pooled[:2])
     index.set_coverage_verified(False)
     assert graded(index, "q")[key()] == (True, 2, [root, second])
 
@@ -2846,7 +3307,7 @@ def test_256_grades_of_more_eligible_ordered_by_score_then_fact_id(
         expected.append((-round(cosine, 6), str(fact), fact))
     ordered = [fact for *_, fact in sorted(expected)]
     assert graded(index, "q") == {key(): (True, 300, ordered[:256])}
-    assert index.search("q", 7, (key(),)) == tuple(ordered[:7])
+    assert index.search("q", 7, (key(),), **_CURRENT) == tuple(ordered[:7])
 
 
 def test_exactly_0_60_is_recalled_but_not_retrieved_and_zero_hides_no_good_chunk(
@@ -2863,7 +3324,7 @@ def test_exactly_0_60_is_recalled_but_not_retrieved_and_zero_hides_no_good_chunk
     assert scores == pytest.approx({mixed: 0.8, above: 0.6, exact: 0.6}, abs=1e-7)
     assert scores[above] > scores[exact] == 0.6
     assert evidence.candidate_ids == (mixed, above, exact)
-    assert set(index.search("q", 10, (key(),))) == {mixed, above}
+    assert set(index.search("q", 10, (key(),), **_CURRENT)) == {mixed, above}
 
 
 def test_a_fact_without_usable_chunks_is_neither_graded_nor_counted(
@@ -2957,7 +3418,7 @@ def test_recall_grades_and_retrieve_floor_agree_with_a_float64_oracle(
     order = [g.fact_id for g in evidence.partitions[0].grades]
     for first, second in zip(order, order[1:], strict=False):
         assert oracle[first] > oracle[second] - 4e-7
-    retrieved = set(index.search("q", len(pooled), (key(),)))
+    retrieved = set(index.search("q", len(pooled), (key(),), **_CURRENT))
     for fact, score in pooled.items():
         if abs(score - 0.6) > 2e-7:
             assert (fact in retrieved) == (score > 0.6), score
@@ -2970,7 +3431,7 @@ def test_a_blank_query_asks_nothing_and_reads_nothing(world: World) -> None:
     index = world.index(pair, store=recording)
     for query in ("", " \n\t "):
         assert graded(index, query, key(), key(CHILD)) == {}
-        assert index.search(query, 10, (key(),)) == ()
+        assert index.search(query, 10, (key(),), **_CURRENT) == ()
     assert (pair.query.calls, recording.reads) == (0, 0)
 
 
@@ -2983,7 +3444,7 @@ def test_lf_is_sent_as_a_space_and_a_zero_query_vector_reads_nothing(
     with pytest.raises(SemanticEvidenceError):
         index.search_with_evidence("two\nlines", 256, (key(),), everyone())
     with pytest.raises(QueryEmbeddingError) as raised:
-        index.search("two\nlines", 10, (key(),))
+        index.search("two\nlines", 10, (key(),), **_CURRENT)
     assert raised.value.args == ("vector_invalid",)
     assert (pair.query.texts, recording.reads) == (["two lines"] * 2, 0)
 
@@ -3128,7 +3589,10 @@ def test_closed_index_failure_classification(
                     index.search_with_evidence(query, 256, partitions, frozenset())
                 else:
                     index.search(
-                        query, 0 if condition == "invalid_limit" else 10, partitions
+                        query,
+                        0 if condition == "invalid_limit" else 10,
+                        partitions,
+                        **_CURRENT,
                     )
             if condition == "timeout":
                 assert pair.query.entered.wait(5)
@@ -3178,7 +3642,9 @@ def test_a_fact_at_the_maximum_scope_width_projects_and_is_found(
     found = graded(index, "deep water", *(key(scope) for scope in scopes))
     assert found[key(scopes[-1])] == (True, 1, [fact])
     assert sum(count for _, count, _ in found.values()) == 1
-    assert index.search("deep water", 5, tuple(key(s) for s in scopes)) == (fact,)
+    assert index.search("deep water", 5, tuple(key(s) for s in scopes), **_CURRENT) == (
+        fact,
+    )
 
 
 def test_clear_empties_both_tables_and_leaves_the_attic_search(world: World) -> None:
@@ -3279,9 +3745,9 @@ def test_no_query_or_query_vector_reaches_a_log_or_an_error(
     shown: list[str] = []
     for call in (
         lambda: index.search_with_evidence(query, 256, (key(),), frozenset()),
-        lambda: index.search(query, 10, (key(),)),
+        lambda: index.search(query, 10, (key(),), **_CURRENT),
         lambda: broken.search_with_evidence(query, 256, (key(),), frozenset()),
-        lambda: broken.search(query, 10, (key(),)),
+        lambda: broken.search(query, 10, (key(),), **_CURRENT),
     ):
         with pytest.raises(Exception) as raised:
             call()
@@ -3316,9 +3782,11 @@ def test_a_query_that_cannot_be_encoded_is_refused_without_its_text(
     index = world.index(pair)
     query = f"{CANARY} \udc80 lone surrogate"
     for call in (
-        lambda: index.search(query, 10, (key(),)),
+        lambda: index.search(query, 10, (key(),), **_CURRENT),
         lambda: index.search_with_evidence(query, 256, (key(),), frozenset()),
-        lambda: index.search("q", 10, (key(f'[{{"id":"{CANARY}\udc80"}}]'),)),
+        lambda: index.search(
+            "q", 10, (key(f'[{{"id":"{CANARY}\udc80"}}]'),), **_CURRENT
+        ),
     ):
         with pytest.raises((PostgresIndexError, SemanticEvidenceError)) as raised:
             call()
@@ -3487,7 +3955,7 @@ def test_production_size_timing(
         return sum(p.eligible_count for p in evidence.partitions)
 
     def plain_count() -> int:
-        return len(index.search("q", 100, requested))
+        return len(index.search("q", 100, requested, **_CURRENT))
 
     for name, call in (("graded", graded_count), ("plain", plain_count)):
         samples = []
@@ -3641,10 +4109,17 @@ def _drift_embedding(
     )
     if reply is not None:
         monkeypatch.setattr(
-            httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+            embedding_module,
+            "_http_transport",
+            lambda **_: httpx2.MockTransport(reply),
         )
     monkeypatch.setattr(pg_index, "CANARY_REQUEST_SECONDS", 0.0)
-    embedding = CompatibleEmbedding(recipe, semantic, Path("/nonexistent"))
+    embedding = CompatibleEmbedding(
+        recipe,
+        semantic,
+        Path("/nonexistent"),
+        forbidden=lambda: Forbidden(Path("/nonexistent")),
+    )
     if rounds is not None:
         monkeypatch.setattr(embedding, "canary_vectors", rounds)
     return embedding
@@ -3798,7 +4273,7 @@ def test_a_serving_check_matches_confirms_and_holds_drift(
             pg_index.EMBEDDING_DRIFT
         )
         with pytest.raises(QueryEmbeddingError) as raised:
-            index.search("quartz", 5, (f"{REALM}\n{ROOT}",))
+            index.search("quartz", 5, (f"{REALM}\n{ROOT}",), **_CURRENT)
         assert cast(Any, raised.value).code == pg_index.EMBEDDING_DRIFT
         assert QueryEmbeddingCode(pg_index.EMBEDDING_DRIFT)
 
@@ -3949,7 +4424,9 @@ def test_a_query_in_flight_when_drift_is_confirmed_falls_back_to_words(
 
         def search() -> None:
             try:
-                outcome.append(index.search("quartz", 5, (f"{REALM}\n{ROOT}",)))
+                outcome.append(
+                    index.search("quartz", 5, (f"{REALM}\n{ROOT}",), **_CURRENT)
+                )
             except Exception as error:
                 outcome.append(error)
 
@@ -3980,7 +4457,7 @@ def test_prepared_evidence_is_not_scored_once_drift_is_confirmed(
         assert index.check_drift().outcome == "drift"
         connection = Mock()
         with pytest.raises(SemanticEvidenceError):
-            index.scored_evidence(connection, prepared)
+            index.scored_evidence(connection, prepared, **_CURRENT)
         connection.execute.assert_not_called()
 
 
@@ -4008,13 +4485,13 @@ def test_recall_scoring_that_overlaps_a_confirmation_is_not_accepted(
         monkeypatch.setattr(index._query, "embed_text", embed_text)
         prepared = index.prepare_evidence("quartz", 5, (f"{REALM}\n{ROOT}",))
 
-        def graded(connection: object, prepared: object) -> tuple[list[Any], list[Any]]:
+        def graded(*_: object) -> tuple[list[Any], list[Any]]:
             _confirmed_drift(index)
             return [], []
 
         monkeypatch.setattr(index, "_graded", graded)
         with pytest.raises(SemanticEvidenceError):
-            index.scored_evidence(Mock(), prepared)
+            index.scored_evidence(Mock(), prepared, **_CURRENT)
 
 
 def test_retrieve_scoring_that_overlaps_a_confirmation_falls_back(
@@ -4041,7 +4518,7 @@ def test_retrieve_scoring_that_overlaps_a_confirmation_falls_back(
             (fact, hashlib.md5(ROOT.encode()).hexdigest(), "a" * 64, 0.9)
         ]
         with pytest.raises(QueryEmbeddingError) as raised:
-            index.search("quartz", 5, (f"{REALM}\n{ROOT}",))
+            index.search("quartz", 5, (f"{REALM}\n{ROOT}",), **_CURRENT)
         assert cast(Any, raised.value).code == pg_index.EMBEDDING_DRIFT
         connection.execute.assert_called_once()
 
@@ -4419,7 +4896,7 @@ def test_drift_at_a_start_is_recorded_and_holds_after_the_provider_returns(
     assert held.drift_hold
     assert held.check_drift().outcome == "held"
     with pytest.raises(QueryEmbeddingError) as raised:
-        held.search("quartz", 5, (key(),))
+        held.search("quartz", 5, (key(),), **_CURRENT)
     assert cast(Any, raised.value).code == pg_index.EMBEDDING_DRIFT
     assert len(_drift_held(world)) == 1
 
@@ -4642,7 +5119,7 @@ def test_a_pending_row_from_an_earlier_run_holds_until_a_rebuild(
     assert held.drift_held == ("pending", 0.5, 1) and held.drift_hold
     assert held.check_drift().outcome == "held" and rounds.calls == 0
     with pytest.raises(QueryEmbeddingError):
-        held.search("quartz", 5, (key(),))
+        held.search("quartz", 5, (key(),), **_CURRENT)
     assert [r[1] for r in _drift_held(world)] == ["pending"]
     assert held.take_drift_reports() == ([], 0)
 
@@ -5924,3 +6401,50 @@ def test_derived_descriptors_get_no_question_rows_and_are_not_owed_any(
     assert index.project(state(derived_only, "The kiln is hot.")) == FactProjected()
     assert index.project(state(both, KILN)) == FactProjected()
     assert pair.projection.calls == calls
+
+
+def test_a_damaged_body_is_owed_once_and_hides_no_other_fact(world: World) -> None:
+    """The audit completes; the damaged fact is defective with a
+    state row and absent without one, repair queues one row for it, and the
+    rest of the partition is judged as before."""
+    index = world.index()
+    whole, damaged = world.fact("A whole fact."), world.fact("A damaged fact.")
+    absent = world.fact("Damaged and never indexed.")
+    for fact, body in ((whole, "A whole fact."), (damaged, "A damaged fact.")):
+        assert index.project(state(fact, body)) == FactProjected()
+    for fact in (damaged, absent):
+        world.admin("UPDATE facts SET body = ? WHERE fact_id = ?", b"\xff", str(fact))
+    audit = index.coverage_audit(key())
+    assert audit.present == {str(whole), str(damaged)}
+    assert audit.defective == {str(damaged)}
+    for owed in (2, 0):
+        report = repair_index(world.transactions(), index, uuid_factory=uuid4, cap=None)
+        assert report.targets == owed
+    assert deliver(world, index).delivered == 0
+    assert {row[0] for row in world.outbox()} == {str(damaged), str(absent)}
+
+
+def test_a_damaged_body_leaves_semantic_recall_whole(
+    world: World, recall_actor: Actor
+) -> None:
+    """Scoring returns bodies too. The others keep their grades,
+    nothing is marked degraded, and the damaged fact is counted."""
+    index = _fixed(world)
+    facts = [world.fact(f"fact {n}") for n in range(3)]
+    for n, fact in enumerate(facts):
+        world.rows(index, fact, f"fact {n}", NEAR, pooled=NEAR)
+    world.admin("UPDATE facts SET body = ? WHERE fact_id = ?", b"\xff", str(facts[1]))
+    memory = CairnMemory(
+        world.store,
+        world.transactions(),
+        lambda: NOW,
+        uuid4,
+        SecretScreen(),
+        semantic_evidence=index,
+    )
+    result = memory.recall(
+        recall_actor, Recall(Scope(REALM, ()), "orbital"), correlation_id=uuid4()
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    assert {hit.fact.fact_id for hit in result.hits} == {facts[0], facts[2]}
+    assert result.omitted.unreadable == 1

@@ -69,6 +69,7 @@ from enum import Enum, auto
 from typing import Any, Literal, Protocol, cast, get_args
 from uuid import UUID
 
+from cairn.catalogue.audit import Classification, TrustClass
 from cairn.catalogue.descriptors import parse_stored
 from cairn.catalogue.store import (
     StoreCommitUnknown,
@@ -161,10 +162,9 @@ DRIFT_MIN_SIMILARITY = 0.9999
 # the previous one ended, so at most four start in any second and a round of
 # eight takes about two seconds. A round ends, unanswered,
 # at the first request due after DRIFT_ROUND_SECONDS. A request already sent
-# can finish later: with the clients' timers (about 5 s on the query side,
-# 17 s on the document side, per step, not per request; name resolution has
-# none) a round takes about 47 s at most, an estimate the transport does not
-# enforce. The pace runs from the end of the last request of any round.
+# can finish later, at its client's deadline (3 s on the query side, 10 s on
+# the document side), so a round takes about 40 s at most. The pace runs from
+# the end of the last request of any round.
 CANARY_REQUEST_SECONDS = 0.25
 DRIFT_ROUND_SECONDS = 30.0
 # The references as stored (cairn_index.embedding_reference): one row per
@@ -215,7 +215,8 @@ class _Prepared:
 
 @dataclass(frozen=True, slots=True)
 class _Scored:
-    """Step two's rows, in the disclosure read's snapshot, unfiltered."""
+    """Step two's rows, in the disclosure read's snapshot, not yet cut to
+    the admitted facts."""
 
     prepared: _Prepared
     rows: tuple[Sequence[object], ...]
@@ -544,6 +545,29 @@ def _eligible(
     for hits in found.values():
         hits.sort(key=lambda hit: (-hit[0], hit[1]))
     return found
+
+
+def _readable(
+    classifications: frozenset[Classification],
+    trust: frozenset[TrustClass],
+    at: datetime,
+) -> tuple[str, ...]:
+    """The values of the clearance, trust and time conditions that end all
+    three search statements. Each list is padded to its three places with
+    repeats of its first; an empty one, which no authority passes, fails the
+    statement. The conditions are written out in each statement because the
+    statement registry takes one string literal at each site. The time is
+    compared as text, so a year below 1000, which Python before 3.14 does
+    not pad on Linux, is padded to the stored width."""
+    levels = sorted(level.value for level in classifications)
+    classes = sorted(kind.value for kind in trust)
+    return (
+        *levels,
+        *levels[:1] * (len(Classification) - len(levels)),
+        *classes,
+        *classes[:1] * (len(TrustClass) - len(classes)),
+        *[canonical_timestamp(at).rjust(27, "0")] * 4,
+    )
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -1206,10 +1230,8 @@ class PostgresIndex:
         the embedder, whose clients an active call may be using (design note
         2b, decision 4). It returns once all query threads have exited, so
         nothing of theirs runs afterwards. That
-        waits for each call to end by the query client's per-operation
-        timers (1 s per connect and write, 3 s per read, a 3 s deadline at
-        the headers and each body fragment), not by the request's wait, and
-        name resolution has no timer, so it can take longer. While a
+        waits for each call to end by the query client's deadline (3 s for
+        each provider request), not by the request's wait. While a
         drift-state read or write is owed, one more reconciliation runs
         first (a failure is counted for ``take_drift_reports``).
         Idempotent: a second call waits for the first to finish, then
@@ -1552,7 +1574,10 @@ class PostgresIndex:
         fact with a state row is also defective when its author question
         rows are not whole (``_questions_whole``): its questions lack them,
         or it has author rows and no questions. While they are off,
-        question rows are neither read nor judged."""
+        question rows are neither read nor judged. A fact with a state row
+        whose body is not valid UTF-8 is defective: nothing can confirm its
+        rows. The one outbox row repair writes for it waits, unprojected,
+        until the body is repaired."""
         realm, (segments,) = _split((partition_key,))
         failed = False
         described: list[Sequence[object]] = []
@@ -1560,7 +1585,7 @@ class PostgresIndex:
         try:
             with self._transactions.store.read() as connection:
                 facts = connection.execute(
-                    "SELECT f.fact_id, f.body, s.space, s.identity, s.fingerprint, "
+                    "SELECT f.fact_id, cairn.octets(f.body), s.space, s.identity, s.fingerprint, "
                     "s.slot_count, vector_dims(s.pooled) FROM facts f LEFT JOIN fact_state s "
                     "ON s.fact_id = f.fact_id "
                     "WHERE f.realm_id = ? AND f.scope_segments = ?",
@@ -1602,11 +1627,12 @@ class PostgresIndex:
             grouped.setdefault(row[0], []).append(tuple(row[1:]))
         present: set[str] = set()
         defective: set[str] = set()
-        for fact_id, body, space, identity, fingerprint, slot_count, width in facts:
+        for fact_id, octets, space, identity, fingerprint, slot_count, width in facts:
             if identity is None:
                 continue  # no state row: absent, not defective
             present.add(fact_id)
             try:
+                body = octets.decode("utf-8")
                 slots = _slot_count(body)
                 whole = (
                     space == self.space
@@ -1617,7 +1643,12 @@ class PostgresIndex:
                     and held.get(fact_id)
                     == (slots, slots - 1, self.dimension, self.dimension)
                 )
-            except (FactVectorError, SemanticEvidenceError, TypeError):
+            except (
+                FactVectorError,
+                SemanticEvidenceError,
+                TypeError,
+                UnicodeDecodeError,
+            ):
                 whole = False
             if whole and self.question_vectors:
                 whole = self._questions_whole(
@@ -1640,13 +1671,24 @@ class PostgresIndex:
         return self._recipe
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        *,
+        classifications: frozenset[Classification],
+        trust: frozenset[TrustClass],
+        at: datetime,
     ) -> tuple[UUID, ...]:
         """Retrieve's plain search over pooled vectors: per partition the
         facts scoring strictly above the recipe's floor, best first, ``fact_id`` on ties,
-        cut at ``limit``, then deduplicated in partition order. Blank asks
-        nothing and returns nothing. A store that is unreachable or fenced
-        raises as itself, so that the caller can tell an outage."""
+        cut at ``limit``, then deduplicated in partition order. Only facts
+        of these classifications and trust classes, recorded, valid and not
+        invalidated at ``at``, are candidates, so that no other takes a place
+        under ``limit``. That admits nothing: the authority reconciles every
+        candidate. Blank asks nothing and returns nothing. A store that is
+        unreachable or fenced raises as itself, so that the caller can tell
+        an outage."""
         size = _utf8_length(query) if type(query) is str else None
         if size is None:
             raise PostgresIndexError("invalid_query")
@@ -1661,6 +1703,7 @@ class PostgresIndex:
         # A filter can be evaluated out of order. Each distance call guards
         # its own row and compares with the width enforced by _query_vector.
         score = (self.identity, self.dimension, vector)
+        readable = _readable(classifications, trust, at)
         failed = False
         try:
             with self._transactions.store.read() as connection:
@@ -1676,7 +1719,12 @@ class PostgresIndex:
                     "> ?::double precision "
                     "AND (2 - CASE WHEN s.identity = ? AND vector_dims(s.pooled)::bigint = ? "
                     "THEN cosine_distance(s.pooled, ?::text::vector) END) / 2 "
-                    "<= '1'::double precision",
+                    "<= '1'::double precision "
+                    "AND f.classification IN (?, ?, ?) AND f.trust IN (?, ?, ?) "
+                    "AND f.recorded_at <= ? AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+                    "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM fact_invalidations i "
+                    "WHERE i.fact_id = f.fact_id AND i.invalidated_at <= ?)",
                     (
                         *score,
                         realm,
@@ -1685,6 +1733,7 @@ class PostgresIndex:
                         *score,
                         self._retrieve_floor,
                         *score,
+                        *readable,
                     ),
                 ).fetchall()
         except (StoreUnavailable, StoreFenced):
@@ -1713,15 +1762,22 @@ class PostgresIndex:
     ) -> SemanticEvidence:
         """The three steps below in one call, scoring in a read of this
         index's own: for tools and tests, never for disclosure, whose
-        snapshot is another read's. Without ``admitted`` it
-        fails closed."""
+        snapshot is another read's. It scores the facts current by this
+        index's clock, of any classification and trust. Without
+        ``admitted`` it fails closed."""
         try:
             prepared = self.prepare_evidence(query, limit, partition_keys)
             if cast(_Prepared, prepared).vector is None:  # blank: reads nothing
                 scored: object = _Scored(cast(_Prepared, prepared), (), ())
             else:
                 with self._transactions.store.read() as connection:
-                    scored = self.scored_evidence(connection, prepared)
+                    scored = self.scored_evidence(
+                        connection,
+                        prepared,
+                        classifications=frozenset(Classification),
+                        trust=frozenset(TrustClass),
+                        at=self._clock(),
+                    )
             return self.admitted_evidence(scored, cast(frozenset[UUID], admitted))
         except Exception:
             pass
@@ -1754,10 +1810,22 @@ class PostgresIndex:
             pass
         raise SemanticEvidenceError()
 
-    def scored_evidence(self, connection: object, prepared: object) -> object:
+    def scored_evidence(
+        self,
+        connection: object,
+        prepared: object,
+        *,
+        classifications: frozenset[Classification],
+        trust: frozenset[TrustClass],
+        at: datetime,
+    ) -> object:
         """Step two, inside the caller's read, on its connection: the
         disclosure read's snapshot, so that what is graded is what is
-        admitted. A failure raises ``SemanticEvidenceError``;
+        admitted. Only facts of these classifications and trust classes,
+        recorded, valid and not invalidated at ``at``, are scored, so that
+        no distance is computed for any other. That bounds the work and
+        admits nothing: ``admitted_evidence`` still takes the facts the
+        authority admitted. A failure raises ``SemanticEvidenceError``;
         the caller's transaction is then failed and must be ended."""
         try:
             if type(prepared) is not _Prepared:
@@ -1769,7 +1837,11 @@ class PostgresIndex:
                 # vector may be the changed model's, so nothing is scored.
                 raise PostgresIndexError(self.refusal)
             rows, pooled_rows = self._graded(
-                cast(StoreConnection, connection), prepared
+                cast(StoreConnection, connection),
+                prepared,
+                classifications,
+                trust,
+                at,
             )
             if self.refusal is not None:
                 # Refused while scoring: the grades may be the changed
@@ -1852,8 +1924,9 @@ class PostgresIndex:
                 pooled[key].sort(key=lambda hit: _ranking_order(hit, recorded))
             for score, fact_id, fingerprint in pooled[key]:
                 try:
-                    expected = body_fingerprint(bodies[fact_id], recipe)
-                except SemanticEvidenceError:
+                    body = bodies[fact_id].decode("utf-8")
+                    expected = body_fingerprint(body, recipe)
+                except (SemanticEvidenceError, UnicodeDecodeError):
                     continue
                 if fingerprint != expected:
                     continue
@@ -1875,7 +1948,12 @@ class PostgresIndex:
         )
 
     def _graded(
-        self, connection: StoreConnection, prepared: _Prepared
+        self,
+        connection: StoreConnection,
+        prepared: _Prepared,
+        classifications: frozenset[Classification],
+        trust: frozenset[TrustClass],
+        at: datetime,
     ) -> tuple[list[Any], list[Any]]:
         """Read chunk grades and pooled hits on ``connection``, in its one
         snapshot. The first statement reads each indexed fact's best chunk
@@ -1884,12 +1962,23 @@ class PostgresIndex:
         exists. The outer CASE checks the state before running the correlated
         subquery. Its inner CASE checks the width before each distance call.
         The second statement reads pooled grades and their catalogue bodies
-        for independent membership checks. Admission filters both sets of
-        rows, and _eligible drops unusable pooled grades. A SQL row limit
-        here could hide a readable hit behind any number of excluded facts
-        and would also lose the exact per-partition eligible counts."""
+        for independent membership checks, as octets, so that a damaged body
+        costs no other fact its grade. Both select on classification, trust
+        and time in WHERE, which PostgreSQL applies before it computes a
+        distance in the select list, so a fact the caller may not read costs
+        no distance. Admission still filters both sets of rows, and _eligible
+        drops unusable pooled grades. A SQL row limit here could hide a
+        readable hit behind any number of excluded facts and would also lose
+        the exact per-partition eligible counts."""
         realm, segments = prepared.realm, prepared.segments
         score = (self.identity, self.dimension, prepared.vector)
+        bound = (
+            *score,
+            realm,
+            *segments,
+            self.identity,
+            *_readable(classifications, trust, at),
+        )
         rows = connection.execute(
             "SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, "
             "CASE WHEN s.identity = ? THEN "
@@ -1898,17 +1987,27 @@ class PostgresIndex:
             "FROM fact_chunk c WHERE c.fact_id = s.fact_id)) / 2 END "
             "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
             "WHERE f.realm_id = ? AND f.scope_segments IN (?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AND s.identity = ?",
-            (*score, realm, *segments, self.identity),
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AND s.identity = ? "
+            "AND f.classification IN (?, ?, ?) AND f.trust IN (?, ?, ?) "
+            "AND f.recorded_at <= ? AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+            "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+            "AND NOT EXISTS (SELECT 1 FROM fact_invalidations i "
+            "WHERE i.fact_id = f.fact_id AND i.invalidated_at <= ?)",
+            bound,
         ).fetchall()
         pooled_rows = connection.execute(
             "SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, "
             "(2 - CASE WHEN s.identity = ? AND vector_dims(s.pooled)::bigint = ? "
-            "THEN cosine_distance(s.pooled, ?::text::vector) END) / 2, f.body "
+            "THEN cosine_distance(s.pooled, ?::text::vector) END) / 2, cairn.octets(f.body) "
             "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
             "WHERE f.realm_id = ? AND f.scope_segments IN (?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AND s.identity = ?",
-            (*score, realm, *segments, self.identity),
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AND s.identity = ? "
+            "AND f.classification IN (?, ?, ?) AND f.trust IN (?, ?, ?) "
+            "AND f.recorded_at <= ? AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+            "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+            "AND NOT EXISTS (SELECT 1 FROM fact_invalidations i "
+            "WHERE i.fact_id = f.fact_id AND i.invalidated_at <= ?)",
+            bound,
         ).fetchall()
         return rows, pooled_rows
 
@@ -1930,9 +2029,9 @@ class PostgresIndex:
         """The query embedding as a vector parameter, after one wait of
         ``query_wait`` seconds at most (ruling 5). With four calls
         outstanding, answered or abandoned, it refuses at once and starts
-        nothing; an abandoned call keeps its place until it ends, which the
-        client's per-operation timers bound and name resolution or a slow
-        header can stretch past the wait, so all four can stay taken."""
+        nothing; an abandoned call keeps its place until it ends, by the
+        client's own deadline, which can be later than the wait, so all four
+        can stay taken."""
         if self.refusal is not None:
             raise _PostgresQueryEmbeddingError(self.refusal)
         call = _QueryCall()

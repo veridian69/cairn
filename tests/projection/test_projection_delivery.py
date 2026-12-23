@@ -79,7 +79,7 @@ class RecordingIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         raise NotImplementedError
 
@@ -94,7 +94,7 @@ class RaisingIndex:
         raise RuntimeError("index unreachable")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         raise NotImplementedError
 
@@ -113,7 +113,7 @@ class RefusingIndex:
         return ProjectionFailed(code=self._code)
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         raise NotImplementedError
 
@@ -128,7 +128,7 @@ class StrangeResultIndex:
         return cast(FactProjected, "delivered, honest")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         raise NotImplementedError
 
@@ -537,7 +537,7 @@ def test_a_row_another_deliverer_won_is_skipped_not_double_counted(
             return FactProjected()
 
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             raise NotImplementedError
 
@@ -760,7 +760,7 @@ def _row(**overrides: object) -> tuple[object, ...]:
         "0000000d-0000-4000-8000-000000000000",  # fact_id
         _REALM,
         canonical_segments_json((_JOB,)),
-        "the build is green",
+        b"the build is green",
         Classification.INTERNAL.value,
         TrustClass.CANDIDATE.value,
         canonical_timestamp(_NOW),
@@ -799,6 +799,7 @@ def test_rows_carrying_values_of_the_wrong_type_are_unreadable() -> None:
     hostile = (
         _row(attempts="two"),
         _row(body=7),
+        _row(body=b"\xff"),
         _row(realm_id=1),
         _row(scope_segments=None),
         _row(classification=3),
@@ -845,7 +846,7 @@ class _StealThenFail:
         return ProjectionFailed(code="index_rebuilding")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         raise NotImplementedError
 
@@ -1263,14 +1264,16 @@ def test_a_rate_limit_or_no_connection_ends_the_run_at_once(
     [
         (ProjectionFailed("embedding_key_refused"), 3),
         (ProjectionFailed("embedding_tls_refused", "unreachable"), 1),
+        (ProjectionFailed("embedding_invalid"), 3),
     ],
-    ids=["key", "tls"],
+    ids=["key", "tls", "unusable-answer"],
 )
-def test_a_refused_key_or_certificate_ends_the_run(
+def test_a_refused_key_or_certificate_or_an_unusable_answer_ends_the_run(
     tmp_path: Path, refusal: ProjectionFailed, attempts: int
 ) -> None:
     """The codes of the compatible route, which end the run where the pinned
-    route's 401 and failed handshake do."""
+    route's 401 and failed handshake do; and, of both routes, an answer with
+    another model or malformed vectors, which may have been charged."""
     _seed_catalogue(tmp_path)
     facts = _ingest(tmp_path, tuple("abcdef"), 1)
     index = _Answers(*(refusal,) * 6)
@@ -1281,3 +1284,43 @@ def test_a_refused_key_or_certificate_ends_the_run(
     assert report == DeliveryReport(
         delivered=0, failed=attempts, remaining=6, stopped=True
     )
+
+
+@pytest.mark.postgres
+def test_a_damaged_body_stops_no_other_row(tmp_path: Path) -> None:
+    """The row stays queued, unattempted and logged, the others
+    deliver, and it delivers once the body is whole."""
+    _seed_catalogue(tmp_path)
+    facts = [_ingest(tmp_path, (f"fact {n}",), n)[0] for n in range(3)]
+    _write_body(tmp_path, facts[1], b"\xff")
+    index = RecordingIndex()
+    stream = StringIO()
+    position = DeliveryPosition()
+    for expected in (2, 0):
+        report = deliver_projection_outbox(
+            _transactions(tmp_path),
+            index,
+            clock=lambda: _NOW,
+            logger=configure_logging(stream=stream),
+            position=position,
+        )
+        assert report == DeliveryReport(delivered=expected, failed=0, remaining=1)
+    assert [state.fact_id for state in index.projected] == [facts[0], facts[2]]
+    ((_, work_id, _, fact, attempts, _, code),) = _outbox_rows(tmp_path)
+    assert (fact, attempts, code) == (str(facts[1]), 0, None)
+    logged = [json.loads(line) for line in stream.getvalue().splitlines()]
+    unreadable = LogEvent.PROJECTION_OUTBOX_ROW_UNREADABLE.value
+    assert [e["work_id"] for e in logged if e["event"] == unreadable] == [work_id] * 2
+    _write_body(tmp_path, facts[1], b"fact 1")
+    report = deliver_projection_outbox(
+        _transactions(tmp_path), index, clock=lambda: _NOW, position=position
+    )
+    assert report == DeliveryReport(delivered=1, failed=0, remaining=0)
+
+
+def _write_body(path: Path, fact: UUID, body: bytes) -> None:
+    catalogue, name = catalogue_rows.named(path)
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "UPDATE facts SET body = ? WHERE fact_id = ?", (body, str(fact))
+        )

@@ -90,6 +90,7 @@ def walkthrough(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
         timeout=240,
     )
     assert completed.returncode == 0, completed.stderr[-4000:]
+    postgres.own_server()
     leftovers = [p.name for p in root.iterdir() if p.name.startswith("cairn-")]
     assert leftovers == [], "cleanup must remove the disposable instance"
     return completed.stdout, kept

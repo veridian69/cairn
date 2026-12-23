@@ -131,8 +131,8 @@ def test_the_endpoint_is_registered_at_the_exact_v1_path(
 ) -> None:
     """I-84's endpoint, registered as a literal ``Route``.
 
-    No ``Mount`` may appear: a mount would match by prefix and redirect
-    ``/v1/mcp`` to ``/v1/mcp/``, making the trailing slash the canonical
+    No ``Mount`` may appear: a mount would match by prefix and serve
+    ``/v1/mcp/`` but not ``/v1/mcp``, making the trailing slash the only
     spelling of a path ruled without one.
     """
     config = make_config(tmp_path)
@@ -314,10 +314,9 @@ async def test_only_the_exact_mount_path_is_served(tmp_path: Path, path: str) ->
 async def test_the_trailing_slash_redirects_to_the_canonical_path(
     tmp_path: Path,
 ) -> None:
-    """``/v1/mcp/`` is not a second endpoint: the router redirects it to
-    the one canonical path, exactly as it does for every verb-named `/v1`
-    route. This is the behaviour a ``Mount`` would have inverted, serving
-    the slash form and redirecting the bare path to it.
+    """``/v1/mcp/`` is not a second endpoint: it redirects to the one
+    canonical path. The target is a fixed path, so the caller's ``Host``
+    cannot choose it.
     """
     config = make_config(tmp_path)
     application = build_application(config)
@@ -326,11 +325,13 @@ async def test_the_trailing_slash_redirects_to_the_canonical_path(
             transport=ASGITransport(app=application), base_url="http://test"
         ) as client:
             response = await client.post(
-                f"{MOUNT_PATH}/", content=json.dumps(INITIALIZE), headers=MCP_HEADERS
+                f"{MOUNT_PATH}/",
+                content=json.dumps(INITIALIZE),
+                headers={**MCP_HEADERS, "Host": "elsewhere.example"},
             )
 
     assert response.status_code == 307
-    assert response.headers["location"].endswith(MOUNT_PATH)
+    assert response.headers["location"] == MOUNT_PATH
 
 
 @pytest.mark.anyio
@@ -364,6 +365,7 @@ def test_the_v1_route_inventory_is_unchanged_by_the_mount(
     paths = {route.path for route in application.routes if isinstance(route, Route)}
 
     assert "/v1/ingest" in paths
-    # Eleven operation routes plus the transport endpoint, which I-84
-    # states adds no operation — the count is what holds it to that.
-    assert len({path for path in paths if path.startswith("/v1/")}) == 13
+    # Eleven operation routes plus the transport endpoint and the redirect
+    # from its slash form, which I-84 states add no operation — the count
+    # is what holds them to that.
+    assert len({path for path in paths if path.startswith("/v1/")}) == 14

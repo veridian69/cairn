@@ -10,7 +10,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 import anyio
 import anyio.lowlevel
 from fastapi import FastAPI
+from starlette.responses import RedirectResponse
 from starlette.routing import Route
 
 from cairn import __version__
@@ -31,7 +32,11 @@ from cairn.authority.mutations import CairnAuthority
 from cairn.authority.proposals import CairnProposals
 from cairn.authority.recall_snapshots import SnapshotStore
 from cairn.authority.sessions import CairnSessions
+from cairn.catalogue.custody_checkpoint import (
+    write_custody_checkpoints,
+)
 from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.pg_migration import Secret
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreCommitUnknown,
@@ -44,6 +49,7 @@ from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.catalogue.verification import (
     VerificationError,
     VerificationReport,
+    VerifiedCustody,
     verify_store,
 )
 from cairn.evidence.pg_attic import PostgresAttic
@@ -53,6 +59,7 @@ from cairn.projection.embedding import (
     CompatibleEmbedding,
     EmbeddingCode,
     EmbeddingError,
+    Forbidden,
     open_openai_embedding,
 )
 from cairn.projection.models import resolve_embedding_recipe
@@ -107,7 +114,6 @@ from cairn.transports.memory.contracts import (
 from cairn.transports.memory.dispatch import MemoryDispatch
 from cairn.transports.memory.instructions import connector_instructions
 from cairn.transports.memory.operations import TOOL_NAMES as MEMORY_TOOL_NAMES
-from cairn.transports.memory.routes import refuse_mcp_slash
 from cairn.transports.memory.routes import register_routes as register_memory_routes
 from cairn.transports.memory.server import MOUNT_PATH as MEMORY_MOUNT_PATH
 from cairn.transports.memory.server import build_server as build_memory_server
@@ -259,14 +265,16 @@ def _require_credential(directory: Path, name: str) -> str:
 
 
 def postgres_index(
-    config: CairnConfig, transactions: CatalogueTransactions
+    config: CairnConfig, transactions: CatalogueTransactions, password: Secret
 ) -> PostgresIndex | None:
     """The configured semantic index, owned by the caller, or ``None``
     when semantic search is disabled.
     Under ``mode: test`` the deterministic embedder, paired with the test
     space; in production the provider's embedder, paired with the
     production space, its key read from ``paths.credentials`` and passed
-    directly, never into the environment. Nothing is called here.
+    directly, never into the environment. ``password`` is the store login's:
+    neither it nor the file it came from may be a compatible provider's key.
+    Nothing is called here.
 
     An embedder's refusal is raised again from here as a fresh
     ``EmbeddingError``, once the frames that held the key are gone, so no
@@ -287,7 +295,14 @@ def postgres_index(
     if recipe.route == "compatible":
         try:
             compatible = CompatibleEmbedding(
-                recipe, config.semantic, config.paths.credentials
+                recipe,
+                config.semantic,
+                config.paths.credentials,
+                forbidden=lambda: Forbidden(
+                    config.paths.credentials,
+                    (config.store.password_file,),
+                    (password.reveal().encode("utf-8"),),
+                ),
             )
         except EmbeddingError as error:
             disabled = offline_index(
@@ -476,7 +491,7 @@ def build_application(
         index: IndexAdapter | None = index_adapter
     else:
         try:
-            owned_index = postgres_index(config, transactions)
+            owned_index = postgres_index(config, transactions, owner.login.password)
             index = owned_index
         except (AdapterCredentialError, EmbeddingError) as error:
             # The catalogue must first decide whether this start needs a
@@ -601,27 +616,71 @@ def build_application(
 
     def begin_shutdown() -> None:
         """Ruling 7 (design note 2b, decision 1): once exit is asked for,
-        the semantic index starts no further provider call for a fact.
-        ``serve`` calls it from uvicorn's exit handling and on a lost lease,
+        the semantic index starts no further provider call for a fact, and a
+        start that has not yet reached the commit of its custody checkpoint
+        does not make it. ``serve`` calls it from uvicorn's exit handling and on a lost lease,
         the lifespan on a lost lease, on a cancellation that reaches a
         worker it waits for (``_settled``), and first thing once serving
         ends. It sets a flag and
         waits for no call. Once only, claimed before the call: a signal
         handler may call this while an earlier call holds the flag's lock,
         which it must not wait for."""
+        try:
+            shutdown_pending.pop()
+        except IndexError:
+            return
         if isinstance(owned_index, PostgresIndex):
-            try:
-                shutdown_pending.pop()
-            except IndexError:
-                return
             owned_index.request_close()
+
+    def verify_and_bind(owned: Owned) -> VerificationReport:
+        """The start's verification and then, on a catalogue with custody
+        mutations that no digest covers, their checkpoints. Nothing else
+        writes yet: the process owns the catalogue and serves nothing. If
+        exit is asked for before the last step to their commit, none is
+        committed. One that was is logged here, on the worker, because a
+        cancelled start drops its result."""
+        verified: list[VerifiedCustody] = []
+        report = verify_store(
+            owned.store,
+            config.instance_id,
+            stored_text="skip",
+            on_custody=verified.append,
+        )
+        checkpoints = tuple(
+            checkpoint
+            for custody in verified
+            for checkpoint in write_custody_checkpoints(
+                transactions,
+                custody,
+                uuid_factory=uuid_factory,
+                stopping=lambda: not shutdown_pending,
+            )
+        )
+        for checkpoint in checkpoints:
+            logger.emit(
+                LogEvent.CUSTODY_CHECKPOINT_WRITTEN,
+                transport=None,
+                instance_id=config.instance_id,
+                realm=checkpoint.realm,
+                covered_writes=checkpoint.writes,
+                covered_rows=checkpoint.rows,
+                duration_ms=checkpoint.duration_ms,
+            )
+        if checkpoints:
+            report = replace(
+                report,
+                event_count=report.event_count + len(checkpoints),
+                unbound_write_count=0,
+            )
+        return report
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         """Start, in order (design note, section 3 with G3, G4 and C2):
         ownership on a worker thread (on PostgreSQL the lease, the
         preflight, the publication and the store); the handle bound;
-        verification and the outbox sample on the concrete store; the two
+        verification, the custody checkpoint where one is owed and the
+        outbox sample on the concrete store; the two
         session managers entered; ownership probed once more; only then
         started and ready, the heartbeat begun and the delivery worker,
         held until now, released; for ``serve``, the collector frozen.
@@ -691,9 +750,7 @@ def build_application(
             )
             handle.bind(owned.store)
             report = await _settled(
-                lambda: verify_store(
-                    owned.store, config.instance_id, stored_text="skip"
-                ),
+                lambda: verify_and_bind(owned),
                 limiter=limiter,
                 on_cancel=begin_shutdown,
             )
@@ -1091,6 +1148,10 @@ def build_application(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        # The router's redirect takes its Location from the Host header and
+        # answers before authentication. Without it a path with a trailing
+        # slash is an unknown path.
+        redirect_slashes=False,
         lifespan=lifespan,
         # FastAPI's native OpenTelemetry support is on by default: it reports
         # request paths and query strings to whichever provider the process
@@ -1158,6 +1219,10 @@ def build_application(
             methods=None,
         )
     )
+    # The one slash form that is documented to redirect, to a fixed path.
+    application.router.routes.append(
+        Route(MOUNT_PATH + "/", RedirectResponse(MOUNT_PATH), methods=None)
+    )
     register_memory_routes(
         application, dispatch=memory_dispatch, authenticator=authenticator
     )
@@ -1175,13 +1240,6 @@ def build_application(
             ),
             name="memory_mcp",
             methods=None,
-        )
-    )
-    application.router.routes.append(
-        Route(
-            MEMORY_MOUNT_PATH + "/",
-            refuse_mcp_slash,
-            methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
         )
     )
     return application
@@ -1306,14 +1364,11 @@ async def _settled[T](
       its outcome dropped; then the callback's error is raised, with the
       cancellation as its context.
 
-    When the loop is torn down: a closing ``asyncio.Runner`` (``asyncio.run``,
-    uvicorn's, after a forced exit) cancels every task once and runs the
-    loop until they have all ended, so the helper sees the worker finish
-    and teardown follows it. That holds while the runner's cleanup runs
-    uninterrupted: uvicorn restores the default handler and replays a
-    caught SIGTERM before the runner closes, so a SIGTERM followed by a
-    SIGINT during connection drain ends the process with the worker still
-    running and no teardown. If the loop is instead abandoned and the
+    When the loop is torn down: a closing ``asyncio.Runner`` cancels every
+    task once and runs the loop until they have all ended, so the helper
+    sees the worker finish and teardown follows it. ``serve`` does not rely
+    on it: its server runs the lifespan's teardown on a forced exit too,
+    before uvicorn replays the signals. If the loop is instead abandoned and the
     helper's coroutine closed (``GeneratorExit``: it can wait no longer),
     ``on_cancel`` is called if it has not been, the token is never given
     back, and the exception goes on; the thread runs to its end, and the
@@ -1327,9 +1382,7 @@ async def _settled[T](
     race with the store's release. The wait is bounded by the worker's own
     timers: once closing, a canary round sends no further request, a
     request already sent ends by its client's timers and a store statement
-    by the store's. A provider stalling inside name resolution, which has
-    no timer, holds teardown as long as it stalls, as
-    ``PostgresIndex.close`` already does for a query in flight."""
+    by the store's."""
     await anyio.lowlevel.checkpoint()
     await limiter.acquire()
     try:

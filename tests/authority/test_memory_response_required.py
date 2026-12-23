@@ -97,7 +97,9 @@ def test_each_response_schema_requires_what_the_client_requires() -> None:
     # What stays optional is what the server leaves out when empty or not
     # applicable, and what the client accepts either way.
     optional = {
-        "OmittedBody": set(validation._OMITTED_EXCERPT),
+        "OmittedBody": set(
+            validation._OMITTED_EXCERPT | validation._OMITTED_UNREADABLE
+        ),
         "RecallFactBody": _RECALL_HIT_OPTIONAL,
         "RecallExcerptHitBody": _RECALL_HIT_OPTIONAL,
         "MemoryFactBody": _FACT_OPTIONAL,

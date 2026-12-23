@@ -2818,6 +2818,24 @@
       "shape": "timestamp",
       "column": "applied_at",
       "spike": "timestamp"
+    },
+    {
+      "table": "text_hashes",
+      "constraint": "ck_text_hashes_text",
+      "shape": "enumeration",
+      "column": "text",
+      "members": [
+        "body",
+        "reason"
+      ]
+    },
+    {
+      "table": "text_hashes",
+      "constraint": "ck_text_hashes_sha256",
+      "shape": "byte_length",
+      "column": "sha256",
+      "size": 32,
+      "operator": "="
     }
   ],
   "spike": {

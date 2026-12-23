@@ -23,6 +23,7 @@ import pytest
 from support import pg_catalogue
 from support.postgres import PostgresDatabase
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 from test_store_postgres import (
     AT,
     INSERT_REALM,
@@ -91,7 +92,7 @@ def store(make: Make) -> PostgresStore:
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -152,7 +153,7 @@ def _add(store: PostgresStore, realm: str) -> None:
 
 
 def _gate_is_free(database: PostgresDatabase) -> bool:
-    with psycopg.connect(database.app.conninfo().reveal()) as session:
+    with pg_connect(database.app.conninfo()) as session:
         session.execute("SET lock_timeout = 300")
         try:
             session.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
@@ -199,7 +200,7 @@ def test_a_store_opens_on_a_catalogue_whose_gate_is_gone(
         return real(pgconn, text, *rest)
 
     monkeypatch.setattr(postgres_store, "_send", recording)
-    with psycopg.connect(database.owner.conninfo().reveal()) as owner:
+    with pg_connect(database.owner.conninfo()) as owner:
         owner.execute("DROP TABLE cairn.instance_gate")
     opened = PostgresStore(database.app.login(), lease=lease)
     try:
@@ -220,7 +221,7 @@ def test_a_store_opens_on_a_catalogue_with_an_operator_planted_for_its_lookup(
     could hide the columns, so that the store failed to open and the
     verifier never got to say what was wrong. The lookup has no Cairn
     schema on its path."""
-    with psycopg.connect(database.conninfo().reveal()) as admin:
+    with pg_connect(database.conninfo()) as admin:
         admin.execute(
             "CREATE FUNCTION cairn.never(pg_catalog.oid, pg_catalog.regtype) "
             "RETURNS boolean LANGUAGE sql AS 'SELECT false'"
@@ -369,7 +370,7 @@ def test_a_writer_queued_for_the_gate_is_refused_if_its_lease_ended_meanwhile(
         except StoreFenced:
             outcome.append("fenced")
 
-    with psycopg.connect(database.app.conninfo().reveal()) as holder:
+    with pg_connect(database.app.conninfo()) as holder:
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         thread = threading.Thread(target=write)
         thread.start()
@@ -385,7 +386,7 @@ def test_waiting_for_the_gate_past_the_bound_is_contention_not_fencing(
     make: Make, database: PostgresDatabase
 ) -> None:
     store = make(lock_timeout_ms=300, statement_timeout_ms=5000)
-    with psycopg.connect(database.app.conninfo().reveal()) as holder:
+    with pg_connect(database.app.conninfo()) as holder:
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         with pytest.raises(StoreContention), store.write():
             pytest.fail("admitted")
@@ -428,7 +429,7 @@ def test_a_lease_key_held_by_a_session_that_is_not_the_lease_does_not_pass(
     nothing: the gate row still names the old owner, whose store is
     refused all the same."""
     _end(admin, lease)
-    with psycopg.connect(database.app.conninfo().reveal()) as squatter:
+    with pg_connect(database.app.conninfo()) as squatter:
         assert squatter.execute(
             "SELECT pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
         ).fetchone() == (True,)
@@ -627,7 +628,7 @@ def test_the_runner_is_refused_while_another_process_owns_the_database(
     assert admin.execute("SELECT count(*) FROM cairn.audit_heads").fetchone() == before
     lease.release()
     lease_free(database)
-    assert pg_migration.apply_baseline(owner, lambda: NOW) == Current(2)
+    assert pg_migration.apply_baseline(owner, lambda: NOW) == Current(4)
 
 
 def test_no_lease_is_taken_while_the_runner_works(
@@ -673,7 +674,7 @@ def test_the_runner_holds_the_lease_while_it_creates_a_catalogue(
     created = pg_migration.apply_baseline(
         postgres_empty_database.owner.login(), lambda: NOW
     )
-    assert created == Created(2)
+    assert created == Created(4)
     assert seen == ["already_locked"]
 
 
@@ -701,7 +702,7 @@ def test_the_runner_waits_for_a_write_admitted_before_its_owner_lost_the_lease(
         assert thread.is_alive() and not finished
         connection.commit()
     thread.join(10)
-    assert finished == [Current(2)]
+    assert finished == [Current(4)]
     assert _realms(admin) == ["mid"]
 
 
@@ -709,7 +710,7 @@ def test_the_runner_gives_up_on_a_gate_held_past_its_bound(
     database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pg_migration, "LOCK_TIMEOUT", "300ms")
-    with psycopg.connect(database.app.conninfo().reveal()) as holder:
+    with pg_connect(database.app.conninfo()) as holder:
         holder.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         assert (
             _migration_code(

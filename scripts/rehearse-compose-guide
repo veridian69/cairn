@@ -4,7 +4,9 @@
 #
 # It sets up an instance with semantic search from a fake embedding provider,
 # backs it up, restores it into a second one, and does the same with pgvector
-# outside `public`. It also takes wrong turns that a newcomer could take.
+# outside `public`. It also takes wrong turns that a newcomer could take, and
+# replaces the store's CA: an expired one, a second one while the
+# first is not finished, one after interruptions, and one whose key is lost.
 # Nothing is sent to a real provider, so variant B (OpenAI) is only checked
 # offline. Only what the guide itself asks for is needed: Bash, Docker, curl,
 # jq and Git.
@@ -183,13 +185,10 @@ restore() { # restore OLD-NAME: step 9, up to the running copy
   block "$COMPOSE_GUIDE" "Step 10: Day to day" 1 \
     "use_instance cairn-restored" "use_instance $old-restored"
   refused 'Stop:' "$COMPOSE_GUIDE" "Step 3: Create the instance" 2
-  refused 'Stop:' "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 3
   name_and_choose "$old"
   block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 3
-  if [[ $old == *-moved ]]; then expect 'Moved to cairn_vector'; else expect 'Nothing to move'; fi
-  block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 4
   expect '"operation": "restore"' '"status": "ok"'
-  block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 5 \
+  block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 4 \
     "use_instance cairn;" "use_instance $old;"
   expect 'every Thursday'
 }
@@ -199,6 +198,160 @@ name_and_choose() { # name_and_choose OLD-NAME: step 9's first two blocks
   block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 2 \
     "use_instance cairn-restored" "use_instance $1-restored" \
     8081 "$http_b" 55433 "$database_b"
+}
+refused_nonzero() { # as refused, for a block whose refusal must also fail
+  echo 'trap - ERR'
+  open_block=1 block "${@:2}"
+  echo 'rehearse_failed "$?"'
+  expect "$1"
+  echo 'rehearse_strict'
+}
+set_ca_aside() {
+  block "$COMPOSE_GUIDE" "Replace the certificate authority" 1
+  expect 'Set aside'
+}
+start_with_new_ca() { # start_with_new_ca CREATED
+  block "$COMPOSE_GUIDE" "Replace the certificate authority" 2
+  expect "\"created\": [$1]" 'Started'
+}
+check_and_delete_ca() { # check_and_delete_ca: use it, then the old files go
+  block "$COMPOSE_GUIDE" "Step 6: Remember and recall" 2
+  expect 'every Thursday'
+  back_up
+  block "$COMPOSE_GUIDE" "Replace the certificate authority" 3
+  expect runtime_started 'Old files deleted'
+  echo 'test ! -e "$instance/retired-tls"'
+}
+keep_old_ca() { # keep_old_ca PATTERN: the deletion refuses and deletes nothing
+  echo 'find "$instance/retired-tls" | sort > "$HOME/retired"'
+  refused_nonzero "$1" "$COMPOSE_GUIDE" "Replace the certificate authority" 3
+  echo 'find "$instance/retired-tls" | sort | cmp - "$HOME/retired"'
+}
+no_way_back() { # no_way_back PATTERN: the way back refuses and changes nothing
+  echo '(cd "$instance" && find secrets retired-tls -type f -exec sha256sum {} + | sort) > "$HOME/before"'
+  refused_nonzero "$1" "$COMPOSE_GUIDE" "Replace the certificate authority" 4
+  echo '(cd "$instance" && find secrets retired-tls -type f -exec sha256sum {} + | sort) | cmp - "$HOME/before"'
+}
+replace_ca() { # replace_ca: the CA's replacement, on an instance that serves
+  local created='"ca.key", "ca.crt", "server.key", "server.crt"'
+  refused_nonzero 'Stop: first run' "$COMPOSE_GUIDE" "Replace the certificate authority" 2
+  refused_nonzero 'Stop: there are no' "$COMPOSE_GUIDE" "Replace the certificate authority" 3
+  refused_nonzero 'Stop: the old files' "$COMPOSE_GUIDE" "Replace the certificate authority" 4
+  echo 'export DOCKER_HOST=tcp://127.0.0.1:1'
+  refused_nonzero 'Stop: docker is not' "$COMPOSE_GUIDE" "Replace the certificate authority" 1
+  echo 'unset DOCKER_HOST; test ! -e "$instance/retired-tls"'
+  echo 'rehearse_kept > "$HOME/kept"'
+  cat <<'EXPIRED'
+rehearse_begin 'an expired CA: made 830 days ago'
+compose stop
+rm "$instance"/secrets/{ca,server}.{key,crt}
+rehearse_aged 830
+docker run --rm --network none --user 0:0 --entrypoint sh \
+  -v "$instance/secrets/ca.crt:/ca.crt:ro" -v "${project}_store-secrets:/target" \
+  "$(cairn_image)" -euc 'cat /ca.crt > /target/ca.crt' </dev/null
+compose up -d --wait --wait-timeout 180 postgres
+trap - ERR
+rehearse_secrets tls-expiry
+rehearse_expect '"status": "expiring"'
+rehearse_begin 'an expired CA: no reissue'
+rehearse_secrets secrets --reissue-server-certificate
+rehearse_expect tls_certificate_expired
+rehearse_begin 'an expired CA: Cairn cannot use the store'
+compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml </dev/null
+rehearse_expect catalogue_unavailable
+rehearse_connect
+rehearse_expect 'certificate has expired'
+rehearse_strict
+EXPIRED
+  set_ca_aside
+  refused_nonzero 'nothing was set aside now' "$COMPOSE_GUIDE" "Replace the certificate authority" 1
+  keep_old_ca 'Stop: the new files'
+  start_with_new_ca "$created"
+  no_way_back tls_certificate_expired
+  echo 'rehearse_tls > "$HOME/new"'
+  note 'the second block a second time'
+  start_with_new_ca ''
+  echo 'rehearse_tls | cmp - "$HOME/new"'
+
+  note 'the new key is lost before the old files are deleted'
+  echo 'rm "$instance/secrets/ca.key"'
+  refused_nonzero tls_bundle_inconsistent "$COMPOSE_GUIDE" "Replace the certificate authority" 2
+  echo 'rm "$instance"/secrets/{ca.crt,server.key,server.crt}'
+  start_with_new_ca "$created"
+  echo 'rehearse_tls > "$HOME/new"'
+
+  note 'the new key leaks while the first retired-tls is still there'
+  refused_nonzero 'nothing was set aside now' "$COMPOSE_GUIDE" "Replace the certificate authority" 1
+  echo 'rehearse_tls | cmp - "$HOME/new"'
+  check_and_delete_ca
+  set_ca_aside
+  start_with_new_ca "$created"
+  echo '! rehearse_tls | grep -qF "$(sed -n 2p "$HOME/new" | cut -d" " -f1)"'
+  note 'Cairn holds another ca.crt, then does not run'
+  echo 'rehearse_volume "cp -p /target/ca.crt /target/kept; : > /target/ca.crt"'
+  keep_old_ca 'EOF on -'
+  echo 'rehearse_volume "mv /target/kept /target/ca.crt"'
+  echo 'compose stop cairn'
+  keep_old_ca 'not running'
+  echo 'compose up -d --wait --wait-timeout 300'
+  check_and_delete_ca
+  echo 'rehearse_tls > "$HOME/old"'
+
+  cat <<'PARTIAL'
+rehearse_begin 'interrupted while setting the files aside'
+compose stop
+install -d -m 0700 "$instance/retired-tls.new"
+mv "$instance/secrets/ca.key" "$instance/retired-tls.new/"
+trap - ERR
+rehearse_secrets secrets
+rehearse_expect tls_bundle_inconsistent
+rehearse_strict
+PARTIAL
+  refused_nonzero 'Stop: first run' "$COMPOSE_GUIDE" "Replace the certificate authority" 2
+  set_ca_aside
+  cat <<'UNPUBLISHED'
+rehearse_begin 'interrupted two days ago, after the new files were made'
+rehearse_aged 2
+compose up -d --wait --wait-timeout 180 postgres
+trap - ERR
+compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml </dev/null
+rehearse_expect catalogue_unavailable
+rehearse_connect
+rehearse_expect 'unable to get local issuer certificate'
+rehearse_strict
+rehearse_begin 'interrupted while ca.crt was published'
+rehearse_volume ': > /target/ca.crt'
+UNPUBLISHED
+  start_with_new_ca ''
+  note 'the way back, interrupted after one file'
+  echo 'compose stop'
+  echo 'cp -p "$instance/retired-tls/ca.key" "$instance/secrets/"'
+  refused_nonzero tls_ca_invalid "$COMPOSE_GUIDE" "Replace the certificate authority" 2
+  block "$COMPOSE_GUIDE" "Replace the certificate authority" 4
+  expect 'The old CA is in use again'
+  echo 'rehearse_tls | cmp - "$HOME/old"; test ! -e "$instance/retired-tls"'
+  block "$COMPOSE_GUIDE" "Step 6: Remember and recall" 2
+  expect 'every Thursday'
+
+  note 'a check two days after the new files were made'
+  set_ca_aside
+  echo 'rehearse_aged 2'
+  start_with_new_ca ''
+  check_and_delete_ca
+
+  cat <<'LOST'
+rehearse_begin 'a lost ca.key'
+rm "$instance/secrets/ca.key"
+trap - ERR
+rehearse_secrets secrets
+rehearse_expect tls_bundle_inconsistent
+rehearse_strict
+LOST
+  set_ca_aside
+  no_way_back 'Stop: the old files'
+  start_with_new_ca "$created"
+  check_and_delete_ca
+  echo 'rehearse_kept | cmp - "$HOME/kept"'
 }
 remove() { # remove NAME
   echo "use_instance $1"
@@ -230,6 +383,54 @@ rehearse_end() { # an `a && b` that fails at a sets no trap off, so ask
 }
 rehearse_strict() {
   trap 'printf "FAILED %s: exit status %s\n" "$rehearse_step" "$?" >&3; exit 1' ERR
+}
+rehearse_failed() { # a refusal that returns 0 looks like success
+  if [ "$1" = 0 ]; then
+    printf 'FAILED %s: the refusal returned 0\n' "$rehearse_step" >&3
+    exit 1
+  fi
+}
+rehearse_volume() { # one shell command on the volume that Cairn reads
+  docker run --rm --network none --user 0:0 --entrypoint sh \
+    -v "${project}_store-secrets:/target" "$(cairn_image)" -euc "$1" </dev/null
+}
+rehearse_aged() { # the TLS files as `store secrets` made them DAYS ago
+  docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+    -v "$instance/secrets:/secrets" --entrypoint python "$(cairn_image)" - "$1" <<'PYTHON'
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from cairn.catalogue import pg_secrets
+made = datetime.now(UTC) - timedelta(days=int(sys.argv[1]))
+pg_secrets.prepare_tls(Path("/secrets"), made)
+PYTHON
+}
+rehearse_secrets() { # one `cairn store` command on the instance's secrets
+  docker run --rm --network none --user "$(id -u):$(id -g)" \
+    -v "$instance/secrets:/secrets" "$(cairn_image)" store "$1" --dir /secrets \
+    "${@:2}" </dev/null
+}
+rehearse_tls() { (cd "$instance/secrets" && sha256sum {ca,server}.{key,crt}); }
+rehearse_kept() { # every other secret, which a new CA must not change
+  (cd "$instance/secrets" && find . -maxdepth 1 -type f ! -name 'ca.*' ! -name 'server.*' \
+    -exec sha256sum {} + | sort)
+}
+# Why a client that trusts the volume's ca.crt refuses the database's
+# certificate. libpq says only `certificate verify failed`.
+rehearse_connect() {
+  docker run --rm -i --network "${project}_default" --user 65532:0 \
+    -v "${project}_store-secrets:/store:ro" --entrypoint python "$(cairn_image)" - <<'PYTHON'
+import socket, ssl
+connection = socket.create_connection(("postgres", 5432), 10)
+connection.sendall(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")  # SSLRequest
+assert connection.recv(1) == b"S"
+context = ssl.create_default_context(cafile="/store/ca.crt")
+try:
+    context.wrap_socket(connection, server_hostname="postgres")
+except ssl.SSLCertVerificationError as error:
+    raise SystemExit(error.verify_message)
+print("verified")
+PYTHON
 }
 rehearse_wait_for_index() {
   local port
@@ -328,7 +529,7 @@ PROLOGUE
   refused 'Stop:' "$COMPOSE_GUIDE" "Step 3: Create the instance" 2
   echo 'docker rm "$project-other-1"'
   block "$COMPOSE_GUIDE" "Step 3: Create the instance" 2
-  note 'wrong turn: compose create fails'
+  note 'wrong turn: the instance file is missing'
   echo 'mv "$instance/instance.env" "$instance/elsewhere"'
   refused instance.env "$COMPOSE_GUIDE" "Step 4: Start the database" 1
   echo 'test -z "$(docker volume ls --quiet | grep "^${project}_")"'
@@ -422,6 +623,14 @@ NO_KEY
   expect '"queued": 1' 'Healthy'
   see_that_it_works
   back_up
+  # Without a second release: what the guide does between a migration that found
+  # nothing to change and the first start.
+  echo 'compose stop cairn'
+  block "$COMPOSE_GUIDE" "Step 5: Create the catalogue and the first credential" 1
+  expect '"outcome": "current"'
+  block "$COMPOSE_GUIDE" "Upgrade" 1
+  expect '"operation": "verify"' '"status": "ok"' 'Healthy'
+  replace_ca
   echo 'docker rm --force "$rehearse_fake" </dev/null'
 
   restore "$name"
@@ -437,15 +646,13 @@ NO_KEY
   # The same with pgvector in a schema of its own, as a database made with
   # postgres-dba.md has it.
   block "$COMPOSE_GUIDE" "Step 3: Create the instance" 1 \
-    "use_instance cairn" "use_instance $name-moved" 8080 "$http_a" 55432 "$database_a"
+    "use_instance cairn" "use_instance $name-moved" 8080 "$http_a" 55432 "$database_a" \
+    vector_schema=public vector_schema=cairn_vector
   create_instance
-  echo 'bundle="$HOME/moved" && install -d "$bundle"'
-  echo 'echo "{\"pgvector_schema\": \"cairn_vector\"}" > "$bundle/manifest.json"'
-  block "$COMPOSE_GUIDE" "Step 9: Restore into a new deployment" 3
-  expect 'Moved to cairn_vector'
   start_instance
   block "$COMPOSE_GUIDE" "Step 6: Remember and recall" 1
   back_up
+  echo 'jq -e ".pgvector_schema == \"cairn_vector\"" "$bundle/manifest.json"'
   restore "$name-moved"
   remove "$name-moved"
   remove "$name-moved-restored"

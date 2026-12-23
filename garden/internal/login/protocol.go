@@ -17,9 +17,29 @@ import (
 
 const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-// ConfirmationCode displays the first 60 bits of a digest binding a client key to the gateway CA.
-func ConfirmationCode(clientKey *ecdh.PublicKey, caDigest string) string {
-	digest := sha256.Sum256([]byte("garden-login-code-v1\x00" + string(clientKey.Bytes()) + caDigest))
+// Protocol is the login version that a client sends and a gateway requires. Version 2 binds the
+// agreed name into the confirmation code and has the requester type the operator's answer code.
+const Protocol = 2
+
+// ConfirmationCode displays the first 60 bits of a digest binding a client key to the gateway CA
+// and the agreed name. The name comes last because only its length varies.
+func ConfirmationCode(clientKey *ecdh.PublicKey, caDigest, name string) string {
+	digest := sha256.Sum256([]byte("garden-login-code-v2\x00" + string(clientKey.Bytes()) + caDigest + name))
+	return formatCode(digest[:])
+}
+
+// AnswerCode derives the code that the operator reads back to the requester from the login secret.
+// The record ID and the seal key use other labels, so neither reveals it.
+func AnswerCode(secret []byte) (string, error) {
+	raw, err := hkdf.Key(sha256.New, secret, nil, "garden-login-answer-v1", 8)
+	if err != nil {
+		return "", err
+	}
+	return formatCode(raw), nil
+}
+
+// formatCode displays the first 60 bits of digest, which must hold at least 8 bytes.
+func formatCode(digest []byte) string {
 	var code [14]byte
 	for i, j := 0, 0; i < 12; i++ {
 		if i == 4 || i == 8 {
@@ -34,7 +54,7 @@ func ConfirmationCode(clientKey *ecdh.PublicKey, caDigest string) string {
 	return string(code[:])
 }
 
-// ParseCode canonicalises an operator's input for comparison.
+// ParseCode canonicalises a typed confirmation or answer code for comparison.
 func ParseCode(raw string) (string, error) {
 	code := strings.ToUpper(strings.ReplaceAll(raw, "-", ""))
 	if len(code) != 12 || strings.Trim(code, crockford) != "" {
@@ -97,6 +117,7 @@ func Secret(private *ecdh.PrivateKey, peer *ecdh.PublicKey, clientKey, gatewayKe
 
 // StartRequest is the body of POST /login.
 type StartRequest struct {
+	Protocol  int    `json:"protocol"`
 	PublicKey string `json:"public_key"`
 	Harness   string `json:"harness"`
 }

@@ -1,6 +1,6 @@
 # Cairn client guide
 
-**Last updated:** 22 December 2026.
+**Last updated:** 23 December 2026.
 
 This guide is for software calling one Cairn v0.1 instance through REST or
 MCP. Operators deploying or backing up an instance should use the
@@ -13,8 +13,8 @@ The generated contracts are the wire authority:
 
 | Surface | Artefact | SHA-256 |
 | --- | --- | --- |
-| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `80977dbf5dab269e3cbf6341fea168260ffe120841ca35d0d9e3c4621bf74a7a` |
-| MCP | [`contracts/cairn-mcp-tools-v1.json`](../contracts/cairn-mcp-tools-v1.json) | `6f09bdbe9799dc1693fc567ed7a77e1529eaaecd0f6216958d3fa7809cbb94ca` |
+| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `2c85bdace5c42fc4181a1635bd0367f08d86bac4625fd6274f420475d20dca16` |
+| MCP | [`contracts/cairn-mcp-tools-v1.json`](../contracts/cairn-mcp-tools-v1.json) | `bcba6e4f815e0b8e6418e882af715877633d98d8593c0512a4388bd5ea54999c` |
 
 Verify a checkout before generating a client or accepting its schemas:
 
@@ -39,12 +39,14 @@ Cairn v2.0.6 and every v3 release serve memory under `/memory/v2` (MCP at
 `/memory/v2/mcp`, contract identity `cairn.memory/v2`). A client still
 pointing to `/memory/v1` receives 404. The core contract remains at `/v1`.
 
-From v2.0.6 to v3.2.0 the core digests are identical. Update any pins
+From v2.0.6 to v3.2.0 the core digests are identical; v3.3.0 changes both,
+for the [audit-event schema](#audit-events-from-v330). Update any pins
 for the regenerated [memory REST](../contracts/cairn-memory-openapi-v2.json)
 and [memory MCP](../contracts/cairn-memory-mcp-tools-v2.json) contracts.
 When moving from a release that only serves memory v1, also check the
 core `/v1` digests. A strict reader of audit events must accept pages that
-mix `cairn.audit/v1` and `cairn.audit/v2` events. See the
+mix `cairn.audit/v1`, `cairn.audit/v2` and, from v3.3.0, `cairn.audit/v3`
+events. See the
 [mixed audit page check below](#upgrade-order-for-memory-predecessors).
 Hooks and scripts that send question-shaped recall queries must reword them
 as statements or send `as_given`.
@@ -67,18 +69,46 @@ authenticated `POST /memory/v2/diagnose` returns `contract_identity`
 
 Take and verify a [PostgreSQL backup bundle](operations/backup-restore.md)
 with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6,
-v3.0.x and v3.1.x. v3.2.0 has a later one and refuses the catalogue until
-`cairn store migrate` has run with Cairn stopped (see
+v3.0.x and v3.1.x. v3.2.0 has a later one, and v3.3.0 a later one again; each
+refuses an older catalogue until `cairn store migrate` has run with Cairn stopped (see
 [Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version));
 earlier releases refuse a migrated catalogue. Once v3 writes a
 `cairn.audit/v2` event, a release that only reads `cairn.audit/v1` refuses the
-catalogue at startup. To return to that release, restore the pre-upgrade bundle with its original version in a
-replacement database, then restore the previous caller URLs and pins.
+catalogue at startup. v3.2.0 refuses a catalogue that v3.3.0 has migrated as
+`catalogue_schema_ahead`, before it reads any event: the catalogue is not
+damaged, but it has no way back to an earlier release. To return to one,
+restore the pre-upgrade bundle with its original version in a replacement
+database, then restore the previous caller URLs and pins.
 Retain the upgraded database until the replacement passes its checks.
 The restored database contains the data as it stood at the backup boundary.
 Follow the
 [v2.0.6 backup and restore guide](https://github.com/veridian69/cairn/blob/v2.0.6/docs/operations/backup-restore.md)
 for the commands in that release.
+
+## Audit events from v3.3.0
+
+The published `AuditEvent` schema has a third version, `cairn.audit/v3`. It has
+every key of `cairn.audit/v2` and `custody_digest`, 64 lowercase hexadecimal
+characters. Every committed `ingest`, `promote` and `invalidate` that v3.3.0
+or later writes is version three, a superseding `remember` and its corrections
+included. The first start of v3.3.0 or later on a catalogue with older writes
+also adds one `system` event with action `bind-custody` to each realm that has
+them. Its `custody_digest` covers those writes, and it lists no IDs.
+Replays, denials and reads keep versions one and two. Versions one and two are
+unchanged, and older events stay as they are, so one page can hold all three.
+
+A client that validates the closed schema of an earlier release rejects the
+entire page at its first version-three event. Upgrade strict REST and MCP
+`read-audit-events` clients before the server.
+
+The schema is also stricter about versions one and two: lowercase UUIDs,
+version four except for a caller's `idempotency_key`; no repeated IDs in an
+array; evidence fields only where the action allows them; 64 zeroes as the
+first `previous_hash` of a chain; and the syntax of labels, codes and scopes. Cairn never accepted an event that breaks these
+rules, so no stored event is newly refused. A reader that generates test
+events may need to correct them. The
+[contract](specs/cairn-v0.1-contract.md) lists the few checks that a schema
+cannot state.
 
 ## Upgrade order for memory predecessors
 
@@ -267,6 +297,32 @@ with `recall-page`: neither a larger budget nor a `recall` without
 other `recall` keeps its shape, and a v3.1.x client refuses only a packet that carries the field (`object_fields`), which it can
 avoid by not sending `max_hit_bytes`. A client from v3.2.0 accepts both.
 `suggest` never sends `max_hit_bytes`, so the bound does not affect it.
+
+From v3.3.0, `recall` and the first `recall-page` accept
+`source_principal_ids`, an author filter of up to 16 principal IDs. This sets
+no upgrade order: no response field changes, a client that does not send it is
+answered as before, and an older server refuses it (`invalid_request`,
+`unknown_field`). See
+[the client guide](shared-memory-client.md#ranked-recall-recall).
+
+From v3.3.0, `omitted` carries `unreadable` when a stored fact body in scope is
+damaged: how many such facts were left out. Absent means none. The field sets
+no upgrade order: an earlier client refuses only a packet that carries it
+(`object_fields`), and an earlier server fails that `recall` altogether.
+`recall-page` has no new field and reports `selection_complete` false.
+
+Also from v3.3.0, an excerpt starts and ends at a sentence, paragraph or list
+line boundary when one is near its edges, and otherwise between words as
+before. Its fields and limits are unchanged, so it sets no upgrade order. An
+excerpt that looks complete can still leave out a warning before or after it.
+
+Also from v3.3.0, a path with a trailing slash answers HTTP 404 (`not_found`
+under `/v1` and `/memory/v2`) where it used to redirect, except `/v1/mcp/`,
+which still redirects to `/v1/mcp`. On both MCP endpoints a request whose
+`Accept` does not list `application/json`, or, except for `initialize`, whose
+`MCP-Protocol-Version` is not supported, is now an `invalid_request` JSON-RPC
+error with HTTP 400 that carries the Cairn failure and the request's `id`; the
+first used to be HTTP 406.
 
 Also from v3.2.0, `recall` accepts `detail`, only with the value `brief`: each
 hit is then `fact_id`, `trust` and the body or excerpt, with

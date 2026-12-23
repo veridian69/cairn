@@ -8,6 +8,7 @@ durable Attic write — is proven here, through the wire.
 """
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from conftest import (
 from support import catalogue_rows, catalogue_scan
 from support.catalogue_fixture import Catalogue
 
-from cairn.catalogue.audit import _HASH_DOMAIN
+from cairn.catalogue.audit import _HASH_DOMAIN_V3
 from cairn.catalogue.verification import VerificationError, verify_catalogue
 from cairn.runtime.config import CairnConfig
 
@@ -295,9 +296,9 @@ async def test_audit_05_chain_verifies_and_tampering_is_detected(
     verify_catalogue(instance.config)
     instance.catalogue.hand_over(instance.name)
 
-    # Modified: flip a recorded outcome from allow to deny. The fact
-    # body itself is deliberately absent from events (AUDIT-03), so the
-    # forgery targets a field every event does carry.
+    # Modified: change the recorded time. The fact body itself is
+    # deliberately absent from events (AUDIT-03), so the forgery targets a
+    # field every event does carry, and leaves an event valid in itself.
     modified, modified_config = _copy(instance, "modified")
     with instance.catalogue.tamper(modified, "data") as connection:
         (original,) = connection.execute(
@@ -306,11 +307,17 @@ async def test_audit_05_chain_verifies_and_tampering_is_detected(
             (REALM,),
         ).fetchone()
         original = bytes(original)
-        assert b'"outcome":"allow"' in original
+        recorded_at = json.loads(original)["recorded_at"]
+        forged_at = "2001" + recorded_at[4:]
+        forged = original.replace(
+            f'"recorded_at":"{recorded_at}"'.encode(),
+            f'"recorded_at":"{forged_at}"'.encode(),
+        )
+        assert forged != original
         connection.execute(
             "UPDATE audit_events SET canonical_event = ? "
             "WHERE chain_kind = 'realm' AND chain_identity = ? AND sequence = 1",
-            (original.replace(b'"outcome":"allow"', b'"outcome":"deny"'), REALM),
+            (forged, REALM),
         )
     assert _refused(instance, modified, modified_config) == "audit_projection_invalid"
 
@@ -346,18 +353,22 @@ async def test_audit_05_chain_verifies_and_tampering_is_detected(
             )
     assert _refused(instance, reordered, reordered_config) == "audit_projection_invalid"
 
-    # Rehashed: the careful forger. The same flip, with the event's own
+    # Rehashed: the careful forger. The same change, with the event's own
     # hash recomputed and its projected column changed to match, so that
     # the event is consistent with itself and with its row. Only the chain
     # is left to object: the next event still names the hash the first one
     # had.
     rehashed, rehashed_config = _copy(instance, "rehashed")
-    forged = original.replace(b'"outcome":"allow"', b'"outcome":"deny"')
     with instance.catalogue.tamper(rehashed, "data") as connection:
         connection.execute(
-            "UPDATE audit_events SET canonical_event = ?, outcome = 'deny', "
+            "UPDATE audit_events SET canonical_event = ?, recorded_at = ?, "
             "event_hash = ? "
             "WHERE chain_kind = 'realm' AND chain_identity = ? AND sequence = 1",
-            (forged, hashlib.sha256(_HASH_DOMAIN + forged).digest(), REALM),
+            (
+                forged,
+                forged_at,
+                hashlib.sha256(_HASH_DOMAIN_V3 + forged).digest(),
+                REALM,
+            ),
         )
     assert _refused(instance, rehashed, rehashed_config) == "audit_chain_invalid"

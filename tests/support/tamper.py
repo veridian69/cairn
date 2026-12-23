@@ -137,13 +137,24 @@ def _closed(text: str, index: int) -> int:
     return index
 
 
-def connect(conninfo: Conninfo) -> psycopg.Connection[Any]:
+def connect(
+    conninfo: Conninfo,
+    *,
+    autocommit: bool = False,
+    connect_timeout: int | None = None,
+) -> psycopg.Connection[Any]:
     """A connection, with a failure re-raised as a ``ConnectionError`` that
     holds neither the connection string nor a frame with it: the raise is
-    outside the handler, so not even the driver's error is a local then."""
+    outside the handler, so not even the driver's error is a local then.
+    The options are named, not passed through, so that a misspelt one fails
+    before the string is revealed."""
     failure = ""
     try:
-        return psycopg.connect(conninfo.reveal())
+        return psycopg.connect(
+            conninfo.reveal_conninfo(),
+            autocommit=autocommit,
+            connect_timeout=connect_timeout,
+        )
     except psycopg.OperationalError as error:
         failure = _scrubbed(str(error), conninfo)
     raise ConnectionError(f"tamper: no connection: {failure}")
@@ -151,7 +162,7 @@ def connect(conninfo: Conninfo) -> psycopg.Connection[Any]:
 
 def _scrubbed(message: str, conninfo: Conninfo) -> str:
     line = message.splitlines()[0] if message else "no message"
-    secret = conninfo_to_dict(conninfo.reveal()).get("password")
+    secret = conninfo_to_dict(conninfo.reveal_conninfo()).get("password")
     return line.replace(str(secret), "***") if secret else line
 
 

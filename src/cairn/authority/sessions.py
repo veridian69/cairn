@@ -27,7 +27,6 @@ from cairn.authority.gate import (
     instance_denial_draft,
     instance_id,
     realm_draft,
-    realm_exists,
     secret_detail,
 )
 from cairn.authority.grants import GrantRecord, find_authorising_grant
@@ -44,6 +43,7 @@ from cairn.authority.session_codec import (
     decode,
     encode,
     future_ingest,
+    observation_path,
     observations_from,
 )
 from cairn.authority.session_types import (
@@ -226,11 +226,7 @@ class CairnSessions:
         correlation_id: UUID,
         finding: SecretFinding,
     ) -> MutationRejection:
-        # The ingest a preparation is checked as calls its observations facts;
-        # the caller is told the name that it sent.
-        path = finding.field_path
-        if path.startswith("facts["):
-            finding = replace(finding, field_path="observations" + path[5:])
+        finding = replace(finding, field_path=observation_path(finding.field_path))
         return self._refuse(
             fetch,
             actor,
@@ -252,10 +248,10 @@ class CairnSessions:
     ) -> tuple[GrantRecord, Classification]:
         # Missing, hidden, mismatched and grant-denied sessions share one opaque
         # instance denial. Only validation after standing reaches a realm chain.
-        if _scope_shape_failure(command.scope) is not None or not realm_exists(
-            fetch, command.scope.realm
-        ):
+        if _scope_shape_failure(command.scope) is not None:
             raise self._refuse(fetch, actor, command, correlation_id)
+        # A realm that does not exist has no sessions and no grants: as
+        # ``CairnMemory._access``.
         rows = fetch(
             "SELECT instance_id, principal_id, realm_id, scope_segments, classification FROM memory_sessions WHERE session_id = ?",
             (str(command.session_id),),
@@ -267,6 +263,8 @@ class CairnSessions:
             if (
                 iid != instance_id(fetch)
                 or owner != str(actor.principal_id)
+                # First, so that a damaged scope of another realm is refused too.
+                or realm != command.scope.realm
                 or _stored_scope(realm, segments) != command.scope
             ):
                 raise self._refuse(fetch, actor, command, correlation_id)

@@ -14,7 +14,8 @@ through the shared ``admit_body``, screen the frame, then the SDK.
 Authentication comes first because an unauthenticated caller must not
 learn which of its frames Cairn considers well formed. The screen
 (``server.screen_frame``) refuses every protocol fault I-88 names on
-this side of the SDK, and ``server.jsonrpc_error`` is the single mapping
+this side of the SDK, ``screen_headers`` the two request headers the SDK would
+refuse for itself, and ``server.jsonrpc_error`` is the single mapping
 this module renders — see those functions for the SDK mechanics that
 force the placement.
 
@@ -53,6 +54,7 @@ from cairn.transports.v1.auth import authenticate_request
 from cairn.transports.v1.parsing import WireRejection, admit_body
 from cairn.transports.v1.wire import (
     OUTCOME_BY_FAILURE_CODE,
+    RULE_INVALID_VALUE,
     RULE_METHOD_NOT_ALLOWED,
     FailureEnvelope,
     failure_envelope,
@@ -190,6 +192,36 @@ def frame_rejection_response(
     )
 
 
+# The revisions the pinned SDK accepts in ``MCP-Protocol-Version``. Restated
+# because the SDK module that lists them is outside the imports P-49 permits;
+# a test holds the two equal.
+SUPPORTED_PROTOCOL_VERSIONS = frozenset(
+    {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+)
+
+
+def screen_headers(headers: Headers, document: dict[str, object]) -> None:
+    """Refuses the two headers the SDK would refuse itself, in its own shape:
+    no Cairn failure, ``"server-error"`` as the identifier, and the submitted
+    protocol version repeated.
+
+    The conditions are the SDK's exactly. A looser one would leave its answer
+    reachable, a stricter one would refuse a client that it serves.
+    ``initialize`` negotiates its revision in the body, so its header is not
+    read.
+    """
+    accepted = headers.get("accept", "").split(",")
+    if not any(item.strip().startswith("application/json") for item in accepted):
+        raise WireRejection(400, RULE_INVALID_VALUE, "Accept")
+    version = headers.get("mcp-protocol-version")
+    if (
+        document["method"] != "initialize"
+        and version is not None
+        and version not in SUPPORTED_PROTOCOL_VERSIONS
+    ):
+        raise WireRejection(400, RULE_INVALID_VALUE, "MCP-Protocol-Version")
+
+
 def _recording(receive: Receive, buffer: bytearray) -> Receive:
     """Passes the receive channel through, keeping the body bytes.
 
@@ -265,6 +297,7 @@ class FrameAdmission:
             # rather than at the tool dispatch because the SDK's decorator
             # cannot render one — see ``screen_frame``.
             screen_frame(document, tool_names=self._tool_names)
+            screen_headers(Headers(scope=scope), document)
         except WireRejection as rejection:
             # An admission refusal has no document and so no identifier —
             # JSON-RPC 2.0 §5's null case. A screened document's is

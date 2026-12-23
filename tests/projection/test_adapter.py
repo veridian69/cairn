@@ -86,7 +86,7 @@ class InMemoryIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         matched = sorted(
             state.fact_id
@@ -122,7 +122,7 @@ class HostileIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         self.searched_partitions.append(partition_keys)
         return self._candidates
@@ -139,7 +139,7 @@ class RefusingIndex:
         return ProjectionFailed(code="index_unavailable")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         return ()
 

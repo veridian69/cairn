@@ -374,6 +374,223 @@ def test_allow_promote_event_has_literal_vector_with_both_evidence_fields() -> N
     )
 
 
+def _linked_correction() -> AuditEvent:
+    previous = _chained_realm_denial()
+    return replace(
+        previous,
+        draft=replace(
+            previous.draft,
+            action_kind=ActionKind.DATA,
+            action_code="invalidate",
+            requested_scope=Scope(realm="local", segments=()),
+            outcome=Outcome.ALLOW,
+            reason_code="facts_invalidated",
+            replay_of_mutation_id=None,
+            parent_mutation_id=UUID("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+        ),
+    )
+
+
+def _custody_checkpoint() -> AuditEvent:
+    previous = _chained_realm_denial()
+    return replace(
+        previous,
+        sequence=7,
+        event_id=UUID("33333333-3333-4333-8333-333333333333"),
+        recorded_at=datetime(2026, 8, 5, 10, 11, 12, 123456, tzinfo=UTC),
+        draft=AuditDraft(
+            chain_kind=ChainKind.REALM,
+            chain_identity="local",
+            principal_id=None,
+            credential_verifier_id=None,
+            grant_id=None,
+            action_kind=ActionKind.SYSTEM,
+            action_code="bind-custody",
+            source_scope=None,
+            requested_scope=None,
+            target_scope=Scope(realm="local", segments=()),
+            outcome=Outcome.ALLOW,
+            reason_code="custody_bound",
+            affected_assertion_ids=(),
+            affected_fact_ids=(),
+            affected_evidence_ids=(),
+            affected_grant_ids=(),
+            classification_transition=None,
+            trust_transition=None,
+            evidence_reference=None,
+            evidence_digest=None,
+            correlation_id=UUID("22222222-2222-4222-8222-222222222222"),
+            idempotency_key=None,
+            mutation_id=None,
+            command_digest=None,
+            replay_of_mutation_id=None,
+            safe_request_fingerprint=None,
+            custody_digest=bytes.fromhex("55" * 32),
+        ),
+    )
+
+
+def test_version_two_events_have_literal_vectors() -> None:
+    correction = _linked_correction()
+    body, predecessor = correction.draft.affected_fact_ids
+    read = replace(
+        correction,
+        draft=replace(
+            correction.draft,
+            action_code="memory-history",
+            reason_code="memory_read_completed",
+            affected_fact_ids=(body,),
+            referenced_fact_ids=(predecessor,),
+            parent_mutation_id=None,
+        ),
+    )
+    expected_read = (
+        b'{"action_code":"memory-history","action_kind":"data",'
+        b'"affected_assertion_ids":["44444444-4444-4444-8444-444444444444"],'
+        b'"affected_evidence_ids":["77777777-7777-4777-8777-777777777777"],'
+        b'"affected_fact_ids":["55555555-5555-4555-8555-555555555555"],'
+        b'"affected_grant_ids":["88888888-8888-4888-8888-888888888888"],'
+        b'"chain_identity":"local","chain_kind":"realm",'
+        b'"classification_transition":{"from":"public","to":"restricted"},'
+        b'"command_digest":"2222222222222222222222222222222222222222222222222222222222222222",'
+        b'"correlation_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc",'
+        b'"credential_verifier_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",'
+        b'"event_id":"12345678-1234-4234-8234-123456789abc",'
+        b'"evidence_digest":null,"evidence_reference":null,'
+        b'"grant_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",'
+        b'"idempotency_key":"dddddddd-dddd-4ddd-8ddd-dddddddddddd",'
+        b'"mutation_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",'
+        b'"outcome":"allow","parent_mutation_id":null,'
+        b'"previous_hash":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"principal_id":"99999999-9999-4999-8999-999999999999",'
+        b'"reason_code":"memory_read_completed",'
+        b'"recorded_at":"2026-08-05T10:12:13.654321Z",'
+        b'"referenced_fact_ids":["66666666-6666-4666-8666-666666666666"],'
+        b'"replay_of_mutation_id":null,"requested_scope":{"realm":"local",'
+        b'"segments":[]},'
+        b'"safe_request_fingerprint":"3333333333333333333333333333333333333333333333333333333333333333",'
+        b'"schema":"cairn.audit/v2","sequence":2,'
+        b'"source_scope":{"realm":"local","segments":[]},'
+        b'"target_scope":null,"trust_transition":{"from":"candidate",'
+        b'"to":"validated"}}'
+    )
+    expected_correction = (
+        b'{"action_code":"invalidate","action_kind":"data",'
+        b'"affected_assertion_ids":["44444444-4444-4444-8444-444444444444"],'
+        b'"affected_evidence_ids":["77777777-7777-4777-8777-777777777777"],'
+        b'"affected_fact_ids":["55555555-5555-4555-8555-555555555555",'
+        b'"66666666-6666-4666-8666-666666666666"],'
+        b'"affected_grant_ids":["88888888-8888-4888-8888-888888888888"],'
+        b'"chain_identity":"local","chain_kind":"realm",'
+        b'"classification_transition":{"from":"public","to":"restricted"},'
+        b'"command_digest":"2222222222222222222222222222222222222222222222222222222222222222",'
+        b'"correlation_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc",'
+        b'"credential_verifier_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",'
+        b'"event_id":"12345678-1234-4234-8234-123456789abc",'
+        b'"evidence_digest":null,"evidence_reference":null,'
+        b'"grant_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",'
+        b'"idempotency_key":"dddddddd-dddd-4ddd-8ddd-dddddddddddd",'
+        b'"mutation_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",'
+        b'"outcome":"allow",'
+        b'"parent_mutation_id":"ffffffff-ffff-4fff-8fff-ffffffffffff",'
+        b'"previous_hash":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"principal_id":"99999999-9999-4999-8999-999999999999",'
+        b'"reason_code":"facts_invalidated",'
+        b'"recorded_at":"2026-08-05T10:12:13.654321Z",'
+        b'"referenced_fact_ids":[],"replay_of_mutation_id":null,'
+        b'"requested_scope":{"realm":"local","segments":[]},'
+        b'"safe_request_fingerprint":"3333333333333333333333333333333333333333333333333333333333333333",'
+        b'"schema":"cairn.audit/v2","sequence":2,'
+        b'"source_scope":{"realm":"local","segments":[]},'
+        b'"target_scope":null,"trust_transition":{"from":"candidate",'
+        b'"to":"validated"}}'
+    )
+
+    assert canonical_audit_bytes(read) == expected_read
+    assert parse_canonical_audit_bytes(expected_read) == read
+    assert hash_audit_event(read).hex() == (
+        "8c2e771db5703c9d5127e10319375f2f1bd43ab3ebf122a9f418f301dbb039a1"
+    )
+    assert canonical_audit_bytes(correction) == expected_correction
+    assert parse_canonical_audit_bytes(expected_correction) == correction
+    assert hash_audit_event(correction).hex() == (
+        "14af0eea4db87c6af6d816defa8d6679ed86388d980514552afb226d0c4c0a74"
+    )
+
+
+def test_version_three_events_have_literal_vectors() -> None:
+    linked = _linked_correction()
+    correction = replace(
+        linked, draft=replace(linked.draft, custody_digest=bytes.fromhex("55" * 32))
+    )
+    checkpoint = _custody_checkpoint()
+    expected_correction = (
+        b'{"action_code":"invalidate","action_kind":"data",'
+        b'"affected_assertion_ids":["44444444-4444-4444-8444-444444444444"],'
+        b'"affected_evidence_ids":["77777777-7777-4777-8777-777777777777"],'
+        b'"affected_fact_ids":["55555555-5555-4555-8555-555555555555",'
+        b'"66666666-6666-4666-8666-666666666666"],'
+        b'"affected_grant_ids":["88888888-8888-4888-8888-888888888888"],'
+        b'"chain_identity":"local","chain_kind":"realm",'
+        b'"classification_transition":{"from":"public","to":"restricted"},'
+        b'"command_digest":"2222222222222222222222222222222222222222222222222222222222222222",'
+        b'"correlation_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc",'
+        b'"credential_verifier_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",'
+        b'"custody_digest":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"event_id":"12345678-1234-4234-8234-123456789abc",'
+        b'"evidence_digest":null,"evidence_reference":null,'
+        b'"grant_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",'
+        b'"idempotency_key":"dddddddd-dddd-4ddd-8ddd-dddddddddddd",'
+        b'"mutation_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",'
+        b'"outcome":"allow",'
+        b'"parent_mutation_id":"ffffffff-ffff-4fff-8fff-ffffffffffff",'
+        b'"previous_hash":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"principal_id":"99999999-9999-4999-8999-999999999999",'
+        b'"reason_code":"facts_invalidated",'
+        b'"recorded_at":"2026-08-05T10:12:13.654321Z",'
+        b'"referenced_fact_ids":[],"replay_of_mutation_id":null,'
+        b'"requested_scope":{"realm":"local","segments":[]},'
+        b'"safe_request_fingerprint":"3333333333333333333333333333333333333333333333333333333333333333",'
+        b'"schema":"cairn.audit/v3","sequence":2,'
+        b'"source_scope":{"realm":"local","segments":[]},'
+        b'"target_scope":null,"trust_transition":{"from":"candidate",'
+        b'"to":"validated"}}'
+    )
+    expected_checkpoint = (
+        b'{"action_code":"bind-custody","action_kind":"system",'
+        b'"affected_assertion_ids":[],"affected_evidence_ids":[],'
+        b'"affected_fact_ids":[],"affected_grant_ids":[],'
+        b'"chain_identity":"local","chain_kind":"realm",'
+        b'"classification_transition":null,"command_digest":null,'
+        b'"correlation_id":"22222222-2222-4222-8222-222222222222",'
+        b'"credential_verifier_id":null,'
+        b'"custody_digest":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"event_id":"33333333-3333-4333-8333-333333333333",'
+        b'"evidence_digest":null,"evidence_reference":null,"grant_id":null,'
+        b'"idempotency_key":null,"mutation_id":null,"outcome":"allow",'
+        b'"parent_mutation_id":null,'
+        b'"previous_hash":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"principal_id":null,"reason_code":"custody_bound",'
+        b'"recorded_at":"2026-08-05T10:11:12.123456Z",'
+        b'"referenced_fact_ids":[],"replay_of_mutation_id":null,'
+        b'"requested_scope":null,"safe_request_fingerprint":null,'
+        b'"schema":"cairn.audit/v3","sequence":7,"source_scope":null,'
+        b'"target_scope":{"realm":"local","segments":[]},'
+        b'"trust_transition":null}'
+    )
+
+    assert canonical_audit_bytes(correction) == expected_correction
+    assert parse_canonical_audit_bytes(expected_correction) == correction
+    assert hash_audit_event(correction).hex() == (
+        "9c6fd3d8371cabf24e5dfc02a67a9c281f45d5d40f27ac1b62e06176512a862f"
+    )
+    assert canonical_audit_bytes(checkpoint) == expected_checkpoint
+    assert parse_canonical_audit_bytes(expected_checkpoint) == checkpoint
+    assert hash_audit_event(checkpoint).hex() == (
+        "c4b35dc4e3245c9458e39c9265085f3b7434c0fdd3dab343ca0bc357daa28d5c"
+    )
+
+
 def _decoded_denial() -> dict[str, object]:
     document = json.loads(canonical_audit_bytes(_chained_realm_denial()))
     assert isinstance(document, dict)
@@ -870,3 +1087,120 @@ def test_valid_scope_values_are_unaffected_by_the_type_check() -> None:
     assert Scope(realm="acme", segments=(segment,)).segments == (segment,)
     assert Scope(realm="a", segments=()).realm == "a"
     assert ScopeSegment(kind="j", identifier="A").identifier == "A"
+
+
+@pytest.mark.parametrize("action_code", ["ingest", "promote", "invalidate"])
+def test_only_a_committed_custody_mutation_may_carry_a_custody_digest(
+    action_code: str,
+) -> None:
+    digest = bytes.fromhex("55" * 32)
+    evidence: dict[str, object] = (
+        {}
+        if action_code == "promote"
+        else {"evidence_reference": None, "evidence_digest": None}
+    )
+    plain = _evidence_draft(
+        action_code=action_code,
+        mutation_id=UUID("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+        **evidence,
+    )
+    # A commit without a digest is still a valid version-one value: chains
+    # hold them, so the parser cannot require one.
+    assert plain.schema == "cairn.audit/v1"
+    bound = replace(plain, custody_digest=digest)
+    assert bound.schema == "cairn.audit/v3"
+    event = _evidence_event(bound)
+    assert parse_canonical_audit_bytes(canonical_audit_bytes(event)) == event
+
+    refused: tuple[dict[str, object], ...] = (
+        # A conflict or a denial, an ambiguous commit, a replay.
+        {"outcome": Outcome.DENY, "evidence_reference": None, "evidence_digest": None},
+        {"outcome": Outcome.ERROR, "evidence_reference": None, "evidence_digest": None},
+        {"replay_of_mutation_id": UUID("ffffffff-ffff-4fff-8fff-ffffffffffff")},
+        {"mutation_id": None},
+        {
+            "action_kind": ActionKind.ADMINISTRATION,
+            "evidence_reference": None,
+            "evidence_digest": None,
+        },
+        {
+            "action_code": "derive-descriptors",
+            "evidence_reference": None,
+            "evidence_digest": None,
+        },
+        {
+            "chain_kind": ChainKind.INSTANCE,
+            "chain_identity": "11111111-1111-4111-8111-111111111111",
+            "target_scope": None,
+        },
+    )
+    for changes in refused:
+        replace(plain, **changes)  # type: ignore[arg-type]
+        with pytest.raises(AuditValueError, match="custody_digest_forbidden"):
+            replace(bound, **changes)  # type: ignore[arg-type]
+    with pytest.raises(AuditValueError, match="invalid_digest"):
+        replace(plain, custody_digest=b"short")
+
+
+def test_a_custody_checkpoint_covers_its_whole_realm_and_lists_no_ids() -> None:
+    draft = _custody_checkpoint().draft
+    identity = (UUID("55555555-5555-4555-8555-555555555555"),)
+    other_scopes: tuple[object, ...] = (
+        None,
+        Scope(realm="other", segments=()),
+        Scope(realm="local", segments=(ScopeSegment(kind="job", identifier="1"),)),
+    )
+    refused: tuple[dict[str, object], ...] = (
+        *(dict[str, object](target_scope=scope) for scope in other_scopes),
+        {"source_scope": draft.target_scope},
+        {"requested_scope": draft.target_scope},
+        {"affected_assertion_ids": identity},
+        {"affected_fact_ids": identity},
+        {"affected_evidence_ids": identity},
+        {"affected_grant_ids": identity},
+        {"action_code": "realm-genesis"},
+        {"action_kind": ActionKind.DATA},
+        {"action_kind": ActionKind.ADMINISTRATION},
+        {"outcome": Outcome.DENY},
+        {"replay_of_mutation_id": identity[0]},
+    )
+    for changes in refused:
+        plain = {"custody_digest": None, "action_code": "note", **changes}
+        replace(draft, **plain)  # type: ignore[arg-type]
+        with pytest.raises(AuditValueError, match="custody_digest_forbidden"):
+            replace(draft, **changes)  # type: ignore[arg-type]
+
+
+def test_a_custody_checkpoint_without_a_digest_is_refused() -> None:
+    """As version one it would claim to bind a realm's rows and bind none."""
+    checkpoint = _custody_checkpoint()
+    with pytest.raises(AuditValueError, match="custody_digest_required"):
+        replace(checkpoint.draft, custody_digest=None)
+    document = json.loads(canonical_audit_bytes(checkpoint))
+    for key in ("custody_digest", "parent_mutation_id", "referenced_fact_ids"):
+        del document[key]
+    document["schema"] = "cairn.audit/v1"
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(AuditValueError, match="custody_digest_required"):
+        parse_canonical_audit_bytes(encoded)
+
+
+def test_a_version_three_event_always_has_its_digest_and_no_other_version_has() -> None:
+    document = json.loads(canonical_audit_bytes(_custody_checkpoint()))
+    linked = json.loads(canonical_audit_bytes(_linked_correction()))
+    without = {key: value for key, value in document.items() if key != "custody_digest"}
+    for malformed in (
+        {**document, "custody_digest": None},
+        {**document, "custody_digest": "5" * 63},
+        {**document, "custody_digest": "A" * 64},
+        without,
+        {**document, "schema": "cairn.audit/v1"},
+        {**document, "schema": "cairn.audit/v2"},
+        {**document, "schema": "cairn.audit/v4"},
+        {**linked, "custody_digest": None},
+        {**linked, "custody_digest": "5" * 64},
+    ):
+        with pytest.raises(AuditValueError):
+            parse_canonical_audit_bytes(
+                json.dumps(malformed, sort_keys=True, separators=(",", ":")).encode()
+            )

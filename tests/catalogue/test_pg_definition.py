@@ -27,6 +27,7 @@ from psycopg import sql
 from support import pg_catalogue
 from support.pg_tools import postgres_tools
 from support.postgres import PostgresDatabase, PostgresServer, server_for
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.pg_definition import (
     SCHEMAS,
@@ -49,9 +50,7 @@ def _one(
 
 @pytest.fixture
 def pg(postgres_database: PostgresDatabase) -> Iterator[Connection]:
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as connection:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -65,12 +64,10 @@ def fresh(
     quoted, on the build's path after public."""
     schema = request.param
     name = f"t_fresh_{uuid.uuid4().hex}"
-    with psycopg.connect(
-        postgres_server.conninfo().reveal(), autocommit=True
-    ) as maintenance:
+    with pg_connect(postgres_server.conninfo(), autocommit=True) as maintenance:
         maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
-            with psycopg.connect(postgres_server.conninfo(name).reveal()) as build:
+            with pg_connect(postgres_server.conninfo(name)) as build:
                 place = sql.Identifier(schema)
                 if schema != "public":
                     build.execute(sql.SQL("CREATE SCHEMA {}").format(place))
@@ -81,8 +78,8 @@ def fresh(
                 build.execute("CREATE TABLE public.throwaway (a bigint, b text)")
                 build.execute("DROP TABLE public.throwaway")
                 build.execute(pg_catalogue.head_sql())
-            with psycopg.connect(
-                postgres_server.conninfo(name).reveal(), autocommit=True
+            with pg_connect(
+                postgres_server.conninfo(name), autocommit=True
             ) as connection:
                 yield connection
         finally:
@@ -161,9 +158,7 @@ def _provisioned(
     server = server_for(pytestconfig, "postgres_server")
     server.ensure_server()
     name = f"t_round_trip_{uuid.uuid4().hex}"
-    with psycopg.connect(
-        server.public().conninfo().reveal(), autocommit=True
-    ) as maintenance:
+    with pg_connect(server.public().conninfo(), autocommit=True) as maintenance:
         maintenance.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(
                 sql.Identifier(name)
@@ -172,7 +167,7 @@ def _provisioned(
     try:
         server.provision_database(name, "granted")
         database = server.database(name)
-        with psycopg.connect(database.conninfo().reveal(), autocommit=True) as build:
+        with pg_connect(database.conninfo(), autocommit=True) as build:
             place = sql.Identifier(schema)
             if schema != "public":
                 build.execute(sql.SQL("CREATE SCHEMA {}").format(place))
@@ -223,12 +218,12 @@ def test_the_first_restore_of_a_dump_gives_the_pinned_digest(
                 "--no-acl",
                 "--exit-on-error",
             )
-            with psycopg.connect(target.conninfo().reveal()) as restored:
+            with pg_connect(target.conninfo()) as restored:
                 instances = _one(
                     restored, "SELECT count(*) FROM cairn.catalogue_metadata"
                 )
                 restored_digest = definition_digest(restored)
-        with psycopg.connect(source.conninfo().reveal()) as built:
+        with pg_connect(source.conninfo()) as built:
             source_digest = definition_digest(built)
     assert instances == 1
     assert source_digest == pinned
@@ -615,7 +610,7 @@ def test_the_session_search_path_does_not_reach_the_digest(pg: Connection) -> No
 def test_the_document_restores_the_callers_transaction_settings(
     postgres_database: PostgresDatabase,
 ) -> None:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         connection.execute("SET LOCAL search_path = cairn")
         connection.execute("SET LOCAL quote_all_identifiers = on")
         definition_digest(connection)
@@ -629,9 +624,7 @@ def test_a_callers_search_path_cannot_shadow_the_functions_the_pin_uses(
     """Functions in a schema ahead of pg_catalog, with the signatures of
     current_setting and set_config, that raise if called: the digest is
     the pinned one and the caller's settings come back."""
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         admin.execute("CREATE SCHEMA shadow")
         for signature, result in (
             ("current_setting(text)", "text"),
@@ -641,7 +634,7 @@ def test_a_callers_search_path_cannot_shadow_the_functions_the_pin_uses(
                 f"CREATE FUNCTION shadow.{signature} RETURNS {result} "
                 "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed'; END $$"
             )
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         connection.execute("SET LOCAL search_path = shadow, pg_catalog")
         connection.execute("SET LOCAL quote_all_identifiers = on")
         # The case can fail: an unqualified call reaches the trap.

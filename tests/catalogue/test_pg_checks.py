@@ -32,6 +32,7 @@ from support import pg_catalogue, served
 from support.catalogue_fixture import Catalogue
 from support.pg_schema_expectations import COLUMNS, FOREIGN_KEYS, ForeignKey
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 
 CHECK_CASES = Path(__file__).with_name("pg_check_cases.json")
 SCHEMA = pg_catalogue.SCHEMA
@@ -273,6 +274,7 @@ def _defaults() -> dict[str, Row]:
             "superseded_by": None,
             "reason": "superseded",
         },
+        "text_hashes": {"fact_id": REFS["FACT"], "text": "body", "sha256": DIGEST},
         "evidence_outbox": {
             "work_id": new["work"],
             "kind": "store-payload",
@@ -1555,7 +1557,7 @@ class PostgresSide:
 
 @pytest.fixture
 def postgres_side(postgres_database: PostgresDatabase) -> Iterator[PostgresSide]:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         pg_catalogue.without_recorded_baseline(connection)
         yield PostgresSide(connection)
 

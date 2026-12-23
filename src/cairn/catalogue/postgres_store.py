@@ -423,9 +423,12 @@ def _is_immutable(message: str) -> bool:
 
 def _refused(error: psycopg.Error) -> bool:
     """Whether a server error in a COMMIT's result proves that nothing was
-    committed. Its severity must be ERROR: the server reports one by aborting
+    committed. The proof needs a connection that is still open after the
+    result and no COMMIT tag before the error, which ``commit()`` checks
+    first. The severity must be ERROR: the server reports one and then aborts
     the transaction, which it can do only before the commit record is
-    written; after it an error is a PANIC. A backend that is ended (FATAL)
+    written. After it the server may still send the ERROR, but the abort is
+    then a PANIC, which closes the connection. A backend that is ended (FATAL)
     may have written the record. A constraint or trigger (class 23), a
     serialisation failure or deadlock (40) and a lock timeout (55P03) are
     raised by the checks before the record; so is a statement timeout or
@@ -954,6 +957,11 @@ class _WriteConnection(_Connection):
         results = _own(pgconn, _COMMIT, self._wait, committing=True)
         failure: Exception | None = None
         if pgconn.status != pq.ConnStatus.OK or not results:
+            failure = StoreCommitUnknown("store_commit_unknown")
+        elif results[-1].status == _FATAL and any(
+            result.command_status == b"COMMIT" for result in results[:-1]
+        ):
+            # The server confirmed the commit and failed afterwards.
             failure = StoreCommitUnknown("store_commit_unknown")
         elif results[-1].status == _FATAL:
             # Deferred keys are checked here; the transaction is over.

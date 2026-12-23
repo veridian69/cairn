@@ -43,6 +43,7 @@ from cairn.catalogue.pg_migration import (
     migrate_catalogue,
     pin_migration_transaction,
     sound_extension,
+    valid_extension_schema,
 )
 from cairn.catalogue.pg_privileges import (
     DATABASE_PRIVILEGES,
@@ -69,6 +70,15 @@ from cairn.runtime.ownership import build_login, password_text
 MAINTENANCE_DB: Final = "postgres"
 EXTENSION: Final = "vector"
 EXTENSION_SCHEMA: Final = "public"
+_SCHEMA_NAME_HINT: Final = (
+    "--vector-schema takes a lower-case name of up to 63 letters, digits and "
+    "underscores that does not start with a digit or pg_ and is not cairn, "
+    "cairn_index or information_schema."
+)
+_SCHEMA_ELSEWHERE_HINT: Final = (
+    "This database already has the vector extension in another schema than "
+    "--vector-schema names (public by default)."
+)
 
 
 class PgProvisionError(ProvisionError):
@@ -84,7 +94,7 @@ class PgProvisionError(ProvisionError):
     ) -> None:
         super().__init__(code, exit_code)
         self.missing_usage = missing_usage
-        # The runner's own remedy text: fixed, or for catalogue_schema_ahead
+        # Remedy text, ours or the runner's: fixed, or for catalogue_schema_ahead
         # built from two version numbers. Never a server message.
         self.hint = hint
 
@@ -274,6 +284,18 @@ _EXTENSION_STATE: Final = (
     "JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace "
     "WHERE e.extname = %s"
 )
+_SCHEMA_EXISTS: Final = (
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s)"
+)
+# Whether only its owner can create in a schema, and that owner is the
+# installer or, as ``public`` has it, pg_database_owner.
+_SCHEMA_IS_OURS: Final = (
+    "SELECT pg_catalog.pg_get_userbyid(n.nspowner) "
+    "IN (current_user, 'pg_database_owner') AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode("
+    "coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a "
+    "WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner) "
+    "FROM pg_catalog.pg_namespace n WHERE n.nspname = %s"
+)
 # Objects attached to a schema member need no separate namespace dependency.
 _SCHEMA_HAS_OBJECTS: Final = (
     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d "
@@ -281,14 +303,31 @@ _SCHEMA_HAS_OBJECTS: Final = (
     "WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass "
     "AND n.nspname = %s)"
 )
+# The same without default privileges, which ``_INSTALLER_DEFAULT_ACL`` judges.
+_SCHEMA_HAS_OTHERS: Final = (
+    _SCHEMA_HAS_OBJECTS.removesuffix(")")
+    + " AND d.classid <> 'pg_catalog.pg_default_acl'::pg_catalog.regclass)"
+)
 
 
-def check_posture(connection: Any, *, hba_file: str | None = None) -> None:
+def check_posture(
+    connection: Any, *, hba_file: str | None = None, writing: bool = True
+) -> None:
     """The server posture provisioning relies on, each a closed refusal: the
     durability settings and SCRAM; TLS on, at least TLS 1.2; the
     rig's two HBA rules when it supplies its file path; no preloaded library, which
-    could see a CREATE ROLE's text whatever the log settings say."""
-    if _one(connection, _SERVER_SETTINGS) != ("on", "on", "on", "scram-sha-256"):
+    could see a CREATE ROLE's text whatever the log settings say.
+
+    Without ``writing``, for a connection that will create nothing, only
+    ``fsync`` and ``full_page_writes``, which start-up refuses too and no
+    role or database setting can change. The rest protects the writes, and
+    start-up tolerates it or judges it for the application role."""
+    settings = _one(connection, _SERVER_SETTINGS)
+    if settings[:2] != ("on", "on"):
+        raise ProvisionError("server_settings_invalid")
+    if not writing:
+        return
+    if settings[2:] != ("on", "scram-sha-256"):
         raise ProvisionError("server_settings_invalid")
     ssl, minimum, hba, shared, session, local = _one(connection, _SERVER_POSTURE)
     if ssl != "on":
@@ -432,12 +471,14 @@ def check_write_target(
     hba_file: str | None,
     *,
     empty: bool = False,
+    writing: bool = True,
 ) -> None:
-    """Called FIRST in the write transaction, on its own connection, under
+    """Called in the write transaction, on its own connection, under
     the lease key and before any mutable statement: everything the writes
-    rely on, read again where they happen. The checks made earlier, on other
+    rely on, read again where they happen (``writing`` false: there will be
+    none, ``check_posture``). The checks made earlier, on other
     connections, are fast refusals only."""
-    check_posture(connection, hba_file=hba_file)
+    check_posture(connection, hba_file=hba_file, writing=writing)
     if system_identifier(connection) != marker["system_identifier"]:
         raise ProvisionError("marker_server_mismatch")
     if _one(connection, _CURRENT_OID)[0] != marker["oid"]:
@@ -472,11 +513,14 @@ def provision_database(
     *,
     hba_file: str | None = None,
     empty: bool = False,
+    extension_schema: str = EXTENSION_SCHEMA,
 ) -> list[str]:
     """Phase 3, on a connection to ``database``, in one transaction that
     takes the lease key first and then, before any mutable statement,
     re-checks everything the writes rely on (``check_write_target``), with
-    ``empty`` also that neither Cairn schema exists. What it created."""
+    ``empty`` also that neither Cairn schema exists. pgvector goes into
+    ``extension_schema``, made here with the roles' USAGE if it is missing.
+    What it created."""
     created: list[str] = []
     with connection.transaction():
         # Read Committed whatever the role's default, as the migration
@@ -488,7 +532,6 @@ def provision_database(
             connection, "SELECT pg_catalog.pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
         )[0]:
             raise ProvisionError("catalogue_in_use")
-        check_write_target(connection, marker, instance_id, hba_file, empty=empty)
         found = [
             tuple(row) for row in connection.execute(_EXTENSION_STATE, (EXTENSION,))
         ]
@@ -498,13 +541,29 @@ def provision_database(
         initialise_acl = rig or (
             not found and _one(connection, _DEFAULT_DATABASE_ACL)[0]
         )
+        # The extension commits with the roles and the grants. Where it is
+        # present, nothing is created below: a missing role or grant is
+        # refused. The rig completes what is missing.
+        writing = rig or not found
+        check_write_target(
+            connection,
+            marker,
+            instance_id,
+            hba_file,
+            empty=empty,
+            writing=writing,
+        )
         existing = check_role_state(connection, roles, strict_defaults=initialise_acl)
         check_database(connection, database, strict_defaults=initialise_acl)
         _check_defaults(connection, roles, strict_defaults=initialise_acl)
         check_public_create(connection, existing)
-        expected = [(EXTENSION_VERSION, EXTENSION_SCHEMA, pg_secrets.SUPERUSER)]
+        expected = [(EXTENSION_VERSION, extension_schema, pg_secrets.SUPERUSER)]
         if found and found != expected:
-            raise ProvisionError("extension_invalid")
+            elsewhere = found[0][1] != extension_schema
+            raise PgProvisionError(
+                "extension_invalid", hint=_SCHEMA_ELSEWHERE_HINT if elsewhere else None
+            )
+        schema_exists = _one(connection, _SCHEMA_EXISTS, (extension_schema,))[0]
         names = [roles.owner, roles.app, roles.backup]
         if not rig:
             if initialise_acl:
@@ -514,24 +573,45 @@ def provision_database(
                 if len(existing) != len(names):
                     raise ProvisionError("role_attributes_invalid")
                 _check_database_access(connection)
-            _check_extension_access(connection, EXTENSION_SCHEMA, names, existing)
+            if schema_exists:
+                _check_extension_access(connection, extension_schema, names, existing)
         # Extension objects take the installer's defaults, including on a
         # database whose grants were already set up.
         if (
             not found
-            and _one(connection, _INSTALLER_DEFAULT_ACL, (EXTENSION_SCHEMA,))[0]
+            and _one(connection, _INSTALLER_DEFAULT_ACL, (extension_schema,))[0]
         ):
             raise ProvisionError("default_privileges_present")
-        created += create_manifest_roles(connection, password)
+        # It reads the roles again: a role gone since the check above must
+        # not be created under a posture that was not judged for it.
+        if writing:
+            created += create_manifest_roles(connection, password)
         present = check_role_state(connection, roles, strict_defaults=initialise_acl)
         if len(present) != len(names):
             raise ProvisionError("role_attributes_invalid")
         check_public_create(connection, names)
+        if not schema_exists:
+            schema_name = sql.Identifier(extension_schema)
+            connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema_name))
+            connection.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                    schema_name, sql.SQL(", ").join(map(sql.Identifier, names))
+                )
+            )
+            # The installer's default privileges can add to the grants above.
+            _check_extension_access(connection, extension_schema, names, names)
+        # Nobody else may have put anything beside pgvector, or be able to
+        # between this check and the installation.
+        if not found and not rig:
+            if not _one(connection, _SCHEMA_IS_OURS, (extension_schema,))[0]:
+                raise ProvisionError("extension_schema_privileges_mismatch")
+            if _one(connection, _SCHEMA_HAS_OTHERS, (extension_schema,))[0]:
+                raise ProvisionError("extension_invalid")
         if not found:
             connection.execute(
                 sql.SQL("CREATE EXTENSION {} WITH SCHEMA {} VERSION {}").format(
                     sql.Identifier(EXTENSION),
-                    sql.Identifier(EXTENSION_SCHEMA),
+                    sql.Identifier(extension_schema),
                     sql.Literal(EXTENSION_VERSION),
                 )
             )
@@ -577,12 +657,16 @@ def bootstrap_store(
     database: str,
     instance_id: UUID,
     marker_file: Path | None = None,
+    vector_schema: str = EXTENSION_SCHEMA,
 ) -> str:
-    """Bootstrap an owned database from local files or read-only projections."""
+    """Bootstrap an owned database from local files or read-only projections,
+    with pgvector in ``vector_schema``: for a restore, the bundle's."""
     if not directory.is_absolute() or not pg_secrets.valid_database_name(database):
         raise ProvisionError("invalid_arguments", 2)
     if marker_file is not None and not marker_file.is_absolute():
         raise ProvisionError("invalid_arguments", 2)
+    if not valid_extension_schema(vector_schema):
+        raise PgProvisionError("invalid_arguments", 2, hint=_SCHEMA_NAME_HINT)
     if marker_file is None:
         pg_secrets.check_directory(directory)
     lock = (
@@ -594,7 +678,9 @@ def bootstrap_store(
         if marker_file is None:
             pg_secrets.check_directory(directory)
             pg_secrets.recover_staged(directory, (pg_secrets.MARKER_NAME,))
-        return _bootstrap(directory, host, port, database, instance_id, marker_file)
+        return _bootstrap(
+            directory, host, port, database, instance_id, marker_file, vector_schema
+        )
 
 
 def _bootstrap(
@@ -604,6 +690,7 @@ def _bootstrap(
     database: str,
     instance_id: UUID,
     marker_file: Path | None,
+    vector_schema: str,
 ) -> str:
     roles = pg_secrets.manifest_roles()
     admin_password = directory / pg_secrets.SUPERUSER
@@ -637,7 +724,10 @@ def _bootstrap(
             "WHERE rolname = session_user AND rolname = current_user AND rolsuper)",
         ) != (True,):
             raise ProvisionError("maintenance_login_not_superuser")
-        check_posture(admin)
+        oid = database_oid(admin, database)
+        # This connection creates the database and nothing else; the write
+        # transaction judges the posture again for what it creates.
+        check_posture(admin, writing=oid is None)
         system = system_identifier(admin)
         marker = (
             _owned_marker(
@@ -661,7 +751,6 @@ def _bootstrap(
             if marker is not None and marker["oid"] != projected["oid"]:
                 raise ProvisionError("marker_conflict")
             marker = projected
-        oid = database_oid(admin, database)
         if oid is not None and marker is None:
             raise ProvisionError("database_not_ours")
         if oid is not None and marker is not None and oid != marker["oid"]:
@@ -704,6 +793,7 @@ def _bootstrap(
             {**marker, "system_identifier": system},
             instance_id,
             lambda role: logins[role].password.reveal().encode(),
+            extension_schema=vector_schema,
         )
     return "created" if created_database or made else "current"
 

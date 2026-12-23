@@ -26,6 +26,7 @@ def _binding(principal: UUID | None = None) -> Binding:
         None,
         True,
         frozenset(),
+        frozenset(),
         b"\x00" * 32,
         "policy",
         False,

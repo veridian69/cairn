@@ -39,6 +39,7 @@ from psycopg import sql
 from support import pg_catalogue
 from support.pg_relay import MODES, Mode, Relay
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 from test_pg_fence import _end
 from test_store_postgres import AT, INSERT_REALM, INSTANCE, NOW, _registry
 from test_transactions import (
@@ -95,7 +96,7 @@ Make = Callable[..., PostgresStore]
 def database(postgres_database: PostgresDatabase) -> PostgresDatabase:
     """An initialised catalogue with the realm ``local`` and its chain."""
     initialise_instance(postgres_database.owner.login(), INSTANCE, NOW)
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         admin.execute(
             "INSERT INTO cairn.realms (realm_id, created_at) VALUES ('local', %s)",
             (AT,),
@@ -118,7 +119,7 @@ def lease(
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -191,7 +192,7 @@ def _fresh(transactions: CatalogueTransactions) -> object:
 def _events(database: PostgresDatabase) -> list[tuple[str, str, bytes]]:
     """The audit events, read once the gate is free: whatever a lost
     commit's backend was doing has then ended."""
-    with psycopg.connect(database.conninfo().reveal()) as su:
+    with pg_connect(database.conninfo()) as su:
         su.execute("SET lock_timeout = '20s'")
         su.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
         rows = su.execute(
@@ -269,7 +270,7 @@ class _Barrier:
         self.held = False
 
     def install(self, *, lock_timeout_ms: int = 0) -> None:
-        with psycopg.connect(self._database.conninfo().reveal()) as su:
+        with pg_connect(self._database.conninfo()) as su:
             su.execute(
                 "CREATE FUNCTION public.barrier() RETURNS trigger "
                 "LANGUAGE plpgsql SET search_path = pg_catalog "
@@ -338,7 +339,7 @@ def _refuse_ambiguous(database: PostgresDatabase, at: str) -> None:
         else "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT"
     )
     deferred = "" if at == "statement" else "DEFERRABLE INITIALLY DEFERRED "
-    with psycopg.connect(database.conninfo().reveal()) as su:
+    with pg_connect(database.conninfo()) as su:
         su.execute(
             "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql "
             "SET search_path = pg_catalog AS $$ BEGIN "
@@ -356,7 +357,7 @@ class _Holder:
     thread of its own, until ``release()`` or for ``seconds``."""
 
     def __init__(self, database: PostgresDatabase, seconds: float | None) -> None:
-        self._conninfo = database.conninfo().reveal()
+        self._conninfo = database.conninfo()
         self._seconds = seconds
         self._held = threading.Event()
         self._released = threading.Event()
@@ -369,7 +370,7 @@ class _Holder:
         assert self._held.wait(10), "the gate was not taken"
 
     def _hold(self) -> None:
-        with psycopg.connect(self._conninfo) as su:
+        with pg_connect(self._conninfo) as su:
             su.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
             self.taken_at = time.monotonic()
             self._held.set()
@@ -770,7 +771,7 @@ def test_a_proof_query_that_times_out_leaves_the_outcome_unknown(
     release = threading.Event()
 
     def lock() -> None:
-        with psycopg.connect(database.conninfo().reveal()) as su:
+        with pg_connect(database.conninfo()) as su:
             su.execute("LOCK TABLE cairn.idempotency_records IN ACCESS EXCLUSIVE MODE")
             locked.set()
             release.wait(20)

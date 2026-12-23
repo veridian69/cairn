@@ -52,7 +52,8 @@ Garden's own state database is not affected.
 ## Upgrade between v3 releases
 
 A release with a later schema version refuses the catalogue until it has been
-migrated. v3.2.0 is the first such release after v3.0.x and v3.1.x. Follow
+migrated. v3.2.0 is such a release after v3.0.x and v3.1.x, and v3.3.0 is
+one after v3.2.0. Follow
 [Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version),
 which covers the Compose project, a guided installation and going back.
 

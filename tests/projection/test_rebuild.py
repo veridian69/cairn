@@ -74,7 +74,7 @@ class _RefusingIndex:
         return ProjectionFailed(code="index_refused")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         return ()
 

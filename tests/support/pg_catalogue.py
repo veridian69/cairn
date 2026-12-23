@@ -102,24 +102,71 @@ _VERSION_1_GRANTS: dict[str, dict[str, dict[str, Any]]] = {
 }
 
 
+def version_3_manifest() -> dict[str, Any]:
+    """The manifest of a release whose head is version 3: without step 4 and
+    its trigger."""
+    release = manifest()
+    release["steps"] = release["steps"][:2]
+    release["definition_digest"] = release["steps"][-1]["definition_digest"]
+    release["triggers"] = [
+        entry
+        for entry in release["triggers"]
+        if entry["name"] != "trg_store_activation_ownership"
+    ]
+    return release
+
+
+def version_2_manifest() -> dict[str, Any]:
+    """The manifest of a release whose head is version 2, as v3.2.0 packages
+    it: without step 3, its table's grants and its triggers."""
+    release = version_3_manifest()
+    release["steps"] = release["steps"][:1]
+    release["definition_digest"] = release["steps"][-1]["definition_digest"]
+    release["triggers"] = [
+        entry for entry in release["triggers"] if entry["table"] != "text_hashes"
+    ]
+    for role in ("cairn_app", "cairn_backup"):
+        del release["privileges"]["roles"][role]["tables"]["cairn.text_hashes"]
+    return release
+
+
 def version_1_manifest() -> dict[str, Any]:
     """The manifest of a release whose head is version 1: the baseline, no
     step, and version 1's grants."""
-    release = manifest()
-    release.pop("steps", None)
+    release = version_2_manifest()
+    del release["steps"]
     release["definition_digest"] = release["baseline"][-1]["definition_digest"]
     for role, tables in _VERSION_1_GRANTS.items():
         release["privileges"]["roles"][role]["tables"].update(tables)
     return release
 
 
+def _write_release(root: Path, release: dict[str, Any]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    packaged = files("cairn.catalogue.pg")
+    for entry in release["baseline"] + release.get("steps", []):
+        resource = entry["resource"]
+        (root / resource).write_bytes(packaged.joinpath(resource).read_bytes())
+    (root / MANIFEST).write_text(json.dumps(release), encoding="utf-8")
+    return root
+
+
 def write_version_1(root: Path) -> Path:
     """``version_1_manifest`` and the baseline, as a migration set in
     ``root``."""
-    root.mkdir(parents=True, exist_ok=True)
-    (root / BASELINE).write_text(baseline_sql(), encoding="utf-8")
-    (root / MANIFEST).write_text(json.dumps(version_1_manifest()), encoding="utf-8")
-    return root
+    return _write_release(root, version_1_manifest())
+
+
+def write_version_2(root: Path) -> Path:
+    """``version_2_manifest``, the baseline and step 2, as a migration set in
+    ``root``."""
+    return _write_release(root, version_2_manifest())
+
+
+def write_version_3(root: Path) -> Path:
+    """``version_3_manifest``, the baseline and steps 2 and 3, as a migration
+    set in ``root``."""
+    return _write_release(root, version_3_manifest())
 
 
 # The manifest names the columns that store UTF-8 text as bytea to admit U+0000.

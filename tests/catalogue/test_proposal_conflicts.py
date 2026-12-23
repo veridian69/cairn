@@ -29,10 +29,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import psycopg
 import pytest
 import test_proposal_verification as p
 from support.catalogue_fixture import Catalogue
+from support.postgres import Conninfo
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue import postgres_store
 from cairn.catalogue.store import (
@@ -61,7 +62,7 @@ class _Seam:
     count the constraint violations ``attempt()`` sees, and record the
     statements executed after one."""
 
-    def __init__(self, inner: CatalogueStore, conninfo: str, target: str) -> None:
+    def __init__(self, inner: CatalogueStore, conninfo: Conninfo, target: str) -> None:
         self.inner = inner
         self.conninfo = conninfo
         self.target = target
@@ -90,7 +91,7 @@ class _Seam:
             value.encode("utf-8") if isinstance(value, Utf8Text) else value
             for value in parameters
         ]
-        with psycopg.connect(self.conninfo, autocommit=True) as outside:
+        with pg_connect(self.conninfo, autocommit=True) as outside:
             outside.execute("SET search_path = cairn")
             outside.execute("SET session_replication_role = replica")
             outside.execute(sql.replace("?", "%s"), values)
@@ -147,9 +148,7 @@ _SeamConnection.execute = _namespace["execute"]  # type: ignore[attr-defined]
 
 def _setup(catalogue: Catalogue, target: str) -> tuple[_Seam, Any, Any, Any]:
     proposal, command, _ = p._seed(catalogue, "pending", TEST_SHAPES, SITE)
-    seam = _Seam(
-        catalogue.store("c"), catalogue.database("c").conninfo().reveal(), target
-    )
+    seam = _Seam(catalogue.store("c"), catalogue.database("c").conninfo(), target)
     _, service = p._services(seam)
     return seam, service, proposal, command
 

@@ -210,6 +210,8 @@ _OMITTED_FIELDS = frozenset({"not_returned", "budget_skipped", "skipped_higher_r
 _OMITTED_SELECTION = frozenset({"folded", "subject_capped", "best_skipped_score"})
 # From v3.2.0, on a fused packet and only when some were; absent means none.
 _OMITTED_EXCERPT = frozenset({"excerpt_skipped"})
+# From v3.3.0, on a fused packet and only when some were; absent means none.
+_OMITTED_UNREADABLE = frozenset({"unreadable"})
 
 
 def _omitted(
@@ -249,7 +251,13 @@ def _omitted(
         fields |= _OMITTED_SELECTION
         if type(value) is dict and "excerpt_skipped" in value:
             fields |= _OMITTED_EXCERPT
+        if type(value) is dict and "unreadable" in value:
+            fields |= _OMITTED_UNREADABLE
     omitted = _object(value, fields)
+    # Facts whose stored body is damaged: tied to no other count.
+    damaged = omitted.get("unreadable", 1)
+    if type(damaged) is not int or damaged < 1:
+        raise ValueError("invalid_omitted")
     not_returned = omitted["not_returned"]
     skipped = omitted["budget_skipped"]
     higher = omitted["skipped_higher_ranked"]

@@ -77,9 +77,15 @@ _SAFE_FAILURE_CODE = re.compile(r"[a-z][a-z0-9_]{0,61}[a-z0-9]\Z|[a-z]\Z")
 # answer, a refused key or a refused certificate. The failure's ``fault`` says
 # whether nothing gets through for now, which ends the run at once, or this
 # request was refused for its content, which says nothing about the next one.
-# Without it (a 500, a timeout, the key) a run ends only after several of them.
+# Without it (a 500, a timeout, the key, another model or malformed vectors) a
+# run ends only after several of them.
 _PROVIDER_CODES = frozenset(
-    {"embedding_unavailable", "embedding_key_refused", "embedding_tls_refused"}
+    {
+        "embedding_unavailable",
+        "embedding_invalid",
+        "embedding_key_refused",
+        "embedding_tls_refused",
+    }
 )
 _PROVIDER_FAILURES_TO_STOP = 3
 
@@ -271,13 +277,16 @@ def _fetch_after(
     is unreachable and no rule is invented for it. The ``LEFT JOIN`` onto
     ``fact_invalidations`` is what carries P-38's invalidation state.
 
+    The body is read as octets, so that a damaged one makes its own row
+    unreadable to ``_parse_batch`` and fails no other.
+
     Ordering is ``sequence`` (I-78). Every stored column read here is
     shape-CHECKed only, so ``_parse_batch`` guards the meaning — the same
     gap ``cairn.evidence.delivery`` documents at length.
     """
     return tx.query(
         "SELECT p.sequence, p.work_id, p.attempts, f.fact_id, f.realm_id, "
-        "f.scope_segments, f.body, f.classification, f.trust, f.recorded_at, f.valid_from, "
+        "f.scope_segments, cairn.octets(f.body), f.classification, f.trust, f.recorded_at, f.valid_from, "
         "f.valid_to, i.invalidated_at "
         "FROM projection_outbox p "
         "JOIN facts f ON f.fact_id = p.fact_id "
@@ -334,8 +343,8 @@ def _parse_row(row: tuple[object, ...]) -> tuple[UUID, int, ProjectedFactState]:
         valid_to,
         invalidated_at,
     ) = row
-    if type(attempts) is not int or type(body) is not str:
-        raise TypeError("projection row carries a non-textual body or attempts")
+    if type(attempts) is not int or type(body) is not bytes:
+        raise TypeError("projection row carries mistyped body octets or attempts")
     if type(realm_id) is not str or type(scope_segments) is not str:
         raise TypeError("projection row carries a non-textual scope")
     if type(classification) is not str or type(trust) is not str:
@@ -351,7 +360,7 @@ def _parse_row(row: tuple[object, ...]) -> tuple[UUID, int, ProjectedFactState]:
             # re-serialised from parsed segments, which could differ if the
             # two encoders ever drifted.
             partition_key=canonical_partition(realm_id, scope_segments),
-            body=body,
+            body=body.decode("utf-8"),
             realm_id=realm_id,
             segments=_stored_segments(scope_segments),
             classification=Classification(classification),

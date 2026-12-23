@@ -82,6 +82,7 @@ from cairn.runtime.config import (
     StoreConfig,
 )
 from cairn.runtime.ownership import ServingStore
+from support.tamper import connect as pg_connect
 
 if TYPE_CHECKING:
     from support.catalogue_fixture import Catalogue
@@ -249,10 +250,10 @@ def probing(database: PostgresDatabase, what: str) -> Iterator[psycopg.Connectio
     bounded on the client (``PROBE_S``): a server that accepts and then
     says nothing fails the attempt, it does not hang it."""
     try:
-        admin = psycopg.connect(
-            database.conninfo().reveal(), autocommit=True, connect_timeout=PROBE_S
+        admin = pg_connect(
+            database.conninfo(), autocommit=True, connect_timeout=PROBE_S
         )
-    except psycopg.Error as error:
+    except (psycopg.Error, ConnectionError) as error:
         raise AssertionError(
             f"the {what} connection got no answer within {PROBE_S} s: "
             f"{type(error).__name__}"
@@ -312,8 +313,8 @@ def lease_free(database: PostgresDatabase, *, timeout: float = LEASE_WAIT_S) -> 
     and then says nothing fails this and does not hang it. It blocks its
     thread meanwhile: from a coroutine it is called on a worker thread."""
     deadline = time.monotonic() + timeout
-    with psycopg.connect(
-        database.conninfo().reveal(), autocommit=True, connect_timeout=PROBE_S
+    with pg_connect(
+        database.conninfo(), autocommit=True, connect_timeout=PROBE_S
     ) as admin:
         while _holders(admin):
             if time.monotonic() >= deadline:

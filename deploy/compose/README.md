@@ -32,8 +32,9 @@ project in the same shape and is tested against them.
   as read-only binds and its data in a project-prefixed named volume.
 - `compose.postgres.yaml`: an overlay of `compose.yaml` that adds the
   `postgres` service, reached as `postgres:5432` over TLS with `verify-full`,
-  and the volume that carries Cairn's store password and CA certificate. The
-  two files are always used together; its header gives the full invocation.
+  and the volume that carries Cairn's store password and CA certificate, with
+  the one-off service `store-secret-init` that fills it. The two files are
+  always used together; its header gives the full invocation.
 - `postgres/pg_hba.conf`: the database's client authentication, TLS and
   SCRAM only.
 - `compose.edge.yaml`: the optional
@@ -43,7 +44,7 @@ project in the same shape and is tested against them.
   configuration without `store:`.
 - `.env.example`: one instance's parameters. The image pins live in
   `../images.lock` alone, passed as the first `--env-file`. The Cairn and edge
-  tags name local builds of the [v3.2.0 source release](../../docs/releases/v3.2.0.md).
+  tags name local builds of the [v3.3.0 source release](../../docs/releases/v3.3.0.md).
 
 `tests/deploy/test_compose_project.py` and
 `tests/deploy/test_compose_postgres.py` hold the files' posture.

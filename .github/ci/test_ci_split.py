@@ -272,7 +272,7 @@ class SplitTests(unittest.TestCase):
     def test_makefile_and_default_coverage_remain_intact(self):
         self.assertEqual(
             hashlib.sha256((ROOT / "Makefile").read_bytes()).hexdigest(),
-            "e7a78ef80647c42b32d756a0202ca76dbb42bdd27d8d5b23ae31d79dbe5b543e",
+            "3693583458e1a968799c392a5e300955f57cbc1ef97d74aaf71df7031b1c6784",
         )
         import tomllib
 

@@ -50,6 +50,7 @@ from support.pg_custody import (
     world_for,
 )
 from support.pg_relay import MODES, Mode, Relay
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.store import (
@@ -171,8 +172,8 @@ def relay(world: World) -> Iterator[Relay]:
 
 @contextmanager
 def _superuser(world: World) -> Iterator[psycopg.Connection[Any]]:
-    conninfo = world.catalogue.database("main").conninfo().reveal()
-    with psycopg.connect(conninfo, autocommit=True) as connection:
+    conninfo = world.catalogue.database("main").conninfo()
+    with pg_connect(conninfo, autocommit=True) as connection:
         yield connection
 
 
@@ -562,8 +563,8 @@ def test_a_lease_lost_during_a_row_raises_at_the_next_admission(world: World) ->
 def _held(world: World, statement: str) -> Iterator[Callable[[], None]]:
     """A superuser session holding what ``statement`` locks until the
     returned release is called (or the block ends)."""
-    conninfo = world.catalogue.database("main").conninfo().reveal()
-    session = psycopg.connect(conninfo)
+    conninfo = world.catalogue.database("main").conninfo()
+    session = pg_connect(conninfo)
     session.execute(statement)
 
     def release() -> None:

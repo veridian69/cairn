@@ -48,27 +48,21 @@ adds an entry.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import hmac
 import json
 import math
-import os
-import re
 import signal
-import socket
 import ssl
-import stat
 import sys
 import threading
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Protocol, cast
+from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -76,7 +70,6 @@ import httpcore2
 import httpx2
 
 from cairn.authority import lexical
-from cairn.authority.credentials import TOKEN_PATTERN
 from cairn.authority.gate import fetch_from, principal_kind, realm_exists
 from cairn.authority.recall_pipeline import identifiers as lookup_keys
 from cairn.catalogue import descriptors as descriptor_rules
@@ -90,18 +83,18 @@ from cairn.catalogue.audit import (
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.projection.embedding import (
-    _KEY_CAP_BYTES,
+    Forbidden,
     _CappedTransport,
     _compatible_trust,
+    _Deadline,
+    _DeadlineBackend,
     _invalid_json_constant,
     _json_object,
-    _open_resolved_file,
     _Refused,
     _timeout,
-    is_valid_embedding_key,
+    provider_token,
 )
 from cairn.runtime.config import (
-    OPENAI_API_KEY_FILE,
     CairnConfig,
     ConfigError,
     DescriptorProviderConfig,
@@ -159,6 +152,19 @@ _DESCRIPTOR_SCHEMA: Final[Mapping[str, object]] = {
     "required": ["subject", "questions", "identifiers"],
     "additionalProperties": False,
 }
+
+
+# The two direction overrides a fact body may not hold either; the marks,
+# embeddings and isolates that mixed-direction text needs are taken in.
+_OVERRIDES: Final = frozenset("\u202d\u202e")
+
+
+def _unreadable(text: str) -> bool:
+    """Whether a subject or question holds a control character or a direction
+    override. Nobody is shown a derived descriptor, so nobody would see it.
+    The author rule (``shape_failure``) allows them there, and must for
+    stored rows: this is asked of a new answer only."""
+    return any(c in _OVERRIDES or unicodedata.category(c) == "Cc" for c in text)
 
 
 def _bounded(text: object, low: int, high: int) -> bool:
@@ -229,6 +235,7 @@ def _trimmed(
                 descriptor_rules.MIN_QUESTION_BYTES,
                 descriptor_rules.MAX_QUESTION_BYTES,
             )
+            and not _unreadable(cast(str, question))
             and cast(str, question).casefold() not in seen
         ):
             seen.add(cast(str, question).casefold())
@@ -268,7 +275,9 @@ def read_descriptor(answer: object, body: str) -> tuple[bytes, int] | str:
     if isinstance(trimmed, str):
         return trimmed
     subject, questions, identifiers, dropped = trimmed
-    if not _bounded(subject, 1, descriptor_rules.MAX_SUBJECT_BYTES):
+    if not _bounded(subject, 1, descriptor_rules.MAX_SUBJECT_BYTES) or _unreadable(
+        cast(str, subject)
+    ):
         return "answer_subject"
     if descriptor_rules.shape_failure(subject, questions, identifiers):
         return "answer_limits"
@@ -351,143 +360,6 @@ class Provider(Protocol):
     def complete(self, payload: dict[str, object]) -> Answer: ...
 
 
-class _Deadline:
-    """One request's wall-clock deadline (monotonic seconds), shared by the
-    backend and every stream it opens; ``math.inf`` between requests.
-    ``wrote`` records whether any byte of the request reached a socket."""
-
-    def __init__(self) -> None:
-        self.at = math.inf
-        self.wrote = False
-
-    def left(self, timeout: float | None, refused: type[Exception]) -> float:
-        remaining = self.at - time.monotonic()
-        if remaining <= 0:
-            raise refused("deadline")
-        return remaining if timeout is None else min(timeout, remaining)
-
-
-class _DeadlineStream(httpcore2.NetworkStream):
-    """A socket stream whose every TLS handshake, read and write waits at
-    most until the request's deadline: slowly arriving headers, a dripping
-    body or a peer that drains the request slowly cannot hold a request
-    past it. A read is one ``recv`` and the handshake's socket timeout is
-    its total duration, so each is given what is left; a write is sent
-    one ``send`` at a time, each given what is left then."""
-
-    def __init__(self, inner: httpcore2.NetworkStream, deadline: _Deadline) -> None:
-        self._inner, self._deadline = inner, deadline
-
-    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        left = self._deadline.left(timeout, httpcore2.ReadTimeout)
-        return self._inner.read(max_bytes, left)
-
-    def write(self, buffer: bytes, timeout: float | None = None) -> None:
-        connection = cast(socket.socket, self._inner.get_extra_info("socket"))
-        view = memoryview(buffer)
-        try:
-            while view:
-                connection.settimeout(
-                    self._deadline.left(timeout, httpcore2.WriteTimeout)
-                )
-                written = connection.send(view)
-                self._deadline.wrote = self._deadline.wrote or written > 0
-                view = view[written:]
-        except TimeoutError as error:
-            raise httpcore2.WriteTimeout("write") from error
-        except OSError as error:
-            raise httpcore2.WriteError("write") from error
-
-    def close(self) -> None:
-        self._inner.close()
-
-    def start_tls(
-        self,
-        ssl_context: ssl.SSLContext,
-        server_hostname: str | None = None,
-        timeout: float | None = None,
-    ) -> httpcore2.NetworkStream:
-        left = self._deadline.left(timeout, httpcore2.ConnectTimeout)
-        return _DeadlineStream(
-            self._inner.start_tls(ssl_context, server_hostname, left), self._deadline
-        )
-
-    def get_extra_info(self, info: str) -> object:
-        return self._inner.get_extra_info(info)
-
-
-def _resolve(host: str, port: int, seconds: float) -> list[Any]:
-    """``getaddrinfo`` for a stream socket, given up after ``seconds``. A
-    blocking resolution cannot be interrupted, so it runs in a daemon
-    thread that is abandoned, not waited for, once the time is spent."""
-    found: list[object] = []
-
-    def resolve() -> None:
-        try:
-            found.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-        except (OSError, UnicodeError) as error:
-            found.append(error)
-
-    worker = threading.Thread(target=resolve, name="cairn-resolve", daemon=True)
-    worker.start()
-    worker.join(seconds)
-    if not found:
-        raise httpcore2.ConnectTimeout("name resolution")
-    if not isinstance(found[0], list) or not found[0]:
-        raise httpcore2.ConnectError("name resolution")
-    return found[0]
-
-
-class _DeadlineBackend(httpcore2.NetworkBackend):
-    """The synchronous socket backend under ``_Deadline``. The name is
-    resolved here, bounded by the deadline (``_resolve``); then each
-    address is tried in ``getaddrinfo``'s order, each attempt given what is
-    left of the deadline (and at most the connect timeout), as a numeric
-    address, so the inner backend resolves nothing. The TLS handshake that
-    follows names the configured host (httpcore passes the origin's host as
-    ``server_hostname``), not the address."""
-
-    def __init__(self, deadline: _Deadline) -> None:
-        self._inner = httpcore2.SyncBackend()
-        self._deadline = deadline
-
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: object = None,
-    ) -> httpcore2.NetworkStream:
-        addresses = _resolve(
-            host, port, self._deadline.left(None, httpcore2.ConnectTimeout)
-        )
-        failure: Exception = httpcore2.ConnectError("no address")
-        for *_, address in addresses:
-            left = self._deadline.left(timeout, httpcore2.ConnectTimeout)
-            try:
-                stream = self._inner.connect_tcp(
-                    str(address[0]),
-                    port,
-                    left,
-                    local_address,
-                    cast(Any, socket_options),
-                )
-            except (httpcore2.ConnectError, httpcore2.ConnectTimeout) as error:
-                failure = error
-                continue
-            return _DeadlineStream(stream, self._deadline)
-        raise failure
-
-    def connect_unix_socket(
-        self, path: str, timeout: float | None = None, socket_options: object = None
-    ) -> httpcore2.NetworkStream:
-        raise httpcore2.ConnectError("unix sockets are not used")
-
-    def sleep(self, seconds: float) -> None:
-        self._inner.sleep(seconds)
-
-
 class _DeadlineTransport(httpx2.HTTPTransport):
     """``httpx2.HTTPTransport`` (no environment proxy or trust, HTTP/1.1,
     one connection) on ``_DeadlineBackend``. The pool is httpx2's own
@@ -505,151 +377,6 @@ class _DeadlineTransport(httpx2.HTTPTransport):
             http2=False,
             network_backend=_DeadlineBackend(deadline),
         )
-
-
-# The guided installer's files in the credentials directory: the local
-# administrator's bearer token, the curl configuration that carries it, and
-# the captures of the operations that mint one (``bootstrap.json``,
-# ``recover.json``, ``recover-2.json``; cairn_install.bootstrap).
-INSTALLER_FILES: Final = frozenset({"admin.token", "curl.conf"})
-INSTALLER_CAPTURE: Final = re.compile(r"(?:bootstrap|recover)(?:-[0-9]+)?\.json")
-
-
-def _installer_file(name: str) -> bool:
-    return name in INSTALLER_FILES or INSTALLER_CAPTURE.fullmatch(name) is not None
-
-
-def _identity(path: Path) -> tuple[int, int] | None:
-    try:
-        found = path.stat()
-    except (OSError, ValueError):
-        return None
-    return (found.st_dev, found.st_ino)
-
-
-def _small_file(path: Path) -> bytes | None:
-    """A regular file's bytes when no longer than a provider key can be;
-    None otherwise (a longer file can never equal one). Opened without
-    blocking, so a FIFO at the path cannot hold the run."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except (OSError, ValueError):
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return None
-        with os.fdopen(descriptor, "rb", closefd=False) as source:
-            raw = source.read(_KEY_CAP_BYTES + 2)
-    except OSError:
-        return None
-    finally:
-        os.close(descriptor)
-    return raw if len(raw) <= _KEY_CAP_BYTES + 1 else None
-
-
-class Forbidden:
-    """What the provider credential must never be, decided once, when the
-    provider is built, and held for the run: the files' device and inode
-    and their contents, and the secrets the store already loaded.
-
-    ``paths`` (the store password file and, for another host, the
-    embedding credential) and the installer's files present in the
-    credentials directory are each held by identity and by content (a
-    keyed SHA-256 of the bytes, one trailing newline removed); ``loaded``
-    (the store login's password, as the store read it at start-up) by
-    content. The legacy OpenAI key is held by identity only, as before: a
-    copy of it is not refused. At each read the paths and the directory
-    are looked at again as well, so a forbidden file that appears later is
-    refused by identity too. So neither replacing or removing a path after
-    it was read, nor a symlink, a hard link or a copy of the secret in a
-    file of its own gets a secret sent. A value with a Cairn bearer token
-    in it is refused wherever it was copied from. No secret is kept, only
-    digests under a key of this run."""
-
-    def __init__(
-        self, directory: Path, paths: Iterable[Path] = (), loaded: Iterable[bytes] = ()
-    ) -> None:
-        self._key = os.urandom(32)
-        self._directory = directory
-        self._paths = tuple(paths)
-        held = self._present()
-        self._identities = {
-            found for found in map(_identity, held) if found is not None
-        }
-        self._digests = [
-            self._digest(content.removesuffix(b"\n"))
-            for content in map(_small_file, held[1:])
-            if content is not None
-        ]
-        self._digests += [self._digest(value) for value in loaded]
-
-    def _present(self) -> tuple[Path, ...]:
-        """The legacy key first, then ``paths`` and the installer's files
-        the credentials directory holds now."""
-        try:
-            names = sorted(
-                name for name in os.listdir(self._directory) if _installer_file(name)
-            )
-        except OSError:
-            names = []
-        return (
-            self._directory / OPENAI_API_KEY_FILE,
-            *self._paths,
-            *(self._directory / name for name in names),
-        )
-
-    def _digest(self, value: bytes) -> bytes:
-        return hmac.new(self._key, value, hashlib.sha256).digest()
-
-    def refuses(self, opened: os.stat_result, value: bytes) -> bool:
-        """Whether a credential file, opened as ``opened`` and holding
-        ``value`` (one trailing newline removed), is a forbidden one."""
-        identity = (opened.st_dev, opened.st_ino)
-        if identity in self._identities or identity in set(
-            map(_identity, self._present())
-        ):
-            return True
-        candidate = self._digest(value)
-        # Every digest is compared, without stopping at a match.
-        matched = [hmac.compare_digest(candidate, d) for d in self._digests]
-        return any(matched) or TOKEN_PATTERN.search(value.decode("ascii")) is not None
-
-
-def provider_token(directory: Path, name: str, forbidden: Forbidden) -> str | None:
-    """The provider credential, read as the embedding client reads its own
-    (inside the credentials directory, no symlink out of it, a regular file
-    of at most 4 KiB, never the legacy OpenAI key), never a file the
-    installer names (``INSTALLER_FILES``, ``INSTALLER_CAPTURE``) by its own
-    name or the name a symlink resolves to, and refused when ``forbidden``
-    refuses it (``Forbidden``)."""
-    try:
-        directory = directory.resolve(strict=True)
-        path = (directory / name).resolve(strict=True)
-        if (
-            not path.is_relative_to(directory)
-            or path.name == OPENAI_API_KEY_FILE
-            or _installer_file(name)
-            or _installer_file(path.name)
-        ):
-            return None
-        descriptor = _open_resolved_file(directory, path.relative_to(directory))
-        try:
-            opened = os.fstat(descriptor)
-            if not stat.S_ISREG(opened.st_mode):
-                return None
-            with os.fdopen(descriptor, "rb", closefd=False) as source:
-                raw = source.read(_KEY_CAP_BYTES + 1)
-        finally:
-            os.close(descriptor)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if len(raw) > _KEY_CAP_BYTES or not raw.isascii():
-        return None
-    value = raw.removesuffix(b"\n")
-    if forbidden.refuses(opened, value):
-        return None
-    token = value.decode("ascii")
-    return token if is_valid_embedding_key(token) else None
 
 
 def forbidden_credentials(config: CairnConfig) -> tuple[Path, ...]:
@@ -777,7 +504,9 @@ class ChatCompletionsProvider:
 
 def message_content(raw: bytes) -> Answer:
     """The first choice's message content, only when the completion
-    finished normally, the model did not refuse and called no tool."""
+    finished normally, the model did not refuse and called no tool. A body
+    that is not JSON is the provider's envelope at fault, whatever media type
+    it claims, so it stops the run as another media type does."""
     try:
         document = json.loads(
             raw.decode("utf-8", errors="strict"),
@@ -785,7 +514,7 @@ def message_content(raw: bytes) -> Answer:
             parse_constant=_invalid_json_constant,
         )
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return Answer(code="answer_malformed")
+        return Answer(code="provider_response_invalid", fatal=True)
     choices = document.get("choices") if type(document) is dict else None
     if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
         return Answer(code="answer_malformed")

@@ -87,6 +87,17 @@ parameters. The semantic index supplies candidate advice, but the catalogue
 remains authoritative. If semantic retrieval fails, recall ranks without the
 body-vector list and reports `semantic_degraded`.
 
+`source_principal_ids`, from v3.3.0 on `recall` and the first `recall-page`,
+keeps only facts by the listed authors: up to 16 distinct principal IDs, as
+shown in `source_principal_id`. No name matches, and an empty list allows every
+author. The filter applies before ranking and the byte budget, so other
+authors' facts take no place; wherever this section speaks of facts that pass
+`trust_filters`, they pass it too. An unknown ID and an author whose assertion
+the caller may not see give the same empty answer.
+
+`relevance_score` is relative to the best hits of this request, is not
+comparable between queries, and is no sign that an answer is stored.
+
 By default (`relevant_only: true`) a fact is eligible only if it shares an
 identifier with the query, the semantic index graded it or returned it as a
 member, or it shares a word with the query. When the policy is fused/v2,
@@ -160,12 +171,14 @@ grants, clearance, validity and trust before disclosure.
   snapshot holds. Repeat the first page's request at the same scope without
   the cursor and change one thing only: set `relevant_only` true if it was
   false; or, to narrow by trust, drop at least one of the trust classes
-  already allowed while keeping at least one. Keep `trust_filters` as it was
+  already allowed while keeping at least one; or name fewer authors in
+  `source_principal_ids` while keeping at least one, or some if none was named
+  (an empty list allows every author). Keep `trust_filters` as it was
   otherwise: omitting it, or sending an empty list, allows every class.
   Rewording the query does not shrink the eligible set while `relevant_only`
   is false, and a different query is a new search, which can admit other
-  memories as well as leave some out. With `relevant_only` already true and
-  only one trust class allowed, the selection cannot be narrowed further from
+  memories as well as leave some out. With `relevant_only` already true,
+  only one trust class allowed and one author named, the selection cannot be narrowed further from
   that request.
 - Refusals use HTTP 400 with `detail` of exactly
   `{"reason":"page_budget_too_small","minimum_budget":N}` (N is the size of the

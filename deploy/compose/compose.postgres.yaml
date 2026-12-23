@@ -28,9 +28,10 @@
 # the command below stages into a tmpfs owned by the postgres user before
 # the server starts, so the key never enters the data volume. The CA's key
 # is mounted nowhere. Cairn reads only the CA certificate and its own
-# password, from the `store-secrets` volume, which is filled before Cairn
-# first starts. This assumes rootful Docker without user-namespace
-# remapping: root in the container reads the operator's 0600 files.
+# password, from the `store-secrets` volume, which
+# `run --rm --no-deps store-secret-init` fills before Cairn first starts.
+# This assumes rootful Docker without user-namespace remapping: root in the
+# container reads the operator's 0600 files.
 #
 # **Roles, the database and the catalogue are provisioned separately**,
 # against the running `postgres` service, before Cairn starts.
@@ -183,6 +184,51 @@ services:
     # service labels, before they act on the container.
     labels:
       invalid.example.cairn.pg-rig: postgres
+      invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
+
+  # A one-off that `up` never starts: it copies the two files that Cairn
+  # reads into the `store-secrets` volume, owned by the image's 65532:0. Run
+  # again, it replaces them with the current files.
+  store-secret-init:
+    profiles: [store-init]
+    image: ${CAIRN_IMAGE:?read it from deploy/images.lock with --env-file}
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - sh
+      - -euc
+    command:
+      - >-
+        install -o 65532 -g 0 -m 0444 /source/ca.crt /target/ca.crt;
+        install -o 65532 -g 0 -m 0400 /source/cairn_app /target/cairn_app
+    volumes:
+      - type: bind
+        source: ${POSTGRES_SECRETS_DIR:?the operator's 0700 secrets directory}/ca.crt
+        target: /source/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POSTGRES_SECRETS_DIR:?the operator's 0700 secrets directory}/cairn_app
+        target: /source/cairn_app
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: store-secrets
+        target: /target
+    restart: "no"
+    labels:
+      invalid.example.cairn.pg-rig: store-secret-init
       invalid.example.cairn.pg-rig.id: ${CAIRN_RIG_ID:?the rig identity, from the secrets directory}
 
 secrets:

@@ -17,7 +17,15 @@ from cairn.catalogue.audit import (
     Scope,
     ScopeRole,
     canonical_audit_bytes,
+    commits_custody,
     hash_audit_event,
+)
+from cairn.catalogue.custody_binding import (
+    StoredResult,
+    covered_rows,
+    custody_digest,
+    keep_text_hashes,
+    read_rows,
 )
 from cairn.catalogue.store import (
     CatalogueStore,
@@ -416,6 +424,12 @@ class CompoundTransaction(_GuardedTransaction):
         super().__init__(connection)
         self._append = append
 
+    @property
+    def connection(self) -> StoreWriteConnection:
+        """For the custody checkpoint, whose statements take a connection."""
+        self._require_active()
+        return self._connection
+
     def append(self, draft: AuditDraft) -> AuditReceipt:
         self._require_active()
         return self._append(self._connection, draft)
@@ -755,6 +769,13 @@ class CatalogueTransactions:
     ) -> AuditReceipt:
         draft = record.draft
         _validate_result_bytes(record.result_bytes)
+        result_digest = hashlib.sha256(record.result_bytes).digest()
+        if commits_custody(draft):
+            draft = _bound(
+                connection,
+                draft,
+                StoredResult(record.operation, record.result_schema, result_digest),
+            )
         audit_receipt = self._append(connection, draft)
         connection.execute(
             "INSERT INTO idempotency_records ("
@@ -769,7 +790,7 @@ class CatalogueTransactions:
                 draft.command_digest,
                 record.result_schema,
                 record.result_bytes,
-                hashlib.sha256(record.result_bytes).digest(),
+                result_digest,
                 str(draft.mutation_id),
                 str(audit_receipt.event_id),
                 canonical_timestamp(audit_receipt.recorded_at),
@@ -1092,6 +1113,24 @@ class CatalogueTransactions:
                 for ordinal, segment in enumerate(scope.segments)
             ],
         )
+
+
+def _bound(
+    connection: StoreWriteConnection, draft: AuditDraft, result: StoredResult
+) -> AuditDraft:
+    """``draft`` with the digest of the rows it names, read back in the
+    mutation's own transaction, which also keeps the SHA-256 of each of their
+    texts. An event that names a row that does not exist is refused, because
+    it could never verify."""
+    rows = covered_rows(draft)
+    stored = read_rows(connection, rows)
+    if len(stored) != len(rows):
+        raise CatalogueTransactionError("custody_row_missing")
+    keep_text_hashes(connection, rows)
+    return replace(
+        draft,
+        custody_digest=custody_digest(rows, stored, str(draft.mutation_id), result),
+    )
 
 
 def _commit(connection: StoreWriteConnection) -> None:

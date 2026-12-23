@@ -347,7 +347,9 @@ def test_exact_original_and_replay_audit_binding(
         )
         changes = {field: value}
         if field in {"action_code", "action_kind"}:
-            changes.update(evidence_reference=None, evidence_digest=None)
+            changes.update(
+                evidence_reference=None, evidence_digest=None, custody_digest=None
+            )
         events[str(event.event_id)] = replace(
             event, draft=replace(event.draft, **changes)
         )

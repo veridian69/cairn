@@ -28,9 +28,10 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from importlib.resources import files
 from io import StringIO
+from itertools import count
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
@@ -43,7 +44,13 @@ from psycopg import sql
 from support import catalogue_scan, pg_catalogue, served
 from support.catalogue_fixture import Catalogue
 from support.postgres import PostgresDatabase, PostgresLogin
-from support.stored_texts import DAMAGE, STORED_TEXTS, write_every_text
+from support.stored_texts import (
+    DAMAGE,
+    STORED_TEXTS,
+    require_bound,
+    write_every_text,
+)
+from support.tamper import connect as pg_connect
 from test_verification import (
     _CUSTODY_AGENT_ID,
     _CUSTODY_CREDENTIAL_ID,
@@ -75,7 +82,13 @@ from test_verification import (
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
 from cairn.authority.memory import CairnMemory, Disagree, Resolve
-from cairn.authority.mutations import Descriptors, IngestAssertion
+from cairn.authority.mutations import (
+    CairnAuthority,
+    Descriptors,
+    IngestAssertion,
+    InvalidateFacts,
+    Supersede,
+)
 from cairn.catalogue import (
     pg_definition,
     postgres_store,
@@ -90,12 +103,13 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
+from cairn.catalogue.descriptors import MAX_DESCRIPTOR_BYTES
 from cairn.catalogue.pg_migration import PgMigrationError, initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.sql_scan import to_numbered
 from cairn.catalogue.store import UTF8_HEX, StoreError, StoreIdentity
 from cairn.catalogue.timestamps import canonical_timestamp
-from cairn.catalogue.transactions import CatalogueTransactions, Committed
+from cairn.catalogue.transactions import CatalogueTransactions, Committed, Replayed
 from cairn.catalogue.verification import (
     VerificationError,
     _rebuild_scope_index,
@@ -146,7 +160,7 @@ def store(
 
 def _run(login: PostgresLogin, *statements: str | sql.Composable) -> None:
     """``statements`` in one transaction as ``login``, committed."""
-    with psycopg.connect(login.conninfo().reveal()) as connection:
+    with pg_connect(login.conninfo()) as connection:
         for statement in statements:
             connection.execute(statement)  # type: ignore[arg-type]
 
@@ -158,7 +172,7 @@ def _replica(database: PostgresDatabase, *statements: str) -> None:
 
 
 def _scalar(login: PostgresLogin, query: str) -> Any:
-    with psycopg.connect(login.conninfo().reveal()) as connection:
+    with pg_connect(login.conninfo()) as connection:
         row = connection.execute(query).fetchone()
     assert row is not None
     return row[0]
@@ -275,7 +289,7 @@ def test_a_clean_initialised_clone_verifies(store: PostgresStore) -> None:
         0,
     )
     # The packaged head's version, as describe() gives it.
-    assert report.schema_version == store.describe().schema_version == 2
+    assert report.schema_version == store.describe().schema_version == 4
 
 
 def test_a_populated_clone_verifies_and_rebuilds(store: PostgresStore) -> None:
@@ -303,7 +317,7 @@ def test_describe_reports_the_postgres_identity(store: PostgresStore) -> None:
     identity = store.describe()
     assert identity == StoreIdentity(
         backend="postgres",
-        schema_version=2,
+        schema_version=4,
         store_marker=postgres_verifier.STORE_MARKER,
         instance_id=str(INSTANCE_ID),
     )
@@ -332,7 +346,7 @@ def test_a_newer_migration_version_is_schema_version_mismatch(
     database: PostgresDatabase, store: PostgresStore
 ) -> None:
     _replica(
-        database, "UPDATE cairn.schema_migrations SET version = 3 WHERE version = 2"
+        database, "UPDATE cairn.schema_migrations SET version = 5 WHERE version = 4"
     )
     assert _code(store) == "schema_version_mismatch"
 
@@ -536,7 +550,7 @@ def test_an_orphan_search_row_is_foreign_key_failed(
     )
     assert _engine_code(store) == "foreign_key_failed"
     assert _code(store) == "foreign_key_failed"
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         failing = []
         for key in connection.execute(
             postgres_verifier._FOREIGN_KEYS, (list(pg_definition.SCHEMAS),)
@@ -618,7 +632,7 @@ def test_a_clean_run_sends_the_listed_statements_and_no_other(
     _seed(store)
     verify_store(store, INSTANCE_ID)
     rebuild_scope_index_store(store, INSTANCE_ID)
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         keys = connection.execute(
             postgres_verifier._FOREIGN_KEYS, (list(pg_definition.SCHEMAS),)
         ).fetchall()
@@ -627,11 +641,12 @@ def test_a_clean_run_sends_the_listed_statements_and_no_other(
             statement = postgres_verifier._anti_join(*key)
             assert statement is not None
             anti_joins.add(statement.as_string(connection))
-    # 81: the search table's key into cairn (slice 5) is one of them, the
+    # 82: the search table's key into cairn (slice 5) is one of them, the
     # semantic index's two (slice 6) follow, recall v2's descriptor tables
     # add three (fact_descriptors to facts, fact_derived_descriptors to
-    # facts and to principals), and its question vectors one (to facts).
-    assert len(anti_joins) == len(keys) == 81
+    # facts and to principals), its question vectors one (to facts), and the
+    # text hashes one (to facts).
+    assert len(anti_joins) == len(keys) == 82
     assert ("cairn_index", "attic_search", "cairn", "attic_payloads") in {
         tuple(key[:4]) for key in keys
     }
@@ -937,7 +952,7 @@ _UNBLOCKED_CHANGES: dict[str, tuple[Callable[[PostgresDatabase], None], str]] = 
     ),
     "version": (
         lambda db: _replica(
-            db, "UPDATE cairn.schema_migrations SET version = 3 WHERE version = 2"
+            db, "UPDATE cairn.schema_migrations SET version = 5 WHERE version = 4"
         ),
         "schema_version_mismatch",
     ),
@@ -1095,7 +1110,7 @@ _LATE_CHANGES: dict[str, Callable[[PostgresDatabase], None]] = {
     "invalid-index": _invalidate_an_index,
     "marker": lambda db: _replica(db, "DELETE FROM cairn.store_marker"),
     "version": lambda db: _replica(
-        db, "UPDATE cairn.schema_migrations SET version = 3 WHERE version = 2"
+        db, "UPDATE cairn.schema_migrations SET version = 5 WHERE version = 4"
     ),
 }
 
@@ -1310,7 +1325,7 @@ def test_rebuild_refuses_a_held_lease_and_succeeds_after_release(
 def _end_lease(database: PostgresDatabase, leases: pg_catalogue.Leases) -> None:
     """Terminates the backend of the database's lease and waits for it."""
     pid = leases.lease(database.app.login()).ownership.pid
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(database.conninfo(), autocommit=True) as admin:
         admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
         for _ in range(500):
             if not admin.execute(
@@ -1446,7 +1461,7 @@ def test_a_rebuild_that_lost_its_lease_before_its_commit_changes_nothing(
     assert caught.value.code == "catalogue_unavailable"
     assert _scalar(database, rows) == 0
     # And the gate is free again: the rebuild rolled back.
-    with psycopg.connect(database.app.conninfo().reveal()) as session:
+    with pg_connect(database.app.conninfo()) as session:
         session.execute("SET lock_timeout = 300")
         session.execute("SELECT 1 FROM cairn.instance_gate FOR UPDATE")
 
@@ -2467,8 +2482,10 @@ _DESCRIPTOR_FIRST_PAGE = (
     "JOIN facts f ON f.fact_id = d.fact_id ORDER BY d.fact_id LIMIT ?"
 )
 _DESCRIPTOR_FIRST_RANGE = (
-    "SELECT fact_id, descriptor FROM fact_descriptors "
-    "WHERE fact_id <= ? ORDER BY fact_id"
+    "SELECT k.fact_id, d.descriptor FROM fact_descriptors k "
+    "LEFT JOIN fact_descriptors d ON d.fact_id = k.fact_id "
+    "AND CAST(octet_length(d.descriptor) AS bigint) <= ? "
+    "WHERE k.fact_id <= ? ORDER BY k.fact_id"
 )
 
 
@@ -2483,7 +2500,7 @@ class _PageThenFailing:
         self.failing = failing
         self.expected = [
             (_DESCRIPTOR_FIRST_PAGE, (verification._PAGE_ROWS,)),
-            (_DESCRIPTOR_FIRST_RANGE, (self._FACT,)),
+            (_DESCRIPTOR_FIRST_RANGE, (MAX_DESCRIPTOR_BYTES, self._FACT)),
         ]
 
     def execute(self, *arguments: object) -> Any:
@@ -2497,7 +2514,7 @@ class _PageThenFailing:
 
 def _descriptor_payloads(connection: Any) -> object:
     page = _PageThenFailing(connection)
-    facts = {page._FACT: verification._StoredFact("realm", "t", "ingest", "p")}
+    facts = {page._FACT: verification._StoredFact("realm", "t", "ingest", "p", "a")}
     verification._verify_descriptors(cast(Any, page), facts, {page._FACT: "0" * 64})
     return None
 
@@ -2601,6 +2618,73 @@ def test_a_descriptor_range_between_two_keys_is_read_and_judged(
     assert read == [(None, first), (first, second), (second, third)]
 
 
+def test_a_rebuild_never_fetches_a_descriptor_inserted_after_its_lengths_were_read(
+    catalogue: Catalogue,
+    custody: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session outside Cairn commits an oversized descriptor of an
+    existing fact between the metadata page and the payload range that
+    covers its key. The range names the row and not its bytes, and the
+    rebuild refuses the change; the next verification refuses the row by
+    its length."""
+    config = custody("descriptor-late")
+    name = config.paths.data.name
+    ingested = _custody_authority(
+        catalogue.store(name), 0x60000000, NOW + timedelta(seconds=5)
+    ).ingest(
+        Actor(principal_id=_CUSTODY_AGENT_ID, credential_id=_CUSTODY_CREDENTIAL_ID),
+        IngestAssertion(
+            scope=_CUSTODY_SCOPE,
+            classification=Classification.INTERNAL,
+            source_type=SourceType.AGENT_CLAIM,
+            facts=(FactDraft(body="account", valid_from=None, valid_to=None),),
+            requested_trust=TrustClass.CANDIDATE,
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=uuid4(),
+        descriptors=(Descriptors("subject", (), ()),),
+    )
+    assert isinstance(ingested, Committed)
+    (described,) = ingested.value.fact_ids
+    assert str(_SOURCE_FACT_ID) < str(described)
+    oversized = b"x" * (MAX_DESCRIPTOR_BYTES + 1)
+    fetched: list[list[tuple[str, bool]]] = []
+    read_range, matched = verification._descriptor_range, verification._matched
+
+    def judged(rows: list[Any], span: verification._Span) -> dict[object, Any]:
+        fetched.append([(row[0], row[1] is None) for row in rows])
+        return matched(rows, span)
+
+    def late(connection: Any, span: verification._Span) -> dict[object, Any]:
+        _tamper(
+            catalogue,
+            config,
+            "ordinary",
+            (
+                _row(
+                    "fact_descriptors",
+                    {
+                        "fact_id": str(_SOURCE_FACT_ID),
+                        "descriptor": oversized,
+                        "recorded_at": canonical_timestamp(NOW),
+                    },
+                ),
+            ),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(verification, "_matched", judged)
+            return read_range(connection, span)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verification, "_descriptor_range", late)
+        with pytest.raises(VerificationError) as caught:
+            catalogue.rebuild_scope_index(name, INSTANCE_ID)
+    assert caught.value.code == "catalogue_unavailable"
+    assert fetched == [[(str(_SOURCE_FACT_ID), True), (str(described), False)]]
+    assert _finding(catalogue, config).code == "custody_value_invalid"
+
+
 # --- Undecodable bodies and invalidation reasons ------------------------------------
 
 # Every boundary of well-formed UTF-8: each lead byte with the first and last
@@ -2635,7 +2719,7 @@ def _decodes(value: bytes) -> bool:
 def test_the_server_judges_utf8_as_the_reader_does(
     postgres_database: PostgresDatabase,
 ) -> None:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         rows = connection.execute(
             "SELECT v, encode(v, 'hex') ~ %s FROM unnest(%s::bytea[]) v",
             (UTF8_HEX, _OCTETS),
@@ -2677,10 +2761,10 @@ def test_an_undecodable_body_or_reason_is_refused(
     monkeypatch.setattr(verification, "_PAGE_ROWS", 1)
     config = custody(f"undecodable-{constraint}")
     _tamper(catalogue, config, "data", ((statement, (value,)),))
-    if valid:
-        assert _verified(catalogue, config).fact_count == 2
-    else:
-        assert _finding(catalogue, config).code == "stored_text_unreadable"
+    # A changed text that can be read is no unreadable text, only another one.
+    assert _finding(catalogue, config).code == (
+        "custody_binding_mismatch" if valid else "stored_text_unreadable"
+    )
 
 
 # --- Timeouts at a named custody statement (build condition 1) -----------------------
@@ -2996,8 +3080,8 @@ def test_cairn_verify_reports_the_search_check_apart_from_custody(
     )
     assert PostgresAttic(transactions).repair_search(logger=None) == (1, 0)
     assert search() == _searched("search_consistent", searchable=1)
-    conninfo = catalogue.database(name).conninfo().reveal()
-    with psycopg.connect(conninfo, autocommit=True) as admin:
+    conninfo = catalogue.database(name).conninfo()
+    with pg_connect(conninfo, autocommit=True) as admin:
         admin.execute("UPDATE cairn_index.attic_search SET vector = NULL")
     assert search() == _searched("search_drift", mismatched=1)
 
@@ -3042,6 +3126,20 @@ def _served_store(
         catalogue.hand_over(name)
 
 
+def _grant_at_root(tx: Any) -> None:
+    insert_grant(
+        tx,
+        uuid4(),
+        _CUSTODY_AGENT_ID,
+        scope_segments="[]",
+        operations='["ingest","invalidate","promote","retrieve"]',
+        read_clearance="restricted",
+        write_classifications='["internal"]',
+        created_at="2026-08-05T12:00:00.000000Z",
+        expires_at="2027-08-05T12:00:00.000000Z",
+    )
+
+
 @pytest.fixture
 def texts(catalogue: Catalogue) -> tuple[CairnConfig, dict[str, str]]:
     """A catalogue with every kind of text the stored-text check counts, and
@@ -3049,17 +3147,7 @@ def texts(catalogue: Catalogue) -> tuple[CairnConfig, dict[str, str]]:
     config = _copier(catalogue, "texts-source", _seed_custody_catalogue)("texts")
     store = catalogue.store("texts")
     with store.write() as tx:
-        insert_grant(
-            tx,
-            uuid4(),
-            _CUSTODY_AGENT_ID,
-            scope_segments="[]",
-            operations='["ingest","invalidate","promote","retrieve"]',
-            read_clearance="restricted",
-            write_classifications='["internal"]',
-            created_at="2026-08-05T12:00:00.000000Z",
-            expires_at="2027-08-05T12:00:00.000000Z",
-        )
+        _grant_at_root(tx)
         tx.commit()
     actor = Actor(principal_id=_CUSTODY_AGENT_ID, credential_id=_CUSTODY_CREDENTIAL_ID)
     facts = write_every_text(store, actor, "local", NOW + timedelta(seconds=9))
@@ -3097,6 +3185,9 @@ def test_every_counted_text_is_served_refused_by_name_and_accepted(
 ) -> None:
     """Whoever wrote the text, no other phase refuses it first."""
     config, facts = texts
+    with pg_connect(catalogue.database("texts").conninfo()) as connection:
+        for name in names:
+            require_bound(connection, facts[name], STORED_TEXTS[name])
     _damaged(catalogue, texts, *names)
     columns = [STORED_TEXTS[name] for name in names]
     affected = sorted({facts[name] for name in names})
@@ -3137,6 +3228,112 @@ def test_a_text_that_decodes_but_does_not_match_is_refused(
 ) -> None:
     _damaged(catalogue, texts, name, value=b"another text")
     assert _finding(catalogue, texts[0]).code == code
+
+
+_LATE = "2026-09-05T12:00:00.000000Z"
+
+
+@pytest.mark.parametrize(
+    ("statement", "values", "code"),
+    [
+        (
+            "UPDATE facts SET assertion_id = (SELECT assertion_id FROM facts "
+            "WHERE fact_id = ?) WHERE fact_id = ?",
+            ("proposal-source", "ingested"),
+            "custody_fact_unaccounted",
+        ),
+        (
+            "UPDATE fact_invalidations SET invalidated_at = ? WHERE fact_id = ?",
+            (_LATE, "withdrawn"),
+            "custody_invalidation_unaccounted",
+        ),
+        (
+            "DELETE FROM idempotency_records WHERE original_event_id = ("
+            "SELECT event_id FROM audit_events WHERE action_code = 'invalidate' "
+            "AND position(convert_to(?, 'UTF8') IN canonical_event) > 0)",
+            ("withdrawn",),
+            "custody_invalidation_unaccounted",
+        ),
+        (
+            "UPDATE idempotency_records SET created_at = ? "
+            "WHERE position(convert_to(?, 'UTF8') IN result_bytes) > 0",
+            (_LATE, "withdrawn"),
+            "idempotency_invalid",
+        ),
+    ],
+    ids=["assertion", "invalidation-time", "invalidation-receipt", "result-time"],
+)
+def test_a_row_that_disagrees_with_its_event_or_receipt_is_refused(
+    catalogue: Catalogue,
+    texts: tuple[CairnConfig, dict[str, str]],
+    statement: str,
+    values: tuple[str, ...],
+    code: str,
+) -> None:
+    """Each changed row is well formed and still names its own principal."""
+    config, facts = texts
+    parameters = tuple(facts.get(value, value) for value in values)
+    _tamper(catalogue, config, "data", ((statement, parameters),))
+    assert _finding(catalogue, config).code == code
+
+
+def test_every_writers_rows_agree_when_each_clock_reading_differs(
+    catalogue: Catalogue,
+) -> None:
+    """A writer that took a row's time and its receipt's, or a stored
+    result's and its event's, from two readings would be refused here."""
+    config = _copier(catalogue, "ticking-source", _seed_custody_catalogue)("ticking")
+    store = catalogue.store("ticking")
+    with store.write() as tx:
+        _grant_at_root(tx)
+        tx.commit()
+    actor = Actor(principal_id=_CUSTODY_AGENT_ID, credential_id=_CUSTODY_CREDENTIAL_ID)
+    second = timedelta(seconds=1)
+    facts = write_every_text(store, actor, "local", NOW + 9 * second, step=second)
+
+    readings = count(1)
+
+    def clock() -> datetime:
+        return NOW + timedelta(hours=1) + next(readings) * second
+
+    transactions = CatalogueTransactions(
+        store, writer_gate=threading.Lock(), clock=clock, uuid_factory=uuid4
+    )
+    authority = CairnAuthority(store, transactions, clock, uuid4, True, SecretScreen())
+    # What the memory surface's ``correct`` calls, then each command again.
+    correction = InvalidateFacts(
+        (facts["session"],), "a correction", facts["session-second"]
+    )
+    ingest = IngestAssertion(
+        Scope("local", (ScopeSegment("job", "stored-texts"),)),
+        Classification.INTERNAL,
+        SourceType.AGENT_CLAIM,
+        (FactDraft("newer", None, None),),
+    )
+    supersedes = (Supersede((facts["replacement"],), "newer"),)
+    keys = [uuid4() for _ in range(2)]
+    for outcome in (Committed, Replayed):
+        results = (
+            authority.invalidate(
+                actor,
+                correction,
+                idempotency_key=keys[0],
+                correlation_id=uuid4(),
+                expected_scope=Scope("local", ()),
+                allow_own_supersession=True,
+            ),
+            authority.ingest(
+                actor,
+                ingest,
+                idempotency_key=keys[1],
+                correlation_id=uuid4(),
+                supersedes=supersedes,
+                reauthorise_at_commit=True,
+            ),
+        )
+        for result in results:
+            assert isinstance(result, outcome), result
+    _verified(catalogue, config)
 
 
 _FACT_TIME = "UPDATE facts SET valid_from = ? WHERE fact_id = ?"
@@ -3247,7 +3444,7 @@ def test_the_guides_query_names_every_affected_fact_as_the_owner(
     owner = catalogue.database("texts").owner
 
     def listed() -> list[tuple[str, str]]:
-        with psycopg.connect(owner.conninfo().reveal()) as connection:
+        with pg_connect(owner.conninfo()) as connection:
             assert connection.execute("SELECT current_user").fetchone() == (
                 "cairn_owner",
             )
@@ -3320,13 +3517,13 @@ def test_a_successor_before_the_search_check_is_exit_3_catalogue_unavailable(
     config = custody("custody-search-fenced")
     name = config.paths.data.name
     _apply(catalogue, config, [_ordinary(_UNQUEUE, _copy())])
-    conninfo = catalogue.database(name).conninfo().reveal()
+    conninfo = catalogue.database(name).conninfo()
     real = verification._verify_attic_search
     real_probe = postgres_verifier.confirm_owned
     events: list[object] = []
 
     def after_custody(target: Any) -> Any:
-        with psycopg.connect(conninfo) as admin:
+        with pg_connect(conninfo) as admin:
             admin.execute("SET LOCAL session_replication_role = replica")
             admin.execute("UPDATE cairn.instance_gate SET epoch = epoch + 5")
         try:

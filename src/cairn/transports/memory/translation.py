@@ -1,6 +1,7 @@
 """One translation for REST and MCP; attribution only comes from authority."""
 
 from typing import Literal, cast
+from uuid import UUID
 
 from cairn.authority.evidence_window import EvidenceWindow, EvidenceWindowResult
 from cairn.authority.memory_codec import memory_value
@@ -309,6 +310,18 @@ def remember_envelope(
     )
 
 
+def _source_principals(values: list[str]) -> frozenset[UUID]:
+    """Canonical and distinct, refused by position as ``trust_filters`` is."""
+    found: set[UUID] = set()
+    for index, value in enumerate(values):
+        path = f"source_principal_ids[{index}]"
+        identity = _uuid(value, path)
+        if identity in found:
+            raise WireRejection(400, RULE_INVALID_VALUE, path)
+        found.add(identity)
+    return frozenset(found)
+
+
 def recall_command(model: RecallRequest) -> Recall:
     command = retrieve_command(
         RetrieveRequest(
@@ -319,10 +332,12 @@ def recall_command(model: RecallRequest) -> Recall:
                     "intent",
                     "as_given",
                     "detail",
+                    "source_principal_ids",
                 }
             )
         )
     )
+    source_principals = _source_principals(model.source_principal_ids)
     _refuse_question(command.query, model.as_given)
     return Recall(
         command.scope,
@@ -333,6 +348,7 @@ def recall_command(model: RecallRequest) -> Recall:
         max_hit_bytes=model.max_hit_bytes,
         intent=model.intent,
         detail=model.detail,
+        source_principals=source_principals,
     )
 
 
@@ -391,6 +407,7 @@ def recall_page_command(model: RecallPageRequest) -> RecallPage | RecallContinue
             trust_filters=model.trust_filters,
         )
     )
+    source_principals = _source_principals(model.source_principal_ids)
     _refuse_question(base.query, model.as_given)
     return RecallPage(
         base.scope,
@@ -401,6 +418,7 @@ def recall_page_command(model: RecallPageRequest) -> RecallPage | RecallContinue
         base.budget,
         model.limit,
         base.trust_filters,
+        source_principals,
     )
 
 

@@ -2,7 +2,8 @@
 
 The walk follows ``OPERATIONS`` and every scope field of each request model,
 so a new operation, or a new scope on an old one, fails here until it has a
-request below. Answers are compared, not response times.
+request below. Answers are compared, and the statements sent to the database
+before each; response times are not.
 """
 
 import json
@@ -13,7 +14,9 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient, Response
 from memory_support import REPO, SCOPE, Api, Instance, serve
+from support import served
 
+from cairn.catalogue import postgres_store
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.transports.memory.operations import OPERATIONS
 from cairn.transports.v1.operations import OperationEntry
@@ -21,6 +24,7 @@ from cairn.transports.v1.requests import ScopeBody
 
 # Of one length, so that a response header cannot differ by the name alone.
 ABSENT, UNGRANTED = "absent-realm", "hidden-realm"
+SCOPE_INDEX = "INSERT INTO audit_scope_index"
 
 
 @pytest.fixture
@@ -250,3 +254,61 @@ async def test_no_operation_says_whether_a_realm_exists(
         if json.loads(event)["action_code"] == "ingest"
     }
     assert reasons == {"realm_not_found", "ingest_grant_not_held"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_no_operation_does_more_work_for_a_realm_that_exists(
+    tmp_path: Path, transport: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance = Instance(tmp_path)
+    add_realm(instance, UNGRANTED)
+    _, token = instance.add_actor(segments=[])
+    statements: list[str] = []
+    transmit = postgres_store._send
+
+    def recorded(pgconn: Any, text: bytes, *args: Any) -> Any:
+        # The request's own statements, not those of the server's workers.
+        if served._DRIVING.get() is instance.handle:
+            statements.append(bytes(text).decode())
+        return transmit(pgconn, text, *args)
+
+    async with serve(instance) as http:
+        bodies = await requests(Api(http, token))
+        assert set(bodies) == {entry.tool for entry in OPERATIONS}
+        monkeypatch.setattr(postgres_store, "_send", recorded)
+        counts, uneven = {}, []
+        for entry in OPERATIONS:
+            body = bodies[entry.tool]
+            variants = {"known": body}
+            if "session_id" in body:
+                # A session nobody opened is refused at another check.
+                variants["unknown"] = {**body, "session_id": str(uuid4())}
+            for field in scope_fields(entry):
+                for variant, request in variants.items():
+                    seen = {}
+                    for realm in (ABSENT, UNGRANTED):
+                        statements.clear()
+                        await send(
+                            http,
+                            token,
+                            transport,
+                            entry,
+                            {**request, field: {"realm": realm, "segments": [REPO]}},
+                            str(uuid4()),
+                        )
+                        seen[realm] = list(statements)
+                    case = (entry.tool, field, variant)
+                    counts[case] = (len(seen[ABSENT]), len(seen[UNGRANTED]))
+                    assert all(counts[case]), case
+                    if entry.tool == "diagnose":
+                        # The one known difference: its event goes to the chain
+                        # of a realm that exists, which indexes the scope. The
+                        # instance chain may hold no scope.
+                        index = [s for s in seen[UNGRANTED] if SCOPE_INDEX in s]
+                        assert len(index) == 1, index
+                        seen[UNGRANTED].remove(index[0])
+                    if seen[ABSENT] != seen[UNGRANTED]:
+                        uneven.append((case, *counts[case]))
+    print(*counts.items(), sep="\n")
+    assert uneven == []

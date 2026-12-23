@@ -54,7 +54,7 @@ async def test_a_recall_with_a_synchronous_index_reports_no_query_embedding_wait
 
     class Searched(MemoryIndex):
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             searches.append(query)
             return super().search(query, limit, partition_keys)

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,14 +26,15 @@ func newApproveCommand() *cobra.Command {
 		Use:   "approve [CODE]",
 		Short: "List, approve or deny pending Garden logins on the gateway host",
 		Long: "Run on the gateway host as root. With no argument, list pending logins. " +
-			"Type the code the requester reads out. Approve it with the agreed --name and --admin-token-file. " +
-			"Use --deny CODE to remove a pending request.",
+			"Type the code the requester reads out. Approve it with the agreed --name and --admin-token-file, " +
+			"then read the printed answer code back to the requester. " +
+			"Use --deny REQUEST-ID to remove a pending request from the list.",
 		Args:              cobra.MaximumNArgs(1),
 		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("deny") {
 				if deny == "" || len(args) != 0 || o.name != "" || o.reissue || o.expires != "" {
-					return errors.New("use garden approve --deny CODE to deny a request")
+					return errors.New("use garden approve --deny REQUEST-ID to deny a request")
 				}
 				return runApprove(cmd, o, deny, true, time.Now)
 			}
@@ -53,15 +55,20 @@ func newApproveCommand() *cobra.Command {
 	}
 	addIssuanceFlags(command, &o)
 	command.Flags().StringVar(&o.name, "name", "", "Name to give the approved Garden identity")
-	command.Flags().StringVar(&deny, "deny", "", "Remove the pending request for CODE")
+	command.Flags().StringVar(&deny, "deny", "", "Remove the pending request with this request ID from the list")
 	return command
 }
 
-func runApprove(cmd *cobra.Command, o inviteOptions, rawCode string, deny bool, clock func() time.Time) error {
-	var code string
-	if rawCode != "" {
+// runApprove lists pending logins when selector is empty. Otherwise selector is the request ID to
+// deny or the confirmation code to approve.
+func runApprove(cmd *cobra.Command, o inviteOptions, selector string, deny bool, clock func() time.Time) error {
+	if selector != "" {
 		var err error
-		code, err = login.ParseCode(rawCode)
+		if !deny {
+			selector, err = login.ParseCode(selector)
+		} else if !login.ValidRequestID(selector) {
+			err = errors.New("--deny takes the full request ID that garden approve lists")
+		}
 		if err != nil {
 			return err
 		}
@@ -90,28 +97,34 @@ func runApprove(cmd *cobra.Command, o inviteOptions, rawCode string, deny bool, 
 		return fmt.Errorf("list login requests: %w", err)
 	}
 	out := cmd.OutOrStdout()
-	if code == "" {
+	if selector == "" {
 		if len(pending) == 0 {
 			fmt.Fprintln(out, "no pending Garden logins")
 		}
 		for _, request := range pending {
 			fmt.Fprintf(out, "%s  harness %s  age %s  expires %s  source %s\n",
-				request.Code(), request.Harness, max(0, now.Sub(request.CreatedAt)).Round(time.Second),
+				request.ID, request.Harness, max(0, now.Sub(request.CreatedAt)).Round(time.Second),
 				request.ExpiresAt.Format(time.RFC3339), request.Source)
 		}
 		return nil
 	}
 
-	request, err := matchLogin(pending, code)
-	if err != nil {
-		return err
-	}
 	if deny {
+		i := slices.IndexFunc(pending, func(request login.Request) bool { return request.ID == selector })
+		if i < 0 {
+			return errors.New("no pending Garden login has this request ID")
+		}
+		request := pending[i]
 		if err := login.Deny(cfg.LoginsDir, request, clock()); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "denied Garden login %s\n", code)
+		fmt.Fprintf(out, "denied Garden login %s\n", request.ID)
 		return nil
+	}
+
+	request, err := matchLogin(pending, selector, o.name)
+	if err != nil {
+		return err
 	}
 
 	clientKey, err := login.DecodeKey(request.PublicKey)
@@ -127,6 +140,10 @@ func runApprove(cmd *cobra.Command, o inviteOptions, rawCode string, deny bool, 
 		return err
 	}
 	defer clear(secret)
+	answer, err := login.AnswerCode(secret)
+	if err != nil {
+		return err
+	}
 	o.harness = request.Harness
 	return issueIdentity(cmd, o, cfg, now, credentialDelivery{
 		expiry:  request.ExpiresAt,
@@ -151,14 +168,18 @@ func runApprove(cmd *cobra.Command, o inviteOptions, rawCode string, deny bool, 
 			}
 			return nil
 		},
-		finish: func() { fmt.Fprintf(out, "approved Garden login %s as %s\n", code, o.name) },
+		finish: func() {
+			fmt.Fprintf(out, "approved Garden login %s as %s\n", selector, o.name)
+			fmt.Fprintf(out, "Answer code: %s\n", answer)
+			fmt.Fprintln(out, "Read the answer code to the person who gave you the login code.")
+		},
 	})
 }
 
-func matchLogin(pending []login.Request, code string) (login.Request, error) {
+func matchLogin(pending []login.Request, code, name string) (login.Request, error) {
 	var matched login.Request
 	for _, request := range pending {
-		if request.Code() != code {
+		if request.Code(name) != code {
 			continue
 		}
 		if matched.ID != "" {
@@ -167,7 +188,7 @@ func matchLogin(pending []login.Request, code string) (login.Request, error) {
 		matched = request
 	}
 	if matched.ID == "" {
-		return login.Request{}, errors.New("unknown or expired Garden login code")
+		return login.Request{}, fmt.Errorf("no pending login matches this code for the name %q; check both with the requester, who must also run this Garden release", name)
 	}
 	return matched, nil
 }

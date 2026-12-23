@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -34,6 +35,7 @@ from cairn.catalogue.transactions import (
     CatalogueTransactions,
 )
 from cairn.catalogue.verification import (
+    TextHashError,
     UnreadableTextError,
     UnreadableTexts,
     VerificationError,
@@ -210,6 +212,12 @@ def _parser() -> argparse.ArgumentParser:
     bootstrap_store.add_argument("--database", required=True)
     bootstrap_store.add_argument("--instance-id", type=UUID, required=True)
     bootstrap_store.add_argument("--marker", type=Path, help="Read-only database.json")
+    bootstrap_store.add_argument(
+        "--vector-schema",
+        default="public",
+        help="Schema for the vector extension; for a restore, pgvector_schema "
+        "in the bundle's manifest.json",
+    )
 
     migrate_store = store_commands.add_parser("migrate", allow_abbrev=False)
     migrate_store.add_argument("--config", type=Path)
@@ -399,6 +407,7 @@ def _run_store_provisioning(arguments: argparse.Namespace) -> int:
                 database=arguments.database,
                 instance_id=arguments.instance_id,
                 marker_file=arguments.marker,
+                vector_schema=arguments.vector_schema,
             )
         else:
             # A configuration without ``store:`` is refused at load
@@ -464,8 +473,26 @@ def _run_verify(config: CairnConfig, *, accept: bool = False) -> int:
             },
             4,
         )
+    except TextHashError as error:
+        return _emit_line_error(
+            {"status": "error", "code": error.code, "text_hashes": error.payload()},
+            4,
+        )
     except VerificationError as error:
         exit_code = 3 if error.code == "catalogue_unavailable" else 4
+        if error.event is not None:
+            return _emit_line_error(
+                {
+                    "status": "error",
+                    "code": error.code,
+                    "audit_event": {
+                        "chain_kind": error.event.draft.chain_kind.value,
+                        "chain_identity": error.event.draft.chain_identity,
+                        "sequence": error.event.sequence,
+                    },
+                },
+                exit_code,
+            )
         return _emit_error(error.code, exit_code, detail=error.detail)
     except ConfigError as error:
         return _emit_config_error(error)
@@ -978,6 +1005,8 @@ def _verification_payload(report: VerificationReport) -> dict[str, object]:
         "evidence_count": report.evidence_count,
         "evidence_outbox_depth": report.evidence_outbox_depth,
         "projection_outbox_depth": report.projection_outbox_depth,
+        # Never a finding: a server's first start brings it to zero.
+        "unbound_write_count": report.unbound_write_count,
     }
     loops = report.supersession
     if loops is not None:
@@ -1036,7 +1065,8 @@ class _Server(uvicorn.Server):
     asked for, by a signal or by ``request_exit``, so that the semantic
     index starts no further provider call while requests drain (ruling 7;
     design note 2b, decision 1). uvicorn's own handling, ``should_exit``
-    and ``force_exit`` on a second SIGINT, is unchanged."""
+    and ``force_exit`` on a SIGINT once exit is asked for, is unchanged,
+    except that a forced exit still runs the lifespan's teardown."""
 
     def __init__(
         self, config: uvicorn.Config, begin_shutdown: Callable[[], None]
@@ -1053,6 +1083,17 @@ class _Server(uvicorn.Server):
     def request_exit(self) -> None:
         self._begin_shutdown()
         self.should_exit = True
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """A forced exit stops waiting for connections, and uvicorn then
+        leaves the lifespan out. It must run here, before ``serve`` replays
+        the signals: a replayed SIGTERM ends the process at once, and a
+        replayed SIGINT has the runner cancel every task natively, which
+        does not wait for a heartbeat or a delivery pass on its thread. A
+        lifespan already shut down returns at once."""
+        await super().shutdown(sockets)
+        if self.force_exit:
+            await self.lifespan.shutdown()
 
 
 def _serve(config: CairnConfig) -> int:

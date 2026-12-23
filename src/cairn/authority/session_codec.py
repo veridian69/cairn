@@ -70,6 +70,14 @@ def future_ingest(
     )
 
 
+def observation_path(field_path: str) -> str:
+    """``future_ingest`` calls the observations facts; the caller is told the
+    name that it sent."""
+    if field_path.startswith("facts["):
+        return "observations" + field_path[5:]
+    return field_path
+
+
 def _time(value: str | None) -> datetime | None:
     return None if value is None else parse_timestamp(value)
 

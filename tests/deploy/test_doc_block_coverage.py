@@ -12,9 +12,13 @@ block therefore fails this test until someone decides how it is proved.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).parents[2]
 _spec = importlib.util.spec_from_file_location(
@@ -206,3 +210,33 @@ def test_rehearsal_references_resolve_to_existing_blocks() -> None:
         assert index <= len(blocks), (
             f"{guide}: {heading!r} has {len(blocks)} blocks, not {index}"
         )
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\nCAIRN_IMAGE=other"])
+def test_the_restore_takes_only_plain_values_from_a_bundle(
+    tmp_path: Path, ending: str
+) -> None:
+    """The guide writes both values into ``instance.env``, where a line break
+    in one would be a setting of its own. A refused value is left empty, and
+    step 3 stops at that."""
+    guide = (ROOT / "docs/operations/compose-deployment.md").read_text()
+    lines = re.findall(
+        r"^(?:instance_id|vector_schema)=.*manifest\.json.*$", guide, re.M
+    )
+    assert len(lines) == 2
+    good = ["12345678-1234-4234-8234-123456789abc", "cairn_vector"]
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {"instance_id": good[0] + ending, "pgvector_schema": good[1] + ending}
+        )
+    )
+    script = "\n".join(
+        ["bundle=$1", *lines, 'printf "%s|%s" "$instance_id" "$vector_schema"']
+    )
+    done = subprocess.run(
+        ["bash", "-c", script, "bash", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout == ("|" if ending else "|".join(good))

@@ -25,6 +25,7 @@ from cairn.authority.mutations import (
     InvalidateFacts,
     PromoteFacts,
 )
+from cairn.catalogue import transactions
 from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
@@ -34,9 +35,18 @@ from cairn.catalogue.audit import (
     Scope,
     ScopeSegment,
     TrustClass,
+    commits_custody,
     parse_canonical_audit_bytes,
 )
+from cairn.catalogue.custody_binding import (
+    StoredResult,
+    covered_rows,
+    custody_digest,
+    keep_text_hashes,
+    read_rows,
+)
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
+from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -50,6 +60,7 @@ from cairn.catalogue.verification import (
     VerificationReport,
     _audited_facts,
     _commits,
+    _verify_facts_accounted,
     supersession_check,
 )
 from cairn.evidence.delivery import deliver_evidence_outbox
@@ -658,6 +669,11 @@ def copied_custody_catalogue(catalogue: Catalogue) -> Callable[[str], CairnConfi
     return _copier(catalogue, "custody-source", _seed_custody_catalogue)
 
 
+def bind_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """From here on the writer is that of a release before ``cairn.audit/v3``."""
+    monkeypatch.setattr(transactions, "commits_custody", lambda draft: False)
+
+
 def _tamper(
     catalogue: Catalogue,
     config: CairnConfig,
@@ -1021,7 +1037,7 @@ _MARKER_SEVEN = (
 _VERSION_FOURTEEN = (
     (
         "data",
-        (("UPDATE schema_migrations SET version = ? WHERE version = 2", (14,)),),
+        (("UPDATE schema_migrations SET version = ? WHERE version = 4", (14,)),),
         None,
     ),
 )
@@ -2221,21 +2237,13 @@ def _append_naming_event(
         affected_fact_ids=(_TAMPER_ID,),
         idempotency_key=_extra_id(50),
         mutation_id=_extra_id(51),
+        custody_digest=None,
     )
     draft = replace(draft, **changes)  # type: ignore[arg-type]
-    CatalogueTransactions(
-        catalogue.store(config.paths.data.name),
-        writer_gate=threading.Lock(),
-        clock=lambda: NOW + timedelta(seconds=10),
-        uuid_factory=lambda: _extra_id(52),
-    ).append_audit(draft)
-    if not _commits(draft, "ingest"):
-        return
-    assert draft.command_digest is not None
     stored = json.dumps(
         {
             "mutation_receipt": {
-                "command_digest": draft.command_digest.hex(),
+                "command_digest": (draft.command_digest or b"").hex(),
                 "mutation_id": str(draft.mutation_id),
             },
             "result": {},
@@ -2243,6 +2251,34 @@ def _append_naming_event(
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
+    store = catalogue.store(config.paths.data.name)
+    if commits_custody(draft):
+        # Of the rows it names, or, when one is not there, of nothing: such
+        # an event is refused for another reason first.
+        with store.read() as reading:
+            rows = covered_rows(draft)
+            held = read_rows(reading, rows)
+        digest = bytes(32)
+        if len(held) == len(rows):
+            result = StoredResult(
+                "ingest",
+                "cairn.authority.assertion/v1",
+                hashlib.sha256(stored).digest(),
+            )
+            digest = custody_digest(rows, held, str(draft.mutation_id), result)
+            with store.write() as writing:
+                keep_text_hashes(writing, rows)
+                writing.commit()
+        draft = replace(draft, custody_digest=digest)
+    recorded_at = NOW + timedelta(seconds=10)
+    CatalogueTransactions(
+        store,
+        writer_gate=threading.Lock(),
+        clock=lambda: recorded_at,
+        uuid_factory=lambda: _extra_id(52),
+    ).append_audit(draft)
+    if not _commits(draft, "ingest"):
+        return
     record = _row(
         "idempotency_records",
         {
@@ -2255,10 +2291,45 @@ def _append_naming_event(
             "result_digest": hashlib.sha256(stored).digest(),
             "mutation_id": str(draft.mutation_id),
             "original_event_id": str(_extra_id(52)),
-            "created_at": _LATER,
+            "created_at": canonical_timestamp(recorded_at),
         },
     )
     _tamper(catalogue, config, "ordinary", (record,))
+
+
+def test_a_checkpoint_in_a_realm_whose_writes_are_all_bound_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    """The same event verifies as another action without the digest, so the
+    checkpoint alone is refused: it covers nothing."""
+    changes: dict[str, object] = {
+        "affected_fact_ids": (),
+        "action_kind": ActionKind.SYSTEM,
+        "source_scope": None,
+        "requested_scope": None,
+        "target_scope": Scope("local", ()),
+        "affected_assertion_ids": (),
+        "affected_evidence_ids": (),
+        "evidence_reference": None,
+        "evidence_digest": None,
+        "idempotency_key": None,
+        "mutation_id": None,
+    }
+    control = copied_custody_catalogue("custody-checkpoint-control")
+    _append_naming_event(
+        catalogue, control, fixture="ingest", action_code="note", **changes
+    )
+    _verify(catalogue, control)
+
+    config = copied_custody_catalogue("custody-checkpoint")
+    changes["custody_digest"] = bytes(range(32))
+    _append_naming_event(
+        catalogue, config, fixture="ingest", action_code="bind-custody", **changes
+    )
+    with pytest.raises(VerificationError) as caught:
+        _verify(catalogue, config)
+    assert caught.value.code == "custody_checkpoint_invalid"
 
 
 @pytest.mark.parametrize(
@@ -3144,8 +3215,8 @@ def test_a_fact_row_its_ingest_event_names_verifies(
 ) -> None:
     """The event the refused cases below each change in one way."""
     config = copied_custody_catalogue("custody-fact-accounted")
-    _append_naming_event(catalogue, config)
     _tamper(catalogue, config, "ordinary", (_row("facts", _INTACT_FACT),))
+    _append_naming_event(catalogue, config)
 
     assert _verify(catalogue, config).fact_count == 3
 
@@ -3293,6 +3364,45 @@ def test_an_instance_chain_event_accounts_for_no_fact() -> None:
     assert accounted() == {str(_TAMPER_ID): {("local", str(_CUSTODY_AGENT_ID))}}
     draft.chain_kind = ChainKind.INSTANCE
     assert accounted() == {}
+
+
+def test_two_ingests_that_each_name_a_part_account_for_no_fact() -> None:
+    """Judged alone, because no writer names a fact in two ingests. One event
+    names the fact's principal, the other its assertion."""
+    own, foreign = _extra_id(61), _extra_id(62)
+
+    def event(principal: UUID, assertion: UUID) -> SimpleNamespace:
+        draft = SimpleNamespace(
+            chain_kind=ChainKind.REALM,
+            chain_identity="local",
+            action_kind=ActionKind.DATA,
+            action_code="ingest",
+            outcome=Outcome.ALLOW,
+            mutation_id=_INGEST_MUTATION,
+            replay_of_mutation_id=None,
+            principal_id=principal,
+            affected_fact_ids=(_TAMPER_ID,),
+            affected_assertion_ids=(assertion,),
+        )
+        return SimpleNamespace(draft=draft)
+
+    events = {
+        "own": event(_CUSTODY_AGENT_ID, own),
+        "foreign": event(_extra_id(63), foreign),
+    }
+
+    def check(assertion: UUID) -> None:
+        fact = SimpleNamespace(
+            action_code="ingest",
+            realm_id="local",
+            principal_id=str(_CUSTODY_AGENT_ID),
+            assertion_id=str(assertion),
+        )
+        _verify_facts_accounted({str(_TAMPER_ID): fact}, events)  # type: ignore[arg-type,dict-item]
+
+    check(own)
+    with pytest.raises(VerificationError, match="custody_fact_unaccounted"):
+        check(foreign)
 
 
 def test_a_promoted_fact_attributed_to_another_principal_is_refused(
@@ -3467,6 +3577,7 @@ def test_an_invalidation_row_named_only_by_a_non_committing_event_is_refused(
         affected_fact_ids=(_PROMOTED_FACT_ID,),
         idempotency_key=_extra_id(40),
         mutation_id=_extra_id(41),
+        custody_digest=None,
     )
     CatalogueTransactions(
         catalogue.store(config.paths.data.name),
@@ -3518,30 +3629,26 @@ def test_supersession_check_is_linear_and_bounds_what_it_names() -> None:
 
 
 def test_a_stored_self_supersession_is_reported_and_still_verifies(
-    catalogue: Catalogue,
-    copied_custody_catalogue: Callable[[str], CairnConfig],
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A row written before correct refused it: the instance must start,
     and ``cairn verify`` names the fact.
 
     The fixture's audited invalidation is rewritten in place, since the
     writer now refuses a self-supersession and a row no event names is
-    refused outright."""
-    config = copied_custody_catalogue("self-superseded")
+    refused outright. No release that wrote such a row bound it."""
+    bind_nothing(monkeypatch)
+    source = _copier(catalogue, "unbound-source", _seed_custody_catalogue)
+    config = source("self-superseded")
     _tamper(
         catalogue,
         config,
         "data",
         (
             (
-                "DELETE FROM fact_invalidations WHERE fact_id = ?",
+                "UPDATE fact_invalidations SET superseded_by = fact_id "
+                "WHERE fact_id = ?",
                 (str(_SOURCE_FACT_ID),),
-            ),
-            _row(
-                "fact_invalidations",
-                _INTACT_INVALIDATION,
-                fact_id=str(_SOURCE_FACT_ID),
-                superseded_by=str(_SOURCE_FACT_ID),
             ),
         ),
     )

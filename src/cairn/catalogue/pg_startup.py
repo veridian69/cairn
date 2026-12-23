@@ -49,7 +49,11 @@ The order, first failure wins, each a closed ``PgStartupError.code``:
    (``pg_migration.claimed_version``), holds this release's packaged rows
    and claims a version past the head is
    ``catalogue_schema_ahead``; the rest is
-   ``catalogue_definition_mismatch``.
+   ``catalogue_definition_mismatch``. ``catalogue_schema_behind`` also
+   refuses the head's definition when the application role has USAGE on the
+   schema but lacks a privilege of the manifest on a table that a step
+   created: the grants follow the migration in a transaction of their own,
+   and ``cairn store migrate``, run again, applies them.
 6. ``store_public_create``: CREATE on schema ``public`` for PUBLIC or the
    application role. ``store_default_privileges``: a row of
    ``pg_default_acl`` for one of the three roles, or granting to one of
@@ -110,6 +114,7 @@ from cairn.catalogue.pg_migration import (
     load_pg_migration_set,
     sound_extension,
 )
+from cairn.catalogue.pg_privileges import load_privilege_manifest
 from cairn.catalogue.postgres_store import CLIENT_ENCODING, SEARCH_PATH
 from cairn.catalogue.postgres_verifier import pinned_definition
 from cairn.runtime.lease import LeaseError
@@ -294,6 +299,24 @@ _PROOF: Final = (
 # A vector of 1024 ones: against itself its score is exactly 1, its width 1024.
 _PROOF_WIDTH: Final = 1024
 _PROOF_VECTOR: Final = "[" + ",".join(["1"] * _PROOF_WIDTH) + "]"
+# Whether the application role lacks one of the privileges listed, each beside
+# its table, in a schema it may use: the grants of an earlier version are there
+# and this one's are not. A role without that USAGE has had no grants at all, as
+# after a restore that stopped, whose remedy is another.
+_UNGRANTED: Final = (
+    "SELECT EXISTS (SELECT 1 FROM ROWS FROM ("
+    "pg_catalog.unnest(%(tables)s::pg_catalog.text[]), "
+    "pg_catalog.unnest(%(privileges)s::pg_catalog.text[])) AS g(name, privilege) "
+    "JOIN pg_catalog.pg_namespace n ON n.nspname::pg_catalog.text "
+    "OPERATOR(pg_catalog.=) pg_catalog.split_part(g.name, '.', 1) "
+    "JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) n.oid "
+    "AND c.relname::pg_catalog.text "
+    "OPERATOR(pg_catalog.=) pg_catalog.split_part(g.name, '.', 2) "
+    "WHERE pg_catalog.has_schema_privilege("
+    "%(app)s::pg_catalog.text, n.oid, 'USAGE'::pg_catalog.text) "
+    "AND NOT pg_catalog.has_table_privilege("
+    "%(app)s::pg_catalog.text, c.oid, g.privilege))"
+)
 _ACTIVATION: Final = "SELECT EXISTS (SELECT 1 FROM cairn.store_activation)"
 # The identity this catalogue was bound to at its first migration.
 _INSTANCE: Final = (
@@ -313,6 +336,7 @@ STARTUP_STATEMENTS: Final = (
     _ROLES,
     _MEMBERSHIPS,
     _PRESENT,
+    _UNGRANTED,
     _PUBLIC_CREATE,
     _DEFAULT_PRIVILEGES,
     _ROLE_DEFAULTS,
@@ -421,6 +445,8 @@ def _judge(
     digest, current = pinned_definition(raw, packaged.definition_digest)
     if not current:
         return _not_current(raw, roles, packaged, digest.value)
+    if _row(raw, _UNGRANTED, _step_grants(roles.app, packaged))[0]:
+        return "catalogue_schema_behind"
     public = raw.execute(_PUBLIC_CREATE, {"app": roles.app}).fetchone()
     if public is not None and public[0] is not False:
         return "store_public_create"
@@ -431,6 +457,28 @@ def _judge(
     if _row(raw, _DURABILITY) != ("on", "on", "on"):
         return "store_durability_invalid"
     return _prove(raw, roles.app, SEARCH_PATH.format(extension.quoted))
+
+
+def _step_grants(app: str, packaged: PgMigrationSet) -> dict[str, object]:
+    """What the manifest grants the application role on the tables the
+    packaged steps created and no later one dropped, as ``_UNGRANTED`` takes
+    it."""
+    created: set[str] = set()
+    for migration in packaged.migrations:
+        if migration.tables is not None:
+            created.difference_update(migration.tables.dropped)
+            created.update(migration.tables.created)
+    granted = load_privilege_manifest().roles[app].tables
+    pairs = [
+        (table, privilege)
+        for table in sorted(created & granted.keys())
+        for privilege in sorted(granted[table].privileges)
+    ]
+    return {
+        "app": app,
+        "tables": [table for table, _ in pairs],
+        "privileges": [privilege for _, privilege in pairs],
+    }
 
 
 def _not_current(

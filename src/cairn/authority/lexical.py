@@ -51,6 +51,7 @@ combined charges exceed the budget and there are no intervening lookups.
 Each pass then pays the extra cost of admission and eviction.
 """
 
+import json
 import re
 from collections import OrderedDict
 from functools import lru_cache
@@ -267,6 +268,136 @@ def best_window(body: str, query: str, limit: int) -> tuple[int, int]:
     # whitespace only its opening bytes.
     start = spans[0][0] if spans else 0
     return start, _boundary(encoded, start, limit)
+
+
+# Brackets, quotes and emphasis that may stand around a word.
+_OPENERS = "([{\"'«„“‘*_"
+_CLOSERS = ")]}\"'»“”’*_"
+# A shorter word before a full stop, as in "Dr.", "z. B." and "25.", ends no
+# sentence.
+_SENTENCE_WORD = 4
+_LINE_MARKS = tuple("-*#>|")
+_ESCAPED = re.compile(r'[\x00-\x1f"\\]')
+
+
+def _boundary_between(word: str, gap: str, following: str) -> bool:
+    """Whether a sentence, paragraph or marked line ends after ``word``. An
+    ordinary line break does not count, because prose can be wrapped, nor does
+    a semicolon, because the clause after it can take back the one before."""
+    lines = gap.count("\n")
+    if lines > 1 or (lines and following.startswith(_LINE_MARKS)):
+        return True
+    if following[0].islower() or following[0].isdecimal():
+        return False
+    word = word.rstrip(_CLOSERS)
+    if word.endswith("."):
+        stem = word[:-1].rstrip(_CLOSERS).lstrip(_OPENERS)
+        return len(stem) >= _SENTENCE_WORD
+    return word.endswith(("!", "?"))
+
+
+def _json_bytes(text: str) -> int:
+    """The bytes ``text`` takes inside a canonical JSON string."""
+    if not _ESCAPED.search(text):
+        return len(text.encode("utf-8"))
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
+def settle_window(body: str, query: str, start: int, end: int) -> tuple[int, int]:
+    """The window ``best_window`` chose, with its edges moved to boundaries
+    (``_boundary_between``) where one is near.
+
+    From a given start the end takes in the words that fit the window's length
+    and JSON size, then moves back to the last boundary within a quarter of the
+    window's length. The start moves forward, by at most the same quarter, to
+    the first boundary from which the end finds one too, or else to the first
+    boundary; its own place counts if it is one, and a start at the body's
+    first word stays. An edge without such a boundary stays between words.
+
+    The result holds every content token of the query that the window holds,
+    and is never longer nor larger as canonical JSON, so a hit that fits with
+    the window fits with this. A window cut inside a word, or of whitespace
+    only, is returned unchanged. The words read are those of the window, a
+    quarter more and one on each side."""
+    before = body.encode("utf-8")[:start].decode("utf-8")
+    slack = (end - start) // 4
+    # Per word: its byte offsets, the JSON bytes from the window's start to
+    # each of its ends, and whether a boundary precedes it.
+    spans: list[tuple[int, int]] = []
+    costs: list[tuple[int, int]] = []
+    opens: list[bool] = []
+    words: list[str] = []
+    preceding = before.split()[-1:]
+    gap = before[len(before.rstrip()) :]
+    position, cost, cursor = start, 0, len(before)
+    for match in _SPAN.finditer(body, cursor):
+        word = match.group()
+        between = body[cursor : match.start()]
+        gap += between
+        opens.append(not preceding or _boundary_between(preceding[0], gap, word))
+        position += len(between.encode("utf-8"))
+        cost += _json_bytes(between)
+        if position > end + slack:
+            break
+        word_start, word_cost = position, cost
+        position += len(word.encode("utf-8"))
+        cost += _json_bytes(word)
+        spans.append((word_start, position))
+        costs.append((word_cost, cost))
+        words.append(word)
+        preceding, gap, cursor = [word], "", match.end()
+    else:
+        opens.append(True)  # The end of the body.
+    count = sum(span[1] <= end for span in spans)
+    if not count:
+        return start, end
+    # The last word at or before each one that a boundary follows.
+    closing: list[int] = []
+    for i in range(len(spans)):
+        closing.append(i if opens[i + 1] else closing[-1] if closing else -1)
+    # For each word of the window, the last word needed to hold its content
+    # tokens again once it is dropped; none if one of them would be lost.
+    cues = _query_tokens(query)
+    nearest: dict[str, int] = {}
+    again: list[int | None] = []
+    for i in reversed(range(count)):
+        held = tokens(words[i]) & cues if cues else frozenset[str]()
+        again.append(
+            max((nearest[t] for t in held), default=0)
+            if held <= nearest.keys()
+            else None
+        )
+        nearest.update(dict.fromkeys(held, i))
+    again.reverse()
+    needed = max(nearest.values(), default=0)
+    reach = count - 1
+    settled: tuple[int, int] | None = None
+    opened = False
+    for i in range(count):
+        opening, base = spans[i][0], costs[i][0]
+        if i and opening > start + slack:
+            break
+        if opens[i] or i == 0:
+            while (
+                reach + 1 < len(spans)
+                and spans[reach + 1][1] - opening <= end - start
+                and costs[reach + 1][1] - base + len(f"{opening}{spans[reach + 1][1]}")
+                <= costs[count - 1][1] + len(f"{start}{end}")
+            ):
+                reach += 1
+            last = closing[reach]
+            near = last >= max(needed, i) and spans[last][1] >= spans[reach][1] - slack
+            found = opening, spans[last if near else reach][1]
+            if opens[i] and near:
+                return found
+            if settled is None or not opened:
+                settled, opened = found, opens[i]
+        following = again[i]
+        if following is None or not before.strip():
+            break
+        needed = max(needed, following)
+    assert settled is not None
+    return settled
 
 
 _GAP = re.compile(r"\s+")

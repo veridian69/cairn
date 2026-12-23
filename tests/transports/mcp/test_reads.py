@@ -269,7 +269,7 @@ async def test_the_audit_read_returns_the_bare_body_and_appends_its_own_event(
     payload = structured(result)
     assert set(payload) == {"events", "next_after_sequence"}
     assert [event["action_code"] for event in payload["events"]] == ["ingest"]
-    assert all(event["schema"] == "cairn.audit/v1" for event in payload["events"])
+    assert all(event["schema"] == "cairn.audit/v3" for event in payload["events"])
     # The read's own event is on the chain, behind the page it returned.
     assert [event["action_code"] for event in events(config.paths.data, "realm")] == [
         "ingest",

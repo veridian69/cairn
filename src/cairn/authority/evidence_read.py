@@ -147,7 +147,11 @@ def _admit_read(
         shape_failure = _scope_shape_failure(scope)
         if shape_failure is not None:
             return unchained(shape_failure)
-        if not realm_exists(fetch, scope.realm):
+        exists = realm_exists(fetch, scope.realm)
+        # Read for a realm that does not exist too, so that both refusals
+        # send the same statements.
+        grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
+        if not exists:
             # I-105: on the memory surface a realm that does not exist answers
             # as one the caller holds no grant in, so realm names cannot be
             # enumerated. The audit reason still says which it was. The frozen
@@ -158,9 +162,7 @@ def _admit_read(
                 if hide_realm
                 else FailureCode.NOT_FOUND,
             )
-        covering = _covering_retrieve_grants(
-            _sorted_grants(fetch, actor.principal_id, scope.realm), scope, clock()
-        )
+        covering = _covering_retrieve_grants(grants, scope, clock())
         if not covering:
             return unchained(
                 "retrieve_grant_not_held", FailureCode.AUTHORISATION_DENIED

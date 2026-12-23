@@ -131,6 +131,7 @@ COLUMNS = {
         "attic_payloads": "id:bigint evidence_id payload:bytea digest:bytea",
         "fact_descriptors": "fact_id descriptor:bytea recorded_at",
         "fact_derived_descriptors": "fact_id recipe principal_id descriptor:bytea recorded_at",
+        "text_hashes": "fact_id text sha256:bytea",
     }.items()
 }
 
@@ -174,6 +175,7 @@ PRIMARY_KEYS = {
         "attic_payloads": "id",
         "fact_descriptors": "fact_id",
         "fact_derived_descriptors": "fact_id recipe",
+        "text_hashes": "fact_id text",
     }.items()
 }
 
@@ -461,4 +463,5 @@ FOREIGN_KEYS = (
     _reference("fact_descriptors", "fact_id", "facts"),
     _reference("fact_derived_descriptors", "fact_id", "facts"),
     _reference("fact_derived_descriptors", "principal_id", "principals"),
+    _reference("text_hashes", "fact_id", "facts"),
 )

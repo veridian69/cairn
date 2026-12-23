@@ -1,4 +1,4 @@
-.PHONY: sync check check-cairn-mcp check-garden test contract compose-config \
+.PHONY: no-git-in-tmp sync check check-cairn-mcp check-garden test contract compose-config \
 	image image-edge smoke-image pre-blind
 
 IMAGE ?= cairn:dev
@@ -38,8 +38,16 @@ sync:
 # outcomes then have nowhere to land and no conformance report is
 # written. Listing the directory twice is safe: pytest drops duplicate
 # collection by default.
-test:
+test: no-git-in-tmp
 	uv run --locked pytest -n auto tests/conformance tests
+
+# Store secrets are refused below a checkout, and pytest's temporary
+# directories are below TMPDIR: a .git that another program left there fails
+# dozens of tests for no visible reason.
+no-git-in-tmp:
+	@test ! -e "$(TMPDIR)/.git" && test ! -L "$(TMPDIR)/.git" || { \
+		echo "Stop: $(TMPDIR)/.git exists. Remove it if nothing needs it: tests that make store secrets fail below a checkout." >&2; \
+		exit 1; }
 
 check-cairn-mcp:
 	cd $(CAIRN_MCP_DIR) && go vet ./...
@@ -98,7 +106,7 @@ compose-config:
 # workflows. Hosted CI runs it only where the workflows run, so a checkout
 # that CI never sees could carry a stale pin unnoticed; running it here
 # closes that, and it takes about half a minute.
-check: check-cairn-mcp check-garden
+check: no-git-in-tmp check-cairn-mcp check-garden
 	uv lock --check
 	uv run --locked python -B .github/ci/test_ci_split.py
 	./scripts/check-license

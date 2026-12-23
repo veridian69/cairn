@@ -4,8 +4,8 @@ Selection reuses recall's candidate gathering and its fused ranking
 (cairn.authority.recall_pipeline) without folding: the relevance order is the
 fused order, and the chronological orders sort the same eligible set. Pages
 admit a monotone whole-record prefix (never skip-to-fit), then bounded
-relationship context. Every page re-checks grants, clearance, validity and
-trust before disclosure.
+relationship context. Every page re-checks grants, clearance, validity,
+trust and the author filter before disclosure.
 """
 
 import hashlib
@@ -22,6 +22,7 @@ from cairn.authority.memory import (
     _flag_context,
     _json,
     _size,
+    _source_principals_valid,
     _superseded,
 )
 from cairn.authority.memory_codec import memory_value
@@ -56,9 +57,9 @@ from cairn.authority.retrieval import (
     RetrievedFact,
     _admitted,
     _covering_retrieve_grants,
-    _load_candidates,
+    _load_facts,
 )
-from cairn.authority.source_time import project_sources
+from cairn.authority.source_time import project_sources, written_by
 from cairn.catalogue.audit import ActionKind, Outcome, Scope, TrustClass
 from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.store import StoreError
@@ -82,10 +83,28 @@ def _page_candidates(
     ceiling: int,
     now: datetime,
     trust_filters: frozenset[TrustClass],
+    source_principals: frozenset[UUID],
+    unreadable: set[int],
 ) -> Iterator[tuple[int, RetrievedFact]]:
+    """The facts of the snapshot from ``start`` that the caller may read, by
+    position. The position of one whose body cannot be read goes into
+    ``unreadable``, for a whole chunk at a time."""
     for position in range(start, len(snapshot_ids), _CHUNK):
         chunk = snapshot_ids[position : position + _CHUNK]
-        loaded, _ = _load_candidates(fetch, chunk)
+        loaded, _, damaged = _load_facts(fetch, chunk)
+        if source_principals:
+            # The author is fixed, but whether the caller may see it is not:
+            # each page asks again, or a hit would name a hidden author.
+            written = written_by(
+                fetch, (*loaded, *damaged), source_principals, scope, ceiling, now
+            )
+            loaded = tuple(f for f in loaded if f.fact_id in written)
+            damaged = tuple(f for f in damaged if f.fact_id in written)
+        unreadable.update(
+            position + chunk.index(f.fact_id)
+            for f in damaged
+            if _admitted(f, scope, ceiling, trust_filters or _ALL_TRUST, now)
+        )
         current = {f.fact_id: f for f in loaded}
         for offset, identity in enumerate(chunk):
             fact = current.get(identity)
@@ -119,6 +138,8 @@ class _Page:
     exhausted: bool
     context_incomplete: bool
     next_position: int | None
+    # The page passed over a fact of the snapshot: its body cannot be read.
+    unreadable: bool
 
 
 class CairnMemoryPages:
@@ -169,6 +190,7 @@ class CairnMemoryPages:
         budget: int,
         limit: int,
         trust_filters: frozenset[TrustClass],
+        source_principals: frozenset[UUID],
         expected_available: tuple[bool, ...] | None = None,
     ) -> _Page | PageBudgetTooSmall:
         """expected_available is the snapshot's creation projection. On a
@@ -181,8 +203,17 @@ class CairnMemoryPages:
         selected: dict[UUID, RetrievedFact] = {}
         consumed, exhausted = 0, False
         next_position: int | None = None
+        unreadable: set[int] = set()
         candidates = _page_candidates(
-            fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
+            fetch,
+            snapshot_ids,
+            start,
+            scope,
+            ceiling,
+            now,
+            trust_filters,
+            source_principals,
+            unreadable,
         )
         prepared = None
         # The next eligible fact can end the page at its record limit.
@@ -200,7 +231,15 @@ class CairnMemoryPages:
             # Restart lazily in this snapshot. The byte cut may come
             # before the unreadable chunk or assertion.
             candidates = _page_candidates(
-                fetch, snapshot_ids, start, scope, ceiling, now, trust_filters
+                fetch,
+                snapshot_ids,
+                start,
+                scope,
+                ceiling,
+                now,
+                trust_filters,
+                source_principals,
+                unreadable,
             )
         else:
             candidates = iter(window)
@@ -300,6 +339,10 @@ class CairnMemoryPages:
             exhausted or omitted,
             omitted or any(h.memory.disagreement_context_incomplete for h in hits),
             next_position,
+            any(
+                next_position is None or position < next_position
+                for position in unreadable
+            ),
         )
 
     def recall_page(
@@ -344,6 +387,7 @@ class CairnMemoryPages:
                     or len(command.query.encode()) > MAX_QUERY_BYTES
                     or type(command.trust_filters) is not frozenset
                     or any(type(t) is not TrustClass for t in command.trust_filters)
+                    or not _source_principals_valid(command.source_principals)
                     or type(command.relevant_only) is not bool
                 ):
                     raise self._invalid(
@@ -366,6 +410,8 @@ class CairnMemoryPages:
                 lambda fetch: memory._access(
                     fetch, actor, command.scope, now, cid, ACTION
                 ),
+                command.trust_filters,
+                now,
             ):
                 semantic, too_small = disclosed, None
                 fetch = fetch_from(connection)
@@ -386,6 +432,7 @@ class CairnMemoryPages:
                     # A page has no omitted counters to name a folded fact,
                     # and a listing must show every eligible fact: no folding.
                     fold=False,
+                    source_principals=command.source_principals,
                     connection=connection,
                 )
                 # The relevance key is recall's fused order: the eligible set
@@ -410,7 +457,9 @@ class CairnMemoryPages:
                     else None
                 )
                 ordered = order_ids(command.order, basis, eligible, key, projection)
-                selection_complete = len(ordered) <= SNAPSHOT_CAPACITY
+                # A fact whose body cannot be read is in no page either.
+                damaged = bool(found.unreadable)
+                selection_complete = len(ordered) <= SNAPSHOT_CAPACITY and not damaged
                 snapshot_ids = tuple(ordered[:SNAPSHOT_CAPACITY])
                 frozen = tuple(scores[i] for i in snapshot_ids)
                 available = tuple(
@@ -429,6 +478,7 @@ class CairnMemoryPages:
                     command.budget,
                     command.limit,
                     command.trust_filters,
+                    command.source_principals,
                 )
                 if isinstance(page, PageBudgetTooSmall):
                     # Raised only after the loop: the size is a record's, so
@@ -448,6 +498,7 @@ class CairnMemoryPages:
                     basis,
                     command.relevant_only,
                     command.trust_filters,
+                    command.source_principals,
                     hashlib.sha256(command.query.encode()).digest(),
                     found.ranked.policy,
                     found.semantic_degraded,
@@ -458,6 +509,8 @@ class CairnMemoryPages:
             if too_small is not None:
                 raise too_small
             assert not isinstance(page, PageBudgetTooSmall)  # raised above
+            if damaged:
+                memory._report_unreadable(cid)
             # R4: a snapshot exists only when there is somewhere to continue to.
             snapshot: Snapshot | None = None
             token: str | None = None
@@ -543,6 +596,7 @@ class CairnMemoryPages:
                         command.budget,
                         command.limit,
                         binding.trust_filters,
+                        binding.source_principals,
                         snapshot.source_available,
                     )
                 except _ProjectionChanged:
@@ -562,6 +616,8 @@ class CairnMemoryPages:
                 if page.next_position is None
                 else self._snapshots.token_for(snapshot, page.next_position, now)
             )
+            if page.unreadable:
+                memory._report_unreadable(cid)
             memory._audit_read(
                 actor,
                 command.scope,
@@ -608,7 +664,7 @@ class CairnMemoryPages:
             token,
             page.next_position is not None,
             page.context_incomplete,
-            binding.selection_complete,
+            binding.selection_complete and not page.unreadable,
         )
 
 

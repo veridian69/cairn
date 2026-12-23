@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 from cairn.catalogue.store import CatalogueStore
 
@@ -65,3 +65,15 @@ class TrackedStore:
 
     def write(self) -> Any:
         return self._scopes.entered(self._inner.write(), read=False)
+
+
+class _Released(Scopes):
+    def entered(self, block: Any, *, read: bool) -> Any:
+        assert read or self.reads == 0, "a write entered while a read is open"
+        return super().entered(block, read=read)
+
+
+def released_store(inner: CatalogueStore) -> CatalogueStore:
+    """``inner``, failing the test at a write entered while a read is open:
+    on PostgreSQL that is a second pool connection."""
+    return cast(CatalogueStore, TrackedStore(inner, _Released()))
