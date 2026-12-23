@@ -9,12 +9,18 @@ carries a value out of the directory.
 
 import os
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+from uuid import UUID
 
+import httpx2
 import pytest
 
+import cairn.projection.embedding as embedding
 import cairn.runtime.composition as composition
+from cairn.catalogue.pg_migration import Secret
 from cairn.runtime.composition import AdapterCredentialError
-from cairn.runtime.config import OPENAI_API_KEY_FILE
+from cairn.runtime.config import OPENAI_API_KEY_FILE, CairnConfig
 
 API_KEY_SENTINEL = "openai-api-key-sentinel"
 
@@ -177,3 +183,71 @@ def test_a_refusal_raised_while_another_failure_is_handled_takes_no_context(
 
     assert caught.value.code == "credential_unreadable"
     assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+# --- a compatible provider's own key ------------------------------------------
+
+
+@pytest.mark.parametrize("held", ["file", "loaded"])
+def test_a_compatible_provider_never_gets_the_store_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """The index's client is told of the password file and of the password
+    the store login loaded, which the file may no longer hold."""
+    credentials = _directory(tmp_path)
+    password = tmp_path / "cairn_app"
+    password.write_text("synthetic-password-in-the-file\n")
+    config = CairnConfig.model_validate(
+        {
+            "schema_version": "cairn.config/v1",
+            "instance_id": UUID("11111111-1111-4111-8111-111111111111"),
+            "mode": "production",
+            "http": {"host": "127.0.0.1", "port": 8000},
+            "paths": {"data": tmp_path, "credentials": credentials},
+            "store": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "test_catalogue",
+                "user": "test_app",
+                "password_file": password,
+                "sslmode": "disable",
+            },
+            "semantic": {
+                "enabled": True,
+                "base_url": "https://127.0.0.1:1/v1",
+                "model": "site-model",
+                "model_revision": "fixed-revision",
+                "native_dimension": 8,
+                "dimension": 8,
+                "retrieve_similarity_floor": 0.60,
+                "credential_file": "embedding-key",
+            },
+        }
+    )
+    sent: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(503)
+
+    monkeypatch.setattr(
+        embedding, "_http_transport", lambda **_: httpx2.MockTransport(reply)
+    )
+    built: list[embedding.CompatibleEmbedding] = []
+
+    def recorded(*args: Any, **kwargs: Any) -> embedding.CompatibleEmbedding:
+        built.append(embedding.CompatibleEmbedding(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(composition, "CompatibleEmbedding", recorded)
+    composition.postgres_index(config, Mock(), Secret("synthetic-loaded-password"))
+    key = credentials / "embedding-key"
+    for value, code in (
+        (f"synthetic-{'password-in-the-file' if held == 'file' else 'loaded-password'}",
+         "embedding_key_refused"),
+        ("synthetic-key-of-its-own", "embedding_unavailable"),
+    ):  # fmt: skip
+        key.write_text(value + "\n")
+        with pytest.raises(embedding.EmbeddingError, match=f"^{code}$"):
+            embedding.run_embedding(built[0].query.create_batch(["query"]))
+    assert len(sent) == 1

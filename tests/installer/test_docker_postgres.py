@@ -369,3 +369,41 @@ def test_store_secret_init_clears_only_its_own_stale_temporary_file(
     exec(code, {"__name__": "store_secret_init_test"})  # noqa: S102
     assert sorted(path.name for path in target.iterdir()) == ["ca.crt", "cairn_app"]
     assert (target / "cairn_app").read_bytes() == b"application"
+
+
+@pytest.mark.parametrize(
+    ("mode", "published", "refused"),
+    [(0o400, b"new", False), (0o444, b"new", True), (0o400, b"old", True)],
+)
+def test_store_secret_init_accepts_a_replaced_ca_only_as_the_guide_publishes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    published: bytes,
+    refused: bool,
+) -> None:
+    """After a CA replacement, a resume that is not yet verified publishes
+    again: the volume must hold the new bytes at 0400."""
+    document = yaml.safe_load(_postgres(garden=False))
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "ca.crt").write_bytes(b"new")
+    (source / "cairn_app").write_bytes(b"application")
+    (target / "ca.crt").write_bytes(published)
+    (target / "ca.crt").chmod(mode)
+    code = (
+        document["services"]["store-secret-init"]["command"][0]
+        .replace("/source/", f"{source}/")
+        .replace('"/target/"', f'"{target}/"')
+        .replace('"/target"', f'"{target}"')
+        .replace(", 65532)", f", {os.getuid()})")
+    )
+    monkeypatch.setattr(os, "fchown", lambda *_: None)
+    monkeypatch.setattr(os, "chown", lambda *_: None)
+    if refused:
+        with pytest.raises(SystemExit, match="refusing to replace"):
+            exec(code, {"__name__": "store_secret_init_test"})  # noqa: S102
+        return
+    exec(code, {"__name__": "store_secret_init_test"})  # noqa: S102
+    assert (target / "ca.crt").read_bytes() == b"new"

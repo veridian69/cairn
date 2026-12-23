@@ -6,9 +6,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
+import pytest
 from support import catalogue_rows
 from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
+from support.store_scopes import released_store
 
 from cairn.administration.audit_read import (
     AuditEventPage,
@@ -741,3 +743,35 @@ def test_a_realm_id_with_no_utf8_form_is_invalid_request(
     assert outcome.failure.code is FailureCode.INVALID_REQUEST
     rows = _audit_rows(tmp_path)
     assert rows == [("instance", str(_INSTANCE_ID), 1, "deny", "invalid_realm_id")]
+
+
+@pytest.mark.parametrize(
+    ("realm_id", "reason"),
+    [(_REALM, "audit_read_grant_not_held"), ("unknown-realm", "realm_not_found")],
+)
+def test_no_read_is_open_while_a_denial_is_appended(
+    catalogue: Catalogue, tmp_path: Path, realm_id: str, reason: str
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_outsider(tmp_path)
+    store = released_store(catalogue_store(tmp_path))
+
+    outcome = read_audit_events(
+        store,
+        CatalogueTransactions(
+            store,
+            writer_gate=threading.Lock(),
+            clock=lambda: _NOW,
+            uuid_factory=_uuid_seq(0x30000000),
+        ),
+        _outsider_actor(),
+        ReadAuditEvents(realm_id=realm_id, scope_prefix=()),
+        correlation_id=_CORRELATION_ID,
+        clock=lambda: _NOW,
+    )
+
+    assert isinstance(outcome, Rejected)
+    ((*_, recorded),) = catalogue_rows.rows(
+        tmp_path, "SELECT outcome, reason_code FROM audit_events"
+    )
+    assert recorded == reason

@@ -8,21 +8,26 @@ on both.
 """
 
 import json
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HTTPXResponse
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from support import catalogue_rows
-from support.memory_catalogue import store_for
+from support.memory_catalogue import composed_at, store_for
 
 from cairn import __version__
 from cairn.authority.credentials import mint_token
+from cairn.catalogue.audit import parse_canonical_audit_bytes
 from cairn.catalogue.timestamps import canonical_timestamp
+from cairn.catalogue.transactions import CatalogueTransactions
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.transports.mcp.manifest import packaged_manifest_bytes
@@ -207,7 +212,7 @@ async def test_the_audit_read_pages_and_appends_its_own_event(
             assert len(page["events"]) == 2
             assert page["next_after_sequence"] is not None
             first_docs = page["events"]
-            assert all(doc["schema"] == "cairn.audit/v1" for doc in first_docs)
+            assert all(doc["schema"] == "cairn.audit/v3" for doc in first_docs)
             assert all(doc["outcome"] == "allow" for doc in first_docs)
 
             second = await read_events(
@@ -225,6 +230,71 @@ async def test_the_audit_read_pages_and_appends_its_own_event(
             assert sequences == sorted(sequences)
             actions = [doc["action_code"] for doc in first_docs + remaining]
             assert "audit-read" in actions
+
+
+@pytest.mark.anyio
+@pytest.mark.postgres
+async def test_a_served_page_of_all_three_audit_versions_satisfies_the_contract(
+    tmp_path: Path,
+) -> None:
+    """The two older versions are appended through the real chain while the
+    server runs, because no writer makes them and a server refuses to start
+    on them."""
+    config = make_config(tmp_path)
+    token = seed(config, operations=["ingest", "audit-read"], segments=[REPO])
+    application, handle = composed_at(
+        config.paths.data, lambda: build_application(config)
+    )
+
+    async with LifespanManager(application):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://t"
+        ) as client:
+            ingested = await ingest(
+                client,
+                token,
+                segments=[REPO],
+                body_text="a fact",
+                key="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            )
+            assert ingested.status_code == 200
+            ((raw,),) = catalogue_rows.rows(
+                config.paths.data,
+                "SELECT canonical_event FROM audit_events WHERE action_code = 'ingest'",
+            )
+            committed = parse_canonical_audit_bytes(raw).draft
+            unbound = replace(committed, mutation_id=uuid4(), custody_digest=None)
+            linked = replace(
+                unbound,
+                action_code="invalidate",
+                mutation_id=uuid4(),
+                parent_mutation_id=committed.mutation_id,
+            )
+            transactions = CatalogueTransactions(
+                handle,
+                writer_gate=threading.Lock(),
+                clock=lambda: NOW,
+                uuid_factory=uuid4,
+            )
+            transactions.append_audit(unbound)
+            transactions.append_audit(linked)
+
+            response = await read_events(client, token, scope_prefix=[REPO])
+
+    assert response.status_code == 200
+    page = response.json()
+    assert [event["schema"] for event in page["events"]] == [
+        "cairn.audit/v3",
+        "cairn.audit/v1",
+        "cairn.audit/v2",
+    ]
+    contract = json.loads(packaged_contract_bytes())
+    Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/ReadAuditEventsResult",
+            "components": contract["components"],
+        }
+    ).validate(page)
 
 
 @pytest.mark.anyio

@@ -18,6 +18,8 @@ _EXCEPTION_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 # An adapter error's safe ``code`` identifier (I-32): lower-case snake,
 # bounded, nothing that could carry content.
 _ADAPTER_CODE = re.compile(r"[a-z0-9_]{1,64}\Z")
+# A realm identifier, as ``cairn.catalogue.audit`` constrains it.
+_REALM = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _STACK_BASENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.]{0,127}\Z")
 # Bounds an outbox row's raw work_id exactly as tightly as migration 0003's
 # CHECK does — length 36, hex digits and dashes only — without asserting it
@@ -74,6 +76,8 @@ def record_query_embedding_wait(milliseconds: float) -> None:
 
 
 class LogEvent(StrEnum):
+    # A start wrote a realm's custody checkpoint, one line for each realm.
+    CUSTODY_CHECKPOINT_WRITTEN = "custody_checkpoint_written"
     CATALOGUE_VERIFIED = "catalogue_verified"
     RUNTIME_START_FAILED = "runtime_start_failed"
     RUNTIME_STARTED = "runtime_started"
@@ -98,15 +102,19 @@ class LogEvent(StrEnum):
     PROJECTION_OUTBOX_ROW_UNREADABLE = "projection_outbox_row_unreadable"
     PROJECTION_OUTBOX_AGE_UNREADABLE = "projection_outbox_age_unreadable"
     PROJECTION_DELIVERY_FAILED = "projection_delivery_failed"
-    PROJECTION_BULK_DEMOTED = "projection_bulk_demoted"
     STALE_INDEX_CANDIDATE = "stale_index_candidate"
     # Retrieve on PostgreSQL answered without search by meaning
     # because the query could not be embedded.
     RETRIEVE_SEMANTIC_DEGRADED = "retrieve_semantic_degraded"
-    # A store failure ended a retrieve and its denial could not be recorded:
-    # ``exception_type`` is the audit write's failure, by class name alone.
+    # A store or index failure ended a retrieve and its denial could not be
+    # recorded, or the outcome of recording it is unknown: ``exception_type``
+    # is the audit write's failure, by class name alone.
     RETRIEVE_DENIAL_UNRECORDED = "retrieve_denial_unrecorded"
     RECALL_SEMANTIC_DEGRADED = "recall_semantic_degraded"
+    # A recall, a page of one or a retrieve left out a fact that its caller
+    # may read, because the stored body is not valid UTF-8. ``cairn verify``
+    # names such facts; the line does not.
+    FACT_BODY_UNREADABLE = "fact_body_unreadable"
     SEMANTIC_INDEX_REFUSED = "semantic_index_refused"
     SEMANTIC_INDEX_RETRYING = "semantic_index_retrying"
     SEMANTIC_INDEX_RECOVERED = "semantic_index_recovered"
@@ -245,21 +253,6 @@ _CERTIFICATE_EVENTS = frozenset(
 )
 
 
-class BulkDemotionShape(StrEnum):
-    """P-82 gate-4 ruling (25 August 2026): the partition-free failure
-    shape carried by ``projection_bulk_demoted``. Kept separate from
-    ``RuntimeFailureCode``, which is composition's startup vocabulary.
-
-    A closed enum rather than free text because the shape is derived from
-    what the index adapter returned, and nothing derived from an adapter's
-    answer may reach a log line unbounded."""
-
-    ADAPTER_RAISED = "adapter_raised"
-    ANSWER_NOT_A_TUPLE = "answer_not_a_tuple"
-    ANSWER_LENGTH_MISMATCH = "answer_length_mismatch"
-    ANSWER_ELEMENT_INVALID = "answer_element_invalid"
-
-
 class QueryEmbeddingCode(StrEnum):
     """Why a query could not be embedded: the closed codes of
     ``PostgresIndex``'s query embedding error. Any other code is reported
@@ -294,7 +287,6 @@ class _LogPayload:
     dependency: str | None
     failure_code: str | None
     detail: str | None
-    failure_shape: str | None
     adapter_code: str | None
     retry_attempt: int | None
     exception_type: str | None
@@ -302,7 +294,6 @@ class _LogPayload:
     delivered: int | None
     failed: int | None
     remaining: int | None
-    chunk_size: int | None
     evidence_id: str | None
     work_id: str | None
     candidate_id: str | None
@@ -312,6 +303,9 @@ class _LogPayload:
     certificate: str | None
     not_after: str | None
     days_left: int | None
+    realm: str | None
+    covered_writes: int | None
+    covered_rows: int | None
 
 
 # The events that may carry ``similarity`` and ``canary``: a cosine of two
@@ -363,7 +357,6 @@ class SafeLogger:
         dependency: Dependency | None = None,
         failure_code: RuntimeFailureCode | None = None,
         detail: str | None = None,
-        failure_shape: BulkDemotionShape | None = None,
         adapter_code: str | None = None,
         retry_attempt: int | None = None,
         exception_type: str | None = None,
@@ -371,7 +364,6 @@ class SafeLogger:
         delivered: int | None = None,
         failed: int | None = None,
         remaining: int | None = None,
-        chunk_size: int | None = None,
         evidence_id: UUID | None = None,
         work_id: str | None = None,
         candidate_id: UUID | None = None,
@@ -381,6 +373,9 @@ class SafeLogger:
         certificate: StoreCertificate | None = None,
         not_after: datetime | None = None,
         days_left: int | None = None,
+        realm: str | None = None,
+        covered_writes: int | None = None,
+        covered_rows: int | None = None,
     ) -> None:
         if type(event) is not LogEvent:
             raise TypeError("event must be a LogEvent")
@@ -414,8 +409,6 @@ class SafeLogger:
         if detail is not None and shown_detail(detail) is None:
             # The closed start-up refusal code of a store, and nothing else.
             raise TypeError("detail must be a store start-up refusal code")
-        if failure_shape is not None and type(failure_shape) is not BulkDemotionShape:
-            raise TypeError("failure_shape must be a BulkDemotionShape")
         if adapter_code is not None and (
             type(adapter_code) is not str
             or _ADAPTER_CODE.fullmatch(adapter_code) is None
@@ -434,7 +427,6 @@ class SafeLogger:
         _validate_optional_count(delivered, "delivered")
         _validate_optional_count(failed, "failed")
         _validate_optional_count(remaining, "remaining")
-        _validate_optional_count(chunk_size, "chunk_size")
         if evidence_id is not None and type(evidence_id) is not UUID:
             raise TypeError("evidence_id must be a UUID")
         if work_id is not None and (
@@ -477,6 +469,14 @@ class SafeLogger:
             )
         ):
             raise TypeError("not_after and days_left go together, on the expiry")
+        checkpoint = (realm, covered_writes, covered_rows)
+        if event is LogEvent.CUSTODY_CHECKPOINT_WRITTEN:
+            if type(realm) is not str or _REALM.fullmatch(realm) is None:
+                raise TypeError("realm must be a realm identifier")
+            _validate_optional_count(covered_writes, "covered_writes")
+            _validate_optional_count(covered_rows, "covered_rows")
+        elif checkpoint != (None, None, None):
+            raise TypeError("realm and its counts are for the checkpoint only")
 
         self._logger.log(
             level,
@@ -494,9 +494,6 @@ class SafeLogger:
                 dependency=dependency.value if dependency is not None else None,
                 failure_code=(failure_code.value if failure_code is not None else None),
                 detail=detail,
-                failure_shape=(
-                    failure_shape.value if failure_shape is not None else None
-                ),
                 adapter_code=adapter_code,
                 retry_attempt=retry_attempt,
                 exception_type=exception_type,
@@ -504,7 +501,6 @@ class SafeLogger:
                 delivered=delivered,
                 failed=failed,
                 remaining=remaining,
-                chunk_size=chunk_size,
                 evidence_id=str(evidence_id) if evidence_id is not None else None,
                 work_id=work_id,
                 candidate_id=(str(candidate_id) if candidate_id is not None else None),
@@ -518,6 +514,9 @@ class SafeLogger:
                     else None
                 ),
                 days_left=days_left,
+                realm=realm,
+                covered_writes=covered_writes,
+                covered_rows=covered_rows,
             ),
         )
 

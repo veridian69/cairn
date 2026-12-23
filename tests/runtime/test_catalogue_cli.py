@@ -2,6 +2,8 @@ import importlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -11,7 +13,14 @@ from support.memory_catalogue import hand_over, store_for
 from support.tamper import utf8
 
 from cairn.catalogue import postgres_verifier
-from cairn.catalogue.verification import VerificationReport
+from cairn.catalogue.audit import ChainKind
+from cairn.catalogue.verification import (
+    TEXT_HASHES_NAMED,
+    TextHashError,
+    TextHashFault,
+    VerificationError,
+    VerificationReport,
+)
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig, StoreConfig
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -93,6 +102,7 @@ def test_verify_outputs_only_safe_inventory(
             "outcome": "supersession_consistent",
             "self_superseded": 0,
         },
+        "unbound_write_count": 0,
     }
     assert captured.out.count("\n") == 1
     assert captured.err == ""
@@ -125,6 +135,77 @@ def test_custody_corruption_returns_exit_four_without_content_leak(
     assert captured.out == ""
     assert body not in captured.err
     assert "facts" not in captured.err
+
+
+def test_verify_names_the_audit_event_a_finding_is_about(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    event = SimpleNamespace(
+        draft=SimpleNamespace(chain_kind=ChainKind.REALM, chain_identity="local"),
+        sequence=7,
+    )
+
+    def refused(*args: object, **options: object) -> None:
+        raise VerificationError("custody_binding_mismatch", event=cast(Any, event))
+
+    monkeypatch.setattr(cli, "verify_catalogue", refused)
+
+    result = cli._run_verify(cast(Any, None))
+
+    captured = capsys.readouterr()
+    assert result == 4
+    assert json.loads(captured.err) == {
+        "audit_event": {
+            "chain_identity": "local",
+            "chain_kind": "realm",
+            "sequence": 7,
+        },
+        "code": "custody_binding_mismatch",
+        "status": "error",
+    }
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_verify_names_the_kept_hashes_at_fault_with_or_without_the_flag(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, accept: bool
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    many: list[tuple[str, str, TextHashFault]] = [
+        (f"fact-{index:03}", "body", "missing") for index in range(TEXT_HASHES_NAMED)
+    ]
+
+    def refused(*args: object, **options: object) -> None:
+        raise TextHashError(
+            (
+                *many,
+                ("fact-last", "body", "wrong"),
+                ("fact-last", "reason", "uncovered"),
+            )
+        )
+
+    monkeypatch.setattr(cli, "verify_catalogue", refused)
+
+    assert cli._run_verify(cast(Any, None), accept=accept) == 4
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.err) == {
+        "code": "custody_text_hash_invalid",
+        "status": "error",
+        "text_hashes": {
+            "missing": TEXT_HASHES_NAMED,
+            "wrong": 1,
+            "uncovered": 1,
+            "rows": [
+                {"fact_id": fact, "text": text, "fault": fault}
+                for fact, text, fault in many
+            ],
+        },
+    }
+    assert captured.out == ""
 
 
 def _corrupt_custody(connection: catalogue_rows.Rows, body: str) -> None:
@@ -171,7 +252,7 @@ def _corrupt_custody(connection: catalogue_rows.Rows, body: str) -> None:
 
 
 def test_verify_payload_maps_every_count_to_its_own_key() -> None:
-    """Twelve distinct values, so no key can read another's count unseen.
+    """Thirteen distinct values, so no key can read another's count unseen.
 
     The safe-inventory test above runs against an empty catalogue where every
     count is 0, which cannot tell a correct mapping from a permuted one.
@@ -194,6 +275,7 @@ def test_verify_payload_maps_every_count_to_its_own_key() -> None:
             evidence_count=10,
             evidence_outbox_depth=11,
             projection_outbox_depth=12,
+            unbound_write_count=13,
         )
     ) == {
         "assertion_count": 7,
@@ -212,6 +294,7 @@ def test_verify_payload_maps_every_count_to_its_own_key() -> None:
         "realm_count": 1,
         "schema_version": 6,
         "status": "ok",
+        "unbound_write_count": 13,
     }
 
 

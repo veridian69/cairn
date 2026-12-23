@@ -642,6 +642,34 @@ def test_instance_binding_is_rechecked_and_unknown_owner_stays_opaque(
     )
 
 
+def test_a_damaged_session_of_another_realm_is_refused_and_audited(
+    catalogue: Catalogue, tmp_path: Path, api: ModuleType
+) -> None:
+    """The realm is compared before the stored scope is decoded, so the
+    refusal of a realm that does not exist keeps its audit event."""
+    service, sid, tid, _ = _start(tmp_path, api, catalogue=catalogue)
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute("UPDATE memory_sessions SET scope_segments = '[1]'")
+    denied = service.read(
+        f._agent_actor(),
+        api.ReadSession(Scope("absent-realm", ()), sid, tid),
+        correlation_id=f._CORRELATION_ID,
+    )
+    assert isinstance(denied, Rejected)
+    assert denied.failure.code == "authorisation_denied"
+    ((event,),) = f._rows(
+        tmp_path,
+        "SELECT canonical_event FROM audit_events WHERE chain_kind = 'instance' "
+        "ORDER BY sequence DESC LIMIT 1",
+    )
+    assert isinstance(event, bytes)
+    recorded = json.loads(event)
+    assert recorded["reason_code"] == "session_authorisation_denied"
+    assert recorded["grant_id"] is None
+
+
 def test_classification_requires_both_clearance_and_write_grant(
     catalogue: Catalogue, tmp_path: Path, api: ModuleType
 ) -> None:

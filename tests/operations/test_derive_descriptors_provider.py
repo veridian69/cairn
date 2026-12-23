@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 
 from cairn.authority.recall_pipeline import identifiers as lookup_keys
-from cairn.catalogue.descriptors import parse_stored
+from cairn.catalogue.descriptors import canonical_bytes, document, parse_stored
 from cairn.operations import derive_descriptors as derive
+from cairn.projection import embedding
 from cairn.runtime.config import DescriptorProviderConfig
 
 # A provider token shape the secret screen refuses (cairn.secret/v2).
@@ -61,6 +62,42 @@ def test_lists_are_trimmed_as_the_recipe_says_and_never_the_subject() -> None:
     assert read[1] == 0
     assert derive.read_descriptor(_answer(subject="s" * 161), BODY) == "answer_subject"
     assert derive.read_descriptor(_answer(subject=""), BODY) == "answer_subject"
+
+
+# C0, DEL, C1, then the two direction overrides.
+_UNREADABLE = ["\x00", "\x01", "\t", "\n", "\x7f", "\x85", "\u202d", "\u202e"]
+
+
+@pytest.mark.parametrize("character", _UNREADABLE, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_control_character_or_direction_override_is_not_taken_in(
+    character: str,
+) -> None:
+    """A question that holds one is dropped and a subject refused. The rule
+    is the intake's alone: stored bytes that hold one still parse, for an
+    author's descriptor and for a derived row written before the rule."""
+    question = f"Where is the {character}kiln now?"
+    read = derive.read_descriptor(
+        _answer(questions=[question, "Where is the kiln?"]), BODY
+    )
+    assert isinstance(read, tuple)
+    parsed = parse_stored(read[0])
+    assert parsed is not None and parsed[1] == ("Where is the kiln?",)
+    subject = f"the {character}kiln"
+    assert derive.read_descriptor(_answer(subject=subject), BODY) == "answer_subject"
+    stored = canonical_bytes(document(subject, (question,), None))
+    assert parse_stored(stored) == (subject, (question,), ())
+
+
+@pytest.mark.parametrize(
+    "mark",
+    ["", *"\u061c\u200e\u200f\u202a\u202b\u202c\u2066\u2067\u2068\u2069"],
+    ids=ascii,
+)
+def test_ordinary_right_to_left_text_is_taken_in(mark: str) -> None:
+    read = derive.read_descriptor(
+        _answer(subject=f"\u05d4\u05ea\u05e0\u05d5\u05e8{mark} (kiln)"), BODY
+    )
+    assert isinstance(read, tuple)
 
 
 @pytest.mark.parametrize(
@@ -218,7 +255,6 @@ def test_message_content_requires_one_finished_unrefused_choice() -> None:
         }
     ).encode()
     assert derive.message_content(refused).code == "provider_refused"
-    assert derive.message_content(b"not json").code == "answer_malformed"
     two = json.dumps({"choices": [{}, {}]}).encode()
     assert derive.message_content(two).code == "answer_malformed"
 
@@ -457,6 +493,26 @@ def test_a_response_that_is_not_application_json_stops_the_run(
         charset.close()
 
 
+@pytest.mark.parametrize(
+    "body", [b"<html>busy</html>", b"", b"\xff", b'{"choices": NaN}']
+)
+def test_a_body_that_only_claims_to_be_json_stops_the_run(
+    stub: _Stub, tmp_path: Path, body: bytes
+) -> None:
+    """The envelope is at fault, as for another media type: not one fact."""
+    stub.responses.append((200, body))
+    client = _client(stub, tmp_path)
+    try:
+        answer = client.complete({"model": "small"})
+    finally:
+        client.close()
+    assert (answer.code, answer.fatal, answer.sent) == (
+        "provider_response_invalid",
+        True,
+        True,
+    )
+
+
 def test_a_tool_call_beside_the_content_is_refused() -> None:
     raw = json.dumps(
         {
@@ -499,8 +555,8 @@ def test_a_credential_file_that_is_the_store_password_is_refused(
         (credentials / name).symlink_to(inside.name)
     else:
         os.link(password, credentials / name)
-    forbidden = derive.Forbidden(credentials, (password,))
-    assert derive.provider_token(credentials, name, forbidden) is None
+    forbidden = embedding.Forbidden(credentials, (password,))
+    assert embedding.provider_token(credentials, name, forbidden) is None
     config = DescriptorProviderConfig(
         base_url="https://127.0.0.1:9/v1", model="m", credential_file=name
     )
@@ -509,7 +565,7 @@ def test_a_credential_file_that_is_the_store_password_is_refused(
     assert caught.value.code == "provider_key_refused"
     # A file of its own is read.
     (credentials / "own-key").write_text("descriptor-key-value-0123456789\n")
-    assert derive.provider_token(credentials, "own-key", forbidden) == (
+    assert embedding.provider_token(credentials, "own-key", forbidden) == (
         "descriptor-key-value-0123456789"
     )
 
@@ -538,8 +594,8 @@ def test_the_loaded_store_password_is_refused_whatever_its_path_holds_now(
     password.unlink()
     if change == "replaced":
         password.write_text("rotated-store-password-9876543210\n")
-    forbidden = derive.Forbidden(credentials, (password,), (loaded,))
-    assert derive.provider_token(credentials, "provider-key", forbidden) is None
+    forbidden = embedding.Forbidden(credentials, (password,), (loaded,))
+    assert embedding.provider_token(credentials, "provider-key", forbidden) is None
 
 
 def test_the_forbidden_set_is_held_from_construction(tmp_path: Path) -> None:
@@ -551,9 +607,9 @@ def test_the_forbidden_set_is_held_from_construction(tmp_path: Path) -> None:
     credentials = tmp_path / "credentials"
     credentials.mkdir()
     os.link(password, credentials / "provider-key")
-    forbidden = derive.Forbidden(credentials, (password,))
+    forbidden = embedding.Forbidden(credentials, (password,))
     password.unlink()
-    assert derive.provider_token(credentials, "provider-key", forbidden) is None
+    assert embedding.provider_token(credentials, "provider-key", forbidden) is None
 
 
 @pytest.mark.parametrize(
@@ -581,8 +637,8 @@ def test_the_installer_files_are_never_the_provider_key(
         os.link(credentials / target, credentials / name)
     elif alias == "copy":
         (credentials / name).write_bytes((credentials / target).read_bytes())
-    forbidden = derive.Forbidden(credentials)
-    assert derive.provider_token(credentials, name, forbidden) is None
+    forbidden = embedding.Forbidden(credentials)
+    assert embedding.provider_token(credentials, name, forbidden) is None
     config = DescriptorProviderConfig(
         base_url="https://127.0.0.1:9/v1", model="m", credential_file=name
     )
@@ -590,7 +646,7 @@ def test_the_installer_files_are_never_the_provider_key(
         derive.ChatCompletionsProvider(config, credentials, 1.0)
     assert caught.value.code == "provider_key_refused"
     (credentials / "own-key").write_text("descriptor-key-value-0123456789\n")
-    assert derive.provider_token(credentials, "own-key", forbidden) == (
+    assert embedding.provider_token(credentials, "own-key", forbidden) == (
         "descriptor-key-value-0123456789"
     )
 
@@ -604,10 +660,151 @@ def test_an_installer_capture_written_later_is_refused_by_identity(
 
     credentials = tmp_path / "credentials"
     credentials.mkdir()
-    forbidden = derive.Forbidden(credentials)
+    forbidden = embedding.Forbidden(credentials)
     (credentials / "recover-3.json").write_text("later-capture-value-0123456789\n")
     os.link(credentials / "recover-3.json", credentials / "provider-key")
-    assert derive.provider_token(credentials, "provider-key", forbidden) is None
+    assert embedding.provider_token(credentials, "provider-key", forbidden) is None
+
+
+def test_a_copy_of_an_installer_capture_written_later_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The capture did not exist when the provider was built, and nothing but
+    the installer's name for it says that it is a secret."""
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    forbidden = embedding.Forbidden(credentials)
+    capture = credentials / "recover-3.json"
+    capture.write_text("later-capture-value-0123456789\n")
+    (credentials / "provider-key").write_bytes(capture.read_bytes())
+    assert embedding.provider_token(credentials, "provider-key", forbidden) is None
+
+
+@pytest.mark.parametrize("target", ["embedding-key", "cairn_app"])
+def test_a_copy_of_a_secret_rotated_in_later_is_refused(
+    tmp_path: Path, target: str
+) -> None:
+    """The contents are looked at again at each read, not only the inodes:
+    a copy of an embedding key or store password rotated in after the
+    provider was built is refused. So is a copy of the value the path held
+    before."""
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    secret = credentials / target
+    secret.write_text("first-held-value-0123456789\n")
+    provider_key = credentials / "provider-key"
+    provider_key.write_text("descriptor-key-value-0123456789\n")
+    forbidden = embedding.Forbidden(credentials, (secret,))
+    assert embedding.provider_token(credentials, "provider-key", forbidden) == (
+        "descriptor-key-value-0123456789"
+    )
+    secret.write_text("later-held-value-9876543210\n")
+    for copied in ("later-held-value-9876543210\n", "first-held-value-0123456789\n"):
+        provider_key.write_text(copied)
+        assert embedding.provider_token(credentials, "provider-key", forbidden) is None
+
+
+def test_a_new_key_may_reuse_the_inode_of_a_rotated_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file system gives a freed inode to the next file, which can be the
+    provider's own key when both keys are rotated during a run."""
+    import os
+
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    secret = credentials / "embedding-key"
+    provider_key = credentials / "provider-key"
+    inodes = {secret: (1, 10), provider_key: (1, 20)}
+    monkeypatch.setattr(embedding, "_identity", inodes.get)
+    secret.write_text("first-held-value-0123456789\n")
+    forbidden = embedding.Forbidden(credentials, (secret,))
+    inodes[secret] = (1, 11)
+    secret.write_text("later-held-value-9876543210\n")
+    opened = os.stat_result((0, 20, 1, 1, 0, 0, 0, 0, 0, 0))
+    own = b"descriptor-key-value-0123456789"
+    assert not forbidden.refuses(opened, own)
+    inodes[secret] = (1, 12)
+    reused = os.stat_result((0, 11, 1, 1, 0, 0, 0, 0, 0, 0))
+    assert not forbidden.refuses(reused, own)
+    # Held from the start, or there now: refused whatever it holds.
+    for inode in (10, 12):
+        aliased = os.stat_result((0, inode, 1, 1, 0, 0, 0, 0, 0, 0))
+        assert forbidden.refuses(aliased, own)
+
+
+@pytest.mark.parametrize("opener", ["forbidden path", "credential"])
+def test_a_forbidden_path_never_becomes_the_controlling_terminal(
+    tmp_path: Path, opener: str
+) -> None:
+    """In a session leader with no terminal, opening one takes it, unless
+    the open says not to. /dev/tty opens only when there is one."""
+    import subprocess
+    import sys
+
+    probe = """
+import os, sys
+from pathlib import Path
+from cairn.projection.embedding import Forbidden, provider_token
+
+def terminal():
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
+    except OSError:
+        return False
+    return True
+
+directory = Path(sys.argv[1])
+master, slave = os.openpty()
+device = Path(os.ttyname(slave))
+if sys.argv[2] == "credential":
+    # A name in the credentials directory that is the terminal itself.
+    secrets, directory = Forbidden(directory), device.parent
+    before = terminal()
+    assert provider_token(directory, device.name, secrets) is None
+else:
+    (directory / "admin.token").symlink_to(device)
+    before = terminal()
+    Forbidden(directory)
+print(before, terminal())
+"""
+    ran = subprocess.run(
+        [sys.executable, "-c", probe, str(tmp_path), opener],
+        capture_output=True, text=True, timeout=60, start_new_session=True,
+    )  # fmt: skip
+    assert (ran.stdout, ran.stderr) == ("False False\n", "")
+
+
+@pytest.mark.parametrize("target", ["openai-api-key", "cairn_app", "admin.token"])
+def test_a_secret_that_cannot_be_looked_at_stops_the_command(
+    tmp_path: Path, target: str
+) -> None:
+    """A symlink to itself: nothing says what is forbidden, so the command
+    refuses its own key at the start, and a request later in the run."""
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "own-key").write_text("descriptor-key-value-0123456789\n")
+    config = DescriptorProviderConfig(
+        base_url="https://127.0.0.1:9/v1", model="m", credential_file="own-key"
+    )
+    secret, paths = credentials / target, (credentials / "cairn_app",)
+    client = derive.ChatCompletionsProvider(
+        config, credentials, 1.0, embedding.Forbidden(credentials, paths)
+    )
+    secret.symlink_to(target)
+    try:
+        answer = client.complete({"model": "m"})
+    finally:
+        client.close()
+    assert (answer.code, answer.fatal, answer.sent) == (
+        "provider_key_refused",
+        True,
+        False,
+    )
+    with pytest.raises(derive.DeriveError, match="^provider_key_refused$"):
+        derive.ChatCompletionsProvider(
+            config, credentials, 1.0, embedding.Forbidden(credentials, paths)
+        )
 
 
 def test_a_cairn_bearer_token_is_never_the_provider_key(tmp_path: Path) -> None:
@@ -617,8 +814,8 @@ def test_a_cairn_bearer_token_is_never_the_provider_key(tmp_path: Path) -> None:
     credentials.mkdir()
     token = "cairn1.12345678-1234-4234-8234-123456789abc." + "A" * 43
     (credentials / "provider-key").write_text(token + "\n")
-    forbidden = derive.Forbidden(credentials)
-    assert derive.provider_token(credentials, "provider-key", forbidden) is None
+    forbidden = embedding.Forbidden(credentials)
+    assert embedding.provider_token(credentials, "provider-key", forbidden) is None
 
 
 def test_the_embedding_credential_is_forbidden_unless_the_host_is_the_same(
@@ -647,14 +844,14 @@ def test_the_embedding_credential_is_forbidden_unless_the_host_is_the_same(
     assert same == (password,)
 
 
-def test_runbook_describes_the_embedding_key_copy_check_at_construction() -> None:
+def test_runbook_says_which_copies_of_an_embedding_key_are_not_detected() -> None:
     root = Path(__file__).resolve().parents[2]
     runbook = root / "docs/operations/semantic-fact-search.md"
     text = " ".join(runbook.read_text(encoding="utf-8").split())
     assert (
-        "For providers on different hosts, the content check covers the embedding "
-        "key held when the provider was built. It misses copies of an embedding "
-        "key rotated afterwards."
+        "Apart from that password, the command knows a secret only by what it finds at its path on this "
+        "machine during the run. It cannot detect a copy of any other version of "
+        "a rotated embedding key"
     ) in text
 
 
@@ -695,11 +892,15 @@ def _named_client(port: int, tmp_path: Path, seconds: float = 1.0) -> Any:
 
 
 def _resolver(
-    monkeypatch: pytest.MonkeyPatch, pause: float, addresses: int, port: int
+    monkeypatch: pytest.MonkeyPatch,
+    pause: float,
+    addresses: int,
+    port: int,
+    other_pause: float = 0.0,
 ) -> None:
     """``getaddrinfo`` that takes ``pause`` seconds for ``provider.test``
-    and gives ``addresses`` copies of 127.0.0.1:``port``; any other name
-    (the numeric addresses the backend connects to) as before."""
+    and gives ``addresses`` copies of 127.0.0.1:``port``; any other host, a
+    numeric address included, takes ``other_pause`` seconds."""
     import socket
     import time
 
@@ -707,6 +908,7 @@ def _resolver(
 
     def resolve(host: Any, *rest: Any, **options: Any) -> Any:
         if host != "provider.test":
+            time.sleep(other_pause)
             return real(host, *rest, **options)
         time.sleep(pause)
         return real("127.0.0.1", port, type=socket.SOCK_STREAM)[:1] * addresses
@@ -726,13 +928,15 @@ def _unanswered_listener() -> Any:
     return listener, held
 
 
-@pytest.mark.parametrize("phase", ["resolution", "addresses"])
+@pytest.mark.parametrize("phase", ["resolution", "numeric", "addresses"])
 def test_the_deadline_covers_resolution_and_every_address(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    """Review round 2: with a 1 s budget, a resolver that takes 2.5 s, or
-    eight addresses none of which answers its connect, ends the request at
-    the deadline, not after the resolver or after the attempts. (Each
+    """Review round 2: with a 1 s budget, a resolver that takes 2.5 s, one
+    that takes 1.6 s to look a numeric address up (never asked: the resolved
+    socket address is connected to as it is), or eight addresses none of
+    which answers its connect, ends the request at the deadline, not after
+    the resolver or after the attempts. (Each
     attempt is also held to the connect timeout, a third of the budget, so
     eight of them took 2.7 s before the fix.) Nothing of the request was
     written, so it is not counted as sent."""
@@ -742,6 +946,8 @@ def test_the_deadline_covers_resolution_and_every_address(
     port = listener.getsockname()[1]
     if phase == "resolution":
         _resolver(monkeypatch, 2.5, 1, port)
+    elif phase == "numeric":
+        _resolver(monkeypatch, 0.0, 1, port, other_pause=1.6)
     else:
         _resolver(monkeypatch, 0.0, 8, port)
     client = _named_client(port, tmp_path)
@@ -870,10 +1076,10 @@ def test_a_preemptive_response_with_a_reset_is_not_a_request_sent(
                 linger = struct.pack("ii", 1, 0)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
 
-        connect = derive._DeadlineBackend.connect_tcp
+        connect = embedding._DeadlineBackend.connect_tcp
 
         def connect_after_reset(
-            backend: derive._DeadlineBackend, *args: Any, **kwargs: Any
+            backend: embedding._DeadlineBackend, *args: Any, **kwargs: Any
         ) -> Any:
             stream = connect(backend, *args, **kwargs)
             connected.set()
@@ -882,7 +1088,9 @@ def test_a_preemptive_response_with_a_reset_is_not_a_request_sent(
             assert readiness.poll(1000), "peer reset did not arrive before writing"
             return stream
 
-        monkeypatch.setattr(derive._DeadlineBackend, "connect_tcp", connect_after_reset)
+        monkeypatch.setattr(
+            embedding._DeadlineBackend, "connect_tcp", connect_after_reset
+        )
         config = DescriptorProviderConfig(
             base_url=f"http://127.0.0.1:{port}/v1", model="small"
         )
@@ -921,8 +1129,12 @@ def test_tls_checks_the_configured_name_not_the_resolved_address(
     """The backend connects to the address it resolved; the certificate is
     still checked against the configured host name. A certificate for
     ``provider.test`` is accepted for ``provider.test`` and refused for
-    ``other.test``, both resolving to the same loopback address. Resolution
-    can take more than the connect timeout within a one-second budget."""
+    ``other.test``, both resolving to the same loopback address: each
+    handshake reaches the server naming the configured host (SNI), and the
+    client refuses the second before it writes a byte of the request. Each
+    name is looked up once and the address never, and an address that
+    refuses the connection gives way to the next. Resolution can take more
+    than the connect timeout within a one-second budget."""
     import socket
     import ssl
     import subprocess
@@ -938,6 +1150,10 @@ def test_tls_checks_the_configured_name_not_the_resolved_address(
     )  # fmt: skip
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(ca, key)
+    named: list[str | None] = []
+    tls.sni_callback = lambda connection, name, context: named.append(name)
+    refusing = socket.socket()
+    refusing.bind(("127.0.0.1", 0))  # bound, never listening: refused
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -970,14 +1186,30 @@ def test_tls_checks_the_configured_name_not_the_resolved_address(
     threading.Thread(target=serve, daemon=True).start()
     real = socket.getaddrinfo
 
+    looked_up: list[Any] = []
+
     def resolve(host: Any, *rest: Any, **options: Any) -> Any:
+        looked_up.append(host)
         if host == "provider.test":
             time.sleep(pause)
         if host in ("provider.test", "other.test"):
-            return real("127.0.0.1", port, type=socket.SOCK_STREAM)[:1]
+            return [
+                found
+                for target in (refusing.getsockname()[1], port)
+                for found in real("127.0.0.1", target, type=socket.SOCK_STREAM)[:1]
+            ]
         return real(host, *rest, **options)
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    tried: list[Any] = []
+
+    class Recording(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", Recording)
+    refused_address = refusing.getsockname()
     answers = []
     try:
         for name in ("provider.test", "other.test"):
@@ -993,6 +1225,9 @@ def test_tls_checks_the_configured_name_not_the_resolved_address(
                 client.close()
     finally:
         listener.close()
+        refusing.close()
+    assert looked_up == named == ["provider.test", "other.test"]
+    assert tried == [refused_address, ("127.0.0.1", port)] * 2
     assert (answers[0].code, answers[0].sent) == (None, True)
     assert answers[0].content is not None
     assert (answers[1].code, answers[1].sent) == ("provider_unavailable", False)

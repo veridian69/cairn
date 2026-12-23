@@ -77,6 +77,7 @@ GARDEN_GUIDE=docs/operations/managed-garden.md
 DEPLOYMENT_GUIDE=docs/operations/deployment.md
 INSTALL_GUIDE=docs/install.md
 CLIENT_GUIDE=docs/clients.md
+GUIDED=docs/operations/guided-installation.md
 HOSTS_MARKER="# cairn-pre-blind"
 failed=0
 
@@ -337,6 +338,45 @@ lifecycle_config() {
   persisted_check "$name" after-resume
 }
 
+# --- the store's CA -----------------------------------------------------------
+ca_step() {
+  # ca_step NAME LABEL EXPECTED: the block on stdin, after the one that names
+  # the installation.
+  local name=$1 label=$2 expected=$3
+  { block "$GUIDED" "Replace the store's certificate authority" 1 "NAME=notes" "NAME=$name"
+    cat; } | run_script "$name-$label" || return 1
+  record "$name $label" yes "$(log_has "$name-$label" "$expected" && echo yes || echo no)"
+}
+ca_refused() {
+  # ca_refused NAME LABEL EXPECTED: as ca_step, for a block that must refuse.
+  local name=$1 label=$2 expected=$3 status=0
+  { block "$GUIDED" "Replace the store's certificate authority" 1 "NAME=notes" "NAME=$name"
+    cat; } >"$run_dir/logs/$name-$label.sh"
+  bash "$run_dir/logs/$name-$label.sh" >"$run_dir/logs/$name-$label.log" 2>&1 || status=$?
+  record "$name $label refused" "yes yes" \
+    "$([[ $status != 0 ]] && echo yes || echo no) $(log_has "$name-$label" "$expected" && echo yes || echo no)"
+}
+ca_digest() { sha256sum <"$state_root/$1/instance/postgres/secrets/ca.crt"; }
+store_ca_config() {
+  # Replace the CA, once more after a second incident, and go back.
+  local name=$1 first second new='"created": ["ca.key", "ca.crt", "server.key", "server.crt"]'
+  block "$GUIDED" "Replace the store's certificate authority" 2 | ca_step "$name" ca-aside 'Set aside' || return 1
+  block "$GUIDED" "Replace the store's certificate authority" 4 | ca_refused "$name" ca-early-delete 'Stop: the new files'
+  block "$GUIDED" "Replace the store's certificate authority" 3 | ca_step "$name" ca-new "$new" || return 1
+  record "$name verified with the new CA" yes "$(log_has "$name-ca-new" 'Status: verified' && echo yes || echo no)"
+  first=$(ca_digest "$name")
+  block "$GUIDED" "Replace the store's certificate authority" 2 | ca_refused "$name" ca-second-incident 'nothing was set aside now'
+  block "$GUIDED" "Replace the store's certificate authority" 4 | ca_step "$name" ca-delete 'Old files deleted' || return 1
+  block "$GUIDED" "Replace the store's certificate authority" 2 | ca_step "$name" ca-aside-again 'Set aside' || return 1
+  block "$GUIDED" "Replace the store's certificate authority" 3 | ca_step "$name" ca-new-again "$new" || return 1
+  second=$(ca_digest "$name")
+  record "$name second CA is another one" yes "$([[ $first != "$second" ]] && echo yes || echo no)"
+  block "$GUIDED" "Replace the store's certificate authority" 5 | ca_step "$name" ca-back 'The old CA is in use again' || return 1
+  record "$name old CA is back" "$first" "$(ca_digest "$name")"
+  record "$name verified with the old CA" yes "$(log_has "$name-ca-back" 'Status: verified' && echo yes || echo no)"
+  persisted_check "$name" after-ca
+}
+
 # --- Garden operations -------------------------------------------------------
 garden_operations_source() {
   # A separate numeric release and a harmless Garden file defeat both no-op checks.
@@ -544,6 +584,9 @@ matrix() {
     verify_config "$name" || { finding "$name verification failed" "see logs/$name-*.log"; continue; }
     restart_config "$name" || finding "$name restart retention failed" "see logs/$name-restart*.log"
     lifecycle_config "$name" || { finding "$name rollback/resume failed" "see logs/$name-rollback.log and $name-resume.log"; continue; }
+    if [[ $name != *-gops ]]; then
+      store_ca_config "$name" || finding "$name CA replacement failed" "see logs/$name-ca-*.log"
+    fi
     if [[ $name == *-gops ]]; then
       garden_operations_config "$name" || finding "$name Garden operations failed" "see logs/$name-*.log"
     fi

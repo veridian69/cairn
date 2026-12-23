@@ -45,6 +45,7 @@ import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal, NoReturn
 
 import pytest
@@ -98,6 +99,8 @@ FIXTURES = frozenset(
         "postgres_database",
         "postgres_empty_database",
         "postgres_version_1_database",
+        "postgres_version_2_database",
+        "postgres_version_3_database",
     }
 )
 
@@ -164,14 +167,15 @@ class Conninfo:
     ``repr``, ``str`` and ``format`` are a fixed mask, so neither a
     traceback nor pytest's report of a failed comparison, which would diff
     two strings' text, can show it. libpq receives the text through an
-    explicit ``reveal()``."""
+    explicit ``reveal_conninfo()``, a name of its own so that
+    ``test_only_the_helper_reveals_a_conninfo`` can find every use."""
 
     __slots__ = ("_text",)
 
     def __init__(self, text: str) -> None:
         self._text = text
 
-    def reveal(self) -> str:
+    def reveal_conninfo(self) -> str:
         return self._text
 
     def __repr__(self) -> str:
@@ -423,8 +427,6 @@ def find_docker(*, environment: dict[str, str] | None = None) -> Docker | Unavai
         return Unavailable("image_absent", type(error).__name__)
     if image.returncode != 0:
         return Unavailable("image_absent", f"{IMAGE} is not present locally")
-    # A test that finds Docker itself starts a server of its own from here.
-    _GIVEN.note()
     return docker
 
 
@@ -477,9 +479,10 @@ _GIVEN = _Given()
 
 
 def own_server() -> None:
-    """Called by a marked test that starts a server of its own and never asks
-    this module for one, or for Docker (``find_docker``): it counts as given
-    a server, so that a run of it alone satisfies the gate."""
+    """Called by a marked test, or its fixture, that starts a server of its
+    own and never asks this module for one: it counts as given a server, so
+    that a run of it alone satisfies the gate. Finding Docker
+    (``find_docker``) does not count."""
     _GIVEN.note()
 
 
@@ -990,7 +993,7 @@ class Server:
         while True:
             try:
                 self._maintenance = psycopg.connect(
-                    self.public().conninfo().reveal(),
+                    self.public().conninfo().reveal_conninfo(),
                     autocommit=True,
                     connect_timeout=2,
                 )
@@ -1055,8 +1058,9 @@ class Server:
     def ensure_template(self) -> None:
         if self._template_ready:
             return
-        import psycopg
         from psycopg import sql
+
+        from support.tamper import connect
 
         self.ensure_server()
         maintenance = self._maintenance
@@ -1078,9 +1082,7 @@ class Server:
                     sql.SQL("CREATE DATABASE {}").format(sql.Identifier(BUILDING))
                 )
                 self.provision_database(BUILDING, "granted")
-                with psycopg.connect(
-                    self.public().conninfo(BUILDING).reveal()
-                ) as template:
+                with connect(self.public().conninfo(BUILDING)) as template:
                     template.execute("CREATE EXTENSION vector")
                 building = self.database(BUILDING)
                 for step in list(_TEMPLATE_STEPS):
@@ -1134,8 +1136,9 @@ class Server:
         with the ``vector`` extension in ``public`` as the provisioner
         installs it before a migration (slice 6: the runner refuses a
         database without it)."""
-        import psycopg
         from psycopg import sql
+
+        from support.tamper import connect
 
         self.ensure_server()
         name = f"t_{self.worker}_{next(self._names)}"
@@ -1147,7 +1150,7 @@ class Server:
         self._maintenance.execute(statement)
         try:
             self.provision_database(name, empty.arrangement)
-            with psycopg.connect(self.public().conninfo(name).reveal()) as database:
+            with connect(self.public().conninfo(name)) as database:
                 database.execute("CREATE EXTENSION vector")
         except BaseException:
             self.drop_database(name)
@@ -1515,19 +1518,17 @@ def postgres_empty_database(
         server.drop_database(name)
 
 
-@pytest.fixture
-def postgres_version_1_database(
-    pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
+def _older_database(
+    pytestconfig: pytest.Config, fixture: str, root: Path
 ) -> Iterator[PostgresDatabase]:
-    """A database as a release whose head is schema version 1 leaves it: the
-    baseline and that version's grants, with no instance. The template holds
-    the packaged head, so this one is built without it."""
+    """A database as the release packaged in ``root`` leaves it: that
+    version's schema and grants, with no instance. The template holds the
+    packaged head, so this one is built without it."""
     from cairn.catalogue.pg_migration import apply_baseline
     from cairn.catalogue.pg_privileges import apply_privileges
 
-    _require_marker(pytestconfig, "postgres_version_1_database")
+    _require_marker(pytestconfig, fixture)
     server = _available(pytestconfig)
-    root = _pg_catalogue.write_version_1(tmp_path_factory.mktemp("version-1"))
     name = server.create_empty_database(EmptyDatabase())
     try:
         database = server.database(name)
@@ -1536,6 +1537,33 @@ def postgres_version_1_database(
         yield database
     finally:
         server.drop_database(name)
+
+
+@pytest.fixture
+def postgres_version_1_database(
+    pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[PostgresDatabase]:
+    """A database as a release whose head is schema version 1 leaves it."""
+    root = _pg_catalogue.write_version_1(tmp_path_factory.mktemp("version-1"))
+    yield from _older_database(pytestconfig, "postgres_version_1_database", root)
+
+
+@pytest.fixture
+def postgres_version_2_database(
+    pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[PostgresDatabase]:
+    """A database as v3.2.0, whose head is schema version 2, leaves it."""
+    root = _pg_catalogue.write_version_2(tmp_path_factory.mktemp("version-2"))
+    yield from _older_database(pytestconfig, "postgres_version_2_database", root)
+
+
+@pytest.fixture
+def postgres_version_3_database(
+    pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[PostgresDatabase]:
+    """A database as a release whose head is schema version 3 leaves it."""
+    root = _pg_catalogue.write_version_3(tmp_path_factory.mktemp("version-3"))
+    yield from _older_database(pytestconfig, "postgres_version_3_database", root)
 
 
 @pytest.fixture

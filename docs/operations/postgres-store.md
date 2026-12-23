@@ -166,12 +166,60 @@ running server keeps the old ones. So:
    Cairn) while Cairn restarts; Docker's restart back-off can lengthen that
    if PostgreSQL is still starting.
 
-No installer step is needed: the installer's publisher of `ca.crt` sees the
-same file, and a later installer run validates the new pair as it found it.
+4. In a guided installation with Garden, give Garden a restart of its own once
+   Cairn is ready again. Garden uses Cairn's network, which is a new one after
+   each start of Cairn: until then Garden's container runs, but its endpoint
+   refuses every connection. Find the container with the first command of
+   step 2, with `service=garden`, and `docker restart` it; or run
+   `./cairn-install resume --name NAME` from the installation's checkout,
+   which also checks the endpoint.
 
-A CA that is expiring cannot be renewed by these commands, and the
-installer refuses a changed `ca.crt`; plan its replacement well before the
-CA warning's 90 days run out.
+The certificate itself needs no installer step: the installer's publisher of
+`ca.crt` sees the same file, and a later installer run validates the new pair
+as it found it.
+
+### Replacing the CA
+
+A CA cannot be renewed, only replaced: the four TLS files are set aside,
+`store secrets` makes a new CA and server certificate, and the new `ca.crt`
+goes into the volume that Cairn reads. PostgreSQL and Cairn are stopped
+meanwhile, because neither the old CA nor the new one verifies both
+certificates. Passwords, roles, facts, credentials and Garden's own TLS files
+do not change. The commands depend on the installation:
+
+- [Set up your own Compose deployment](compose-deployment.md#replace-the-certificate-authority);
+- [a guided installation](guided-installation.md#replace-the-stores-certificate-authority).
+
+| Case | What is different |
+|---|---|
+| The CA is expiring (less than 90 days left) | Nothing: plan the stop. The server certificate is renewed with it, so do this instead of a reissue that is due at about the same time |
+| The CA has expired | Every new connection to PostgreSQL has failed since the server certificate ended, which was at least a day earlier. A connection that was already open can go on working, so Cairn may still answer, but it does not survive a restart. `--reissue-server-certificate` refuses with `tls_certificate_expired`. No backup can be taken first, and there is no way back |
+| `ca.key` or another of the four files is lost | Cairn serves until the server certificate expires or PostgreSQL has to start without its files, but every `store secrets` run refuses with `tls_bundle_inconsistent`. The procedure skips a missing file. There is no way back |
+| `ca.key` may have leaked | Do it at once. Cairn checks no revocation list, so it trusts the old CA until it runs with the new `ca.crt`; from then on it rejects certificates of the old one. Do not go back, and delete the old files as soon as the checks pass. Copies of the secrets directory in older host backups still hold the leaked key, beside other credentials: keep protecting them, and after a restore from one, replace the CA again before Cairn goes back into service. If the whole secrets directory leaked, so did the four database passwords, which this does not change |
+
+Repeat every `--tls-name` that the certificate was made with in the
+procedure's `store secrets` commands: without them the new certificate carries
+only the default names. The way back checks the default names only; with others,
+add them to its check, as in
+`validate_tls(Path("/old"), tls_names=("postgres", "127.0.0.1", "db.example.org"))`.
+
+Each replacement needs a set-aside of its own. If the first block refuses because
+`retired-tls` exists, find out which replacement left it: after a new leak, an
+earlier replacement that was never cleaned up does **not** protect you, even if
+Cairn works. The block that deletes the old files shows when the CA in use was
+made.
+
+Until the new `ca.crt` is in the volume, an interruption leaves Cairn stopped or
+unable to connect; it never changes data.
+
+| Interrupted | State | Go on with |
+|---|---|---|
+| while the files are set aside | some are in `retired-tls.new`; `store secrets` refuses with `tls_bundle_inconsistent` | the first block |
+| before the new files exist | PostgreSQL cannot start, also after a reboot: its certificate files are missing | the second block |
+| while they are made | staged; the next run finishes or discards them | the second block |
+| before or while `ca.crt` is copied into the volume | Cairn cannot connect to PostgreSQL (`catalogue_unavailable`, `data_unavailable`) | the second block |
+| before the old files are deleted | Cairn works; `retired-tls` still holds the old CA's key, and a host backup would copy it | the block that checks and deletes |
+| on the way back | the old and new files may be mixed; the second block refuses, for example with `tls_ca_invalid` | the way-back block again |
 
 ## The database
 
@@ -266,8 +314,8 @@ ownership is one case; a verification read that cannot be made while
 ownership still holds is another), and every other finding is its own
 code, exit 4.
 
-A read that encounters invalid UTF-8 in a fact body or an invalidation
-reason fails with `store_value_unreadable`. From v3.2.0, `cairn verify` and
+A read of a fact whose body, or whose invalidation reason, is not valid
+UTF-8 fails with `store_value_unreadable`. From v3.2.0, `cairn verify` and
 `cairn restore` look for such values and refuse with
 `stored_text_unreadable`; `verify` exits 4. The refusal carries
 `unreadable_texts`: how many `bodies` and `reasons`, how many `facts` they
@@ -275,19 +323,34 @@ belong to, and in `fact_ids` the first 100 of those facts by id. It never
 shows a text. The check runs last, so any other finding is reported first,
 and it runs inside PostgreSQL, so no body or reason leaves the database.
 A server's start and the scope-index rebuild do not make this check, so one
-damaged text does not stop the server. It does more harm than failed reads
-of its own fact, though. While a fact body cannot be read:
+damaged text does not stop the server. There is one exception: from v3.3.0, a
+body or reason that PostgreSQL itself cannot read, for example because a stored
+part of it is lost. The database is then damaged, and a start is refused, as
+`custody_value_invalid` or under the code of an earlier check that reads the
+text, such as `session_integrity_invalid`: restore a backup. The first start
+after an upgrade refuses such a text of any age, because it has to read every
+older text.
 
-- `recall` answers `internal_error` to every query whose scope covers the
-  fact, because it reads the bodies of all the facts in the scope and the
-  scopes above it. For a fact at the realm's root that is every query in
-  the realm.
-- Projection delivery stops when it reaches a queued entry of that fact:
-  the entries it reads together with it are not delivered either, and each
-  later pass fails in the same way.
-- With semantic search configured, the index repair at a server's start fails
-  (it is logged, and the server still starts), `cairn repair-index` fails, and
-  the semantic index check of `cairn verify` stays incomplete.
+From v3.3.0, while a fact body cannot be read, the other facts are served as
+before:
+
+- `recall` leaves the fact out and counts it in `omitted.unreadable`, for a
+  caller who may read it; `recall-page` leaves it out and reports
+  `selection_complete` false. `retrieve` leaves it out without a count. Each
+  such read logs the warning `fact_body_unreadable`, which does not name the
+  fact: run `cairn verify` for its ID.
+- Projection delivery passes a queued entry of that fact, logs
+  `projection_outbox_row_unreadable` with the entry's `work_id` on each pass,
+  and keeps the entry. It is delivered once the body has been repaired.
+- With semantic search configured, the index repair at a server's start and
+  `cairn repair-index` queue one entry for the fact, which waits in the same
+  way. The semantic index check, which on such a store runs only with
+  `cairn verify --accept-unreadable-texts`, counts it as defective, or as
+  missing when it was never indexed.
+
+In v3.2.0 and before, one such body fails every `recall` whose scope covers
+the fact, stops projection delivery at its queued entry and fails the index
+repair.
 
 An invalidation reason that cannot be read fails only a `history` that
 includes its fact.
@@ -300,8 +363,32 @@ it exits 0 and reports the same `unreadable_texts`. Use it wherever a
 procedure asks for a successful `cairn verify` of a catalogue whose
 unreadable texts you have already accepted. Where Cairn compares two stored
 texts, for example a proposal's with that of the fact it became, it cannot
-compare them once one is unreadable, so a change to the other goes unnoticed
-from then on. To list every affected fact when
+compare them once one is unreadable. A change to the other then goes unnoticed
+until the first start of v3.3.0 or later. From then on a digest checks them:
+that of each write by v3.3.0 or later, in its audit event, and that of all the
+older writes of a realm, in the realm's
+[checkpoint](#the-first-start-after-the-upgrade). With each digest, the SHA-256
+of the bodies and reasons it covers is kept in `cairn.text_hashes`, and
+`cairn verify` and a server's start take that hash in the place of a text that
+is not valid UTF-8. So any other change to those rows, or to a stored result
+that the digest covers, is refused as `custody_binding_mismatch`, as is a
+damaged text whose kept hash is missing or wrong. A text that was already
+damaged when the checkpoint was written is the exception: the digest covers it
+as it was, so without a right kept hash the server still starts, and
+`cairn verify` reports `custody_text_hash_invalid`.
+
+Cairn never stores such a text, so the damage came from outside Cairn: find its
+cause. Once a digest covers the text, repair it only with the bytes that the
+digest covers. Those are its original bytes, unless the text was already
+damaged when the checkpoint was written: then it can only stay as it is. Once
+it can be read, any other text is `custody_binding_mismatch`, for
+`cairn verify` and at a server's start, which then refuses. Without the original bytes, restore a backup from before the
+damage, or keep the text as it is and accept it with the option above. The
+option does not help after `custody_binding_mismatch`. If only the kept hash
+was lost as well, the original bytes turn that finding into
+`custody_text_hash_invalid`, whose repair is below; otherwise restore a backup.
+
+To list every affected fact when
 there are more than 100, run this as `cairn_owner` on the database, with
 Cairn stopped or running. It changes nothing, and prints ids and never a
 text:
@@ -315,6 +402,59 @@ SELECT text, fact_id FROM (
 WHERE encode(value, 'hex') !~ '^([0-7].|(c[2-9a-f]|d.)[89ab].|e0[ab].[89ab].|(e[1-9a-c]|e[ef])[89ab].[89ab].|ed[89].[89ab].|f0[9ab].([89ab].){2}|f[1-3]([89ab].){3}|f48.([89ab].){2})*$'
 ORDER BY fact_id, text;
 ```
+
+`cairn verify` and `cairn restore` also check every row of
+`cairn.text_hashes`. `verify` refuses a fault as `custody_text_hash_invalid`,
+exit 4, with or without `--accept-unreadable-texts`; `restore` refuses the
+bundle as `verification_failed`:
+
+```json
+{"code": "custody_text_hash_invalid", "status": "error", "text_hashes": {"missing": 0, "rows": [{"fact_id": "<fact_id>", "fault": "uncovered", "text": "reason"}], "uncovered": 1, "wrong": 0}}
+```
+
+`rows` names the first 100 faults, each by its fact and by `text`, `body` or
+`reason`; the three counts are exact. A `missing` or `wrong` hash is one that a
+custody digest covers. An `uncovered` one belongs to a text that no digest
+covers: an older one before the first start of v3.3.0 or later, or the reason
+of a fact that is still valid.
+Cairn writes none of these. The facts and their history are intact, and a
+server starts and serves, but:
+
+- if the text of a `missing` or `wrong` hash is damaged later, the finding is
+  `custody_binding_mismatch` and the server no longer starts;
+- an `uncovered` `reason` stops no write. Once that fact is corrected or
+  invalidated, the row is `wrong`, or correct if it is the hash of the new
+  reason;
+- a bundle taken now cannot be restored. A backup does not make this check, so
+  run `cairn verify` before you rely on one.
+
+To repair it, stop Cairn and run `cairn verify` once more: its list is safe to
+act on only while nothing has changed since. Then, as `cairn_owner` on the
+database, run this for each row, with its `fact_id` in both places. It is for
+`body`; for `reason`, write `'reason'` for `'body'` twice, `sha256(reason)` and
+`cairn.fact_invalidations`. For an `uncovered` row, leave out the `INSERT`.
+
+```sql
+BEGIN;
+ALTER TABLE cairn.text_hashes DISABLE TRIGGER trg_text_hashes_no_delete;
+DELETE FROM cairn.text_hashes WHERE fact_id = '<fact_id>' AND text = 'body';
+ALTER TABLE cairn.text_hashes ENABLE TRIGGER trg_text_hashes_no_delete;
+INSERT INTO cairn.text_hashes (fact_id, text, sha256)
+SELECT fact_id, 'body', sha256(body) FROM cairn.facts WHERE fact_id = '<fact_id>';
+COMMIT;
+```
+
+Repeat until `cairn verify` finds no such row, then start Cairn and take a new
+backup.
+
+A custody digest covers assertions, facts, invalidations and the stored result, and
+only `cairn verify`, a server's start, a restore and the scope-index rebuild
+compare it: a read or a replay serves a changed row as it stands. Verification checks the other tables
+in their own ways. For evidence records, payload copies, the outboxes,
+principals, credentials and grants that is only for legal values and agreement
+with each other, and the projection caches are not checked at all. So a change
+to one of those can go unnoticed. The
+[contract](../specs/cairn-v0.1-contract.md) has the full list.
 
 When custody has verified, `verify` on PostgreSQL also checks the Attic's
 search rows against the payloads, and adds to its `"status": "ok"` line
@@ -342,10 +482,24 @@ receipt is absent), then verification.
 
 A catalogue holds a schema version: the baseline is version 1, and each
 ordered migration step a release packages after it adds one. This release
-packages one step, so its head is version 2: `drop_projection_caches`
-drops `cairn.projection_extraction_cache` and
-`cairn.projection_embedding_cache`, unused since v3.0.0, with their grants
-and any rows they still hold. `cairn store migrate`
+packages three steps, so its head is version 4:
+
+- `drop_projection_caches` (version 2, from v3.2.0) drops
+  `cairn.projection_extraction_cache` and
+  `cairn.projection_embedding_cache`, unused since v3.0.0, with their grants
+  and any rows they still hold.
+- `text_hashes` (version 3, from v3.3.0) creates the empty table
+  `cairn.text_hashes`, in which each later write keeps the SHA-256 of its fact
+  bodies and invalidation reasons. It changes no existing row. The hashes of
+  the older texts follow at the
+  [first start](#the-first-start-after-the-upgrade).
+- `activation_guard` (version 4, from v3.3.0) adds a trigger to
+  `cairn.store_activation`, the table of the
+  [activation receipt](#who-may-write-the-activation-receipt), that refuses an
+  insert by any role but the table's owner. It changes no existing row: a
+  receipt already present stays.
+
+`cairn store migrate`
 applies every pending step in one transaction and prints, on success,
 `"outcome"` `created` (an empty database built to the head), `current`
 (already at the head) or `migrated` (with `"previous_schema_version"` and
@@ -353,8 +507,10 @@ applies every pending step in one transaction and prints, on success,
 the version the catalogue now holds. A refused or interrupted migration
 rolls back to the version it found. The grants follow in a transaction of
 their own, so an error there, or a connection lost at the commit
-(`migration_outcome_unknown`), can leave the catalogue migrated; running the
-command again is safe in every case. The operator's procedure is
+(`migration_outcome_unknown`), can leave the catalogue migrated without them.
+After an upgrade, start-up then refuses it as `catalogue_schema_behind`,
+because every write would fail. Running the command again is safe in every
+case and applies them. The operator's procedure is
 [Upgrading across a schema version](#upgrading-across-a-schema-version). Serving
 never migrates, and `cairn store migrate` refuses while Cairn or another
 command owns the database (`catalogue_in_use`), as it refuses while a
@@ -378,7 +534,7 @@ version's. Each refusal is exit 3, printed by `serve`, `rebuild-index` and
 
 | Code | Meaning | Remedy | `cairn store migrate` |
 |---|---|---|---|
-| `catalogue_schema_behind` | the definition is an earlier version's of this release | stop Cairn and take a backup with the release that last served this database, before switching to this release (this release's `cairn backup` refuses a catalogue behind it as `catalogue_schema_behind`); then run `cairn store migrate` with this release | applies the pending steps |
+| `catalogue_schema_behind` | the definition is an earlier version's of this release, or `cairn store migrate` was interrupted before it applied the grants | after an interrupted migration, run `cairn store migrate` with this release again: it prints `current` and applies the grants. Otherwise, stop Cairn and take a backup with the release that last served this database, before switching to this release (this release's `cairn backup` refuses a catalogue behind it as `catalogue_schema_behind`); then run `cairn store migrate` with this release | applies the pending steps |
 | `catalogue_schema_ahead` | the recorded history holds this release's versions and claims one past its head | this database was migrated by a later Cairn release: run that release. Downgrade is not supported; to go back, restore a backup taken before the upgrade, with the release that took it | refused the same way, exit 4, its `hint` naming both versions |
 | `catalogue_definition_mismatch` | the definition is no version of this release: it was changed outside the migration runner | restore a backup, or recreate the database | refused the same way, exit 4 |
 
@@ -408,6 +564,33 @@ by the preflight: it prints
 `{"code": "catalogue_unavailable", "detail": "catalogue_definition_mismatch", "status": "error"}`,
 exits 3 and does not reach the verifier's own finding. DDL typed by hand as `cairn_owner`, outside the migration runner,
 is outside the verifier's guarantee.
+
+### Who may write the activation receipt
+
+Start-up accepts a catalogue that passes its other checks once
+`cairn.store_activation` holds a receipt, and it does not judge who wrote it.
+From schema version 4 a trigger refuses an insert, with SQLSTATE `23Q01` and
+the message `store_activation_ownership`, unless the current role is the
+table's owner, `cairn_owner`. Cairn itself writes the receipt as that role.
+The table's privileges alone do not ensure this: a login that is a member of
+PostgreSQL's predefined role `pg_write_all_data`, and inherits its rights or
+takes them with `SET ROLE`, can insert into every table without a grant on
+it, and could so have activated a restored database that
+restore had not verified.
+
+The trigger closes that one way and no other:
+
+- `cairn_owner` and a superuser can disable or drop it. Start-up refuses the
+  catalogue as `catalogue_definition_mismatch` while it is off, but not once it
+  is back. A superuser, or a role granted `SET` on `session_replication_role`,
+  can set that parameter to `replica` in its own session, where the trigger
+  does not run, and start-up cannot see that afterwards.
+- A superuser can act as the owner with `SET ROLE`, and so can a member of
+  `cairn_owner` unless the membership was granted `WITH SET FALSE`. Without
+  `SET ROLE` they are refused too.
+- A member of `pg_write_all_data` can still add rows to Cairn's other tables,
+  and change rows no trigger protects. Give that role to no login that can
+  connect to Cairn's database.
 
 ### pgvector, by cause
 
@@ -485,7 +668,8 @@ earlier checks pass.
 
 Follow this when the release you are moving to has a later
 [schema version](#schema-versions) than the one that serves now. v3.0.x and
-v3.1.x are at version 1; v3.2.0 is the first release at version 2. From
+v3.1.x are at version 1, v3.2.0 is at version 2, and v3.3.0 is the first
+release at version 4; one run applies every step in between. From
 v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
 instead. A [guided installation](#a-guided-installation) takes another route,
 below.
@@ -510,8 +694,8 @@ that needs it. If your project uses further Compose files, add them to the
 function.
 
 ```sh
-old_release=/srv/cairn/v3.1.1
-new_release=/srv/cairn/v3.2.0
+old_release=/srv/cairn/v3.2.0
+new_release=/srv/cairn/v3.3.0
 instance_env=/srv/cairn/instance.env
 project=cairn
 backups=/srv/cairn/backups
@@ -577,7 +761,14 @@ confirm_live
    ```
 
 3. Stop Cairn, leave PostgreSQL running, and keep the result of `verify` to
-   compare with step 6.
+   compare with step 6. If it refuses with
+   [`stored_text_unreadable`](#refusals-as-the-operator-sees-them), repair those
+   texts now, while Cairn is stopped, and begin again at step 2. Keep the first
+   bundle: it is the way back if the repair goes wrong. After step 6
+   they can no longer be repaired. v3.0.x and v3.1.x do not make this check:
+   coming from one of them, also run the
+   [query that lists such texts](#refusals-as-the-operator-sees-them) now.
+   Otherwise step 6 is the first to find them.
 
    ```sh
    compose stop cairn
@@ -599,12 +790,17 @@ confirm_live
      --owner-password-file /run/cairn-owner-password
    ```
 
-6. Verify, then start Cairn and check that it is ready and runs the new image.
+6. Verify, and go on only if it succeeds: the start fixes the rows as they are
+   ([below](#the-first-start-after-the-upgrade)). Until then
+   `unbound_write_count` is the number of older writes. If a damaged text
+   cannot be repaired, add `--accept-unreadable-texts` to `verify` below. The
+   block starts Cairn only if `verify` succeeds. Then check that it is ready
+   and runs the new image.
    The `curl` address is the instance's `CAIRN_HOST_PORT`.
 
    ```sh
-   compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml
-   compose up -d --wait --wait-timeout 300 --no-deps --force-recreate cairn
+   compose run --rm --no-deps -T cairn verify --config /etc/cairn/config.yaml &&
+     compose up -d --wait --wait-timeout 300 --no-deps --force-recreate cairn
    compose ps cairn
    curl --fail --silent --show-error http://127.0.0.1:8080/health/ready
    ```
@@ -619,7 +815,7 @@ confirm_live
 | `store migrate` result | Meaning | Next |
 |---|---|---|
 | exit 0, `"outcome": "migrated"` | the pending steps were applied and committed | step 6 |
-| exit 0, `"outcome": "current"`, `schema_version` the new release's (2 for v3.2.0) | already migrated, for example by an earlier run | step 6 |
+| exit 0, `"outcome": "current"`, `schema_version` the new release's (4 for v3.3.0) | already migrated, for example by an earlier run | step 6 |
 | exit 0, `"outcome": "current"`, a lower `schema_version` | the old image ran, and nothing changed | steps 4 and 5 |
 | exit 0, `"outcome": "created"` | the configuration names an empty database, and an empty catalogue was built in it | stop: this is not your catalogue. Correct the configuration |
 | exit 3, `migration_outcome_unknown` | the connection failed during the commit, so the migration may or may not have committed | run step 5 again: it answers `current` if it had, `migrated` if not |
@@ -629,12 +825,51 @@ confirm_live
 
 The steps and the grants that follow them are two transactions, so an error
 does not prove that nothing was migrated. To find out, run `verify` with the
-old image: `catalogue_schema_ahead` means that the migration committed.
+old image: `catalogue_schema_ahead` means that the migration committed. The
+new image refuses it as `catalogue_schema_behind` until the grants are applied
+too: run step 5 again.
 
 If the new image is started before the migration, it changes nothing: it
 exits 3 with `catalogue_schema_behind`, and its restart policy repeats that.
 Run `compose stop cairn` and continue at step 5, or, if you have no backup
 yet, set `release="$old_release"` and begin at step 2.
+
+### The first start after the upgrade
+
+From v3.3.0 each write's audit event carries a digest of its rows. The first
+start on a catalogue with older writes adds one more event to each realm that
+has them, its checkpoint: a digest of all those writes as they stand. It is
+written after the start's own verification has passed and before anything is
+served, and logged as `custody_checkpoint_written` with the realm, the number
+of writes and rows, and the time. No other command writes it, and a later start
+adds nothing.
+
+- **It cannot be undone.** A later change to an older row, made outside Cairn,
+  is then refused as `custody_binding_mismatch`, a repair of a damaged text
+  included. So repair such texts before, as in steps 3 and 6 above.
+- **It does not look back.** The checkpoint shows that a row has not changed
+  since. It cannot show that it was unaltered before.
+- **It adds little time.** On the maintainers' machine it took 0.3 seconds for
+  5,000 facts and 7 seconds for 100,000, and no measurable extra memory; the
+  verification of the same start took 3 and 48 seconds. Readers of the database
+  do not wait for it. A session that takes Cairn's write lock does, but while a
+  server starts, only something outside Cairn could be one.
+
+All realms are bound together or not at all. A start that is refused or
+interrupted before that is complete leaves the catalogue as it was, and the
+next start tries again:
+
+| `serve` prints | Meaning | Next |
+|---|---|---|
+| `custody_checkpoint_failed` | the rows were no longer as this start had verified them, or the checkpoint could not be written; nothing was written | something else changed the database during the start: find it and stop it, then run `cairn verify` and start again |
+| `custody_value_invalid` | PostgreSQL cannot read an older row; nothing was written | the database is damaged: restore a backup from before the damage |
+| `catalogue_unavailable` or `data_unavailable` | the connection or the ownership was lost, a statement took too long, the server was told to stop, or the outcome of the commit is unknown | start again: it finds the checkpoints or writes them |
+| `custody_checkpoint_invalid` | a realm holds a second checkpoint, or one that covers nothing. Cairn writes neither | the audit chain was written to from outside Cairn: restore a backup |
+| any other finding | the catalogue did not verify, and no checkpoint was tried | as for `cairn verify` |
+
+A bundle from before this start restores as usual, and the first start on the
+restored catalogue writes the checkpoint. A bundle from after it carries the
+checkpoint, and gets no other.
 
 ### Going back
 
@@ -730,9 +965,16 @@ credential or grant revoked since then is valid again.
 
 The project's own configuration now names the restored database, so a later
 upgrade or return starts from it. Keep the migrated database, and the copy of the
-configuration that names it, until you no longer need them. With semantic
-search, the restored store
-[embeds its facts again](backup-restore.md#spend-after-a-restore).
+configuration that names it, until you no longer need them.
+
+With semantic search, the restored store has no vectors. Facts that were still
+waiting for one when the backup was taken are delivered after the start. The
+start queues the others by itself only if they are at most
+`delivery.repair_cap` (default 50). If there are more, it queues none of them
+and logs `projection_repair_over_cap`; with a cap of 0 it does not look and logs
+nothing. Search by meaning does not find them until you stop Cairn, run
+`cairn repair-index` or raise the cap, and start it again. Every fact is then
+[sent to the provider again](backup-restore.md#spend-after-a-restore).
 
 ### A guided installation
 
@@ -758,7 +1000,14 @@ changes Garden alone.
 1. Leave the old checkout unchanged and put the new release in another
    directory. Pause callers.
 2. Take the [backup](backup-restore.md#in-a-guided-installation), then stop
-   Cairn with the function that section defines: `installation stop cairn`.
+   Cairn with the function that section defines: `installation stop cairn`. Now
+   look for damaged texts, which the bundle holds too: run the query under
+   [Refusals as the operator sees them](#refusals-as-the-operator-sees-them),
+   which works with every v3 release. If it lists any and you have the original
+   bytes, repair them while Cairn is stopped, and take another backup. Keep the
+   first bundle: it is the way back if the repair goes wrong. What you cannot
+   repair, the new installer restores only with `--accept-unreadable-texts`, as
+   it is.
 3. Follow
    [Replace a damaged installation on the same host](guided-installation.md#replace-a-damaged-installation-on-the-same-host):
    run `status` and `blitz` from the old checkout, and
@@ -931,10 +1180,9 @@ start:
   `embedding_drift_suspected` with `index_store_failed`.
 
 A round stops sending after 30 seconds, but a request already sent can
-still finish; how long a check takes is an estimate (about 95 seconds with
-its confirmation, longer for a provider that sends headers slowly or a slow
-resolver), and a shutdown waits for the request in flight. Searches,
-scoring and projection read the refusal again at their last step before a
+still finish, within 10 seconds at most; a check takes about 80 seconds at
+most with its confirmation, and a shutdown waits for the request in flight.
+Searches, scoring and projection read the refusal again at their last step before a
 vector is used or written; these checks narrow but cannot remove the
 instant between a confirmation and work already past its last check. That
 does not matter in practice: every vector written since the provider

@@ -9,6 +9,7 @@ import array
 import asyncio
 import base64
 import contextlib
+import errno
 import gzip
 import json
 import logging
@@ -30,9 +31,11 @@ from typing import Any, cast
 from unittest.mock import Mock
 from uuid import UUID
 
+import httpcore2
 import httpx2
 import openai._base_client as openai_base_client
 import pytest
+from httpcore2._backends.sync import SyncStream
 from openai import AsyncOpenAI, OpenAI
 from support.tls_server import tls_server
 
@@ -42,8 +45,10 @@ from cairn.projection.embedding import (
     EMBEDDING_CANARIES,
     CompatibleEmbedding,
     EmbeddingError,
+    Forbidden,
     OpenAIEmbedding,
     open_openai_embedding,
+    provider_token,
     run_embedding,
 )
 from cairn.projection.fact_vectors import FactRepresentation
@@ -53,7 +58,7 @@ from cairn.projection.models import (
     TEST_EMBEDDING_SPACE,
     resolve_embedding_recipe,
 )
-from cairn.projection.pg_index import offline_index
+from cairn.projection.pg_index import QUERY_WORKERS, offline_index
 from cairn.projection.semantic_evidence import (
     local_body_fingerprint,
     local_representation_sha256,
@@ -72,6 +77,7 @@ STUB_A = "https://stub-a.invalid/v1"
 STUB_B = "https://stub-b.invalid/v1"
 KEY = "sk-synthetic-canary-key-6d1f"
 CANARY = "provider-canary-93c1e"
+LOADED_PASSWORD = b"synthetic-loaded-store-password"
 COMPONENT = 0.7109375  # exact in float32
 CAP = 4 * 1024 * 1024  # pinned here, not read from the implementation
 # Read at call time by the SDK, httpx2 or httpcore2.
@@ -587,6 +593,29 @@ def test_an_encoded_response_is_refused_unparsed(
     assert _code(error) == "embedding_invalid"
 
 
+@pytest.mark.parametrize("refused", ["encoded", "over-cap"])
+@pytest.mark.parametrize(
+    ("status", "fault"),
+    [(200, None), (413, "content"), (429, "unreachable"), (500, None)],
+)
+def test_a_refused_body_keeps_what_the_status_said(
+    build: Callable[..., OpenAIEmbedding],
+    refused: str,
+    status: int,
+    fault: str | None,
+) -> None:
+    """A refusal of one fact must not count as a failure of the provider."""
+    encoded = refused == "encoded"
+    headers = {"content-encoding": "gzip"} if encoded else {}
+    body = gzip.compress(b"{}") if encoded else b" " * (CAP + 1)
+    stub = Stub(
+        lambda request: httpx2.Response(status, headers=headers, stream=_Wire(body))
+    )
+    with pytest.raises(EmbeddingError) as error:
+        _project(build(stub), ["fact"])
+    assert (_code(error), error.value.fault) == ("embedding_invalid", fault)
+
+
 def test_one_byte_fragments_are_joined_into_one_block() -> None:
     # tracemalloc fails this if the fragments reach httpx2, which keeps each
     # until it joins them (about 40 bytes apiece), or if the wrapper keeps them.
@@ -906,7 +935,12 @@ def _compatible_embedding(
     )
     assert config.semantic is not None
     embedding = CompatibleEmbedding(
-        resolve_embedding_recipe(config), config.semantic, credentials
+        resolve_embedding_recipe(config),
+        config.semantic,
+        credentials,
+        forbidden=lambda: Forbidden(
+            credentials, (config.store.password_file,), (LOADED_PASSWORD,)
+        ),
     )
     try:
         yield embedding
@@ -1263,7 +1297,9 @@ def test_compatible_classifies_status_without_reading_error_body(
         )
 
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module,
+        "_http_transport",
+        lambda **_: httpx2.MockTransport(reply),
     )
     with (
         _compatible_embedding("http://127.0.0.1:1/v1", tmp_path) as embedding,
@@ -1314,7 +1350,9 @@ def test_an_unserved_request_says_what_it_means_for_the_next_one(
             embedder: Any = build(Stub(reply)).projection
         else:
             monkeypatch.setattr(
-                httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+                embedding_module,
+                "_http_transport",
+                lambda **_: httpx2.MockTransport(reply),
             )
             embedder = stack.enter_context(
                 _compatible_embedding("http://127.0.0.1:1/v1", tmp_path)
@@ -1399,7 +1437,9 @@ def test_a_refused_certificate_means_no_connection_on_both_routes(
     with pytest.raises(EmbeddingError) as pinned:
         _query(build(Stub(reply)))
     monkeypatch.setattr(
-        httpx2, "HTTPTransport", lambda **_: httpx2.MockTransport(reply)
+        embedding_module,
+        "_http_transport",
+        lambda **_: httpx2.MockTransport(reply),
     )
     with (
         _compatible_embedding("http://127.0.0.1:1/v1", tmp_path) as embedding,
@@ -1526,23 +1566,23 @@ def test_compatible_token_follows_only_local_nonlegacy_targets(tmp_path: Path) -
     contents = "synthetic-local-token"
     (generation / "token").write_text(contents + "\n")
     token.symlink_to("..data/token")
-    assert embedding_module._compatible_token(directory, token_name) == contents
+    assert provider_token(directory, token_name, Forbidden(directory)) == contents
 
     token.unlink()
     outside = tmp_path / "outside-token"
     outside.write_text(contents)
     token.symlink_to(outside)
-    assert embedding_module._compatible_token(directory, token_name) is None
+    assert provider_token(directory, token_name, Forbidden(directory)) is None
 
     token.unlink()
     legacy = directory / "openai-api-key"
     legacy.symlink_to("..data/token")
     token.symlink_to("..data/token")
-    assert embedding_module._compatible_token(directory, token_name) is None
+    assert provider_token(directory, token_name, Forbidden(directory)) is None
 
     token.unlink()
     token.hardlink_to(generation / "token")
-    assert embedding_module._compatible_token(directory, token_name) is None
+    assert provider_token(directory, token_name, Forbidden(directory)) is None
 
 
 def test_compatible_file_refusal_closes_a_non_regular_descriptor(
@@ -1559,10 +1599,532 @@ def test_compatible_file_refusal_closes_a_non_regular_descriptor(
         return descriptor
 
     monkeypatch.setattr(embedding_module, "_open_resolved_file", capture)
-    assert embedding_module._compatible_token(tmp_path, "token") is None
+    assert provider_token(tmp_path, "token", Forbidden(tmp_path)) is None
     assert len(descriptors) == 1
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
+
+
+@contextlib.contextmanager
+def _key_reader(
+    directory: Path, name: str
+) -> Iterator[Callable[[], tuple[str | None, int]]]:
+    """One client with ``credential_file: name``; each call makes a request
+    and gives its refusal and how many requests have arrived. The transport
+    is in process, because plain http takes no credential."""
+    sent: list[httpx2.Request] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        assert request.headers["Authorization"] == f"Bearer {KEY}"
+        inputs = json.loads(request.content)["input"]
+        return httpx2.Response(200, content=_compatible_reply(inputs)[2])
+
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        contextlib.ExitStack() as stack,
+    ):
+        patch.setattr(
+            embedding_module,
+            "_http_transport",
+            lambda **_: httpx2.MockTransport(reply),
+        )
+        embedding = stack.enter_context(
+            _compatible_embedding(
+                "https://127.0.0.1:1/v1", directory, credential_file=name
+            )
+        )
+
+        def read() -> tuple[str | None, int]:
+            try:
+                run_embedding(embedding.query.create_batch(["query"]))
+            except EmbeddingError as error:
+                return error.code, len(sent)
+            return None, len(sent)
+
+        yield read
+
+
+@pytest.mark.parametrize("alias", ["named", "symlink", "hardlink", "copy"])
+@pytest.mark.parametrize("target", ["admin.token", "bootstrap.json", "store"])
+def test_compatible_never_sends_another_secret_as_its_key(
+    tmp_path: Path, target: str, alias: str
+) -> None:
+    """The installer's files and the store password file, refused as the
+    descriptor provider refuses them; a key of its own is then sent."""
+    secret = tmp_path / target
+    secret.write_text("synthetic-other-secret-0123456789\n")
+    name = target if alias == "named" else "embedding-key"
+    key = tmp_path / name
+    if alias == "symlink":
+        key.symlink_to(target)
+    elif alias == "hardlink":
+        os.link(secret, key)
+    elif alias == "copy":
+        key.write_bytes(secret.read_bytes())
+    with _key_reader(tmp_path, name) as read:
+        assert read() == ("embedding_key_refused", 0)
+        if alias != "named":
+            key.unlink()
+            key.write_text(KEY + "\n")
+            assert read() == (None, 1)
+
+
+def test_compatible_refuses_the_loaded_password_and_a_cairn_token(
+    tmp_path: Path,
+) -> None:
+    """The password the store login loaded, whatever its file holds now, and
+    any Cairn bearer token. A copy of the legacy key stays accepted."""
+    key = tmp_path / "embedding-key"
+    with _key_reader(tmp_path, key.name) as read:
+        key.write_bytes(LOADED_PASSWORD + b"\n")
+        assert read() == ("embedding_key_refused", 0)
+        key.write_text("cairn1.12345678-1234-4234-8234-123456789abc." + "A" * 43)
+        assert read() == ("embedding_key_refused", 0)
+        (tmp_path / "openai-api-key").write_text(KEY + "\n")
+        key.write_text(KEY + "\n")
+        assert read() == (None, 1)
+
+
+@pytest.mark.parametrize("target", ["openai-api-key", "store", "admin.token"])
+@pytest.mark.parametrize(
+    "failure", [errno.ELOOP, errno.EACCES, errno.EIO], ids=errno.errorcode.get
+)
+def test_compatible_refuses_its_key_while_a_secret_cannot_be_looked_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, failure: int
+) -> None:
+    """Only a path that does not exist holds no secret. A symlink to itself
+    fails for any user; the other errors are simulated at ``stat``."""
+    (tmp_path / "embedding-key").write_text(KEY + "\n")
+    secret = tmp_path / target
+    with _key_reader(tmp_path, "embedding-key") as read:
+        assert read() == (None, 1)
+        if failure == errno.ELOOP:
+            secret.symlink_to(target)
+        else:
+            secret.write_text("synthetic-other-secret-0123456789\n")
+            real = Path.stat
+
+            def failing(path: Path, **options: Any) -> os.stat_result:
+                if path == secret:
+                    raise OSError(failure, os.strerror(failure))
+                return real(path, **options)
+
+            monkeypatch.setattr(Path, "stat", failing)
+        assert read() == ("embedding_key_refused", 1)
+        monkeypatch.undo()
+        secret.unlink()
+        assert read() == (None, 2)
+
+
+@pytest.mark.parametrize("call", ["open", "listdir"])
+def test_a_secret_that_cannot_be_read_or_listed_refuses_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """The contents are part of what a copy is recognised by, and the names
+    in the directory of what is there at all."""
+    (tmp_path / "embedding-key").write_text(KEY + "\n")
+    secret = tmp_path / "store"
+    secret.write_text("synthetic-other-secret-0123456789\n")
+    real = getattr(os, call)
+
+    def failing(path: Any, *rest: Any, **options: Any) -> Any:
+        if path == (secret if call == "open" else tmp_path):
+            raise PermissionError(errno.EACCES, "simulated")
+        return real(path, *rest, **options)
+
+    monkeypatch.setattr(os, call, failing)
+    forbidden = Forbidden(tmp_path, (secret,))
+    assert provider_token(tmp_path, "embedding-key", forbidden) is None
+    monkeypatch.undo()
+    # Held by one run: what the first look missed stays unknown.
+    assert provider_token(tmp_path, "embedding-key", forbidden) is None
+    assert provider_token(tmp_path, "embedding-key", Forbidden(tmp_path, (secret,)))
+
+
+def test_compatible_accepts_a_new_key_on_the_inode_of_a_removed_secret(
+    tmp_path: Path,
+) -> None:
+    """A server outlives a rotation: a file system may give the inode of a
+    secret removed since the start to the new key. The rename stands for it."""
+    secret, key = tmp_path / "store", tmp_path / "embedding-key"
+    secret.write_text("synthetic-other-secret-0123456789\n")
+    key.write_text(KEY + "\n")
+    with _key_reader(tmp_path, key.name) as read:
+        assert read() == (None, 1)
+        secret.rename(key)
+        key.write_text(KEY + "\n")
+        assert read() == (None, 2)
+
+
+@pytest.mark.parametrize("route", ["pinned", "compatible"])
+@pytest.mark.parametrize("phase", ["resolution", "headers"])
+def test_one_deadline_bounds_the_attempt_until_the_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[..., OpenAIEmbedding],
+    route: str,
+    phase: str,
+) -> None:
+    """A slow resolver, or headers that arrive a line at a time, each line
+    within the read timeout: with a budget of 1 s the attempt ends at 1 s."""
+    monkeypatch.setattr(embedding_module, "QUERY_SECONDS", 1.0)
+    done = threading.Event()
+    real = socket.getaddrinfo
+
+    def resolve(host: Any, *rest: Any, **options: Any) -> Any:
+        if phase == "resolution":
+            done.wait(4.0)
+        return real(host, *rest, **options)
+
+    def drip(listener: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"HTTP/1.1 200 OK\r\n")
+                for _ in range(20):  # 4 s in all
+                    if done.wait(0.2):
+                        return
+                    connection.sendall(b"X-Slow: 1\r\n")
+
+    with contextlib.ExitStack() as stack:
+        listener = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        worker = threading.Thread(target=drip, args=(listener,), daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+        embedder = (
+            build(None, base_url=url)
+            if route == "pinned"
+            else stack.enter_context(_compatible_embedding(url, tmp_path))
+        ).query
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        started = time.monotonic()
+        try:
+            with pytest.raises(EmbeddingError) as error:
+                run_embedding(embedder.create_batch(["query"]))
+            elapsed = time.monotonic() - started
+        finally:
+            done.set()
+    assert _code(error) == "embedding_unavailable"
+    assert error.value.fault == ("unreachable" if phase == "resolution" else None)
+    assert 0.9 < elapsed < 1.8
+
+
+def test_the_deadline_is_each_threads_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Calls on one client from two threads, with a budget of 1 s. The slow
+    one reuses the connection that the main thread opened, after that
+    thread's deadline has passed, so the connection keeps no deadline of its
+    opener. The main thread's next call starts 0.6 s into it, and does not
+    extend it."""
+    monkeypatch.setattr(embedding_module, "QUERY_SECONDS", 1.0)
+    reached, done = threading.Event(), threading.Event()
+    served: list[tuple[str, int]] = []  # each text and the client's port
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
+            size = int(self.headers["Content-Length"])
+            inputs = json.loads(self.rfile.read(size))["input"]
+            served.append((inputs[0], self.client_address[1]))
+            body = _compatible_reply(inputs)[2]
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+            if inputs == ["slow"]:
+                reached.set()
+                with contextlib.suppress(OSError):
+                    for _ in range(40):  # 4 s in all, each line in time
+                        if done.wait(0.1):
+                            break
+                        self.wfile.write(b"X-Slow: 1\r\n")
+                self.close_connection = True
+                return
+            head = f"Content-Length: {len(body)}\r\n\r\n".encode()
+            self.wfile.write(head + body)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    ended: list[tuple[str, float]] = []
+
+    def ask_slowly(embedding: CompatibleEmbedding) -> None:
+        started = time.monotonic()
+        try:
+            run_embedding(embedding.query.create_batch(["slow"]))
+        except EmbeddingError as error:
+            ended.append((error.code, time.monotonic() - started))
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            with _compatible_embedding(url, tmp_path) as embedding:
+                run_embedding(embedding.query.create_batch(["first"]))
+                time.sleep(1.1)
+                slow = threading.Thread(target=ask_slowly, args=(embedding,))
+                slow.start()
+                assert reached.wait(5)
+                time.sleep(0.6)
+                run_embedding(embedding.query.create_batch(["second"]))
+                assert slow.is_alive()  # the calls did overlap
+                slow.join(10)
+        finally:
+            done.set()
+            server.shutdown()
+    assert [text for text, _ in served] == ["first", "slow", "second"]
+    assert served[0][1] == served[1][1] != served[2][1]
+    ((code, elapsed),) = ended
+    assert code == "embedding_unavailable"
+    assert 0.9 < elapsed < 1.45
+
+
+@pytest.mark.parametrize("phase", ["handshake", "headers", "body"])
+def test_a_dripped_record_through_an_https_proxy_ends_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[..., OpenAIEmbedding],
+    compatible_tls: tuple[ssl.SSLContext, Path],
+    phase: str,
+) -> None:
+    """The proxy hands on one TLS record of the origin's a byte at a time,
+    each byte well within every timeout: with a budget of 1 s the attempt
+    ends at 1 s, wherever in the exchange that record is."""
+    tls, ca = compatible_tls
+    tls.num_tickets = 0  # the records after the request are the response's
+    monkeypatch.setattr(embedding_module, "QUERY_SECONDS", 1.0)
+    done, answering = threading.Event(), threading.Event()
+    dripped: list[int] = []
+
+    def reply(texts: list[str]) -> _Reply:
+        answering.set()
+        return 200, {}, json.dumps(_answer(texts)).encode()
+
+    def drip(client: ssl.SSLSocket, data: bytes) -> None:
+        for byte in data[:80]:  # 4 s in all
+            if done.wait(0.05):
+                return
+            client.sendall(bytes([byte]))
+            dripped.append(byte)
+
+    def relay(listener: socket.socket, port: int) -> None:
+        with contextlib.suppress(OSError):
+            raw, _ = listener.accept()
+            with (
+                tls.wrap_socket(raw, server_side=True) as client,
+                socket.create_connection(("127.0.0.1", port)) as origin,
+            ):
+                client.recv(65536)
+                client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                client.settimeout(0.02)
+                origin.settimeout(0.02)
+                headed = False
+                while not done.is_set():
+                    with contextlib.suppress(TimeoutError):
+                        origin.sendall(client.recv(65536))
+                    data = b""
+                    with contextlib.suppress(TimeoutError):
+                        data = origin.recv(65536)
+                    # Set before the first byte of the response was sent.
+                    if phase == "body" and answering.is_set() and not headed:
+                        # The first record holds the headers.
+                        size = 5 + int.from_bytes(data[3:5], "big") if data else 0
+                        client.sendall(data[:size])
+                        headed, data = bool(data), data[size:]
+                    if phase == "handshake" or headed:
+                        drip(client, data)
+                    elif phase == "headers" and answering.is_set():
+                        drip(client, data)
+                    elif data:
+                        client.sendall(data)
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    with (
+        _compatible_server(reply, tls=tls) as (url, _),
+        socket.create_server(("127.0.0.1", 0)) as listener,
+    ):
+        monkeypatch.setenv(
+            "https_proxy", f"https://127.0.0.1:{listener.getsockname()[1]}"
+        )
+        port = int(url.split(":")[2].split("/")[0])
+        worker = threading.Thread(target=relay, args=(listener, port), daemon=True)
+        worker.start()
+        embedding = build(None, base_url=url)
+        started = time.monotonic()
+        try:
+            with pytest.raises(EmbeddingError, match="^embedding_unavailable$"):
+                _query(embedding)
+            elapsed = time.monotonic() - started
+        finally:
+            done.set()
+            worker.join(5)
+    assert answering.is_set() == (phase != "handshake")
+    assert len(dripped) > 3
+    assert elapsed < 1.5
+    if phase != "handshake":  # which has the shorter connect timeout too
+        assert elapsed > 0.9
+
+
+def test_a_slowly_drained_write_to_an_https_proxy_ends_with_its_operation() -> None:
+    class Slow:
+        waits: list[float] = []
+
+        def settimeout(self, seconds: float) -> None:
+            self.waits.append(seconds)
+
+        def send(self, _: object) -> int:
+            time.sleep(0.02)
+            return 1
+
+        def fileno(self) -> int:
+            return 7
+
+    inner = Slow()
+    connection = embedding_module._OperationSocket(cast(ssl.SSLSocket, inner))
+    connection.settimeout(0.2)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        connection.sendall(b"x" * 1000)
+    assert 0.15 < time.monotonic() - started < 1.0
+    assert inner.waits == sorted(inner.waits, reverse=True) and inner.waits[-1] < 0.1
+    assert connection.fileno() == 7  # the rest passes through
+
+
+@pytest.mark.parametrize("failure", ["deadline spent", "refused handshake"])
+def test_a_failed_handshake_closes_the_socket(failure: str) -> None:
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        deadline = embedding_module._Deadline()
+        if failure == "deadline spent":
+            deadline.at = time.monotonic() - 1
+        else:
+            theirs.sendall(b"not a TLS record, however one reads it")
+        stream = embedding_module._DeadlineStream(SyncStream(ours), deadline)
+        with pytest.raises((httpcore2.ConnectTimeout, httpcore2.ConnectError)):
+            stream.start_tls(ssl.create_default_context(), "origin.test", 5.0)
+        assert ours.fileno() == -1
+
+
+def test_outstanding_lookups_are_capped_and_the_cap_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resolver that does not answer holds at most ``MAX_LOOKUPS`` threads.
+    Past that a lookup fails at once, as an unresolved name does, and when
+    the resolver answers again so do new lookups."""
+    stuck = threading.Event()
+    entered: list[str] = []
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1))]
+
+    def resolve(host: str, *_: object, **__: object) -> Any:
+        entered.append(host)
+        if host == "stuck.test":
+            assert stuck.wait(30)
+        return found
+
+    def lookups() -> int:
+        return sum(t.name == "cairn-resolve" for t in threading.enumerate())
+
+    def settled() -> bool:
+        deadline = time.monotonic() + 10
+        while lookups() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return lookups() == 0
+
+    assert settled()  # none abandoned by an earlier test is left
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    try:
+        for _ in range(embedding_module.MAX_LOOKUPS):
+            with pytest.raises(httpcore2.ConnectTimeout):
+                embedding_module._resolve("stuck.test", 1, 0.01)
+        started = time.monotonic()
+        for _ in range(20):
+            with pytest.raises(httpcore2.ConnectError):
+                embedding_module._resolve("stuck.test", 1, 5.0)
+        assert time.monotonic() - started < 1.0
+        assert len(entered) == embedding_module.MAX_LOOKUPS
+        assert lookups() == embedding_module.MAX_LOOKUPS
+    finally:
+        stuck.set()
+    assert settled()
+    # More in turn than the cap: each gives its place back.
+    for _ in range(3 * embedding_module.MAX_LOOKUPS):
+        assert embedding_module._resolve("ready.test", 1, 5.0) == found
+
+
+def test_a_lookup_that_cannot_start_a_thread_keeps_no_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refused(_: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refused)
+        for _ in range(embedding_module.MAX_LOOKUPS + 1):
+            with pytest.raises(httpcore2.ConnectError):
+                embedding_module._resolve("origin.test", 1, 5.0)
+    assert embedding_module._resolve("127.0.0.1", 1, 5.0)
+
+
+def test_a_server_has_far_fewer_lookups_than_the_cap() -> None:
+    """The query threads, the delivery pass and the drift check."""
+    assert 2 * (QUERY_WORKERS + 2) <= embedding_module.MAX_LOOKUPS
+
+
+def test_an_https_proxy_never_sees_the_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[..., OpenAIEmbedding],
+    compatible_tls: tuple[ssl.SSLContext, Path],
+) -> None:
+    """TLS to the origin inside TLS to the proxy: the request arrives whole,
+    and what the proxy relays is TLS records only."""
+    tls, ca = compatible_tls
+    relayed: list[bytes] = []
+
+    def reply(texts: list[str]) -> _Reply:
+        body = json.dumps(_answer(texts)).encode()
+        return 200, {"Content-Type": "application/json"}, body
+
+    def relay(listener: socket.socket, port: int) -> None:
+        with contextlib.suppress(OSError):
+            raw, _ = listener.accept()
+            with (
+                tls.wrap_socket(raw, server_side=True) as client,
+                socket.create_connection(("127.0.0.1", port)) as origin,
+            ):
+                assert client.recv(65536).startswith(b"CONNECT ")
+                client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                client.settimeout(0.05)
+                origin.settimeout(0.05)
+                while True:
+                    for source, sink in ((client, origin), (origin, client)):
+                        with contextlib.suppress(TimeoutError):
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            if source is client:
+                                relayed.append(data)
+                            sink.sendall(data)
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    with (
+        _compatible_server(reply, tls=tls) as (url, requests),
+        socket.create_server(("127.0.0.1", 0)) as listener,
+    ):
+        monkeypatch.setenv(
+            "https_proxy", f"https://127.0.0.1:{listener.getsockname()[1]}"
+        )
+        port = int(url.split(":")[2].split("/")[0])
+        worker = threading.Thread(target=relay, args=(listener, port), daemon=True)
+        worker.start()
+        embedding = build(None, base_url=url)
+        assert len(_query(embedding)) == 1
+        embedding.close()
+        worker.join(5)
+    assert requests[0][1]["authorization"] == f"Bearer {KEY}"
+    assert relayed and relayed[0].startswith(b"\x16\x03")  # a TLS handshake
+    assert KEY.encode() not in b"".join(relayed)
 
 
 def test_a_query_deadline_prevents_starting_another_batch(
@@ -1623,7 +2185,10 @@ def test_the_openai_route_writes_no_key_log(
         if proxied:
             monkeypatch.setenv("HTTPS_PROXY", server.url)
             url = "https://embedding.example.test"
-        with httpx2.Client(transport=embedding_module._transport()) as client:
+        transport = embedding_module._CappedTransport(
+            embedding_module._transport(), 10.0
+        )
+        with httpx2.Client(transport=transport) as client:
             if trust is None:
                 with pytest.raises(httpx2.ConnectError, match="CERTIFICATE_VERIFY"):
                     client.get(url)

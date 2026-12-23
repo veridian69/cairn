@@ -426,13 +426,13 @@ class CairnAuthority:
 
         with self._store.read() as connection:
             fetch = _fetch_from(connection)
+            exists = _realm_exists(fetch, scope.realm)
+            # Read for a realm that does not exist too, so that both refusals
+            # send the same statements (I-105).
+            grants = _sorted_grants(fetch, actor.principal_id, scope.realm)
             authorising = (
-                _authorisation_failure(
-                    command,
-                    _sorted_grants(fetch, actor.principal_id, scope.realm),
-                    effective_at,
-                )
-                if _realm_exists(fetch, scope.realm)
+                _authorisation_failure(command, grants, effective_at)
+                if exists
                 else None
             )
             # I-67: both unknown realms and ingest standing refusals belong
@@ -888,120 +888,131 @@ class CairnAuthority:
                 fingerprint=_promote_fingerprint(command),
             )
 
-        with self._store.read() as connection:
-            fetch = _fetch_from(connection)
-            grants = _GrantCache(fetch, actor.principal_id)
-            # From here to the homogeneity check every refusal is filed off
-            # the realm chain: see _reject_instance for why I-67 leaves no
-            # alternative.
-            try:
-                sources = _load_sources(fetch, command.fact_ids)
-                visibility = _source_visibility(
-                    command.fact_ids, sources, grants, effective_at
-                )
-            except (CustodyValueError, AuditValueError) as error:
-                # A stored scope column the schema accepts but the value layer
-                # refuses. Promotion is the first command to build records
-                # from stored rows rather than caller input, so this is the
-                # first place that can happen.
-                # fetch= throughout this block: the read connection is already
-                # open, and _reject_instance takes one precisely so a refusal
-                # decided here does not open a second.
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    error.code,
-                    action_code=_PROMOTE,
-                    fetch=fetch,
-                    fingerprint=_promote_fingerprint(command),
-                )
-            if isinstance(visibility, str):
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    visibility,
-                    action_code=_PROMOTE,
-                    code=FailureCode.AUTHORISATION_DENIED,
-                    message=_AUTHORISATION_DENIED_MESSAGE,
-                    fetch=fetch,
-                    fingerprint=_promote_fingerprint(command),
-                )
-            if _heterogeneous_batch(command.fact_ids, sources):
-                # A heterogeneous batch may span two realms, so there is no
-                # single realm the event could honestly name.
-                return self._reject_instance(
-                    actor,
-                    correlation_id,
-                    "heterogeneous_batch",
-                    action_code=_PROMOTE,
-                    fetch=fetch,
-                    fingerprint=_promote_fingerprint(command),
-                )
-
-            # Every source is now proven visible and shares one scope, one
-            # classification and one trust class, so naming the realm
-            # discloses nothing the actor could not already learn.
-            first = sources[command.fact_ids[0]]
-            source_scope = first.scope
-            retrieve = visibility
-
-            lifecycle_failure = _lifecycle_failure(command.fact_ids, sources)
-            if lifecycle_failure is not None:
-                return self._deny_promotion(
-                    actor, source_scope, correlation_id, lifecycle_failure
-                )
-
-            target_scope = (
-                source_scope if command.target_scope is None else command.target_scope
-            )
-            target_classification = (
-                first.classification
-                if command.target_classification is None
-                else command.target_classification
-            )
-            structural_failure = _target_shape_failure(
-                source_scope, first.classification, target_scope, target_classification
-            )
-            if structural_failure is not None:
-                return self._deny_promotion(
-                    actor, source_scope, correlation_id, structural_failure
-                )
-            promote_grant = _target_authorisation(
-                grants.for_realm(target_scope.realm),
-                target_scope,
-                target_classification,
-                effective_at,
-            )
-            if isinstance(promote_grant, str):
-                return self._deny_promotion(
-                    actor,
-                    source_scope,
-                    correlation_id,
-                    promote_grant,
-                    code=FailureCode.AUTHORISATION_DENIED,
-                    message=_AUTHORISATION_DENIED_MESSAGE,
-                )
-
-            located: _PromotionEvidence | None = None
-            if isinstance(command.evidence, UUID):
+        # A denial is raised out of the read, which has closed before it is
+        # appended: one store connection at a time.
+        try:
+            with self._store.read() as connection:
+                fetch = _fetch_from(connection)
+                grants = _GrantCache(fetch, actor.principal_id)
+                # From here to the homogeneity check every refusal is filed off
+                # the realm chain: see _reject_instance for why I-67 leaves no
+                # alternative.
                 try:
-                    found = _named_evidence(
-                        fetch, command.evidence, source_scope, retrieve
+                    sources = _load_sources(fetch, command.fact_ids)
+                    visibility = _source_visibility(
+                        command.fact_ids, sources, grants, effective_at
                     )
                 except (CustodyValueError, AuditValueError) as error:
-                    return self._deny_promotion(
-                        actor, source_scope, correlation_id, error.code
+                    # A stored scope column the schema accepts but the value layer
+                    # refuses. Promotion is the first command to build records
+                    # from stored rows rather than caller input, so this is the
+                    # first place that can happen.
+                    raise _instance_rejection(
+                        fetch,
+                        actor,
+                        correlation_id,
+                        _PROMOTE,
+                        error.code,
+                        FailureCode.INVALID_REQUEST,
+                        _INVALID_REQUEST_MESSAGE,
+                        _promote_fingerprint(command),
+                    ) from None
+                if isinstance(visibility, str):
+                    raise _instance_rejection(
+                        fetch,
+                        actor,
+                        correlation_id,
+                        _PROMOTE,
+                        visibility,
+                        FailureCode.AUTHORISATION_DENIED,
+                        _AUTHORISATION_DENIED_MESSAGE,
+                        _promote_fingerprint(command),
                     )
-                if isinstance(found, str):
-                    return self._deny_promotion(
+                if _heterogeneous_batch(command.fact_ids, sources):
+                    # A heterogeneous batch may span two realms, so there is no
+                    # single realm the event could honestly name.
+                    raise _instance_rejection(
+                        fetch,
+                        actor,
+                        correlation_id,
+                        _PROMOTE,
+                        "heterogeneous_batch",
+                        FailureCode.INVALID_REQUEST,
+                        _INVALID_REQUEST_MESSAGE,
+                        _promote_fingerprint(command),
+                    )
+
+                # Every source is now proven visible and shares one scope, one
+                # classification and one trust class, so naming the realm
+                # discloses nothing the actor could not already learn.
+                first = sources[command.fact_ids[0]]
+                source_scope = first.scope
+                retrieve = visibility
+
+                lifecycle_failure = _lifecycle_failure(command.fact_ids, sources)
+                if lifecycle_failure is not None:
+                    raise _promotion_denial(
+                        actor, source_scope, correlation_id, lifecycle_failure
+                    )
+
+                target_scope = (
+                    source_scope
+                    if command.target_scope is None
+                    else command.target_scope
+                )
+                target_classification = (
+                    first.classification
+                    if command.target_classification is None
+                    else command.target_classification
+                )
+                structural_failure = _target_shape_failure(
+                    source_scope,
+                    first.classification,
+                    target_scope,
+                    target_classification,
+                )
+                if structural_failure is not None:
+                    raise _promotion_denial(
+                        actor, source_scope, correlation_id, structural_failure
+                    )
+                promote_grant = _target_authorisation(
+                    grants.for_realm(target_scope.realm),
+                    target_scope,
+                    target_classification,
+                    effective_at,
+                )
+                if isinstance(promote_grant, str):
+                    raise _promotion_denial(
                         actor,
                         source_scope,
                         correlation_id,
-                        found,
+                        promote_grant,
                         code=FailureCode.AUTHORISATION_DENIED,
                         message=_AUTHORISATION_DENIED_MESSAGE,
                     )
-                located = found
+
+                located: _PromotionEvidence | None = None
+                if isinstance(command.evidence, UUID):
+                    try:
+                        found = _named_evidence(
+                            fetch, command.evidence, source_scope, retrieve
+                        )
+                    except (CustodyValueError, AuditValueError) as error:
+                        raise _promotion_denial(
+                            actor, source_scope, correlation_id, error.code
+                        ) from None
+                    if isinstance(found, str):
+                        raise _promotion_denial(
+                            actor,
+                            source_scope,
+                            correlation_id,
+                            found,
+                            code=FailureCode.AUTHORISATION_DENIED,
+                            message=_AUTHORISATION_DENIED_MESSAGE,
+                        )
+                    located = found
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
 
         # Deterministic identity assignment: the evidence record when the
         # command carries one inline, then derived facts in command order,
@@ -1035,7 +1046,8 @@ class CairnAuthority:
             )
             projection_work_ids = self._projection_work_ids(len(command.fact_ids))
         except (CustodyValueError, AuditValueError) as error:
-            return self._deny_promotion(actor, source_scope, correlation_id, error.code)
+            denial = _promotion_denial(actor, source_scope, correlation_id, error.code)
+            return self._transactions.reject(denial.denial_draft, denial.failure)
 
         receipt = FactsPromoted(
             promotions=tuple(zip(command.fact_ids, derived_ids, strict=True)),
@@ -1116,7 +1128,7 @@ class CairnAuthority:
                 correlation_id,
             )
             # See ingest for the in-callback placement. The grant is named
-            # here where ``_deny_promotion`` leaves it ``None``: the promote
+            # here where ``_promotion_denial`` leaves it ``None``: the promote
             # grant is settled by this point and is the one the eventual allow
             # event would carry, so there is no second, differently-scoped
             # grant to confuse it with.
@@ -1534,7 +1546,6 @@ class CairnAuthority:
         action_code: str,
         code: FailureCode = FailureCode.INVALID_REQUEST,
         message: str = _INVALID_REQUEST_MESSAGE,
-        fetch: _Fetch | None = None,
         fingerprint: bytes | None = None,
     ) -> Rejected:
         """A refusal with no realm chain to record it on.
@@ -1557,11 +1568,8 @@ class CairnAuthority:
         what it was about, which is the trade the audit record should make
         when the alternative is telling a realm's auditors nothing at all.
         """
-        if fetch is None:
-            with self._store.read() as connection:
-                identity = _instance_id(_fetch_from(connection))
-        else:
-            identity = _instance_id(fetch)
+        with self._store.read() as connection:
+            identity = _instance_id(_fetch_from(connection))
         draft = _instance_denial_draft(
             identity,
             actor,
@@ -1572,34 +1580,6 @@ class CairnAuthority:
             safe_request_fingerprint=fingerprint,
         )
         return self._reject(draft, code, message, correlation_id)
-
-    def _deny_promotion(
-        self,
-        actor: Actor,
-        source_scope: Scope,
-        correlation_id: UUID,
-        reason_code: str,
-        *,
-        code: FailureCode = FailureCode.INVALID_REQUEST,
-        message: str = _INVALID_REQUEST_MESSAGE,
-    ) -> Rejected:
-        """A promote refusal on the source realm chain, reached only once
-        every source is proven visible.
-
-        ``grant_id`` stays ``None`` throughout: the promote grant is not known
-        for the structural refusals, and naming the retrieve grant on a
-        refusal about the target would be misleading.
-        """
-        return self._deny(
-            actor,
-            source_scope,
-            None,
-            correlation_id,
-            code,
-            message,
-            reason_code,
-            action_code=_PROMOTE,
-        )
 
     def _deny_invalidate(
         self,
@@ -1616,7 +1596,7 @@ class CairnAuthority:
         only once every fact is proven visible, invalidate-authorised and
         homogeneous.
 
-        Unlike ``_deny_promotion``, ``grant_id`` is named: invalidation has
+        Unlike ``_promotion_denial``, ``grant_id`` is named: invalidation has
         only one relevant grant, it is already settled by the time this is
         called, and it is the same grant the eventual allow event would
         record — there is no second, differently-scoped grant it could be
@@ -2458,6 +2438,36 @@ def _instance_rejection(
             action_kind=ActionKind.DATA,
             safe_request_fingerprint=fingerprint,
         ),
+    )
+
+
+def _promotion_denial(
+    actor: Actor,
+    source_scope: Scope,
+    correlation_id: UUID,
+    reason_code: str,
+    *,
+    code: FailureCode = FailureCode.INVALID_REQUEST,
+    message: str = _INVALID_REQUEST_MESSAGE,
+) -> MutationRejection:
+    """A promote refusal on the source realm chain, reached only once
+    every source is proven visible.
+
+    ``grant_id`` stays ``None`` throughout: the promote grant is not known
+    for the structural refusals, and naming the retrieve grant on a
+    refusal about the target would be misleading.
+    """
+    return _denial(
+        code,
+        message,
+        correlation_id,
+        realm_id=source_scope.realm,
+        actor=actor,
+        grant_id=None,
+        action_kind=ActionKind.DATA,
+        action_code=_PROMOTE,
+        requested_scope=source_scope,
+        reason_code=reason_code,
     )
 
 
@@ -4224,7 +4234,7 @@ def _encode_assertion_ingested(
         ]
     # Custody evidence for the verifier, never part of the public receipt:
     # only when facts carried descriptors, so other results keep their
-    # bytes. Not itself hash-chained, a known limit of the verifier.
+    # bytes. The ingest event's custody digest covers it.
     if descriptor_digests:
         result["descriptor_sha256"] = [
             {"fact_id": str(fact_id), "sha256": sha256}

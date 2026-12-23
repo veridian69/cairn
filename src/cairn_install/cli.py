@@ -1007,6 +1007,7 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             add_needs_kept_retention,
             adopt_retention,
             max_age_too_short,
+            recorded_stream,
             warn_recorded_cidrs,
         )
 
@@ -1035,10 +1036,18 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             _assert_resume_core_options(ctx.state, args)
             repair = None
             too_short = False
-            if isinstance(recorded_garden, dict) and workflow._garden_add_incomplete(
-                recorded_garden
+            adding = False
+            if isinstance(recorded_garden, dict) and (
+                (adding := workflow._garden_add_incomplete(recorded_garden))
+                or (
+                    "stream" in recorded_garden["options"]
+                    and workflow._first_install_incomplete(ctx.state)
+                    and max_age_too_short(recorded_stream(recorded_garden["options"]))
+                )
             ):
                 kept = workflow.kept_retention(ctx)
+                # NATS never makes a stream with a too short age, so one kept by a
+                # first install already has the correction: only the record lags.
                 if add_needs_kept_retention(recorded_garden["options"], kept):
                     repair = kept
                 elif kept is None and max_age_too_short(
@@ -1069,19 +1078,32 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
                     require_unexpired(saved)
                 requested = load_options(args.garden_config, ctx.mode, retained=saved)
                 if repair is not None:
-                    requested = with_add_defaults(requested, repair, "resume")
-                    repair = requested["stream"]
+                    if adding or "stream" in requested:
+                        requested = with_add_defaults(requested, repair, "resume")
+                        repair = requested["stream"]
                     saved = {**saved, "stream": repair}
                 elif too_short:
-                    requested = with_add_defaults(requested, None, "resume")
-                    repair = requested["stream"]
+                    if adding:
+                        requested = with_add_defaults(requested, None, "resume")
+                        repair = requested["stream"]
+                    else:
+                        # The size was never at fault, so it stays as recorded.
+                        repair = dict(saved["stream"])
+                        if "stream" in requested:
+                            repair["max_age"] = requested["stream"]["max_age"]
                     saved = {**saved, "stream": repair}
                 elif ctx.state.get("garden", {}).get("origin") == "added":
                     # Omitted means as recorded: a default or the kept settings.
                     requested.setdefault("stream", saved["stream"])
                 if not options_match(saved, requested):
                     raise InstallError(
-                        "Recorded Garden options differ; resume with the original configuration"
+                        "Recorded Garden options differ; "
+                        + (
+                            f"change only {'stream' if adding else 'stream max_age'} "
+                            "in the original configuration"
+                            if repair is not None
+                            else "resume with the original configuration"
+                        )
                     )
             if repair is not None:
                 adopt_retention(

@@ -8,6 +8,7 @@ import copy
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -124,6 +125,64 @@ async def test_recall_excerpts_only_when_asked_and_always_reports_omitted(
         ):
             refused = await api.call("recall", _query(**bad))
             assert refused["failure"]["code"] == "invalid_request", bad
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("operation", ["recall", "recall-page"])
+async def test_the_author_filter_takes_distinct_canonical_ids_and_no_names(
+    tmp_path: Path, transport: str, operation: str
+) -> None:
+    instance = Instance(tmp_path)
+    mine, token = instance.add_actor(label="lamplighter")
+    theirs, other_token = instance.add_actor(label="harbourmaster")
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        assert (await api.remember("Harbour note alpha."))["outcome"] == "committed"
+        other = Api(http, other_token, transport)
+        assert (await other.remember("Harbour note bravo."))["outcome"] == "committed"
+
+        async def ask(*sent: Any) -> dict[str, Any]:
+            extra = {"source_principal_ids": sent[0]} if sent else {}
+            return await api.call(operation, _query(**extra))
+
+        async def bodies(*sent: Any) -> set[str]:
+            return {hit["body"] for hit in (await ask(*sent))["hits"]}
+
+        # The author's id finds the fact, though its body names no author.
+        assert await bodies([str(theirs)]) == {"Harbour note bravo."}
+        assert await bodies([str(mine)]) == {"Harbour note alpha."}
+        # An empty list, like an empty trust_filters, allows every author.
+        both = {"Harbour note alpha.", "Harbour note bravo."}
+        assert await bodies() == await bodies([]) == both
+        assert await bodies([str(mine), str(theirs)]) == both
+        # The field changes no response field.
+        assert (await ask([str(theirs)])).keys() == (await ask()).keys()
+        assert await bodies([str(uuid4()) for _ in range(16)]) == set()
+
+        for bad in (
+            None,
+            str(theirs),
+            ["harbourmaster"],
+            [str(theirs).upper()],
+            [theirs.hex],
+            [str(theirs), str(theirs)],
+            [None],
+            [str(uuid4()) for _ in range(17)],
+        ):
+            refused = await ask(bad)
+            assert refused["failure"]["code"] == "invalid_request", bad
+
+        # suggest compares a new observation with every author's facts.
+        suggested = await api.call(
+            "suggest",
+            {
+                "scope": SCOPE,
+                "observation": "Harbour note alpha.",
+                "source_principal_ids": [str(theirs)],
+            },
+        )
+        assert suggested["failure"]["code"] == "invalid_request"
 
 
 def _client(http: httpx.AsyncClient, instance: Instance) -> MemoryClient:
@@ -337,6 +396,11 @@ async def test_client_checks_excerpt_skipped(
     ):
         with pytest.raises(ValueError, match="^invalid_omitted$"):
             check(**changes)
+    # Facts with a damaged body are tied to no other count.
+    check(unreadable=1)
+    for wrong in (-1, True, None, "1"):
+        with pytest.raises(ValueError, match="^invalid_omitted$"):
+            check(unreadable=wrong)
     # Only a request with max_hit_bytes can have any.
     with pytest.raises(ValueError, match="^invalid_omitted$"):
         check(cap=None)

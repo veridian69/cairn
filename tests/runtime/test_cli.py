@@ -1,4 +1,3 @@
-import fcntl
 import gc
 import hashlib
 import importlib
@@ -7,7 +6,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import signal
 import socket
 import struct
@@ -18,9 +16,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -38,6 +36,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from support.memory_catalogue import hand_over, store_for
+from support.pg_tools import KILL_PREFIX, kill_directory, remove_abandoned
+from support.pg_tools import store_secrets_directory as store_secrets_directory
 
 from cairn import __version__
 from cairn.catalogue import pg_provisioning, pg_secrets
@@ -1361,6 +1361,33 @@ def test_store_migrate_requires_a_postgres_configuration(
     }
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["", "Vector", "a-b", 'x"; DROP SCHEMA public; --', "1a", "a" * 64, "vector\n",
+     "pg_vector", "cairn", "cairn_index", "information_schema"],
+)  # fmt: skip
+def test_store_bootstrap_refuses_a_vector_schema_name_and_says_why(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    cli = importlib.import_module("cairn.runtime.cli")
+    directory = tmp_path / "store"
+    directory.mkdir(mode=0o700)
+    args = [
+        "store", "bootstrap", "--dir", str(directory), "--host", "127.0.0.1",
+        "--database", "cairn", "--instance-id", str(UUID(int=1)),
+        "--vector-schema", name,
+    ]  # fmt: skip
+    assert cli.main(args) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert json.loads(captured.err) == {
+        "status": "error",
+        "code": "invalid_arguments",
+        "hint": pg_provisioning._SCHEMA_NAME_HINT,
+    }
+    assert not list(directory.iterdir())
+
+
 @pytest.mark.parametrize("projected", [False, True])
 def test_store_bootstrap_preserves_an_identified_rig(
     tmp_path: Path, projected: bool
@@ -1487,66 +1514,6 @@ raise SystemExit(main(sys.argv[3:]))
 """
 
 
-_KILL_PREFIX = "cairn-store-kill-"
-
-
-@contextmanager
-def _locked_directory(path: Path, operation: int = fcntl.LOCK_EX) -> Iterator[None]:
-    """``path`` under an ``flock``, which the kernel drops when this process
-    ends, however it ends. A link is refused."""
-    held = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(held, operation)
-        yield
-    finally:
-        os.close(held)
-
-
-def _remove_abandoned(cache: Path) -> None:
-    """Remove the kill directories a killed run left in ``cache``, keys and
-    all: this user's, and not one whose lock a running test holds."""
-    for found in cache.glob(f"{_KILL_PREFIX}*"):
-        with (
-            suppress(OSError),
-            _locked_directory(found, fcntl.LOCK_EX | fcntl.LOCK_NB),
-        ):
-            if found.lstat().st_uid == os.getuid():
-                shutil.rmtree(found)
-
-
-@contextmanager
-def _kill_directory(cache: Path) -> Iterator[Path]:
-    # The cache's own lock covers the moment between making a directory and
-    # locking it, when another worker would take it for an abandoned one.
-    with ExitStack() as stack:
-        with _locked_directory(cache):
-            _remove_abandoned(cache)
-            made = Path(tempfile.mkdtemp(prefix=_KILL_PREFIX, dir=cache))
-            stack.enter_context(_locked_directory(made))
-            stack.callback(shutil.rmtree, made)
-        yield made
-
-
-@pytest.fixture
-def store_kill_directory() -> Iterator[Path]:
-    # Secrets are refused below a .git. A caller can set --basetemp below the
-    # checkout, and another program can leave a .git in the shared temporary
-    # directory at any moment, so the account's own cache is used where there
-    # is one outside any checkout.
-    cache = (Path.home() / ".cache").resolve()
-    private = os.access(cache, os.W_OK | os.X_OK) and not any(
-        os.path.lexists(above / ".git") for above in (cache, *cache.parents)
-    )
-    with (
-        _kill_directory(cache)
-        if private
-        else tempfile.TemporaryDirectory(prefix=_KILL_PREFIX)
-    ) as path:
-        directory = Path(path)
-        pg_secrets.check_directory(directory)
-        yield directory
-
-
 def test_the_kill_directory_is_clear_of_a_git_in_the_temporary_directory(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1558,7 +1525,7 @@ def test_the_kill_directory_is_clear_of_a_git_in_the_temporary_directory(
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     # The fixture itself asks the product whether secrets may go there.
-    directory: Path = request.getfixturevalue("store_kill_directory")
+    directory: Path = request.getfixturevalue("store_secrets_directory")
     assert not directory.is_relative_to(tmp_path)
 
 
@@ -1567,22 +1534,22 @@ def test_only_abandoned_kill_directories_are_removed(
 ) -> None:
     elsewhere = tmp_path / "elsewhere"
     cache = tmp_path / "cache"
-    for directory in (elsewhere, cache / f"{_KILL_PREFIX}abandoned", cache / "other"):
+    for directory in (elsewhere, cache / f"{KILL_PREFIX}abandoned", cache / "other"):
         directory.mkdir(parents=True)
         (directory / "key").write_text("throwaway")
-    link, file = cache / f"{_KILL_PREFIX}link", cache / f"{_KILL_PREFIX}file"
+    link, file = cache / f"{KILL_PREFIX}link", cache / f"{KILL_PREFIX}file"
     link.symlink_to(elsewhere)
     file.write_text("not a directory")
     kept = {link, file, cache / "other"}
     with monkeypatch.context() as patch:
         user = os.getuid()
         patch.setattr(os, "getuid", lambda: user + 1)
-        _remove_abandoned(cache)
-    assert (cache / f"{_KILL_PREFIX}abandoned" / "key").exists()
+        remove_abandoned(cache)
+    assert (cache / f"{KILL_PREFIX}abandoned" / "key").exists()
     # A second worker's start, while the first one's directory is in use.
-    with _kill_directory(cache) as used:
+    with kill_directory(cache) as used:
         assert set(cache.iterdir()) == {*kept, used}
-        with _kill_directory(cache) as second:
+        with kill_directory(cache) as second:
             assert set(cache.iterdir()) == {*kept, used, second}
     assert set(cache.iterdir()) == kept
     assert (elsewhere / "key").exists()
@@ -1607,13 +1574,13 @@ def test_only_abandoned_kill_directories_are_removed(
     ],
 )
 def test_store_secrets_recovers_each_interrupted_publication(
-    store_kill_directory: Path,
+    store_secrets_directory: Path,
     capsys: pytest.CaptureFixture[str],
     point: str,
     occurrence: int,
 ) -> None:
     cli = importlib.import_module("cairn.runtime.cli")
-    directory = store_kill_directory
+    directory = store_secrets_directory
     args: Sequence[str] = [
         "store", "secrets", "--dir", str(directory), "--database", "cairn",
         "--instance-id", "33333333-3333-4333-8333-333333333333",

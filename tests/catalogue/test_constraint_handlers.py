@@ -117,7 +117,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "only store_value_unreadable from result decoding, and the parse "
         "errors ValueError and CatalogueStorageError, restart lazy assembly "
         "on the same read; other store failures propagate",
-        "9710c5fba8ff8ab0",
+        "ecddd1575ee82cf6",
     ),
     Site("cairn/bootstrap/procedures.py", "_insert_principal", 1): (
         "attempt",
@@ -138,7 +138,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "propagates",
         "an outage found by the index's search is re-raised; the index's read "
         "has closed",
-        "be1b2c61dea29a9e",
+        "f24ff910e0c6a1cb",
     ),
     Site("cairn/authority/retrieval.py", "retrieve", 2): (
         "leaves",
@@ -151,19 +151,19 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "read D has closed when the handler runs; an outage is re-raised, any "
         "other failure becomes a refusal that carries it, which retrieve "
         "raises after attempting the DENY",
-        "41812e603e704457",
+        "8cfeb9a1fb7a53a5",
     ),
     Site("cairn/authority/retrieval.py", "_disclose", 2): (
         "leaves",
         "the handler re-raises an outage, else returns a refusal from read D "
         "without another statement; the read closes before retrieve writes "
         "the DENY",
-        "f6f69ff1b04947f2",
+        "ecf16cd68f170aeb",
     ),
     Site("cairn/projection/pg_index.py", "PostgresIndex.search", 1): (
         "propagates",
         "an outage is re-raised as itself; the search's read has closed",
-        "456ca771aca565f7",
+        "c0bfa994db9c11ce",
     ),
     _catalogue("postgres_store.py", "_Connection._run"): (
         "propagates",
@@ -248,11 +248,23 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "is raised after it",
         "8f62d8c7775f2eb1",
     ),
+    # The custody checkpoint: a server's start, before it serves.
+    _catalogue("verification.py", "_checkpoint_digests"): (
+        "propagates",
+        _PROPAGATES_VERIFIER,
+        "a2a855d0486a9294",
+    ),
+    _catalogue("custody_checkpoint.py", "write_custody_checkpoints"): (
+        "propagates",
+        "the try holds only execute_compound, whose write block has exited "
+        "when a handler runs; each handler raises, and the start is refused",
+        "b5e3711e10225cf4",
+    ),
     _catalogue("verification.py", "_verify_store"): (
         "propagates",
         "the try checks coverage with the configured recipe after the custody "
         "snapshot closes. The handlers raise without touching a connection",
-        "3dc0623ac5516d76",
+        "1323e2816379c8c9",
     ),
     _catalogue("verification.py", "rebuild_scope_index_store"): (
         "propagates",
@@ -340,6 +352,10 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
             "_verify_outbox_unique": "78f486744daf929c",
             "_verify_copies_agree": "f92c3f24367885e8",
             "_verify_custody_held": "9e11b0506c814793",
+            "_verify_custody_batch": "88ad6252a4e5d321",
+            "_verify_checkpoint": "f29965ba0973957e",
+            "verify_written_checkpoint": "368b06f4de1150a4",
+            "_verify_text_hashes": "583bd53e92121318",
             "_unreadable_texts": "12ba273dd588ae25",
             "_verify_projection_outbox": "2f29196db3b709d5",
         }.items()
@@ -727,7 +743,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 3, "leaves": 15, "propagates": 45, "row_decode": 2}
+    assert counts == {"attempt": 3, "leaves": 15, "propagates": 51, "row_decode": 2}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 

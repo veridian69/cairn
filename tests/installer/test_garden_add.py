@@ -1516,3 +1516,129 @@ def test_resume_prefers_a_kept_stream_to_a_corrected_max_age(
     code, err = run_cli(short_add.with_config, cli_env.source, capsys)
     assert code == 2 and "resume cannot change that to max_age 5m" in err
     assert short_add.seen == []
+
+
+@pytest.fixture
+def short_install(short_add: Any) -> Any:
+    """A first install an older installer recorded at 1m and could not finish."""
+    with open_context(short_add.state_root, "demo") as ctx:
+        del ctx.state["garden"]["origin"], ctx.state["garden"]["add"]
+        ctx.state["steps"]["garden_start"] = "running"
+        ctx.save()
+    return short_add
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted", "rolled_back"])
+@pytest.mark.parametrize("age", ["5m", "0"])
+def test_resume_corrects_the_short_max_age_of_an_unfinished_install(
+    cli_env: SimpleNamespace,
+    short_install: Any,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    age: str,
+) -> None:
+    with open_context(short_install.state_root, "demo") as ctx:
+        ctx.state["status"] = status
+        ctx.save()
+    expected = {"max_age": age, "max_bytes": 0}
+    cli_env.options["stream"] = dict(expected)
+    # The second run finds the correction recorded and accepts the same input.
+    for _ in range(2):
+        code, err = run_cli(short_install.with_config, cli_env.source, capsys)
+        assert code == 0, err
+        recorded = short_install.seen.pop()
+        assert recorded["options"] == cli_env.options
+        assert "options_digest" not in recorded
+        assert json.loads(short_install.path.read_text())["stream"] == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no config", "resume --name demo --garden-config with that file"),
+        ("other option", "change only stream max_age in the original"),
+        ("other size", "change only stream max_age in the original"),
+        ("no stream setting", "change only stream max_age in the original"),
+        ("damaged", "Recorded Garden options are invalid"),
+        ("other stream", "Leave out --garden-config to use the kept settings"),
+        ("stream, other option", "change only stream max_age in the original"),
+        ("stream, no setting", "change only stream max_age in the original"),
+        ("verified", "resume with the original configuration"),
+        ("recheck", "resume with the original configuration"),
+        ("finished, rolled back", "resume with the original configuration"),
+        ("blitzing", "resume with the original configuration"),
+    ],
+)
+def test_resume_corrects_an_install_only_when_it_is_unfinished_and_safe(
+    cli_env: SimpleNamespace,
+    short_install: Any,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    message: str,
+) -> None:
+    cli_env.options["stream"] = {"max_age": "5m", "max_bytes": 0}
+    if "stream, " in case:
+        cli_env.kept = {"max_age": "5m", "max_bytes": 0}
+    if "other option" in case:
+        cli_env.options["endpoint"] = "https://other.example.test/mcp"
+    elif case == "other size":
+        cli_env.options["stream"]["max_bytes"] = 7
+    elif case in ("no stream setting", "stream, no setting"):
+        del cli_env.options["stream"]
+    elif case == "other stream":
+        cli_env.kept = {"max_age": "6m", "max_bytes": 0}
+    with open_context(short_install.state_root, "demo") as ctx:
+        if case == "damaged":
+            ctx.state["garden"]["options"]["stream"] = {"max_age": 1}
+        elif case == "recheck":
+            ctx.state["verified_recheck"] = True
+        elif case == "finished, rolled back":
+            ctx.state["status"] = "rolled_back"
+            ctx.state["steps"]["restart"] = "complete"
+        elif case in ("verified", "blitzing"):
+            ctx.state["status"] = case
+        ctx.save()
+    argv = short_install.resume if case == "no config" else short_install.with_config
+    before = short_install.state.read_bytes(), short_install.path.read_bytes()
+    code, err = run_cli(argv, cli_env.source, capsys)
+    assert code == 2 and message in err
+    assert short_install.seen == []
+    assert (short_install.state.read_bytes(), short_install.path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("config", [True, False])
+@pytest.mark.parametrize("age", ["5m", "300s"])
+def test_resume_records_a_correction_that_garden_used_before_it_was_saved(
+    cli_env: SimpleNamespace,
+    short_install: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    age: str,
+    config: bool,
+) -> None:
+    cli_env.options["stream"] = {"max_age": age, "max_bytes": 0}
+    replace = os.replace
+
+    def interrupted(source: Any, target: Any) -> None:
+        replace(source, target)
+        if Path(target) == short_install.path:
+            raise InstallError("injected interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("cairn_install.core.os.replace", interrupted)
+        code, err = run_cli(short_install.with_config, cli_env.source, capsys)
+        assert code == 2 and "injected interruption" in err
+    options = json.loads(short_install.state.read_text())["garden"]["options"]
+    assert options["stream"]["max_age"] == "1m"
+    assert json.loads(short_install.path.read_text())["stream"]["max_age"] == age
+    # The restarting Garden read the published file and made its stream.
+    cli_env.kept = {"max_age": "5m", "max_bytes": 0}
+    expected = cli_env.options["stream"] if config else cli_env.kept
+    argv = short_install.with_config if config else short_install.resume
+    for _ in range(2):
+        code, err = run_cli(argv, cli_env.source, capsys)
+        assert code == 0, err
+        assert short_install.seen.pop()["options"]["stream"] == expected
+        assert json.loads(short_install.path.read_text())["stream"] == expected
+    with open_context(short_install.state_root, "demo") as ctx:
+        ctx.check_file(short_install.path)

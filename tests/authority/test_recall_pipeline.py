@@ -684,6 +684,38 @@ def test_a_decisive_first_in_one_list_is_not_buried_by_middling_ranks() -> None:
     assert set(order(result)[:2]) == {1, 99}
 
 
+@pytest.mark.parametrize(
+    ("grades", "expected", "gap"),
+    [
+        # The vectors agree with the words.
+        ({1: 0.80, 2: 0.62, 3: 0.61, 4: 0.64, 5: 0.60}, [1, 2, 4, 3, 5], 0.5),
+        # Every weak hit has a higher cosine than the strong one.
+        ({1: 0.70, 2: 0.72, 3: 0.71, 4: 0.74, 5: 0.73}, [1, 2, 4, 5, 3], 0.4),
+    ],
+    ids=["vectors-agree", "weak-hits-have-the-higher-cosine"],
+)
+def test_one_strong_match_scores_well_apart_from_weak_lexical_ones(
+    grades: dict[int, float], expected: list[int], gap: float
+) -> None:
+    """On fused/v2 the displayed scores separate them: the strong match is
+    further from the best weak one than the weak ones are from each other.
+    Facts 6 to 8 share no query word and give the vector list its floor."""
+    query = "the walrus kiln fires at cone six on Tuesdays"
+    facts = [
+        fact(1, "The walrus kiln fires at cone six every Tuesday."),
+        fact(2, "Tuesdays are for the pottery committee."),
+        fact(3, "Six spare shelves stand beside the door."),
+        fact(4, "The kiln room key hangs in the office."),
+        fact(5, "A traffic cone marks the loading bay."),
+        *(fact(n, f"unrelated{n}") for n in (6, 7, 8)),
+    ]
+    vectors = _pooled({**grades, 6: 0.42, 7: 0.41, 8: 0.40})
+    result = rp.rank(query, facts, vectors=vectors)
+    strong, *weak = (hit.relevance_score for hit in result.hits[:5])
+    assert order(result)[:5] == expected
+    assert strong - weak[0] > gap > weak[0] - weak[-1]
+
+
 def test_pooled_grades_of_strangers_move_nothing() -> None:
     facts = [fact(1, "kettle"), fact(2, "kettle spout")]
     base = _pooled({1: 0.8, 2: 0.6})

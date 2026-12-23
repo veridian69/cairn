@@ -158,6 +158,20 @@ def _garden_add_incomplete(garden: dict[str, Any]) -> bool:
     )
 
 
+def _first_install_incomplete(state: dict[str, Any]) -> bool:
+    """Whether the installation, with the Garden it was made with, never finished.
+
+    Rollback also takes a finished one out of "verified"; its restart stage,
+    the last one, stays complete.
+    """
+    return (
+        state["garden"].get("origin") != "added"
+        and state["status"] not in {"verified", "blitzing"}
+        and state.get("verified_recheck") is not True
+        and state["steps"].get("restart") != "complete"
+    )
+
+
 def _garden_pending(ctx: Context) -> str | None:
     """Return recovery advice for an in-flight upgrade or backup, without writes."""
     garden = ctx.state.get("garden", {})

@@ -6,6 +6,7 @@ from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,7 +15,14 @@ from support import catalogue_rows, catalogue_scan
 from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
 from support.store_scopes import Scopes, TrackedStore
-from test_memory import _REVOKE_AT_GATE, _attribution_reads, _memory, _seed, _verify
+from test_memory import (
+    _REVOKE_AT_GATE,
+    _attribution_reads,
+    _damage_body,
+    _memory,
+    _seed,
+    _verify,
+)
 from test_memory import _SITE as _REVOKE_SITE
 from test_retrieval import (
     _AGENT_ID,
@@ -48,7 +56,13 @@ from test_semantic_ranking import (
 )
 from test_source_time import _ingest, _promote_with_restricted_evidence
 
-from cairn.authority import lexical, memory, memory_pages, recall_pipeline
+from cairn.authority import (
+    lexical,
+    memory,
+    memory_pages,
+    recall_pipeline,
+    source_time,
+)
 from cairn.authority.credentials import CLEARANCE_ORDER, GrantOperation
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor, Fetch
@@ -69,6 +83,7 @@ from cairn.authority.memory_page_types import (
 )
 from cairn.authority.memory_pages import CairnMemoryPages
 from cairn.authority.memory_types import (
+    MAX_SOURCE_PRINCIPALS,
     SEMANTIC_UNAVAILABLE,
     Disagree,
     Recall,
@@ -81,7 +96,7 @@ from cairn.authority.mutations import (
     PromoteFacts,
 )
 from cairn.authority.recall_snapshots import TTL, Snapshot, SnapshotStore
-from cairn.authority.retrieval import RetrievedFact, _load_candidates
+from cairn.authority.retrieval import RetrievedFact, _load_facts
 from cairn.catalogue import postgres_store
 from cairn.catalogue.audit import (
     AuditEvent,
@@ -92,7 +107,7 @@ from cairn.catalogue.audit import (
     TrustClass,
     parse_canonical_audit_bytes,
 )
-from cairn.catalogue.store import CatalogueStore
+from cairn.catalogue.store import CatalogueStore, StoreError
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -108,6 +123,7 @@ from cairn.projection.semantic_evidence import (
     local_representation_sha256,
     query_sha256,
 )
+from cairn.runtime.logging import LogEvent
 from cairn.screening import SecretScreen
 from cairn.transports.v1.wire import failure_envelope
 
@@ -287,26 +303,22 @@ def test_byte_cut_precedes_malformed_promotion_after_the_first_misfit(
 
 
 def _unreadable_fact(
-    catalogue: Catalogue, path: Path, monkeypatch: pytest.MonkeyPatch, identity: UUID
+    monkeypatch: pytest.MonkeyPatch, identity: UUID
 ) -> list[tuple[Fetch, tuple[UUID, ...]]]:
-    """Corrupt a stored body and record candidate loads."""
-    name = catalogue.name_of(path)
-    assert name is not None
-    with catalogue.tamper(name, "data") as connection:
-        connection.execute(
-            "UPDATE facts SET body = ? WHERE fact_id = ?", (b"\xff", str(identity))
-        )
+    """Fail each load of the fact alone, and record candidate loads. A
+    damaged body no longer fails one; a store fault still does."""
     loads: list[tuple[Fetch, tuple[UUID, ...]]] = []
 
     def unreadable(
         fetch: Fetch, fact_ids: tuple[UUID, ...]
-    ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID]]:
+    ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID], tuple[RetrievedFact, ...]]:
         loads.append((fetch, fact_ids))
+        if fact_ids == (identity,):
+            raise StoreError("store_value_unreadable")
+        return _load_facts(fetch, fact_ids)
 
-        return _load_candidates(fetch, fact_ids)
-
-    monkeypatch.setattr(memory, "_load_candidates", unreadable)
-    monkeypatch.setattr(memory_pages, "_load_candidates", unreadable)
+    monkeypatch.setattr(memory, "_load_facts", unreadable)
+    monkeypatch.setattr(memory_pages, "_load_facts", unreadable)
     return loads
 
 
@@ -344,7 +356,7 @@ def test_byte_cut_precedes_unreadable_promotion_parent(
     assert base.next_cursor is not None
     (base_event,) = _events(tmp_path, cid)
 
-    loads = _unreadable_fact(catalogue, tmp_path, monkeypatch, parent)
+    loads = _unreadable_fact(monkeypatch, parent)
     page = service.recall_page(_agent_actor(), command, correlation_id=cid)
     assert isinstance(page, RecallPageResult)
     assert replace(page, next_cursor=base.next_cursor) == base
@@ -674,7 +686,7 @@ def test_semantic_failure_keeps_marked_lexical_fallback_without_retry(
         attempts = 0
 
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             self.attempts += 1
             return (old, recent)
@@ -1074,7 +1086,7 @@ def test_too_small_continuation_precedes_unreadable_lookahead(
     )
     (base_event,) = _events(tmp_path, cid)
 
-    loads = _unreadable_fact(catalogue, tmp_path, monkeypatch, unreadable)
+    loads = _unreadable_fact(monkeypatch, unreadable)
     page = service.recall_continue(_agent_actor(), command, correlation_id=cid)
     assert page == base
     first_read, *lookahead_reads = loads
@@ -1366,7 +1378,7 @@ class _ProbedLegacy(support._ProbedIndex):
         self.fail = fail
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         found = super().search(query, limit, partition_keys)
         if self.fail:
@@ -2162,7 +2174,9 @@ class _StagedSource:
     ) -> object:
         return query, partition_keys
 
-    def scored_evidence(self, connection: object, prepared: object) -> object:
+    def scored_evidence(
+        self, connection: object, prepared: object, **_: object
+    ) -> object:
         self.meanwhile()
         return prepared
 
@@ -2324,3 +2338,517 @@ def test_t5_continuation_after_revocation_is_refused(
         correlation_id=_REQUEST_CID,
     )
     _assert_denied(tmp_path, refused)
+
+
+def test_a_damaged_body_is_in_no_page_and_the_selection_says_incomplete(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """One damaged when the first page is built, one after it."""
+    _seed(tmp_path)
+    facts = [_ingest_facts(tmp_path, bodies=(f"quartz {n}",))[0] for n in range(4)]
+    whole = _page(tmp_path, RecallPage(_SCOPE, "quartz"))
+    assert set(_ids(whole)) == set(facts) and whole.selection_complete
+    _damage_body(catalogue, tmp_path, facts[0])
+    for order in Order:
+        page = _page(tmp_path, RecallPage(_SCOPE, "quartz", order=order))
+        assert set(_ids(page)) == set(facts[1:]) and not page.selection_complete
+    store = SnapshotStore()
+    first = _page(tmp_path, RecallPage(_SCOPE, "quartz", limit=1), store)
+    left = [fact for fact in facts[1:] if fact not in _ids(first)]
+    _damage_body(catalogue, tmp_path, left[0])
+    assert first.next_cursor is not None
+    rest = _pages(tmp_path, store).recall_continue(
+        _agent_actor(),
+        RecallContinue(_SCOPE, first.next_cursor),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(rest, RecallPageResult)
+    assert _ids(rest) == left[1:] and not rest.selection_complete
+
+
+def test_a_continuation_that_passes_a_newly_damaged_body_says_incomplete(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The selection was complete when its first page was built. A page that
+    ends before the damaged fact has left nothing out, and does not say so."""
+    _seed(tmp_path)
+    for n in range(4):
+        _ingest_facts(tmp_path, bodies=(f"quartz {n}",))
+    whole = _ids(_page(tmp_path, RecallPage(_SCOPE, "quartz")))
+    store = SnapshotStore()
+    page = _page(tmp_path, RecallPage(_SCOPE, "quartz", limit=1), store)
+    assert page.selection_complete
+    _damage_body(catalogue, tmp_path, whole[3])
+    pages, logger = _pages(tmp_path, store), Mock()
+    pages._memory._logger = logger
+    for identity, complete in ((whole[1], True), (whole[2], False)):
+        assert page.next_cursor is not None and not logger.emit.called
+        turned = pages.recall_continue(
+            _agent_actor(),
+            RecallContinue(_SCOPE, page.next_cursor, limit=1),
+            correlation_id=_CORRELATION_ID,
+        )
+        assert isinstance(turned, RecallPageResult)
+        assert _ids(turned) == [identity] and turned.selection_complete is complete
+        page = turned
+    assert page.next_cursor is None
+    assert [call.args for call in logger.emit.call_args_list] == [
+        (LogEvent.FACT_BODY_UNREADABLE,)
+    ]
+
+
+# --- the author filter, for recall and recall-page alike -------------------
+
+
+def _rows_of_writer(path: Path) -> list[UUID]:
+    """The live facts the writer asserted itself."""
+    return [
+        UUID(cast(str, row[0]))
+        for row in support._rows(
+            path,
+            "SELECT f.fact_id FROM facts f JOIN assertions a "
+            "ON a.assertion_id = f.assertion_id "
+            f"WHERE a.principal_id = '{_WRITER_ID}'",
+        )
+    ]
+
+
+def _invalidate_now(path: Path, fact: UUID) -> None:
+    support._invalidate_fact(path, fact, now=_NOW)
+
+
+def _note(
+    path: Path,
+    body: str,
+    *,
+    by_writer: bool = False,
+    classification: Classification = Classification.INTERNAL,
+    now: datetime = _NOW,
+) -> UUID:
+    actor = (
+        Actor(principal_id=_WRITER_ID, credential_id=_WRITER_CREDENTIAL_ID)
+        if by_writer
+        else _agent_actor()
+    )
+    outcome = _authority(path, now=now).ingest(
+        actor,
+        IngestAssertion(
+            scope=_SCOPE,
+            classification=classification,
+            source_type=SourceType.AGENT_CLAIM,
+            facts=(FactDraft(body=body, valid_from=None, valid_to=None),),
+            requested_trust=TrustClass.CANDIDATE,
+            evidence_payload=None,
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+    return outcome.value.fact_ids[0]
+
+
+def _promoted(
+    path: Path, origin: UUID, evidence: UUID, target: Scope | None = None
+) -> UUID:
+    outcome = _authority(path).promote(
+        _agent_actor(),
+        PromoteFacts(
+            (origin,),
+            evidence,
+            target or Scope(_SCOPE.realm, ()),
+            Classification.INTERNAL,
+            "published",
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+    return outcome.value.promotions[0][1]
+
+
+def _by(path: Path, query: str, *authors: UUID, **options: Any) -> RecallResult:
+    result = _memory(path, now=_AT).recall(
+        _agent_actor(),
+        Recall(_SCOPE, query, source_principals=frozenset(authors), **options),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(result, RecallResult)
+    return result
+
+
+def _hit_ids(result: RecallResult) -> list[UUID]:
+    return [hit.fact.fact_id for hit in result.hits]
+
+
+@pytest.mark.parametrize("relevant_only", [True, False])
+def test_an_authors_facts_are_found_by_id_though_no_body_names_the_author(
+    catalogue: Catalogue, tmp_path: Path, relevant_only: bool
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    own = _note(tmp_path, "quartz oven feedback on the third firing")
+    theirs = _note(tmp_path, "quartz kiln feedback on the glaze", by_writer=True)
+    evidence = _ingest_with_evidence(tmp_path, bodies=("a firing record",))[1]
+    # A promoted fact keeps the author of the assertion it came from.
+    promoted = _promoted(
+        tmp_path, _note(tmp_path, "quartz tile feedback", by_writer=True), evidence
+    )
+    wanted = {theirs, promoted}
+
+    def answers(*authors: UUID) -> list[set[UUID]]:
+        page = _page(
+            tmp_path,
+            RecallPage(
+                _SCOPE,
+                "quartz feedback",
+                relevant_only=relevant_only,
+                source_principals=frozenset(authors),
+            ),
+        )
+        found = _by(tmp_path, "quartz feedback", *authors, relevant_only=relevant_only)
+        for hit in (*found.hits, *(paged.memory for paged in page.hits)):
+            assert not authors or hit.source_principal_id in authors
+        assert found.omitted.not_returned == 0
+        return [set(_hit_ids(found)), set(_ids(page))]
+
+    for found in answers(_WRITER_ID):
+        assert wanted <= found and own not in found
+    for found in answers(_AGENT_ID):
+        assert own in found and not wanted & found
+    assert answers(_AGENT_ID, _WRITER_ID) == answers()
+    assert all(wanted | {own} <= found for found in answers())
+
+
+def test_an_unknown_a_silent_and_a_hidden_author_give_one_answer(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The same result, warnings and counts, the same audit record but for
+    its identity and place in the chain, the same log and the same reads."""
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    _seed_outsider(tmp_path)
+    evidence = _ingest_with_evidence(
+        tmp_path, bodies=("sealed",), classification=Classification.RESTRICTED
+    )[1]
+    # The writer's facts are readable, but the caller may not see that they
+    # are the writer's: the promotion rests on restricted evidence.
+    hidden, broken = (
+        _promoted(tmp_path, _note(tmp_path, body, by_writer=True), evidence)
+        for body in ("quartz glaze", "quartz damage")
+    )
+    for origin in _rows_of_writer(tmp_path):
+        _invalidate_now(tmp_path, origin)
+    # A readable fact whose own assertion is above the caller's clearance.
+    veiled = _note(tmp_path, "quartz veil", by_writer=True)
+    # The outsider wrote only what the caller may not read.
+    silent = _note(tmp_path, "quartz secret", classification=Classification.RESTRICTED)
+    with catalogue.tamper(str(catalogue.name_of(tmp_path)), "data") as connection:
+        connection.execute(
+            "UPDATE assertions SET principal_id = ? WHERE assertion_id = "
+            "(SELECT assertion_id FROM facts WHERE fact_id = ?)",
+            (str(_OUTSIDER_ID), str(silent)),
+        )
+        connection.execute(
+            "UPDATE assertions SET classification = 'restricted' "
+            "WHERE assertion_id = "
+            "(SELECT assertion_id FROM facts WHERE fact_id = ?)",
+            (str(veiled),),
+        )
+    _damage_body(catalogue, tmp_path, broken)
+    _downgrade_clearance(tmp_path)
+
+    # Without the filter the caller sees the facts, no author and the damage.
+    plain = _by(tmp_path, "quartz")
+    assert {h.fact.fact_id: h.source_principal_id for h in plain.hits} == {
+        hidden: None,
+        veiled: None,
+    }
+    assert plain.omitted.unreadable == 1
+
+    def observed(author: UUID) -> list[Any]:
+        memory_, logger = _memory(tmp_path, now=_AT), Mock()
+        memory_._logger = logger
+        pages, cid = CairnMemoryPages(memory_, SnapshotStore()), uuid4()
+        seen: list[Any] = []
+        with catalogue_scan.recording(tmp_path) as sent:
+            for relevant_only in (True, False):
+                for intent in (None, "history", "lookup"):
+                    for budget in (1, 16384):
+                        seen.append(
+                            memory_.recall(
+                                _agent_actor(),
+                                Recall(
+                                    _SCOPE,
+                                    "quartz",
+                                    budget,
+                                    relevant_only=relevant_only,
+                                    intent=intent,
+                                    source_principals=frozenset({author}),
+                                ),
+                                correlation_id=cid,
+                            )
+                        )
+                seen.append(
+                    pages.recall_page(
+                        _agent_actor(),
+                        RecallPage(
+                            _SCOPE,
+                            "quartz",
+                            relevant_only=relevant_only,
+                            source_principals=frozenset({author}),
+                        ),
+                        correlation_id=cid,
+                    )
+                )
+        assert all(
+            isinstance(found, (RecallResult, RecallPageResult)) and not found.hits
+            for found in seen
+        )
+        events = [
+            replace(
+                event,
+                event_id=_CORRELATION_ID,
+                draft=replace(event.draft, correlation_id=_CORRELATION_ID),
+                sequence=2,
+                previous_hash=bytes(32),
+            )
+            for event in _events(tmp_path, cid)
+        ]
+        assert len(events) == len(seen)
+        reads = [sql for sql, _ in sent.statements if sql.startswith("SELECT")]
+        # Nor is the list sent to the database: a bound identity would show in
+        # its logs, and could let its work differ.
+        assert all(str(author) not in map(str, bound) for _, bound in sent.statements)
+        assert not logger.emit.called and reads
+        return [seen, events, reads]
+
+    unknown = observed(uuid4())
+    assert observed(_OUTSIDER_ID) == unknown
+    assert observed(_WRITER_ID) == unknown
+
+
+def test_a_long_promotion_chain_is_read_once_however_many_facts_share_it(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    evidence = _ingest_with_evidence(tmp_path, bodies=("a firing record",))[1]
+    origin = _note(tmp_path, "quartz glaze", by_writer=True)
+    chain = [_promoted(tmp_path, origin, evidence, _SCOPE)]
+    for _ in range(7):
+        chain.append(_promoted(tmp_path, chain[-1], evidence, _SCOPE))
+    read: list[UUID] = []
+
+    def counted(fetch: Any, ids: tuple[UUID, ...]) -> Any:
+        read.extend(ids)
+        return _load_facts(fetch, ids)
+
+    monkeypatch.setattr(source_time, "_load_facts", counted)
+    # The origin is a candidate, so with this filter it is not among the facts.
+    for trust, unread in ((frozenset({TrustClass.VALIDATED}), [origin]), ((), [])):
+        for author, found in ((_WRITER_ID, True), (_AGENT_ID, False)):
+            read.clear()
+            with catalogue_scan.recording(tmp_path) as sent:
+                hits = _by(
+                    tmp_path,
+                    "quartz",
+                    author,
+                    trust_filters=frozenset(trust),
+                    budget=65536,
+                ).hits
+            assert bool(hits) is found
+            assert read == unread
+            proofs = "SELECT evidence_id, realm_id, scope_segments, classification"
+            assert sum(sql.startswith(proofs) for sql, _ in sent.statements) == 1
+
+
+def test_unreadable_counts_only_the_listed_authors_damage(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    kept = _note(tmp_path, "quartz glaze", by_writer=True)
+    damaged = [_note(tmp_path, f"quartz damage {n}", by_writer=n > 0) for n in range(3)]
+    _damage_body(catalogue, tmp_path, *damaged)
+    for authors, count in (
+        ((_AGENT_ID,), 1),
+        ((_WRITER_ID,), 2),
+        ((_AGENT_ID, _WRITER_ID), 3),
+        ((), 3),
+        ((uuid4(),), 0),
+    ):
+        found = _by(tmp_path, "quartz", *authors)
+        assert found.omitted.unreadable == count
+        assert found.omitted.not_returned == 0
+        page = _page(
+            tmp_path,
+            RecallPage(_SCOPE, "quartz", source_principals=frozenset(authors)),
+        )
+        assert page.selection_complete is (count == 0)
+        expected = [kept] if _WRITER_ID in authors or not authors else []
+        assert _hit_ids(found) == _ids(page) == expected
+
+
+def test_other_authors_facts_take_no_byte_budget_and_no_count(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    wanted = _note(tmp_path, "one note that says quartz once", by_writer=True)
+    alone = _by(tmp_path, "quartz", _WRITER_ID)
+    for n in range(8):
+        _note(tmp_path, f"quartz {n}", now=_AT)
+    budget = alone.budget_consumed
+    assert wanted not in _hit_ids(_by(tmp_path, "quartz", budget=budget))
+    crowded = _by(tmp_path, "quartz", _WRITER_ID, budget=budget)
+    assert crowded == alone and _hit_ids(crowded) == [wanted]
+
+
+def test_every_page_keeps_the_author_filter_of_the_first(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    notes = [
+        _note(
+            tmp_path,
+            f"deploy note {n}",
+            by_writer=n % 2 == 0,
+            now=_NOW + timedelta(minutes=n),
+        )
+        for n in range(10)
+    ]
+    store = SnapshotStore()
+    page = _page(
+        tmp_path,
+        RecallPage(
+            _SCOPE,
+            "deploy",
+            Order.OLDEST,
+            TimeBasis.RECORDED,
+            limit=2,
+            source_principals=frozenset({_WRITER_ID}),
+        ),
+        store,
+    )
+    seen = _ids(page)
+    while page.next_cursor is not None:
+        located = store.resolve(page.next_cursor, _AT)
+        assert located is not None
+        assert located[0].binding.source_principals == {_WRITER_ID}
+        turned = _continue(tmp_path, store, page.next_cursor, limit=2)
+        assert isinstance(turned, RecallPageResult)
+        page = turned
+        seen += _ids(page)
+    assert seen == notes[::2] and not page.facts_remaining
+
+
+def test_a_later_page_drops_a_fact_whose_author_became_hidden(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Listed under a filter, it would name the author its record withholds."""
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    evidence = _ingest_with_evidence(
+        tmp_path, bodies=("sealed",), classification=Classification.RESTRICTED
+    )[1]
+    origin = _note(tmp_path, "deploy deploy deploy", by_writer=True)
+    promoted = _promoted(tmp_path, origin, evidence)
+    _invalidate_now(tmp_path, origin)
+    first = _note(tmp_path, "deploy", by_writer=True, now=_AT)
+    for authors, expected in (((_WRITER_ID,), []), ((), [promoted])):
+        store = SnapshotStore()
+        page = _page(
+            tmp_path,
+            RecallPage(
+                _SCOPE,
+                "deploy",
+                Order.NEWEST,
+                TimeBasis.RECORDED,
+                limit=1,
+                source_principals=frozenset(authors),
+            ),
+            store,
+        )
+        assert _ids(page) == [first] and page.facts_remaining
+        if authors:
+            _downgrade_clearance(tmp_path)
+            assert page.next_cursor is not None
+            turned = _continue(tmp_path, store, page.next_cursor)
+            assert isinstance(turned, RecallPageResult)
+            assert _ids(turned) == expected
+    # Without the filter the fact is still listed, its author withheld.
+    (listed,) = (h for h in _by(tmp_path, "deploy").hits if h.fact.fact_id == promoted)
+    assert listed.source_principal_id is None
+
+
+@pytest.mark.parametrize(
+    "authors",
+    [
+        [_AGENT_ID],
+        frozenset({str(_AGENT_ID)}),
+        frozenset(UUID(int=n) for n in range(MAX_SOURCE_PRINCIPALS + 1)),
+    ],
+)
+def test_the_authority_refuses_an_ill_formed_author_filter(
+    catalogue: Catalogue, tmp_path: Path, authors: Any
+) -> None:
+    _seed(tmp_path)
+    for result in (
+        _memory(tmp_path).recall(
+            _agent_actor(),
+            Recall(_SCOPE, "quartz", source_principals=authors),
+            correlation_id=_CORRELATION_ID,
+        ),
+        _pages(tmp_path).recall_page(
+            _agent_actor(),
+            RecallPage(_SCOPE, "quartz", source_principals=authors),
+            correlation_id=_CORRELATION_ID,
+        ),
+    ):
+        assert isinstance(result, Rejected)
+        assert result.failure.code is FailureCode.INVALID_REQUEST
+        assert _last_realm_event(tmp_path).draft.reason_code == "invalid_query"
+
+
+def test_history_folding_and_lookup_see_only_the_listed_authors_facts(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    _seed(tmp_path)
+    _seed_writer(tmp_path)
+    old = _note(tmp_path, "the quartz oven ran at 400 degrees", by_writer=True)
+    new = _note(tmp_path, "the quartz oven runs at 450 degrees")
+    outcome = _authority(tmp_path).invalidate(
+        _agent_actor(),
+        InvalidateFacts((old,), "superseded", new),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+
+    def history(*authors: UUID) -> RecallResult:
+        return _by(tmp_path, "quartz oven", *authors, intent="history")
+
+    # A replaced fact is returned after its replacement only if a listed
+    # author wrote it too; the replacement still names it in supersedes.
+    assert _hit_ids(history()) == [new, old]
+    assert _hit_ids(history(_AGENT_ID, _WRITER_ID)) == [new, old]
+    assert _hit_ids(history(_AGENT_ID)) == [new]
+    assert history(_AGENT_ID).hits[0].supersedes == (old,)
+    # Its author is not the replacement's: nothing current is theirs.
+    assert history(_WRITER_ID).hits == ()
+
+    twins = {
+        by_writer: {
+            _note(tmp_path, "kettle 4.7.1 descaled today", by_writer=by_writer)
+            for _ in range(2)
+        }
+        for by_writer in (True, False)
+    }
+    other = _note(tmp_path, "kettle colour chart", by_writer=True)
+    found = _by(tmp_path, "kettle 4.7.1", _WRITER_ID)
+    assert found.intent == "lookup"
+    (top, second) = _hit_ids(found)
+    assert {top, *found.omitted.folded} == twins[True] and second == other
+    assert found.omitted.not_returned == 1
+    assert found.hits[0].relevance_score >= 0.5 >= found.hits[1].relevance_score

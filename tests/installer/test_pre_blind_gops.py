@@ -60,6 +60,7 @@ install_config() { echo "install $1"; }
 verify_config() { echo "verify $1"; }
 restart_config() { echo "restart $1"; }
 lifecycle_config() { echo "lifecycle $1"; }
+store_ca_config() { echo "CA replacement $1"; }
 garden_operations_config() { echo "Garden operations $1"; }
 matrix
 """,
@@ -70,7 +71,10 @@ matrix
         "dock-gops docker attic 8224 8424 garden-dock-gops.example.test"
         in result.stdout
     )
-    assert "lifecycle dock-attic\nverify dock-gops" in result.stdout
+    assert (
+        "lifecycle dock-attic\nCA replacement dock-attic\nverify dock-gops"
+        in result.stdout
+    )
     assert "lifecycle dock-gops\nGarden operations dock-gops" in result.stdout
     assert "garden_remove_config" in result.stdout
 

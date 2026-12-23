@@ -292,7 +292,7 @@ async def test_v1_read_and_mutation_answer_retryable(
 
 class _NoCandidates:
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[()]:
         return ()
 

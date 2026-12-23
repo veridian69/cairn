@@ -838,7 +838,7 @@ def test_failed_enabled_source_discards_all_advice_and_never_calls_legacy(
         attempts = 0
 
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             self.attempts += 1
             return (old, recent)

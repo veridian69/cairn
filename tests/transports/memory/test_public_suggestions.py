@@ -371,7 +371,7 @@ async def test_controlled_index_candidates_and_revocation_during_read(
         revoke = False
 
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             assert query == "motorcar" and limit == 256 and partition_keys
             if self.revoke:

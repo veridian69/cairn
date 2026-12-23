@@ -43,6 +43,7 @@ from support.pg_statements import (
     PolicyRefusal,
     read_statement_log,
 )
+from support.tamper import connect as pg_connect
 
 from cairn.authority import retrieval
 from cairn.catalogue.store import StoreConstraintViolation
@@ -634,7 +635,7 @@ def owner(world: World) -> Iterator[psycopg.Connection[Any]]:
     so what refuses it is the table's own triggers and keys."""
     assert world.attic.store(EXACT, PAYLOAD) == PayloadStored()
     database = world.catalogue.database("main")
-    with psycopg.connect(database.owner.conninfo().reveal()) as connection:
+    with pg_connect(database.owner.conninfo()) as connection:
         yield connection
 
 
@@ -790,7 +791,7 @@ def _vectors(world: World) -> list[tuple[Any, ...]]:
     """What the search rows hold, read by the database's superuser, whose
     session is the fixture's and no store's."""
     database = world.catalogue.database("main")
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         return connection.execute(
             "SELECT payload_id, vector::text FROM cairn_index.attic_search "
             "ORDER BY payload_id"
@@ -865,7 +866,7 @@ def test_the_application_inserts_and_reads_the_vectors_and_the_backup_reads(
     }
     refused: dict[tuple[str, str], str | None] = {}
     for role, login in (("app", database.app), ("backup", database.backup)):
-        with psycopg.connect(login.conninfo().reveal()) as connection:
+        with pg_connect(login.conninfo()) as connection:
             rows = connection.execute(
                 "SELECT payload_id FROM cairn_index.attic_search"
             ).fetchall()
@@ -947,7 +948,7 @@ def _search_refusals(world: World, payload: bytes) -> list[str]:
         ),
     }
     for role, (login, statements) in sessions.items():
-        with psycopg.connect(login.conninfo().reveal()) as connection:
+        with pg_connect(login.conninfo()) as connection:
             for number, statement in enumerate(statements):
                 label = f"{role}_{number}"
                 expected[label] = "42501"

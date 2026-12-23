@@ -223,7 +223,7 @@ def test_index_failure_keeps_lexical_cue_and_drops_uncued_fallback(
 ) -> None:
     class UnavailableIndex(_ScriptedIndex):
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             raise RuntimeError("synthetic unavailable index")
 

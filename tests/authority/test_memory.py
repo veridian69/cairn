@@ -1,11 +1,13 @@
 """Real catalogue acceptance of the separately versioned shared memory authority."""
 
+import logging
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,16 +27,19 @@ from test_retrieval import (
     _authority,
     _ingest_facts,
     _ingest_with_evidence,
+    _invalidate_fact,
     _rows,
     _seed_agent,
     _seed_catalogue,
     _seed_outsider,
 )
 
-from cairn.authority import memory, recall_pipeline
+from cairn.authority import memory, memory_types, recall_pipeline
 from cairn.authority.custody import IngestedProvenance, PromotedProvenance, SourceType
+from cairn.authority.memory_codec import memory_value
 from cairn.authority.mutations import InvalidateFacts, PromoteFacts
 from cairn.catalogue.audit import Classification, Scope, TrustClass
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -47,6 +52,7 @@ from cairn.catalogue.verification import (
     verify_store,
 )
 from cairn.projection.partition import canonical_segments_json
+from cairn.runtime.logging import LogEvent
 from cairn.screening import SecretScreen
 
 
@@ -248,7 +254,9 @@ def test_correction_history_preserves_reason_and_current_recall_excludes_old(
     assert [h.fact.fact_id for h in _recall(tmp_path).hits] == [new]
     with catalogue_scan.recording(tmp_path) as sent:
         history = _memory(tmp_path).history(
-            _agent_actor(), memory.History(_SCOPE, new), correlation_id=_CORRELATION_ID
+            _agent_actor(),
+            memory_types.History(_SCOPE, new),
+            correlation_id=_CORRELATION_ID,
         )
     assert isinstance(history, memory.MemoryHistory)
     assert {f.fact.fact_id for f in history.facts} == {old, new}
@@ -334,7 +342,9 @@ def test_hidden_sibling_correction_identity_and_reason_are_not_disclosed(
     )
     assert isinstance(result, Committed)
     history = _memory(tmp_path).history(
-        _agent_actor(), memory.History(_SCOPE, visible), correlation_id=_CORRELATION_ID
+        _agent_actor(),
+        memory_types.History(_SCOPE, visible),
+        correlation_id=_CORRELATION_ID,
     )
     assert isinstance(history, memory.MemoryHistory)
     assert history.corrections == ()
@@ -369,7 +379,9 @@ def test_history_joins_both_disagreement_endpoints(
     left, right = _ingest_facts(tmp_path, bodies=("left memory", "right memory"))
     assert isinstance(_disagree(tmp_path, left, right), Committed)
     history = _memory(tmp_path).history(
-        _agent_actor(), memory.History(_SCOPE, left), correlation_id=_CORRELATION_ID
+        _agent_actor(),
+        memory_types.History(_SCOPE, left),
+        correlation_id=_CORRELATION_ID,
     )
     assert isinstance(history, memory.MemoryHistory)
     assert {f.fact.fact_id for f in history.facts} == {left, right}
@@ -479,7 +491,7 @@ def test_history_byte_budget_bounds_reasons_as_well_as_bodies(
     assert isinstance(_disagree(tmp_path, left, right, reason="x" * 4096), Committed)
     result = _memory(tmp_path).history(
         _agent_actor(),
-        memory.History(_SCOPE, left, budget=1500),
+        memory_types.History(_SCOPE, left, budget=1500),
         correlation_id=_CORRELATION_ID,
     )
     assert isinstance(result, memory.MemoryHistory)
@@ -518,7 +530,7 @@ def test_semantic_failure_is_explicit_with_authoritative_fallback(
 
     class BrokenIndex(_ScriptedIndex):
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             raise RuntimeError("provider failed")
 
@@ -779,7 +791,9 @@ def test_history_does_not_follow_a_future_correction_link(
     )
     assert isinstance(result, Committed)
     history = _memory(tmp_path).history(
-        _agent_actor(), memory.History(_SCOPE, left), correlation_id=_CORRELATION_ID
+        _agent_actor(),
+        memory_types.History(_SCOPE, left),
+        correlation_id=_CORRELATION_ID,
     )
     assert isinstance(history, memory.MemoryHistory)
     assert [f.fact.fact_id for f in history.facts] == [left]
@@ -846,7 +860,7 @@ def test_history_has_a_hard_record_bound_even_with_repeated_resolutions(
         )
     history = _memory(tmp_path).history(
         _agent_actor(),
-        memory.History(_SCOPE, left, budget=1048576),
+        memory_types.History(_SCOPE, left, budget=1048576),
         correlation_id=_CORRELATION_ID,
     )
     assert isinstance(history, memory.MemoryHistory)
@@ -930,7 +944,9 @@ def test_hidden_correction_fan_in_does_not_change_disclosed_history_or_exhaustio
         )
         assert isinstance(result, Committed)
     history = _memory(tmp_path).history(
-        _agent_actor(), memory.History(_SCOPE, visible), correlation_id=_CORRELATION_ID
+        _agent_actor(),
+        memory_types.History(_SCOPE, visible),
+        correlation_id=_CORRELATION_ID,
     )
     assert isinstance(history, memory.MemoryHistory)
     assert [f.fact.fact_id for f in history.facts] == [visible]
@@ -1239,3 +1255,139 @@ def test_hidden_resolution_does_not_make_disagreement_context_incomplete(
         for hit in result.hits
     )
     assert not result.budget_exhausted
+
+
+def _damage_body(catalogue: Catalogue, path: Path, *facts: UUID) -> None:
+    """A stored body that is not valid UTF-8, as disk damage or a
+    write from outside Cairn leaves it."""
+    name = catalogue.name_of(path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        for fact in facts:
+            connection.execute(
+                "UPDATE facts SET body = ? WHERE fact_id = ?", (b"\xff", str(fact))
+            )
+
+
+def test_recall_leaves_out_a_damaged_body_and_counts_it(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """The other facts of the scope still answer, for a query that matches
+    and one that does not ask for matches, and the count is in no other."""
+    _seed(tmp_path)
+    good, damaged = (
+        _ingest_facts(tmp_path, bodies=(body,))[0]
+        for body in ("quartz calibration", "quartz damage")
+    )
+    assert _recall(tmp_path, "quartz").omitted.unreadable == 0
+    _damage_body(catalogue, tmp_path, damaged)
+    for result in (
+        _recall(tmp_path, "quartz"),
+        _recall(tmp_path, "unrelated"),
+        _brief(tmp_path, "quartz"),
+    ):
+        assert [hit.fact.fact_id for hit in result.hits] == [good]
+        assert result.omitted == memory_types.RecallOmitted(unreadable=1)
+        assert not result.budget_exhausted
+        assert memory_value(result.omitted)["unreadable"] == 1  # type: ignore[index]
+    reader, logger = _memory(tmp_path), Mock()
+    reader._logger = logger
+    reader.recall(
+        _agent_actor(),
+        memory.Recall(_SCOPE, "quartz", 16384),
+        correlation_id=_CORRELATION_ID,
+    )
+    # The operator is told, once and without the fact's identity.
+    logger.emit.assert_called_once_with(
+        LogEvent.FACT_BODY_UNREADABLE,
+        level=logging.WARNING,
+        transport=None,
+        correlation_id=_CORRELATION_ID,
+    )
+    # A read of the fact itself still fails, and does not say it is absent.
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        _memory(tmp_path).history(
+            _agent_actor(),
+            memory_types.History(_SCOPE, damaged, 16384),
+            correlation_id=_CORRELATION_ID,
+        )
+
+
+def _brief(path: Path, query: str) -> memory.RecallResult:
+    result = _memory(path).recall(
+        _agent_actor(),
+        memory.Recall(_SCOPE, query, 16384, detail="brief"),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(result, memory.RecallResult)
+    return result
+
+
+def test_the_unreadable_count_covers_only_facts_the_caller_may_read(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A damaged fact above the caller's clearance, in a sibling scope, not
+    yet valid, invalidated or of a trust class not asked for is not told."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path, segments=(), read_clearance=Classification.INTERNAL)
+    hidden = (
+        *_ingest_facts(
+            tmp_path, bodies=("above",), classification=Classification.RESTRICTED
+        ),
+        *_ingest_facts(
+            tmp_path, bodies=("beside",), scope=Scope(_SCOPE.realm, (_SIBLING_JOB,))
+        ),
+        *_ingest_facts(
+            tmp_path, bodies=("later",), valid_from=_NOW + timedelta(days=1)
+        ),
+        *_ingest_facts(
+            tmp_path, bodies=("other",), requested_trust=TrustClass.CANDIDATE
+        ),
+    )
+    (gone,) = _ingest_facts(tmp_path, bodies=("gone",))
+    _invalidate_fact(tmp_path, gone, now=_NOW)
+    _damage_body(catalogue, tmp_path, *hidden, gone)
+    result = _memory(tmp_path).recall(
+        _agent_actor(),
+        memory.Recall(
+            _SCOPE,
+            "anything",
+            16384,
+            frozenset({TrustClass.VALIDATED}),
+            relevant_only=False,
+        ),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(result, memory.RecallResult)
+    assert result.hits == () and result.omitted == memory_types.RecallOmitted()
+    # Without the filter the one of the other class is counted.
+    assert _recall(tmp_path).omitted.unreadable == 1
+
+
+def test_a_damaged_origin_leaves_its_promoted_fact_readable_and_attributed(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Attribution needs the origin's provenance, not its body."""
+    _seed(tmp_path)
+    (origin,), evidence = _ingest_with_evidence(tmp_path, bodies=("quartz origin",))
+    outcome = _authority(tmp_path).promote(
+        _agent_actor(),
+        PromoteFacts((origin,), evidence, Scope(_SCOPE.realm, ()), None, "checked"),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+    promoted = outcome.value.promotions[0][1]
+    whole = {hit.fact.fact_id: hit for hit in _recall(tmp_path, "quartz").hits}
+    _damage_body(catalogue, tmp_path, origin)
+    (hit,) = _recall(tmp_path, "quartz").hits
+    assert hit.fact.fact_id == promoted
+    assert hit.source_principal_id == whole[promoted].source_principal_id is not None
+    # So does the history of the promoted fact; the origin's own still fails.
+    shown = _memory(tmp_path).history(
+        _agent_actor(),
+        memory_types.History(_SCOPE, promoted, 16384),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(shown, memory_types.MemoryHistory)
+    assert promoted in {fact.fact.fact_id for fact in shown.facts}

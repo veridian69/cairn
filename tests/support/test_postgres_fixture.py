@@ -42,6 +42,7 @@ from psycopg import sql
 
 from support import pg_catalogue
 from support import postgres as pg
+from support.tamper import connect as pg_connect
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 TESTS = REPOSITORY / "tests"
@@ -417,7 +418,7 @@ def test_psycopg_imports_in_the_locked_environment() -> None:
 def test_database_has_the_pinned_server_and_extension(
     postgres_database: pg.PostgresDatabase,
 ) -> None:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         version = connection.execute("SHOW server_version").fetchone()
         extension = connection.execute(
             "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
@@ -432,11 +433,12 @@ def test_two_tests_get_two_databases_and_each_is_dropped(
     inner = _project(
         tmp_path,
         """\
-        import os, pathlib, psycopg
+        import os, pathlib
+        from support.tamper import connect
         OUT = pathlib.Path(os.environ["INNER_OUT"])
 
         def names(server):
-            with psycopg.connect(server.conninfo().reveal()) as connection:
+            with connect(server.conninfo()) as connection:
                 return {row[0] for row in connection.execute(
                     "SELECT datname FROM pg_database")}
 
@@ -477,18 +479,19 @@ def test_four_workers_share_one_container_and_build_the_template_once(
         tmp_path,
         """\
         import json, os, pathlib, subprocess, time
-        import psycopg, pytest
+        import pytest
         from support import postgres as pg
+        from support.tamper import connect
         OUT = pathlib.Path(os.environ["INNER_OUT"])
 
         @pytest.mark.parametrize("n", range(16))
         def test_database(postgres_database, n):
             time.sleep(0.3)
-            with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+            with connect(postgres_database.conninfo()) as connection:
                 identifier = connection.execute(
                     "SELECT system_identifier FROM pg_control_system()"
                 ).fetchone()[0]
-            with psycopg.connect(postgres_database.conninfo("postgres").reveal()) as connection:
+            with connect(postgres_database.conninfo("postgres")) as connection:
                 calls = connection.execute("SELECT count(*) FROM step_calls").fetchone()[0]
             docker = pg.find_docker()
             containers = len(docker.labelled(
@@ -502,13 +505,13 @@ def test_four_workers_share_one_container_and_build_the_template_once(
             }))
         """,
         conftest="""\
-        import psycopg
         from support import postgres as pg
+        from support.tamper import connect
 
         @pg.template_step
         def count(template):
-            with psycopg.connect(
-                template.conninfo("postgres").reveal(), autocommit=True
+            with connect(
+                template.conninfo("postgres"), autocommit=True
             ) as connection:
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS step_calls (at timestamptz)")
@@ -533,28 +536,28 @@ def test_a_failed_template_build_is_never_cloned(
     inner = _project(
         tmp_path,
         """\
-        import psycopg
+        from support.tamper import connect
 
         def test_first(postgres_database):
             pass
 
         def test_second(postgres_database):
-            with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+            with connect(postgres_database.conninfo()) as connection:
                 tables = {row[0] for row in connection.execute(
                     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")}
             assert tables == {"complete"}
         """,
         conftest="""\
         import os, pathlib
-        import psycopg
         from support import postgres as pg
+        from support.tamper import connect
         CALLS = pathlib.Path(os.environ["INNER_OUT"]) / "calls"
 
         @pg.template_step
         def fail_once(template):
             calls = int(CALLS.read_text()) if CALLS.exists() else 0
             CALLS.write_text(str(calls + 1))
-            with psycopg.connect(template.conninfo().reveal()) as connection:
+            with connect(template.conninfo()) as connection:
                 if calls == 0:
                     connection.execute("CREATE TABLE incomplete (id int)")
                     connection.commit()
@@ -595,13 +598,14 @@ def test_the_roles_exist_whichever_creation_path_runs_first(
     inner = _project(
         tmp_path,
         f"""\
-        import json, os, pathlib, psycopg
+        import json, os, pathlib
         from support import pg_catalogue
         from support import postgres as pg
+        from support.tamper import connect
         OUT = pathlib.Path(os.environ["INNER_OUT"])
 
         def test_first({first}, postgres_server):
-            with psycopg.connect(postgres_server.conninfo().reveal()) as connection:
+            with connect(postgres_server.conninfo()) as connection:
                 roles = connection.execute(
                     {_ROLES_QUERY!r}, (list(pg_catalogue.LOGINS.values()),)
                 ).fetchall()
@@ -619,13 +623,14 @@ def test_the_roles_exist_whichever_creation_path_runs_first(
             ))
         """,
         conftest="""\
-        import json, os, pathlib, psycopg
+        import json, os, pathlib
         from support import postgres as pg
+        from support.tamper import connect
         OUT = pathlib.Path(os.environ["INNER_OUT"])
 
         @pg.template_step
         def record(template):
-            with psycopg.connect(template.owner.conninfo().reveal()) as connection:
+            with connect(template.owner.conninfo()) as connection:
                 seen = connection.execute(
                     "SELECT session_user::text, "
                     "(SELECT extname::text FROM pg_extension WHERE extname = 'vector'), "
@@ -667,9 +672,7 @@ def test_each_role_is_created_once_from_a_scram_verifier(
     from cairn.catalogue.pg_migration import Roles, load_pg_migration_set
 
     server = postgres_empty_database
-    with psycopg.connect(
-        server.conninfo(pg.MAINTENANCE_DB).reveal(), autocommit=True
-    ) as c:
+    with pg_connect(server.conninfo(pg.MAINTENANCE_DB), autocommit=True) as c:
         verifiers = c.execute(
             "SELECT rolname::text, rolpassword FROM pg_authid "
             "WHERE rolname = ANY(%s) ORDER BY 1",
@@ -903,7 +906,7 @@ def test_a_clone_is_provisioned_before_the_test_receives_it(
         pg_catalogue.BACKUP: (True, False, False),
         pg_catalogue.NOBODY: (False, False, False),
     }
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         held = {
             role: tuple(
                 connection.execute(
@@ -925,20 +928,18 @@ def test_a_clone_is_provisioned_before_the_test_receives_it(
         postgres_database.app,
         postgres_database.backup,
     ):
-        with psycopg.connect(login.conninfo().reveal()) as connection:
+        with pg_connect(login.conninfo()) as connection:
             assert connection.execute("SELECT session_user::text").fetchone() == (
                 login.user,
             )
-    with pytest.raises(
-        psycopg.OperationalError, match="permission denied for database"
-    ):
-        psycopg.connect(postgres_database.nobody.conninfo().reveal()).close()
+    with pytest.raises(ConnectionError, match="permission denied for database"):
+        pg_connect(postgres_database.nobody.conninfo()).close()
 
 
 def test_the_template_is_built_by_the_runner_as_the_owner_role(
     postgres_database: pg.PostgresDatabase,
 ) -> None:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         owners = connection.execute(
             "SELECT DISTINCT pg_get_userbyid(c.relowner)::text FROM pg_class c "
             "WHERE c.relnamespace::regnamespace::text IN ('cairn', 'cairn_index') "
@@ -952,7 +953,12 @@ def test_the_template_is_built_by_the_runner_as_the_owner_role(
             "SELECT count(*) FROM cairn.catalogue_metadata"
         ).fetchone()
     assert owners == [(pg_catalogue.OWNER,)]
-    assert recorded == [(1, "baseline"), (2, "drop_projection_caches")]
+    assert recorded == [
+        (1, "baseline"),
+        (2, "drop_projection_caches"),
+        (3, "text_hashes"),
+        (4, "activation_guard"),
+    ]
     assert metadata == (0,)
 
 
@@ -970,7 +976,7 @@ def test_the_template_is_built_by_the_runner_as_the_owner_role(
 def test_an_empty_database_holds_nothing_and_takes_its_arrangement(
     postgres_empty_database: pg.PostgresDatabase, owned: bool, create: bool
 ) -> None:
-    with psycopg.connect(postgres_empty_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_empty_database.conninfo()) as connection:
         row = connection.execute(
             "SELECT pg_get_userbyid(datdba)::text, "
             "has_database_privilege(%s, current_database(), 'CREATE'), "
@@ -1977,7 +1983,7 @@ def test_later_innocent(innocent):
     pass
 
 @pytest.mark.postgres
-def test_own_server():
+def test_finds_docker():
     assert isinstance(pg.find_docker(), pg.Docker)
 
 @pytest.mark.postgres
@@ -2060,11 +2066,11 @@ def test_the_gate_requires_a_test_that_ran_on_a_server(
 
 @_BOTH_WAYS
 @pytest.mark.parametrize("available", [False, True], ids=["no docker", "docker"])
-def test_a_test_with_a_server_of_its_own_satisfies_the_gate(
+def test_finding_docker_alone_does_not_satisfy_the_gate(
     tmp_path: Path, workers: tuple[str, ...], available: bool
 ) -> None:
-    """One that finds Docker itself, as the Compose tests do, asks no fixture
-    of this plugin for a server."""
+    """As a test that only renders the Compose files does: one that starts a
+    server of its own says so (``own_server``)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_executable(bin_dir / "docker", f"#!/bin/sh\nexit {int(not available)}\n")
@@ -2073,9 +2079,10 @@ def test_a_test_with_a_server_of_its_own_satisfies_the_gate(
         pg.REQUIRE_ENV: "1",
     }
     inner = _project(tmp_path, _GATE_TESTS, conftest=_FAKE_SERVER)
-    result = _run(inner, *_exactly("own_server"), *workers, extra=extra)
-    assert result.returncode == (0 if available else 1), _output(result)
-    assert _NOT_RUN not in _output(result), _output(result)
+    result = _run(inner, *_exactly("finds_docker"), *workers, extra=extra)
+    # Without Docker the inner test fails, and the status is its own.
+    assert result.returncode == (4 if available else 1), _output(result)
+    assert (_NOT_RUN in _output(result)) == available, _output(result)
 
 
 @_BOTH_WAYS
@@ -2125,7 +2132,7 @@ def test_the_connection_ignores_ambient_libpq_settings(
     monkeypatch.setenv("PGHOSTADDR", "127.0.0.2")
     monkeypatch.setenv("PGSSLMODE", "require")
     server = pg.PostgresServer("127.0.0.1", 5432, "postgres", "p" * 48)
-    settings = psycopg.conninfo.conninfo_to_dict(server.conninfo().reveal())
+    settings = psycopg.conninfo.conninfo_to_dict(server.conninfo().reveal_conninfo())
     assert settings["hostaddr"] == "127.0.0.1"
     assert settings["sslmode"] == "disable"
     assert settings["gssencmode"] == "disable"
@@ -2140,7 +2147,7 @@ def test_the_server_listens_on_loopback_only_and_asks_every_login_for_its_passwo
     TCP login from there must authenticate: initdb's pg_hba.conf would
     trust loopback. A wrong password is refused by the server itself, with
     no ``require_auth`` on the client to do it."""
-    with psycopg.connect(postgres_server.conninfo().reveal()) as connection:
+    with pg_connect(postgres_server.conninfo()) as connection:
         assert connection.execute("SHOW listen_addresses").fetchone() == ("127.0.0.1",)
         row = connection.execute("SHOW max_connections").fetchone()
         assert row is not None

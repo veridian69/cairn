@@ -10,7 +10,6 @@ from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid1, uuid4
 
 import anyio
-import psycopg
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI, Request
@@ -24,6 +23,7 @@ from support.memory_catalogue import hand_over, store_for
 from support.pg_catalogue import Leases
 from support.postgres import PostgresDatabase
 from support.store import catalogue_store
+from support.tamper import connect as pg_connect
 
 import cairn.runtime.composition as composition_module
 from cairn.authority.gate import INTERNAL_ERROR_MESSAGE
@@ -271,7 +271,9 @@ def test_the_registered_routes_are_exactly_the_expected_set(tmp_path: Path) -> N
         # "no new operation" is in tests/transports/mcp/test_mount.py,
         # against the eleven the OpenAPI artefact publishes.
         "/v1/mcp",
-        # The separate memory surface, including its explicit slash refusal.
+        # Its slash form, which only redirects to it.
+        "/v1/mcp/",
+        # The separate memory surface.
         "/memory/v2/diagnose",
         "/memory/v2/remember",
         "/memory/v2/recall",
@@ -296,7 +298,6 @@ def test_the_registered_routes_are_exactly_the_expected_set(tmp_path: Path) -> N
         "/memory/v2/visit-issue",
         "/memory/v2/visit-acknowledge",
         "/memory/v2/mcp",
-        "/memory/v2/mcp/",
     }
 
 
@@ -1551,7 +1552,7 @@ async def test_postgres_store_error_logs_the_statement_caller(
     login = database.app.login()
     store = PostgresStore(login, lease=postgres_leases.lease(login))
     try:
-        with psycopg.connect(database.conninfo().reveal()) as admin:
+        with pg_connect(database.conninfo()) as admin:
             admin.execute("REVOKE SELECT ON cairn.realms FROM cairn_app")
 
         sql = "SELECT 1 FROM realms WHERE realm_id = ?"

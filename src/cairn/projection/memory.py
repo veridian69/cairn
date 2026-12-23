@@ -45,7 +45,7 @@ class MemoryIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         # P-48 as amended: ``limit`` is a fetch bound, not a return cap.
         # This adapter scans its own dictionary, so there is no per-partition
@@ -53,6 +53,8 @@ class MemoryIndex:
         # and reconciliation applies I-82's budget. Slicing here would
         # decide candidate membership in dictionary order, which is the
         # same defect the real adapter carried in ancestry order.
+        # With no cut, no fact takes another's place, so what the caller may
+        # read is left to reconciliation.
         wanted = frozenset(partition_keys)
         needle = query.casefold()
         with self._lock:

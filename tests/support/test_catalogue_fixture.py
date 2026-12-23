@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-import psycopg
 import pytest
 
 from cairn.catalogue import postgres_store
@@ -39,6 +38,7 @@ from support.catalogue_fixture import (
 )
 from support.pg_catalogue import Leases
 from support.store import Unregistered, catalogue_store
+from support.tamper import connect as pg_connect
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
 NOW = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
@@ -159,6 +159,33 @@ def test_threads_that_ask_first_together_get_one_store(catalogue: Catalogue) -> 
 
 
 @pytest.mark.postgres
+def test_no_other_thread_builds_a_store_while_a_lease_is_released(
+    catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One built between the close and the release would hold a lost lease."""
+    catalogue.create("main", INSTANCE_ID, NOW)
+    catalogue.store("main")
+    release = catalogue._leases.release
+    entered: list[bool] = []
+
+    def try_the_lock() -> None:
+        # What ``store`` holds while it builds, asked for by another thread.
+        entered.append(catalogue._building.acquire(blocking=False))
+        if entered[-1]:
+            catalogue._building.release()
+
+    def released(login: Any) -> None:
+        other = threading.Thread(target=try_the_lock)
+        other.start()
+        other.join()
+        release(login)
+
+    monkeypatch.setattr(catalogue._leases, "release", released)
+    catalogue.reopen("main")
+    assert entered == [False]
+
+
+@pytest.mark.postgres
 def test_threads_that_ask_first_together_get_one_lease(
     catalogue: Catalogue, postgres_leases: Leases
 ) -> None:
@@ -276,7 +303,7 @@ def test_a_postgres_store_is_really_cairn_app(catalogue: Catalogue) -> None:
     database = catalogue.database("main")
     with store.read() as connection:
         connection.execute("SELECT instance_id FROM catalogue_metadata").fetchall()
-        with psycopg.connect(database.conninfo().reveal()) as probe:
+        with pg_connect(database.conninfo()) as probe:
             users = probe.execute(
                 "SELECT usename::text FROM pg_catalog.pg_stat_activity "
                 "WHERE datname = %s AND backend_type = 'client backend' "
@@ -295,9 +322,9 @@ def test_the_wrapper_admits_a_blob_column_by_provenance(catalogue: Catalogue) ->
         rows = connection.execute(
             "SELECT version, name, sql_sha256 FROM schema_migrations ORDER BY version"
         ).fetchall()
-    assert len(rows) == 2 and type(rows[0][2]) is bytes
-    # The 26 binary columns exclude the seven UTF-8 text columns.
-    assert len(catalogue._blobs["main"]) == 26
+    assert len(rows) == 4 and type(rows[0][2]) is bytes
+    # The 27 binary columns exclude the seven UTF-8 text columns.
+    assert len(catalogue._blobs["main"]) == 27
 
 
 class _PgResult:
@@ -539,7 +566,7 @@ def test_close_attempts_every_drop_and_raises_the_first_failure(
     finally:
         server.failing.clear()
         built.close()
-    with psycopg.connect(server.public().conninfo().reveal()) as admin:
+    with pg_connect(server.public().conninfo()) as admin:
         left = admin.execute(
             "SELECT datname FROM pg_database WHERE datname = ANY(%s)", (databases,)
         ).fetchall()

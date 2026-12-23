@@ -71,7 +71,9 @@ Rules:
   bodies, query text, credential material, suspected secret text or raw model
   output in readable form. Ingest events do carry unkeyed SHA-256 digests over
   the command (`command_digest`, which covers the fact bodies) and over evidence
-  payloads (`evidence_digest`), so a holder can confirm a guessed body or
+  payloads (`evidence_digest`), and a `cairn.audit/v3` event carries one over
+  the rows its mutation wrote (`custody_digest`, which covers fact bodies and
+  invalidation reasons), so a holder can confirm a guessed body, reason or
   payload by hashing it; short or predictable content is practical to confirm.
   An `idempotency_conflict` event carries no command digest: the secret
   screen need not have read the refused command (22 December 2026).
@@ -90,14 +92,117 @@ Rules:
   The two sets can overlap when both disclosures occur. The event hash uses
   the `cairn.audit/v2` domain followed by a zero byte and the canonical event.
   A read whose event records no referenced fact IDs uses `cairn.audit/v1`.
-  A correction recorded by a superseding `remember` also uses
-  `cairn.audit/v2`: its `parent_mutation_id` is the `mutation_id` of that
-  ingest's event. Catalogue verification counts these linked events on the
-  hash chain and requires the ingest's stored receipt to account for every
+  A correction recorded by a superseding `remember` before v3.3.0 also uses
+  `cairn.audit/v2`, and from v3.3.0 `cairn.audit/v3`: its
+  `parent_mutation_id` is the `mutation_id` of that ingest's event. Catalogue
+  verification counts these linked events on the hash chain and requires the ingest's stored receipt to account for every
   one, so a receipt that omits a correction, or the whole list, fails. A
   version-two event carries both keys: a read has a null `parent_mutation_id`
   and a correction has an empty `referenced_fact_ids`. A correction made by
-  its own request stays `cairn.audit/v1`.
+  its own request has no parent; before v3.3.0 it used `cairn.audit/v1`.
+  `cairn.audit/v3` adds one key to the two of version two: `custody_digest`, a
+  SHA-256 over the assertion, fact and invalidation rows that a mutation wrote
+  and over its stored result. Its event hash uses the `cairn.audit/v3` domain
+  in the same way. Only two kinds of event may carry it, both allowed events
+  on a realm chain: a committed `ingest`, `promote` or `invalidate`, a
+  correction with its `parent_mutation_id` included; and a realm's checkpoint,
+  a `system` event with action `bind-custody` whose only scope is a
+  `target_scope` at the realm root and which lists no affected IDs, because it
+  covers every earlier write of the realm that no event binds. Its reason is
+  `custody_bound`, and it names no principal. A replay, a denial, an error and a
+  read never carry it. A version-three event without a digest, and a version-one
+  or version-two event with one, are invalid, and so is a `bind-custody`
+  system event without one. From v3.3.0 every committed `ingest`, `promote`
+  and `invalidate` is written as version three, in the transaction that
+  writes its rows.
+  The digest covers the ASCII text `cairn.custody/v1`, a zero byte and one
+  line per row: the assertions that the event names, then the facts it names
+  or, for an `invalidate`, their invalidations, each sorted by identity, then
+  the stored result. A line is a JSON object in UTF-8 with sorted keys and no
+  insignificant space, followed by a line feed. In its strings `"` and `\` are
+  escaped with a backslash, U+0008, U+0009, U+000A, U+000C and U+000D as `\b`,
+  `\t`, `\n`, `\f` and `\r`, and the other characters below U+0020 as `\u` and
+  four lowercase hexadecimal digits; every other character stands as itself. A
+  row's object holds every stored column under its own name and as the string
+  or null that is stored, `scope_segments` and `metadata` included, except
+  that a fact has `body_sha256` for `body` and an invalidation `reason_sha256`
+  for `reason`: the lowercase hexadecimal SHA-256 of the stored bytes. The
+  result's object holds `mutation_id`, the `operation` and `result_schema` it is
+  stored under, and `result_sha256`, the same over the stored bytes of the
+  result.
+  A checkpoint's digest has the same form over many writes: those of every
+  committed `ingest`, `promote` and `invalidate` without a digest that precedes
+  it on its realm chain. First come the assertions that any of these events
+  names, then the facts that an `ingest` or `promote` names, then the
+  invalidations that an `invalidate` names, each row once and each kind sorted
+  by identity, then the stored results sorted by `mutation_id`. The events
+  decide what is covered: the checkpoint lists nothing. A row or a stored result
+  that these events name and that was gone when the checkpoint was written has
+  no line.
+  A server's start writes the checkpoints, after its verification has passed
+  and before it serves, on a catalogue in which a realm has such writes. No other
+  command does. All realms are bound in one transaction, which also keeps the
+  hashes of the covered texts. The digests are taken in the snapshot that the
+  verification judged, and that transaction recomputes each from the rows before
+  it commits. If they disagree, or the checkpoint cannot be written,
+  nothing is committed and the start is refused (`custody_checkpoint_failed`).
+  A realm has at most one checkpoint, and one without such writes has none.
+  Verification refuses a second one, one that covers nothing, and one that names
+  a principal or gives another reason (`custody_checkpoint_invalid`). A checkpoint fixes the rows as they were when
+  it was written, at the first start of v3.3.0 or later on that catalogue. It
+  cannot show that a row was unaltered before, only that it has not changed
+  since. A text that was already damaged is bound as it was, so its original
+  bytes are then a change. Until that start, `cairn verify` reports in
+  `unbound_write_count` how many writes no digest covers. The count is not a
+  finding, and after that start it is zero.
+  Catalogue verification, at every start too, recomputes each digest from the
+  rows and refuses one that differs, and an event with a digest of its own that
+  names a row that is gone (`custody_binding_mismatch`). It also refuses a committed `ingest`, `promote`
+  or `invalidate` without a digest that follows an event with one on the same
+  realm chain (`custody_binding_missing`). `cairn verify` names the event of
+  each of these findings in `audit_event`, by `chain_kind`, `chain_identity` and
+  `sequence`. These checks run after the others, so a change that an earlier
+  check finds is refused under that check's code. A stored result that is gone,
+  for example, is `idempotency_invalid` for an `ingest` or a correction that a
+  superseding ingest recorded, `custody_invalidation_unaccounted` for any other
+  `invalidate` and `proposal_integrity_invalid` for a `promote`, or
+  `foreign_key_failed` where a session or a proposal decision refers to it. The
+  transaction that writes a digest also keeps the SHA-256 of each body and
+  reason that the digest covers, in the append-only table `cairn.text_hashes`.
+  When a digest differs, verification puts the kept hash in the place of each
+  covered text that is not valid UTF-8, and of no other, and compares again. If
+  the digest then agrees, those texts are the only change to the rows and the
+  stored results that the digest covers: this stops no start, and `cairn verify` reports
+  `stored_text_unreadable`. If it still differs, or no hash was kept, the event
+  is refused as `custody_binding_mismatch`. So one damage of a text is not told
+  from another, but the text is reported either way. `cairn verify` and a restore also
+  require the table to hold exactly the hashes that the digests prove. One that
+  is missing, is wrong or belongs to a text that no digest covers is
+  `custody_text_hash_invalid`, which names the rows in `text_hashes`; it stops
+  no start, and accepting unreadable texts does not accept it. A write leaves a
+  row that is already there as it is, and verification then judges it. The rows
+  of older events have neither a digest nor kept hashes until the checkpoint.
+  Only `cairn verify`, a start, a restore and the scope-index rebuild compare
+  digests; reads and replays do not. The digest covers no other table. Of those,
+  verification compares sessions, proposals and recorded disagreements with
+  their own events, compares the scope index with the events, and binds each
+  derived descriptor by its own event and an author's descriptor by the ingest's
+  stored result. It checks evidence records, payload copies, the outboxes,
+  principals, credentials and grants only for legal values and for agreement
+  with each other, except that an accepted proposal's event also names the
+  digest of its evidence. It does not check the projection caches.
+  The published `AuditEvent` schema states every rule of the event value that
+  a JSON Schema can. Its patterns are ECMA-262 expressions, as JSON Schema
+  specifies: a validator whose `$` also matches before a final line feed, as
+  Python's does, accepts such a line feed where Cairn's parser refuses it. A
+  document that satisfies it is a canonical event only if
+  these also hold, and Cairn's parser alone checks them: each identity array
+  is sorted; `recorded_at` is a real date and time; `parent_mutation_id`
+  differs from the event's own `mutation_id`; a checkpoint's `target_scope`
+  names its own chain's realm; and the bytes are the canonical form, with
+  sorted, unrepeated keys, no insignificant space and integers written as
+  integers. Whether hashes and sequences link into a chain is a matter for
+  catalogue verification.
 - Workload grants require `expires_at`; human grants may omit it but remain
   revocable. Grant expiry is checked on every request and fails closed.
   Credential expiry may be earlier but never extends the grant. Expired and
@@ -382,6 +487,28 @@ From v3.2.0:
   `idempotency_conflict`, and no digest of it is recorded. A refused request
   stores nothing, so its repeat is checked afresh.
 
+From v3.3.0:
+
+- The edges of a `recall` excerpt move to sentence, paragraph or list line
+  boundaries near them; the memory surface's `recall`, below, gives the rule. No field, hit,
+  order or `omitted` count changes.
+- A path with a trailing slash is an unknown path and answers HTTP 404, with
+  the `not_found` failure under `/v1` and `/memory/v2`. It
+  used to answer 307, before authentication, with a `Location` built from the
+  request's `Host`. The one exception is `/v1/mcp/`, which still answers 307,
+  now with the fixed `Location` `/v1/mcp`.
+- On both MCP endpoints an `Accept` header that does not list
+  `application/json`, or, on any method but `initialize`, an
+  `MCP-Protocol-Version` that is not supported, is `invalid_request` with rule
+  `invalid_value` and the header's name as `field_path`, in a JSON-RPC error
+  with HTTP 400 and the request's own `id`. The submitted value is not
+  repeated. The first used to answer 406, and neither carried a Cairn failure.
+
+`suggest` takes exactly one input: `observation` (1 to 4096 UTF-8 bytes) or
+`fact_ids` (1 to 8 different identities). With both or neither it is
+`invalid_request` with `field_path` `body`, although the schema marks each of
+them optional. An empty `fact_ids` counts as not sent.
+
 The memory surface's `remember` may supersede in the same call. Each item of
 `facts` may carry `supersedes`, the identities (at most 100 in the call, none
 named twice) of facts the new fact replaces, and optionally
@@ -530,9 +657,10 @@ naming exactly that result's assertion and facts. It requires every
 a record exactly, every record to have its row, and `fact_descriptors` row
 content to obey the bounds above.
 So a row is bound to the ingest whose hash-chained event names its fact.
-The digest itself lives in the stored result, which is not hash-chained:
-a writer able to rewrite a fact's row and its own ingest's
-stored result consistently is not detected. It requires every
+The digest itself lives in the stored result, which the `custody_digest` of
+the ingest's event covers. An ingest from before v3.3.0 has none, so there a
+writer able to rewrite a fact's row and its own ingest's stored result
+consistently is not detected. It requires every
 `fact_derived_descriptors` row to name a known recipe, hold a legal
 descriptor and be bound by exactly one `derive-descriptors` event of its
 fact's realm, at the realm's root scope and the row's `recorded_at`,
@@ -554,7 +682,7 @@ Every other hit comes in the body form, exactly as before. The two forms are
 closed and exclusive: a hit carries `body`, or `excerpt` with `body_bytes`,
 never both and never neither. `text` is the body's bytes from `start` to
 `end`, at most `max_hit_bytes` of them, and never splits a UTF-8 sequence. It
-is chosen in two steps:
+is chosen in three steps:
 
 1. Among windows of whole whitespace-separated words that fit the cap, the one
    holding the most distinct content tokens of the query, the earliest on a
@@ -569,14 +697,36 @@ is chosen in two steps:
    the last character boundary within the cap, so the excerpt ends inside
    that word. A body of whitespace only yields its opening bytes, cut the
    same way, so the excerpt is whitespace.
+3. From v3.3.0, the edges of a window chosen in step 1 move to boundaries near
+   them. From a given start, the end takes in the following words that fit the
+   window's length and its size as canonical JSON, then moves back to the last
+   boundary within a quarter of the window's length; the end of the body's last
+   word is one. The start stays when the window opens with the body's first word.
+   Otherwise it moves forward, by at most the same quarter, to the first
+   boundary from which the end finds one too, or else to the first boundary;
+   its own place counts if it is one. An edge with no boundary that near stays
+   between words. No move drops a content token of the query that the window
+   holds.
+
+A boundary is a gap between two words that holds a blank line, or a line break
+before a line opening with `-`, `*`, `#`, `>` or `|`, or that follows a word
+ending in `!`, `?` or a full stop with at least four characters before it, when
+the next word starts with neither a lowercase letter nor a digit; brackets,
+quotes and emphasis marks around the word are left aside. So "25. Oktober",
+"z. B." and "v2.0.3" hold none, nor does a semicolon or an ordinary line break;
+a longer abbreviation before a capital, as in "Prof. Lang", is taken for one.
+An edge at a boundary does not say that the excerpt is complete: a negation or
+a warning can stand before or after it. Compare `start` and `end` with 0 and
+`body_bytes`, and read the whole fact before relying on what a cut may hide.
 
 A request without `max_hit_bytes` receives every hit with its whole body,
 exactly as before. Ranking does not depend on `max_hit_bytes`. The byte
-budget counts each hit as returned,
-excerpt and all, and a hit that does not fit is still skipped while
-lower-ranked hits that fit are returned. An excerpt changes a hit's size by
-the JSON-encoded body bytes it leaves out against the fields it adds
-(`excerpt` with its offsets, and `body_bytes`), so a cap can increase or
+budget admits each hit, excerpt and all, by its size before step 3, so moving
+the edges changes neither which hits are returned nor `omitted`;
+`budget_consumed` counts the hits as returned. A hit that does not fit is still
+skipped while lower-ranked hits that fit are returned. An excerpt changes a
+hit's size by the JSON-encoded body bytes it leaves out against the fields it
+adds (`excerpt` with its offsets, and `body_bytes`), so a cap can increase or
 decrease how many hits fit.
 
 To read an excerpted fact whole, call `history` with its `fact_id`. `history`
@@ -606,6 +756,46 @@ brief records, so more of them fit; ranking and eligibility do not depend on
 `detail`. Every `intent` works with it. `recall-page`, `history` and `suggest`
 do not accept `detail` and refuse it as `invalid_request`. A request without
 `detail` gets the same bytes as before.
+
+`source_principal_ids`, from v3.3.0 on `recall` and on the first page of
+`recall-page`, keeps only facts by the listed authors (Operator's ruling, 23
+December 2026). It takes at most 16 distinct principal identities: enough for
+the people and agents one question is about, and small enough to hold with
+every page's snapshot. A malformed or repeated identity, a longer list and an
+explicit null are refused as `invalid_request`; an empty list, like an empty
+`trust_filters`, allows every author. Only identities match: nothing matches a
+name or label, and no memory operation turns one into an identity. A fact's
+author is its `source_principal_id`, which for a promoted fact is the principal
+whose assertion it came from, not the one who promoted it.
+
+- The filter uses the rule by which a hit shows `source_principal_id`: a fact
+  whose assertion the caller may not see has no known author and matches no
+  list. An unknown identity, one that has written nothing the caller may read
+  and one whose assertions are hidden from the caller give the same empty
+  answer, with the same `omitted`, warnings and codes, and the same audit
+  event but for its identities, time and place in the chain. The filter is not
+  recorded in that event.
+- It is applied to the facts the caller may read before the vector list is cut
+  to its 256 places, before every other list and statistic and before the byte
+  budget, so another author's fact takes no place. Wherever this section says
+  that facts pass `trust_filters`, they pass `source_principal_ids` too, with
+  one exception: the database still computes a distance for the readable facts
+  of other authors.
+- It is about who wrote the fact that is returned. A predecessor shown in
+  `history` intent must be by a listed author itself, and is shown only if its
+  successor is a hit, so only if a listed author wrote that too. Like
+  `trust_filters`, the filter is applied to the 128 lowest identities among the
+  facts a hit replaced (below), so a listed author's fact past them is not
+  shown. `supersedes` still names other authors' facts. `disagreements` and
+  `resolutions` are returned as without the filter, by the hits returned: one
+  between a returned fact and one that is not is left out, and the hit's flags
+  say that there is more. Folding joins facts of one author only, so the filter changes what is
+  folded only by leaving other authors out. `lookup` puts the listed authors'
+  identifier matches first.
+- The cursor of `recall-page` holds the filter, and a continuation that sends
+  the field is refused as for `trust_filters`. Each page decides visibility
+  again: a fact whose author the caller may no longer see is left out.
+- `history`, `suggest` and the session operations do not accept it.
 
 Every `recall` response carries `omitted`, counted over eligible facts: those
 in scope that the caller may read and that pass `trust_filters` and
@@ -655,6 +845,14 @@ them, so no predecessor is left out at it. A fact left out at the bound is in
 `not_returned` and does not set `budget_exhausted`. Read it with `recall-page`:
 a larger budget does not bring it back, nor does a `recall` without
 `max_hit_bytes`, whose budget the whole bodies ranked above it fill first.
+`unreadable`, from v3.3.0 and present only when it is above 0, counts facts
+left out because their stored body is not valid UTF-8, which only damage to
+the store causes. It covers those that are in scope and that the caller may
+read, by clearance, `trust_filters`, `source_principal_ids` and time; whether they match the query is
+not known, so they are not eligible facts, `relevant_only` does not change the
+count, and no other count includes them. No request brings them back, and
+`history` of such a fact fails with `internal_error`; `cairn verify` names it.
+A predecessor whose body cannot be read is not shown and not counted.
 The counts and the score cover only facts the caller may read. A predecessor shown in
 `history` intent (below) is disclosed but is not an eligible fact: no counter
 includes it, and one that does not fit the budget is not shown and sets
@@ -753,6 +951,52 @@ word counts when a grading semantic source answered; otherwise a content
 token does. The filter is therefore broad:
 the ranking and the byte budget decide what a caller sees. `relevance_score` is the displayed
 score in [0, 1], and it does not rise down the hits of a `recall` response.
+It is relative to the best hits of this request, is not
+comparable between queries, and is no sign that an answer is stored.
+
+Response time is a known limit: it can tell a caller something about facts it
+may not read. From v3.3.0 recall's semantic scoring computes a distance only
+for facts that pass clearance, `trust_filters` and time. The database still reads the
+rows of the others at the requested scope and its ancestors, which is far
+cheaper: 300,000 of them added about 13 ms, where the distances had passed the
+database's 5-second statement limit and so set `semantic_degraded`. An extreme
+number, a slow disk or a busy server can still do that. Two larger effects
+remain. The figures are single measurements with synthetic facts on one
+development machine with PostgreSQL 17; take them as orders of magnitude.
+
+- Recall loads every fact at the requested scope and its ancestors, and only
+  then drops those the caller may not read. A caller who times its requests
+  can estimate how many there are. A recall over 1,000
+  readable facts took about 75 ms alone, 0.2 s beside 10,000 unreadable facts
+  and 1.8 s beside 100,000. `retrieve` loads them too, for its word search:
+  over 1,000 readable facts it took about 0.04 s alone and 1.9 s beside
+  100,000 unreadable facts. Its vector search picks candidates only among
+  facts that pass clearance, `trust_filters` and `as_of`, so the others take
+  no place in the answer, but it still reads them and the database may compute
+  a distance for some. That search uses the clearance the caller had when the
+  request was admitted. If the clearance drops before the answer is built,
+  nothing above the new one is disclosed, but such facts may have taken places
+  from readable ones; if it rises, the vector search finds the newly readable
+  facts from the next request.
+- All realms of a server share two in-memory caches, one of the words of fact
+  bodies and one of the ranking data derived from facts, each with one byte
+  budget. Heavy recall in one realm can evict another realm's entries and slow
+  its next recall, which shows that someone else was active: it took 0.28 s instead
+  of 0.14 s over 1,000 readable facts, and 0.62 s instead of 0.25 s over 3,000.
+  The first cache also serves a text that is identical in two realms, which
+  saved about 40 microseconds for each such text.
+
+`source_principal_ids` adds no effect of its own: the same rows are read
+whichever identities are listed, and whether the caller may see an author is
+decided before the list is compared, so an unknown identity and a hidden
+author take the same work. An answer with hits takes longer to build than an
+empty one, which says no more than the hits do.
+
+If the number of restricted facts is itself sensitive, keep them at a scope
+that the other readers do not request, rather than separating them by
+classification alone. If realms must not notice each other's activity, run a
+separate Cairn instance for each, with its own PostgreSQL server. Instances on
+one host still compete for its processor and disk.
 
 `recall-page` takes no `intent` and reads the query by the fixed rules
 above. It folds nothing and shows no predecessors. The request and response
@@ -766,12 +1010,18 @@ that each fact it lists is still readable by the caller.
 A record larger than its budget is refused with `page_budget_too_small` and
 its `minimum_budget`. It freezes at most 4,096 eligible facts:
 `selection_complete` false means more were eligible, and those beyond the
-first 4,096 cannot be paged. Rewording the query does not reduce eligibility
-when `relevant_only` is false, since every fact in scope is then eligible.
+first 4,096 cannot be paged; from v3.3.0 it is also false when a fact was
+left out because its stored body cannot be read (`unreadable` in `recall`'s
+`omitted`), which no narrower request changes. If the body was damaged after
+the first page, the page that passes over the fact says so. Rewording the query does not
+reduce eligibility when `relevant_only` is false, since every fact in scope is
+then eligible.
 To try to narrow it, repeat the first page's request at the same scope without the
 cursor and change one thing only: set `relevant_only` true if it was false;
 or, to narrow by trust, drop at least one of the trust classes already
-allowed while keeping at least one. That is a fresh search with a stricter
+allowed while keeping at least one; or name fewer authors in
+`source_principal_ids` while keeping at least one, or some if none was named
+(an empty list allows every author). That is a fresh search with a stricter
 filter: on `fused/v2` a token's 20 percent limit is counted over the facts
 allowed, so the eligible set can shrink, stay the same or grow. Keep `trust_filters` as it
 was otherwise:

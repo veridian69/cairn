@@ -145,7 +145,14 @@ class IndexAdapter(Protocol):
     ) -> FactProjected | ProjectionFailed: ...
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        *,
+        classifications: frozenset[Classification],
+        trust: frozenset[TrustClass],
+        at: datetime,
     ) -> tuple[UUID, ...]:
         """Candidate fact identities only.
 
@@ -167,6 +174,12 @@ class IndexAdapter(Protocol):
         the realm root starve the request's own scope. This paragraph
         exists because its absence let exactly that ship through two
         reviews.
+
+        ``classifications``, ``trust`` and ``at`` are what the caller may
+        read: its clearance, its trust filters and the time asked about. An
+        adapter that cuts at ``limit`` makes the cut over such facts alone,
+        so that no other fact takes a place. Reconciliation still decides
+        what is disclosed.
 
         ``QueryEmbeddingError`` identifies failure to embed the query so
         PostgreSQL Retrieve can continue with the catalogue and Attic.

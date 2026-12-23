@@ -10,8 +10,9 @@ of its kind's allowlisted forms before any statement runs: a step may also
 CREATE TABLE statements must name exactly the tables its manifest entry
 declares, and none of ``PROTECTED_TABLES``; no step statement may index,
 trigger on, insert into or reference a protected table
-(``_step_targets``). After every pending version is recorded the runner
-compares the live definition with the head's pin once more
+(``_step_targets``), except in one step, known by its exact bytes
+(``_ACTIVATION_GUARD_STEP``). After every pending version is recorded the
+runner compares the live definition with the head's pin once more
 (``_check_head``). The grammar lets a step drop a
 table that holds data: the review of the step, not the grammar, decides
 whether that data may go.
@@ -50,16 +51,17 @@ a table's row type) is detected.
 
 What a step's own code can do. A step may create functions, and indexes,
 triggers, CHECKs and DEFAULTs that call them. The load-time rules refuse a
-step statement that names a protected table, but they read statements, not
-function bodies. An expression or partial index on an existing table runs
-the step's function over every row while the index is built, inside the
-migration, and that function can write any table the owner role may write,
-the history included: the definition digest covers no data, so no check
-here sees it. A trigger, CHECK or DEFAULT on a step's own table can do the
-same later, while serving. This was demonstrated in review (a forged
-history row through an index expression, 17 December 2026) and accepted:
-it is bounded by the review of each step, which must read every function
-body and every expression the step adds, not by this module.
+step statement that names a protected table (``_ACTIVATION_GUARD_STEP``
+aside), but they read statements, not function bodies. An expression or
+partial index on an existing table runs the step's function over every row
+while the index is built, inside the migration, and that function can write
+any table the owner role may write, the history included: the definition
+digest covers no data, so no check here sees it. A trigger, CHECK or
+DEFAULT on a step's own table can do the same later, while serving. This
+was demonstrated in review (a forged history row through an index
+expression, 17 December 2026) and accepted: it is bounded by the review of
+each step, which must read every function body and every expression the
+step adds, not by this module.
 
 The definition comparison trusts PostgreSQL's deparsers and the type I/O
 routines they invoke, including routines for installed types referenced by
@@ -570,7 +572,8 @@ def _entry(
     statements = split_statements(decode_migration_sql(sql, PgMigrationError))
     if tables is not None:
         _check_step_tables(statements, tables)
-        _check_targets(statements)
+        if (version, name, digest) != _ACTIVATION_GUARD_STEP:
+            _check_targets(statements)
     return PgMigration(version, name, resource, sha256, statements, kind, after, tables)
 
 
@@ -580,7 +583,8 @@ def _entry(
 # read, and the tables the lease and the start-up preflight read before or
 # while a catalogue is judged. A step that replaced one could leave a
 # catalogue no later run can place (its history gone), or one start-up
-# reads differently. A change to one is a new baseline, not a step.
+# reads differently. A change to one is a new baseline, not a step, with the
+# one exception below.
 PROTECTED_TABLES: Final = frozenset(
     {
         "cairn.schema_migrations",
@@ -590,6 +594,19 @@ PROTECTED_TABLES: Final = frozenset(
         "cairn.catalogue_metadata",
         "cairn.audit_heads",
     }
+)
+
+# The one step that may act on a protected table: its version, its name and
+# the SHA-256 of its bytes. It adds the trigger that lets only the owner of
+# the activation receipt's table insert a receipt. A new baseline would not
+# bring that to the catalogues that exist, and the trigger changes nothing the
+# runner or start-up reads. Naming the bytes, not a form of statement, admits
+# nothing else: a step that differs in its trigger, function or place is held
+# to the rule. Do not add another entry: it is not a precedent.
+_ACTIVATION_GUARD_STEP: Final = (
+    4,
+    "activation_guard",
+    "a862e79529e80e2d6feaa36dbb84318a681d947c71d7df3b1b49d11379b28667",
 )
 
 
@@ -662,7 +679,8 @@ def _check_targets(statements: tuple[Statement, ...]) -> None:
     """No step statement acts on or attaches to a ``PROTECTED_TABLES``
     table (``_step_targets``): ``forbidden_migration_sql`` at load, before
     anything connects. The baseline, which makes these tables, their
-    triggers and their first rows, is not held to this. A test seam."""
+    triggers and their first rows, is not held to this, nor is
+    ``_ACTIVATION_GUARD_STEP``. A test seam."""
     for statement in statements:
         if _step_targets(statement.tokens) & PROTECTED_TABLES:
             raise PgMigrationError("forbidden_migration_sql")
@@ -2022,12 +2040,21 @@ class Extension:
     vector_type: int
 
 
+def valid_extension_schema(name: str) -> bool:
+    """A schema name pgvector may have: ``[a-z_][a-z0-9_]{0,62}``, and
+    neither a Cairn schema, ``information_schema`` nor a ``pg_`` name."""
+    return (
+        _EXTENSION_SCHEMA.match(name) is not None
+        and name not in _RESERVED_SCHEMAS
+        and not name.startswith("pg_")
+    )
+
+
 def sound_extension(rows: list[Any]) -> Extension | None:
     """The extension's place from ``EXTENSION_STATE``'s rows, or None
     unless every rule holds: exactly one ``vector``, at
-    ``EXTENSION_VERSION``, with its member type; a schema name matching
-    ``[a-z_][a-z0-9_]{0,62}`` that is neither a Cairn schema,
-    ``information_schema`` nor a ``pg_`` name; no CREATE on it for the
+    ``EXTENSION_VERSION``, with its member type; a schema name that
+    ``valid_extension_schema`` accepts; no CREATE on it for the
     application role or PUBLIC; and nothing in it but pgvector."""
     if len(rows) != 1:
         return None
@@ -2035,9 +2062,7 @@ def sound_extension(rows: list[Any]) -> Extension | None:
     if (
         version != EXTENSION_VERSION
         or vector is None
-        or not _EXTENSION_SCHEMA.match(schema)
-        or schema in _RESERVED_SCHEMAS
-        or schema.startswith("pg_")
+        or not valid_extension_schema(schema)
         or (app_create, public_create, foreign) != ("false", "false", "0")
     ):
         return None

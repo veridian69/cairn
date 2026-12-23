@@ -33,6 +33,9 @@ from cairn.client.types import ConnectionDiagnostics
 
 type Fact = Mapping[str, object]
 type Style = Literal["normal", "selected", "header", "status", "dim"]
+# Colour is a second, optional channel: a terminal without colour ignores it,
+# and what a tone says is also in the line's text.
+type Tone = Literal["validated", "failed", "warn", "mark", "error", "confirm"]
 type Mode = Literal[
     "list",
     "detail",
@@ -67,6 +70,11 @@ _INPUT_LIMITS: dict[str, int] = {
 MAX_AUTO_PAGES = 10
 FILTERS: tuple[str, ...] = ("all", "candidate", "validated")
 _MARKERS = {"candidate": "[C]", "validated": "[V]", "failed-approach": "[F]"}
+# A candidate, the ordinary case, keeps the terminal's own colour.
+_TRUST_TONES: dict[str, Tone] = {
+    "validated": "validated",
+    "failed-approach": "failed",
+}
 _ESCAPED = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
@@ -147,6 +155,9 @@ def scope_label(value: object) -> str:
 class Line:
     text: str
     style: Style = "normal"
+    tone: Tone | None = None
+    # The text starts with the "* " mark, which takes its own tone.
+    marked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,9 +458,12 @@ def _wrapped(lines: list[Line], width: int) -> list[Line]:
     for line in lines:
         text = sanitise(line.text)
         if sum(cell_width(c) for c in text) <= width:
-            output.append(Line(text, line.style))
+            output.append(Line(text, line.style, line.tone, line.marked))
         else:
-            output.extend(Line(part, line.style) for part in wrap(text, width))
+            output.extend(
+                Line(part, line.style, line.tone, line.marked)
+                for part in wrap(text, width)
+            )
     return output
 
 
@@ -619,6 +633,19 @@ class BrowseController:
         return [p for p in self.proposal_rows if p.state == "pending"]
 
     @property
+    def message(self) -> str:
+        return self._message
+
+    @message.setter
+    def message(self, text: str) -> None:
+        self._message, self.message_failed = text, False
+
+    def _fail(self, text: str) -> None:
+        """A message that reports an error or an unresolved write."""
+        self.message = text
+        self.message_failed = True
+
+    @property
     def body_height(self) -> int:
         return max(1, self.height - 3)
 
@@ -649,7 +676,7 @@ class BrowseController:
         try:
             page = await self.backend.page(self.query, None)
         except BrowseFailure as failure:
-            self.message = f"recall-page failed: {failure.code}"
+            self._fail(f"recall-page failed: {failure.code}")
             return
         self._accept(page)
         await self._ensure(0)
@@ -669,7 +696,7 @@ class BrowseController:
                 page = await self.backend.page(None, self.cursor)
             except BrowseFailure as failure:
                 self.cursor = None
-                self.message = (
+                self._fail(
                     "listing snapshot expired; press r to start again"
                     if failure.reason == "continuation_unavailable"
                     else f"recall-page failed: {failure.code}; press r to start again"
@@ -687,7 +714,7 @@ class BrowseController:
             page = await self.backend.proposals(None)
         except BrowseFailure as failure:
             self.proposal_error = failure.code
-            self.message = f"proposal-list failed: {failure.code}"
+            self._fail(f"proposal-list failed: {failure.code}")
             return
         self._accept_proposals(page)
         await self._ensure_proposals(0)
@@ -710,7 +737,7 @@ class BrowseController:
                 page = await self.backend.proposals(self.proposal_cursor)
             except BrowseFailure as failure:
                 self.proposal_cursor, self.proposal_incomplete = None, True
-                self.message = (
+                self._fail(
                     f"proposal-list failed: {failure.code}; press r to start again"
                 )
                 return
@@ -865,7 +892,7 @@ class BrowseController:
         try:
             window = await self.backend.evidence(evidence_id, start)
         except BrowseFailure as failure:
-            self.message = f"evidence-window failed: {failure.code}"
+            self._fail(f"evidence-window failed: {failure.code}")
             return False
         self.mode, self.window, self.scroll = "evidence", window, 0
         self.window_starts.append(start)
@@ -954,7 +981,7 @@ class BrowseController:
         try:
             current = await self.backend.proposal(listed.proposal_id)
         except BrowseFailure as failure:
-            self.message = f"proposal-read failed: {failure.code}"
+            self._fail(f"proposal-read failed: {failure.code}")
             return
         self.mode, self.proposal, self.scroll = "proposal", current, 0
 
@@ -984,7 +1011,7 @@ class BrowseController:
             self.suggestions = await self.backend.suggest(UUID(str(fact["fact_id"])))
         except BrowseFailure as failure:
             self.suggestions_error = failure.code
-            self.message = f"suggest failed: {failure.code}"
+            self._fail(f"suggest failed: {failure.code}")
 
     def _suggestions_key(self, key: str) -> None:
         self.message = ""
@@ -1003,7 +1030,7 @@ class BrowseController:
             connection = await self.backend.diagnose()
         except BrowseFailure as failure:
             self.connection_error = failure.code
-            self.message = f"diagnose failed: {failure.code}"
+            self._fail(f"diagnose failed: {failure.code}")
             return
         self.connection, self.connection_error = connection, None
         permissions = connection.permissions
@@ -1043,7 +1070,7 @@ class BrowseController:
         except BrowseFailure as failure:
             # A failed read never leaves an older status looking current.
             self.session_status, self.session_error = None, failure.code
-            self.message = f"status failed: {failure.code}"
+            self._fail(f"status failed: {failure.code}")
             return
         self.session_error = None
 
@@ -1285,7 +1312,7 @@ class BrowseController:
         else:
             return False
         self.mode, self.scroll = "outcome", 0
-        self.message = (
+        self._fail(
             f"an earlier {label} outcome is unknown; resolve it before starting another"
         )
         return True
@@ -1492,7 +1519,7 @@ class BrowseController:
             try:
                 current = await self.backend.proposal(listed.proposal_id)
             except BrowseFailure as failure:
-                self.message = f"proposal-read failed: {failure.code}; nothing was sent"
+                self._fail(f"proposal-read failed: {failure.code}; nothing was sent")
                 return
             if self.attempt_return == "proposal":
                 self.proposal = current
@@ -1552,7 +1579,10 @@ class BrowseController:
             self._confirm_lines() if self.mode == "confirm" else self._outcome_lines()
         )
         if self.mode == "outcome" and self.message:
-            lines = [Line(self.message, "status"), *lines]
+            lines = [
+                Line(self.message, "status", "error" if self.message_failed else None),
+                *lines,
+            ]
         return _wrapped(lines, self.width - 1)
 
     async def _confirm_key(self, key: str) -> None:
@@ -1740,10 +1770,50 @@ class BrowseController:
 
     def _row(self, fact: Fact) -> str:
         marker = _MARKERS.get(str(fact.get("trust")), "[?]")
+        marker += "!" if self._warned(fact) else ""
         recorded = _text(fact, "recorded_at")[:16].replace("T", " ")
         ancestor = "" if scope_key(fact["scope"]) == scope_key(self.scope) else "^ "
         marked = "* " if self._same(fact, self.marked) else ""
         return f"{marked}{marker} {recorded} {ancestor}{_first_line(fact.get('body'))}"
+
+    @staticmethod
+    def _warned(fact: Fact) -> bool:
+        return (
+            fact.get("invalidated_at") is not None
+            or fact.get("has_disagreement") is True
+        )
+
+    def _row_line(self, fact: Fact, selected: bool) -> Line:
+        tone = _TRUST_TONES.get(str(fact.get("trust")))
+        if self._warned(fact):
+            tone = "warn"
+        return Line(
+            self._row(fact),
+            "selected" if selected else "normal",
+            tone,
+            self._same(fact, self.marked),
+        )
+
+    def _correct_hint(self, width: int) -> list[Line]:
+        """x names no replacement; say where superseded_by comes from."""
+        if (
+            self.input_kind != "reason"
+            or self.reason_for != "correct"
+            or self.draft_other is not None
+        ):
+            return []
+        marked = self.marked
+        if marked is not None and not self._same(marked, self.fact):
+            hint = (
+                "X instead sets superseded_by to the marked fact "
+                f"{_text(marked, 'fact_id')[:8]}."
+            )
+        else:
+            hint = (
+                "To set superseded_by, press Esc, mark the replacement with m "
+                "and press X on this fact."
+            )
+        return [Line(part, "dim") for part in wrap(f"Hint: {hint}", width)]
 
     def _write_header(self, write: WriteAttempt) -> str:
         confirm = self.mode == "confirm"
@@ -1842,7 +1912,10 @@ class BrowseController:
             Line(
                 f"valid_from: {_text(fact, 'valid_from')}   valid_to: {_text(fact, 'valid_to')}"
             ),
-            Line(f"invalidated_at: {_text(fact, 'invalidated_at')}"),
+            Line(
+                f"invalidated_at: {_text(fact, 'invalidated_at')}",
+                tone="warn" if fact.get("invalidated_at") is not None else None,
+            ),
             Line(
                 f"derived_from: {_text(fact, 'derived_from')}   promoted_by: {_text(fact, 'promoted_by')}"
             ),
@@ -1852,7 +1925,8 @@ class BrowseController:
                 + ("none" if evidence is None else f"{evidence} (press e to open)")
             ),
             Line(
-                f"has_disagreement: {_text(fact, 'has_disagreement')}   context incomplete: {_text(fact, 'disagreement_context_incomplete')}"
+                f"has_disagreement: {_text(fact, 'has_disagreement')}   context incomplete: {_text(fact, 'disagreement_context_incomplete')}",
+                tone="warn" if fact.get("has_disagreement") is True else None,
             ),
             Line(""),
             Line("Body (untrusted text):", "header"),
@@ -1881,7 +1955,8 @@ class BrowseController:
                 Line(
                     f"  fact {_text(item, 'fact_id')} {_text(item, 'trust')} "
                     f"recorded {_text(item, 'recorded_at')} invalidated {_text(item, 'invalidated_at')}: "
-                    f"{_first_line(item.get('body'))}"
+                    f"{_first_line(item.get('body'))}",
+                    tone="warn" if self._warned(item) else None,
                 )
             )
         for item in cast(tuple[Fact, ...], history.get("corrections", ())):
@@ -2566,7 +2641,7 @@ class BrowseController:
         stage = Line(f"last confirmed stage: {_optional(outcome.stage)}")
         if outcome.status not in _OPEN and write.key in self.unresolved_writes:
             return [
-                Line(f"Retry did not complete ({failure}).", "header"),
+                Line(f"Retry did not complete ({failure}).", "header", "error"),
                 Line(
                     "The earlier outcome is still unknown; nothing is reported "
                     f"as {done}. Recovery identities:"
@@ -2623,7 +2698,7 @@ class BrowseController:
             ]
         if outcome.status == "refused":
             lines = [
-                Line(f"{title} refused by Cairn ({failure}).", "header"),
+                Line(f"{title} refused by Cairn ({failure}).", "header", "error"),
                 stage,
                 Line(f"Nothing is reported as {done}."),
             ]
@@ -2632,7 +2707,7 @@ class BrowseController:
             return lines
         if outcome.status == "failed":
             lines = [
-                Line(f"{title} not completed ({failure}).", "header"),
+                Line(f"{title} not completed ({failure}).", "header", "error"),
                 stage,
                 Line(f"No receipt was returned; nothing is reported as {done}."),
             ]
@@ -2648,7 +2723,7 @@ class BrowseController:
             return lines
         resume = isinstance(write, (RememberAttempt, ResumeAttempt))
         return [
-            Line(f"{title} outcome unknown ({failure}).", "header"),
+            Line(f"{title} outcome unknown ({failure}).", "header", "error"),
             Line("The request may have reached Cairn."),
             Line(f"Nothing is reported as {done}, and nothing is reported as failed."),
             stage,
@@ -2788,7 +2863,7 @@ class BrowseController:
         done = _WRITE_DONE[write.operation]
         if outcome.status != "uncertain" and write.key in self.unresolved_writes:
             return [
-                Line(f"Retry did not complete ({failure}).", "header"),
+                Line(f"Retry did not complete ({failure}).", "header", "error"),
                 Line(
                     "The earlier outcome is still unknown; nothing is reported "
                     f"as {done}. Recovery identities:"
@@ -2828,12 +2903,12 @@ class BrowseController:
             ]
         if outcome.status == "refused":
             return [
-                Line(f"{title} refused by Cairn ({failure}).", "header"),
+                Line(f"{title} refused by Cairn ({failure}).", "header", "error"),
                 Line("Nothing was changed."),
             ]
         if outcome.status == "failed":
             return [
-                Line(f"{title} not completed ({failure}).", "header"),
+                Line(f"{title} not completed ({failure}).", "header", "error"),
                 Line(
                     f"The {write.operation} request was not sent; nothing was changed."
                 ),
@@ -2841,7 +2916,7 @@ class BrowseController:
                 *self._write_identities(write),
             ]
         return [
-            Line(f"{title} outcome unknown ({failure}).", "header"),
+            Line(f"{title} outcome unknown ({failure}).", "header", "error"),
             Line("The request may have reached Cairn."),
             Line(f"Nothing is reported as {done}, and nothing is reported as failed."),
             Line("Recovery identities:"),
@@ -2896,7 +2971,7 @@ class BrowseController:
         failure = f"{outcome.operation}: {outcome.code}"
         if outcome.status != "uncertain" and attempt.proposal_id in self.unresolved:
             return [
-                Line(f"Retry did not complete ({failure}).", "header"),
+                Line(f"Retry did not complete ({failure}).", "header", "error"),
                 Line(
                     "The earlier outcome is still unknown; nothing is reported as "
                     "promoted. Recovery identities:"
@@ -2914,7 +2989,7 @@ class BrowseController:
             ]
         if outcome.status == "refused":
             lines = [
-                Line(f"Promotion refused by Cairn ({failure}).", "header"),
+                Line(f"Promotion refused by Cairn ({failure}).", "header", "error"),
                 Line("Nothing was promoted."),
             ]
             if outcome.proposal_recorded:
@@ -2926,7 +3001,7 @@ class BrowseController:
             return lines
         if outcome.status == "failed":
             return [
-                Line(f"Promotion not completed ({failure}).", "header"),
+                Line(f"Promotion not completed ({failure}).", "header", "error"),
                 Line(
                     f"The {outcome.operation} request was not sent; nothing is reported as promoted."
                 ),
@@ -2943,7 +3018,7 @@ class BrowseController:
                 *identities,
             ]
         return [
-            Line(f"Promotion outcome unknown ({failure}).", "header"),
+            Line(f"Promotion outcome unknown ({failure}).", "header", "error"),
             Line("Nothing is reported as promoted. Recovery identities:"),
             *identities,
             Line(""),
@@ -3099,11 +3174,13 @@ class BrowseController:
                     "abandon": "Abandonment reason (required; Esc cancels): ",
                 }[self.reason_for]
             )
-            body = [
-                *(Line(p, "header") for p in wrap(label, width)),
-                *(Line(p) for p in wrap(self.input_text + "_", width)),
-            ]
-            body = body[-self.body_height :]
+            # The last column is never drawn.
+            asked = [Line(p, "header") for p in wrap(label.rstrip(), width - 1)]
+            typed = [Line(p) for p in wrap(self.input_text + "_", width - 1)]
+            hint = self._correct_hint(width - 1)
+            if len(asked) + len(hint) + len(typed) > self.body_height:
+                hint = []
+            body = [*asked, *hint, *typed][-self.body_height :]
         elif self.mode in {"confirm", "outcome"}:
             body = self._screen_lines()[self.scroll : self.scroll + self.body_height]
         elif self.mode == "detail":
@@ -3152,9 +3229,7 @@ class BrowseController:
             view = self.view
             self._follow()
             body = [
-                Line(
-                    self._row(fact), "selected" if index == self.selected else "normal"
-                )
+                self._row_line(fact, index == self.selected)
                 for index, fact in enumerate(
                     view[self.top : self.top + self.body_height], self.top
                 )
@@ -3163,11 +3238,16 @@ class BrowseController:
                 body = [
                     Line("(no facts match the filter)" if self.rows else "(no facts)")
                 ]
-        lines = [Line(self._header(), "header"), *body[: self.body_height]]
+        tone: Tone | None = "confirm" if self.mode == "confirm" else None
+        lines = [Line(self._header(), "header", tone), *body[: self.body_height]]
         lines.extend(Line("") for _ in range(height - 2 - len(lines)))
-        lines.append(Line(self._prompt(), "status"))
+        prompt = self._prompt()
+        failed = self.message_failed and prompt == self.message
+        lines.append(Line(prompt, "status", "error" if failed else None))
         lines.append(Line(self._footer(), "dim"))
         return [
-            Line(clip(sanitise(line.text), width - 1), line.style)
+            Line(
+                clip(sanitise(line.text), width - 1), line.style, line.tone, line.marked
+            )
             for line in lines[:height]
         ]

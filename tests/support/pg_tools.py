@@ -17,16 +17,20 @@ scrubbed from any failure this module reports.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from cairn.catalogue import pg_secrets
 from cairn.operations import pg_tools
 from support.postgres import (
     Docker,
@@ -188,3 +192,65 @@ def use_container_runner(
     # process lifetime is exercised with real child processes without Docker.
     monkeypatch.setattr(pg_tools, "_tool_argv", lambda argv: argv)
     monkeypatch.setattr(pg_tools, "Popen", in_container)
+
+
+# --- A directory for store secrets, outside any checkout --------------------------
+
+KILL_PREFIX = "cairn-store-kill-"
+
+
+@contextmanager
+def _locked_directory(path: Path, operation: int = fcntl.LOCK_EX) -> Iterator[None]:
+    """``path`` under an ``flock``, which the kernel drops when this process
+    ends, however it ends. A link is refused."""
+    held = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(held, operation)
+        yield
+    finally:
+        os.close(held)
+
+
+def remove_abandoned(cache: Path) -> None:
+    """Remove the kill directories a killed run left in ``cache``, keys and
+    all: this user's, and not one whose lock a running test holds."""
+    for found in cache.glob(f"{KILL_PREFIX}*"):
+        with (
+            suppress(OSError),
+            _locked_directory(found, fcntl.LOCK_EX | fcntl.LOCK_NB),
+        ):
+            if found.lstat().st_uid == os.getuid():
+                shutil.rmtree(found)
+
+
+@contextmanager
+def kill_directory(cache: Path) -> Iterator[Path]:
+    # The cache's own lock covers the moment between making a directory and
+    # locking it, when another worker would take it for an abandoned one.
+    with ExitStack() as stack:
+        with _locked_directory(cache):
+            remove_abandoned(cache)
+            made = Path(tempfile.mkdtemp(prefix=KILL_PREFIX, dir=cache))
+            stack.enter_context(_locked_directory(made))
+            stack.callback(shutil.rmtree, made)
+        yield made
+
+
+@pytest.fixture
+def store_secrets_directory() -> Iterator[Path]:
+    # Secrets are refused below a .git. A caller can set --basetemp below the
+    # checkout, and another program can leave a .git in the shared temporary
+    # directory at any moment, so the account's own cache is used where there
+    # is one outside any checkout.
+    cache = (Path.home() / ".cache").resolve()
+    private = os.access(cache, os.W_OK | os.X_OK) and not any(
+        os.path.lexists(above / ".git") for above in (cache, *cache.parents)
+    )
+    with (
+        kill_directory(cache)
+        if private
+        else tempfile.TemporaryDirectory(prefix=KILL_PREFIX)
+    ) as path:
+        directory = Path(path)
+        pg_secrets.check_directory(directory)
+        yield directory

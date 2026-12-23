@@ -459,7 +459,7 @@ async def test_a_retryable_index_failure_is_a_503_with_retry_after(
         unavailable = True
 
         def search(
-            self, query: str, limit: int, partition_keys: tuple[str, ...]
+            self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
         ) -> tuple[UUID, ...]:
             if self.unavailable:
                 self.unavailable = False

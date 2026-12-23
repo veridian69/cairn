@@ -55,6 +55,10 @@ MAX_HIT_BYTES = 65536
 MAX_EXCERPT_SEARCH_BYTES = 4 * 1024 * 1024
 # The custody limit on a fact body, which bounds an excerpt's offsets.
 BODY_MAX_BYTES = _BODY_MAX_BYTES
+# The most authors one recall names: enough for the people and agents one
+# question is about. A longer list says little more than no filter does, and
+# every page's snapshot holds the list.
+MAX_SOURCE_PRINCIPALS = 16
 # Recall's intent hint: how the query is read (recall_pipeline.read_query).
 RECALL_INTENTS = frozenset({"current", "history", "lookup"})
 # Recall's detail option: how much of each hit is returned. Absent is whole.
@@ -71,6 +75,8 @@ class Recall:
     max_hit_bytes: int | None = None
     intent: str | None = None
     detail: str | None = None
+    # Empty allows every author, as empty trust_filters allows every class.
+    source_principals: frozenset[UUID] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +168,11 @@ class RecallOmitted:
     ``folded`` names up to ``MAX_OMITTED_FOLDED`` eligible facts folded into
     a higher hit as near duplicates, in fold order; they are counted in
     ``not_returned``. ``subject_capped`` counts facts the subject cap moved
-    lower; they are still returned, so not counted there."""
+    lower; they are still returned, so not counted there.
+
+    ``unreadable`` counts facts the caller may read whose stored body is
+    damaged. Whether they match the query is not known, so they are not
+    eligible facts and no other count includes them."""
 
     not_returned: int = 0
     budget_skipped: int = 0
@@ -171,6 +181,7 @@ class RecallOmitted:
     subject_capped: int = 0
     best_skipped_score: float | None = None
     excerpt_skipped: int = 0
+    unreadable: int = 0
 
 
 @dataclass(frozen=True, slots=True)

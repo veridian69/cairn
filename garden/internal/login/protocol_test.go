@@ -31,14 +31,16 @@ func TestConfirmationCodeVectors(t *testing.T) {
 	cases := []struct {
 		key    *ecdh.PublicKey
 		digest string
+		name   string
 		want   string
 	}{
-		{alice, strings.Repeat("00", 32), "BB97-HYNS-BBDG"},
-		{bob, strings.Repeat("00", 32), "6384-56ZD-YAC9"},
-		{alice, strings.Repeat("01", 32), "14A4-8XV7-2EM1"},
+		{alice, strings.Repeat("00", 32), "zen", "MYDW-ZHXZ-7KGZ"},
+		{bob, strings.Repeat("00", 32), "zen", "CY2X-PAP1-2AKR"},
+		{alice, strings.Repeat("01", 32), "zen", "0MG8-VDH9-JJYQ"},
+		{alice, strings.Repeat("00", 32), "alice", "DV3T-GQ36-QZ5Y"},
 	}
 	for _, tc := range cases {
-		if got := ConfirmationCode(tc.key, tc.digest); got != tc.want {
+		if got := ConfirmationCode(tc.key, tc.digest, tc.name); got != tc.want {
 			t.Errorf("code = %s, want %s", got, tc.want)
 		}
 		plain := strings.ToLower(strings.ReplaceAll(tc.want, "-", ""))
@@ -67,6 +69,10 @@ func TestLoginSecretBindsBothKeysAndCA(t *testing.T) {
 	if want := "c55b7b801365e6927ee95db77c8171f76b84c3b426f06b31003e09677a15429c"; hex.EncodeToString(secret) != want {
 		t.Fatalf("seal key = %x, want %s", secret, want)
 	}
+	answer, err := AnswerCode(secret)
+	if err != nil || answer != "YXAJ-XRYN-886J" {
+		t.Fatalf("answer code = %s, %v", answer, err)
+	}
 	token := "cairn1.login-vector-token"
 	now := time.Now()
 	record, err := invite.SealLogin(secret, token, "alice", "opencode", "principal", now.Add(time.Minute))
@@ -87,6 +93,9 @@ func TestLoginSecretBindsBothKeysAndCA(t *testing.T) {
 			derived, err := Secret(tc.private, gateway.PublicKey(), tc.private.PublicKey(), gateway.PublicKey(), tc.digest)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got, err := AnswerCode(derived); err != nil || (got == answer) != tc.opens {
+				t.Fatalf("answer code = %s, %v; the original is %s", got, err, answer)
 			}
 			got, err := record.Open(derived, now)
 			if tc.opens {

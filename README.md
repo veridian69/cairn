@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v3.2.0.md"><img alt="Release v3.2.0" src="https://img.shields.io/badge/release-v3.2.0-b68235"></a>
+  <a href="docs/releases/v3.3.0.md"><img alt="Release v3.3.0" src="https://img.shields.io/badge/release-v3.3.0-b68235"></a>
   <a href="LICENSE.md"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555"></a>
 </p>
 
@@ -139,7 +139,7 @@ make check
 
 The locked gate covers formatting, linting, typing, tests, generated contracts, Compose configuration and dependency audit. Its PostgreSQL tests need a running local Docker daemon and the pinned test image, pulled once with `docker --host unix:///var/run/docker.sock pull pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd`; without them `make check` fails rather than skipping. The hosted check runs on demand: **Actions → Check → Run workflow**, or `gh workflow run check.yml --ref BRANCH`. GitHub excludes the marked Bubblewrap/namespace tests and says so in the run summary — run `make check` locally for the complete suite.
 
-[Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [v3.2.0 release notes](docs/releases/v3.2.0.md)
+[Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [v3.3.0 release notes](docs/releases/v3.3.0.md)
 
 Apache-2.0 ([license](LICENSE.md) · [notices](NOTICE.md)). Cairn is the memory service behind [Drystane](https://github.com/veridian69/drystane), the control plane that prompted its design.
 

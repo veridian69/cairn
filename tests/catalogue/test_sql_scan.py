@@ -11,6 +11,7 @@ import psycopg
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.sql_scan import (
     Shape,
@@ -234,7 +235,7 @@ def server_session(postgres_server: Any) -> Iterator[psycopg.Connection[Any]]:
     pinned for its transaction by the resolver's own ``pin_session``."""
     from support.pg_statements import pin_session
 
-    with psycopg.connect(postgres_server.conninfo().reveal()) as connection:
+    with pg_connect(postgres_server.conninfo()) as connection:
         connection.execute("SET standard_conforming_strings = off")
         connection.commit()
         pin_session(connection, "public")

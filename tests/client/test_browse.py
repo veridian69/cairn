@@ -1,5 +1,6 @@
 """Terminal-free controller tests for ``cairn-memory browse``."""
 
+import curses
 import io
 import json
 from collections.abc import Iterator
@@ -20,6 +21,7 @@ from cairn.client.browse import (
     CorrectionAttempt,
     DisagreementAttempt,
     Fact,
+    Line,
     Page,
     PromotionAttempt,
     PromotionOutcome,
@@ -34,8 +36,10 @@ from cairn.client.browse import (
 )
 from cairn.client.browse_terminal import (
     MemoryBrowseBackend,
+    _draw,
     key_name,
     recovery_packet,
+    tone_attributes,
 )
 from cairn.client.errors import FailureMetadata, MemoryOperationFailure
 from cairn.client.proposal_types import (
@@ -2791,3 +2795,287 @@ async def test_backend_turn_outcomes_follow_the_cli() -> None:
     assert prepared.recovery == "status_then_resume_without_regeneration"
     interrupted = _turn("remember", result("interrupted"))
     assert interrupted.recovery == "resubmit_identical_checkpoint_same_identities"
+
+
+# Colour and the correction hint -------------------------------------------
+
+
+def tones_of(c: BrowseController) -> list[tuple[str, str | None]]:
+    return [(line.text, line.tone) for line in c.render()]
+
+
+@pytest.mark.anyio
+async def test_list_rows_carry_trust_invalidated_disagreement_and_mark_tones() -> None:
+    gone = fact(4)
+    gone["invalidated_at"] = RECORDED_AT
+    split = fact(5, trust="validated")
+    split["has_disagreement"] = True
+    c, _ = writer(
+        [fact(1), fact(2, trust="validated"), fact(3, trust="failed-approach"), gone]
+        + [split]
+    )
+    await c.start()
+    await c.handle("G")
+    rows = [line for line in c.render() if "[" in line.text[:6]]
+    assert [line.tone for line in rows] == [
+        None,
+        "validated",
+        "failed",
+        "warn",
+        "warn",
+    ]
+    # Every tone keeps its text marker, and the selection is not a tone.
+    assert [line.text[:4] for line in rows] == ["[C] ", "[V] ", "[F] ", "[C]!", "[V]!"]
+    assert rows[-1].style == "selected" and rows[0].style == "normal"
+    await c.handle("g")
+    await c.handle("m")
+    marked = c.render()[1]
+    assert marked.marked and marked.text.startswith("* [C]")
+    assert not any(line.marked for line in c.render()[2:])
+
+
+@pytest.mark.anyio
+async def test_detail_lines_for_invalidated_and_disagreeing_facts_are_warned() -> None:
+    split = fact(1)
+    split["has_disagreement"] = True
+    c, _ = writer([split])
+    await c.start()
+    await c.handle("enter")
+    warned = [line.text for line in c._detail_lines() if line.tone == "warn"]
+    assert warned == [
+        "has_disagreement: True   context incomplete: False",
+    ]
+
+
+@pytest.mark.anyio
+async def test_errors_and_unresolved_writes_carry_the_error_tone() -> None:
+    c, backend = writer([fact(n) for n in range(1, 8)])
+    await c.start()
+    backend.expired = True
+    await keys(c, "j", "j", "j")
+    assert c.message.startswith("listing snapshot expired")
+    assert c.render()[-2].tone == "error"
+    await c.handle("j")
+    assert c.render()[-2].tone is None
+    await c.handle("m")
+    assert c.message.startswith("marked") and c.render()[-2].tone is None
+    backend.expired = False
+    await c.handle("r")
+    await to_confirm(c, backend, "correct")
+    backend.write_outcomes.append(WriteOutcome("uncertain", "correct", "timeout"))
+    await c.handle("y")
+    assert [line.tone for line in c.render()[1:2]] == ["error"]
+    assert "outcome unknown" in c.render()[1].text
+    await c.handle("esc")
+    await c.handle("x")
+    assert c.message.startswith("an earlier correction outcome is unknown")
+    assert c.render()[1].text == c.message and c.render()[1].tone == "error"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", ["refused", "failed"])
+async def test_refused_and_unsent_outcome_headings_carry_the_error_tone(
+    status: Literal["refused", "failed"],
+) -> None:
+    c, backend = writer([fact(1), fact(2)])
+    await to_confirm(c, backend, "correct")
+    backend.write_outcomes.append(WriteOutcome(status, "correct", "x"))
+    await c.handle("y")
+    [heading] = [line for line in c.render() if line.tone == "error"]
+    assert "(correct: x)" in heading.text and heading.style == "header"
+
+
+@pytest.mark.anyio
+async def test_confirm_heading_alone_carries_the_confirm_tone() -> None:
+    c, backend = writer([fact(1), fact(2)])
+    await to_confirm(c, backend, "correct")
+    lines = c.render()
+    assert lines[0].text.startswith("Confirm: correct") and lines[0].tone == "confirm"
+    assert [line.tone for line in lines[1:]] == [None] * (len(lines) - 1)
+    await c.handle("n")
+    assert all(line.tone != "confirm" for line in c.render())
+
+
+@pytest.mark.anyio
+async def test_x_reason_screen_says_where_superseded_by_comes_from() -> None:
+    c, _ = writer([fact(1), fact(2)])
+    await c.start()
+    await c.handle("x")
+    unmarked = screen(c)
+    assert "press Esc, mark the replacement with m and press X" in unmarked
+    assert "superseded_by" in unmarked
+    await keys(c, "esc", "j", "m", "k", "x")
+    marked = screen(c)
+    assert "X instead sets superseded_by to the marked fact 00000002" in marked
+    # X itself, and the other reasons, need no hint.
+    await keys(c, "esc", "X")
+    assert "Hint:" not in screen(c)
+    await keys(c, "esc", "d")
+    assert "Hint:" not in screen(c)
+    # Marking the very fact being corrected names no replacement.
+    await keys(c, "esc", "j", "m", "x")
+    assert "mark the replacement with m" in screen(c)
+
+
+@pytest.mark.anyio
+async def test_the_hint_is_whole_or_absent_and_never_hides_the_question() -> None:
+    c, _ = writer([fact(1), fact(2)])
+    await c.start()
+    await c.handle("x")
+    whole = (
+        "Hint: To set superseded_by, press Esc, mark the replacement with m "
+        "and press X on this fact."
+    )
+    for width in range(30, 121):
+        c.resize(24, width)
+        hint = [line.text for line in c.render()[1:-2] if line.style == "dim"]
+        assert " ".join(hint) == whole, width
+    c.resize(5, 80)
+    shown = screen(c)
+    assert "Correction reason (required" in shown and "Hint" not in shown
+    assert "on this fact." not in shown
+    # The question's trailing space must not take a row of its own.
+    await keys(c, "esc", "j", "m", "k", "X")
+    for width in range(43, 81):
+        c.resize(5, width)
+        assert "Correction reason" in screen(c), width
+
+
+@pytest.mark.anyio
+async def test_an_invalidated_fact_in_the_history_is_warned() -> None:
+    c, _ = writer([fact(1)])
+    await c.start()
+    await c.handle("enter")
+    gone = {**fact(2), "invalidated_at": RECORDED_AT}
+    c.history, c.history_error = {"facts": (gone, fact(3))}, None
+    tones = {line.text[:13]: line.tone for line in c._detail_lines()}
+    assert (tones["fact 00000002"], tones["fact 00000003"]) == ("warn", None)
+
+
+class FakeCurses:
+    """The curses calls tone_attributes makes, without a terminal."""
+
+    def __init__(
+        self, *, colours: bool = True, fail: str | None = None, restores: bool = True
+    ) -> None:
+        self.colours, self.fail, self.restores = colours, fail, restores
+        self.started = False
+        self.pairs: list[tuple[int, int, int]] = []
+
+    def has_colors(self) -> bool:
+        return self.colours
+
+    def _step(self, name: str) -> None:
+        if self.fail == name:
+            raise curses.error(name)
+
+    def tigetstr(self, name: str) -> bytes | None:
+        return b"\x1b[39;49m" if self.restores and name == "op" else None
+
+    def start_color(self) -> None:
+        self.started = True
+        self._step("start_color")
+
+    def use_default_colors(self) -> None:
+        self._step("use_default_colors")
+
+    def init_pair(self, pair: int, fg: int, bg: int) -> None:
+        self._step("init_pair")
+        self.pairs.append((pair, fg, bg))
+
+    def color_pair(self, pair: int) -> int:
+        return pair << 8
+
+
+def attributes(
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeCurses,
+    no_colour: str | None,
+) -> dict[str, int]:
+    for name in ("has_colors", "tigetstr", "start_color", "use_default_colors"):
+        monkeypatch.setattr(curses, name, getattr(fake, name))
+    monkeypatch.setattr(curses, "init_pair", fake.init_pair)
+    monkeypatch.setattr(curses, "color_pair", fake.color_pair)
+    if no_colour is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_colour)
+    return tone_attributes()
+
+
+def test_a_terminal_that_cannot_restore_its_colours_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeCurses(restores=False)
+    assert attributes(monkeypatch, fake, None) == {} and not fake.started
+
+
+def test_colour_is_used_when_supported_and_no_colour_is_unset_or_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for value in (None, ""):
+        fake = FakeCurses()
+        tones = attributes(monkeypatch, fake, value)
+        assert set(tones) == {
+            "validated",
+            "failed",
+            "warn",
+            "mark",
+            "error",
+            "confirm",
+        }
+        # The terminal's own background, and only the eight basic colours.
+        assert {bg for _, _, bg in fake.pairs} == {-1}
+        assert all(0 <= fg <= 7 for _, fg, _ in fake.pairs)
+        assert tones["mark"] & curses.A_BOLD and tones["error"] & curses.A_BOLD
+
+
+def test_no_colour_without_support_or_with_no_colour_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert attributes(monkeypatch, FakeCurses(colours=False), None) == {}
+    fake = FakeCurses()
+    assert attributes(monkeypatch, fake, "1") == {} and not fake.pairs
+    assert attributes(monkeypatch, FakeCurses(), "0") == {}
+
+
+@pytest.mark.parametrize("step", ["start_color", "use_default_colors", "init_pair"])
+def test_failing_colour_setup_falls_back_silently(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    assert attributes(monkeypatch, FakeCurses(fail=step), None) == {}
+
+
+class FakeScreen:
+    def __init__(self) -> None:
+        self.cells: list[tuple[int, int, str, int]] = []
+
+    def erase(self) -> None: ...
+
+    def refresh(self) -> None: ...
+
+    def addstr(self, row: int, column: int, text: str, attr: int) -> None:
+        self.cells.append((row, column, text, attr))
+
+
+def test_draw_without_tones_is_exactly_the_plain_attributes() -> None:
+    lines = [
+        Line("* [V] row", "selected", "validated", True),
+        Line("heading", "header", "confirm"),
+        Line("plain"),
+    ]
+    plain = FakeScreen()
+    _draw(plain, lines)  # type: ignore[arg-type]
+    assert plain.cells == [
+        (0, 0, "* [V] row", curses.A_REVERSE),
+        (1, 0, "heading", curses.A_BOLD),
+        (2, 0, "plain", curses.A_NORMAL),
+    ]
+    coloured = FakeScreen()
+    _draw(coloured, lines, {"validated": 0x100, "mark": 0x200, "confirm": 0x300})  # type: ignore[arg-type]
+    assert coloured.cells == [
+        (0, 0, "* ", curses.A_REVERSE | 0x200),
+        (0, 2, "[V] row", curses.A_REVERSE | 0x100),
+        (1, 0, "heading", curses.A_BOLD | 0x300),
+        (2, 0, "plain", curses.A_NORMAL),
+    ]

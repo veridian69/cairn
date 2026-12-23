@@ -58,6 +58,7 @@ TARGET_TABLES: dict[TargetTable, Disposition] = {
     ("cairn", "projection_outbox"): "rebuilt",
     ("cairn", "fact_descriptors"): "created-empty",
     ("cairn", "fact_derived_descriptors"): "created-empty",
+    ("cairn", "text_hashes"): "created-empty",
     ("cairn_index", "attic_search"): "rebuilt",
     ("cairn_index", "fact_state"): "rebuilt",
     ("cairn_index", "fact_chunk"): "rebuilt",

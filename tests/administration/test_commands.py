@@ -14,6 +14,7 @@ import pytest
 from support import catalogue_rows, catalogue_scan
 from support.catalogue_fixture import Catalogue
 from support.store import catalogue_store
+from support.store_scopes import released_store
 
 from cairn.administration.commands import (
     Actor,
@@ -91,14 +92,17 @@ def _administration(
     uuid_factory: Callable[[], UUID] | None = None,
     entropy: Callable[[int], bytes] | None = None,
 ) -> CairnAdministration:
+    """Every test here also proves that no write is entered while the outer
+    gate's read is open (``released_store``)."""
+    store = released_store(catalogue_store(data_path))
     transactions = CatalogueTransactions(
-        catalogue_store(data_path),
+        store,
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(0x10000000),
     )
     return CairnAdministration(
-        catalogue_store(data_path),
+        store,
         transactions,
         clock=lambda: now,
         uuid_factory=uuid_factory or _uuid_seq(0x20000000),
@@ -1943,13 +1947,15 @@ def _read_connection_then(
         @contextmanager
         def block() -> Iterator[Any]:
             nonlocal started
-            with original(self, *args, **kwargs) as connection:
-                yield connection
-            if not started:
-                started = True
-                before = catalogue.admissions
-                side_effect()
-                fires.append(catalogue.admissions - before)
+            try:
+                with original(self, *args, **kwargs) as connection:
+                    yield connection
+            finally:  # A denial leaves the read as an exception.
+                if not started:
+                    started = True
+                    before = catalogue.admissions
+                    side_effect()
+                    fires.append(catalogue.admissions - before)
 
         return block()
 
@@ -2222,14 +2228,11 @@ def test_create_grant_finds_nothing_precheck_denies_even_if_state_now_allows(
     tmp_path: Path,
 ) -> None:
     # The outer gate finds no target principal. The product decides that
-    # NOT_FOUND inside the outer read and records its denial before the
-    # read closes (CairnAdministration.create_grant, its reject from inside
-    # ``with self._store.read()``): for this outcome there is no window
-    # between the gate and a transaction, so no race. What this proves is
-    # that a principal created once that read has closed neither reverses
-    # the recorded denial nor starts a mutation: the hook sees the denial
-    # already committed, and afterwards the principal exists and no grant
-    # was made for it.
+    # NOT_FOUND inside the outer read and records its denial once the read
+    # has closed. What this proves is that a principal created in
+    # between neither reverses the decision nor starts a mutation: the hook
+    # sees no denial yet, and afterwards the denial is recorded, the
+    # principal exists and no grant was made for it.
     _seed_catalogue(tmp_path)
     _seed_manager(tmp_path)
     admin = _administration(tmp_path)
@@ -2255,7 +2258,7 @@ def test_create_grant_finds_nothing_precheck_denies_even_if_state_now_allows(
         )
 
     _raced_once(fires)
-    assert seen == [[("deny", "principal_not_found")]]
+    assert seen == [[]]
     assert isinstance(outcome, Rejected)
     assert outcome.failure.code is FailureCode.NOT_FOUND
     assert _audit_rows(tmp_path) == [("deny", "principal_not_found")]

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from support import pg_statements as tool
 from support.catalogue_fixture import install_miss_capture
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.pg_statements import (
     FORMAT,
@@ -151,13 +152,12 @@ def test_generate_pg_refuses_a_registry_from_a_partial_capture(
 ) -> None:
     """One captured statement: the generation keeps it, the families and the
     declared statements, and reports every other packaged shape removed."""
-    import psycopg
 
     packaged = json.loads(tool.REGISTRY_PATH.read_text(encoding="utf-8"))
     log, entry = _synthetic_log(tmp_path, packaged)
     tool.pg_capture(log, tmp_path / "capture")
 
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         document = tool.generate_postgres(connection, tmp_path / "capture")
     kept = {json.dumps(e["text"]) for e in document["statements"]}
     assert json.dumps(entry["text"]) in kept

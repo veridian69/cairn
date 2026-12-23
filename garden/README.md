@@ -424,11 +424,26 @@ Agree an identity name with the operator. On the requesting machine, run
 client checks whether the name is free, then prints a confirmation code and the CA
 digest, then waits up to ten minutes. The requester reads out the code over
 a trusted channel. On the gateway host the operator types exactly that code
-in `sudo garden approve CODE --name zen --admin-token-file FILE`. Never read
-out or copy a code from the `sudo garden approve` listing, and never approve
-a code the requester did not dictate. Use `sudo garden approve --deny CODE`
-to remove a request. An existing gateway name requires `--reissue`. If less
-than two minutes remain, ask the requester to start again.
+in `sudo garden approve CODE --name zen --admin-token-file FILE`, and never
+approves a code the requester did not dictate. The code covers the name, so
+another `--name` matches no request and issues nothing. An existing gateway
+name requires `--reissue`. If less than two minutes remain, ask the requester
+to start again.
+
+`garden approve` then prints an answer code. The operator reads it back to the
+requester, who types it into `garden login`. Until it matches, the client asks
+for no passphrase and writes nothing. After three well-formed wrong answers the
+login stops, and a credential the operator approved must be replaced with
+`--reissue`.
+
+With no argument, `sudo garden approve` lists the request ID, harness, age,
+expiry and source of each pending request, without its code. Use
+`sudo garden approve --deny REQUEST-ID` to remove one.
+
+`garden login` needs a terminal for the answer code. With `--answer-stdin` it
+reads one answer per line from standard input instead, for an agent whose person
+relays the answer. A `cli` login always needs a terminal, for its passphrase.
+The client and the gateway must both run a release with answer codes.
 
 Enable the flow with `logins_dir`, an absolute mode-0700 directory owned by
 the gateway account, and restart the gateway. The HTTPS `public_endpoint` and
@@ -442,18 +457,14 @@ rate-limit tables. Make these endpoints reachable only from networks whose
 callers you are prepared to hear from. Requests and their sealed approvals
 expire after ten minutes. Only approval issues a Cairn credential.
 
-`garden login` trusts the gateway it reaches on first contact. Use it only
-against a gateway address you know to be yours, on a network path you trust.
-A home with a pinned CA for the same endpoint checks it before sending the
-request. An impostor gateway can install its own CA and identity in a new
-home. If `garden login` finishes in a home this run initialised (a new
-directory or an existing empty one) before the operator confirms approval for
-your code, remove what the run created: `garden.json`, `tls/internal-ca.pem`
-and the identity file, `identities/NAME.token` or `identities/NAME.sealed`
-for a `cli` login. A home that already pinned its gateway CA needs no
-clean-up: a gateway presenting another CA is refused before any request is
-sent, so an approval that arrives there came from the pinned gateway. A requester-typed answer
-code is planned.
+The answer code protects the requester from an impostor gateway, which cannot
+produce the answer the real operator reads out. Take the answer only from the
+operator, over a channel where you know who is speaking; it need not be secret.
+Neither the answer nor a pinned CA tells the gateway from another server that
+holds a certificate for the same host name from the same CA.
+To refuse another gateway before any request is sent, pass
+`--ca-digest SHA256` with the fingerprint of the gateway's CA certificate. A home
+with a pinned CA for the same endpoint makes the same check by itself.
 
 A `cli` login asks for a passphrase on the requester's terminal and seals the
 identity there.

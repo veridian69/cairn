@@ -11,6 +11,7 @@ from __future__ import annotations
 import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -25,7 +26,7 @@ from cairn.catalogue.verification import VerificationError, verify_store
 from support import tamper
 from support.catalogue_fixture import Catalogue
 from support.pg_catalogue import Leases
-from support.postgres import PostgresDatabase
+from support.postgres import Conninfo, PostgresDatabase
 from support.test_catalogue_fixture import _populate
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -696,3 +697,34 @@ def test_no_failure_of_a_block_shows_a_password(catalogue: Catalogue) -> None:
     assert "tamper: no connection:" in texts[-1]
     for text in texts:
         assert not any(secret in text for secret in secrets)
+
+
+def test_only_the_helper_reveals_a_conninfo() -> None:
+    """Tests connect through ``tamper.connect``: a revealed string handed to
+    any other call is printed, password included, by pytest's long traceback
+    when that call fails. The text is searched, so the sources of inner test
+    projects count too."""
+    root = Path(__file__).resolve().parents[1]
+    reveal = ".reveal_" + "conninfo("
+    uses = {
+        source.relative_to(root).as_posix(): count
+        for source in root.rglob("*.py")
+        if (count := source.read_text(encoding="utf-8").count(reveal))
+    }
+    assert uses == {
+        # ``connect`` itself, and the password it removes from a message.
+        "support/tamper.py": 2,
+        # The readiness loop: it catches the error and keeps a scrubbed line.
+        "support/postgres.py": 1,
+        # Parses the string and never connects.
+        "support/test_postgres_fixture.py": 1,
+    }
+
+
+def test_a_misspelt_option_fails_before_the_string_is_revealed() -> None:
+    class Unrevealed(Conninfo):
+        def reveal_conninfo(self) -> str:
+            raise AssertionError("revealed")
+
+    with pytest.raises(TypeError, match="connect_timout"):
+        tamper.connect(Unrevealed("password=x"), connect_timout=2)  # type: ignore[call-arg]

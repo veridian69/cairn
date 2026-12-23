@@ -30,6 +30,7 @@ from support.pg_schema_expectations import (
     ForeignKey,
 )
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 
 from cairn.operations.pg_tables import CATALOGUE_COPIES, TARGET_TABLES
 
@@ -206,7 +207,7 @@ def read_pg(connection: psycopg.Connection[Any], schema: str = SCHEMA) -> PgSche
 
 @pytest.fixture
 def pg(postgres_database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         yield connection
 
 
@@ -758,7 +759,7 @@ class PostgresBackend:
 def postgres_backend(
     postgres_database: PostgresDatabase,
 ) -> Iterator[PostgresBackend]:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         connection.execute(f"SET search_path TO {SCHEMA}")
         connection.commit()
         yield PostgresBackend(connection)
@@ -1192,6 +1193,8 @@ def test_the_activation_receipt_requires_canonical_values(
     pg: psycopg.Connection[Any],
 ) -> None:
     assert _singleton_rows(pg, "store_activation") == []
+    # Only the table's owner may insert one.
+    pg.execute("SET ROLE cairn_owner")
     insert = "INSERT INTO cairn.store_activation VALUES (%s, %s, %s, %s)"
     run_id = _uuid(0xAB)
     digest = bytes(range(32))
@@ -1230,7 +1233,7 @@ def test_the_activation_receipt_requires_canonical_values(
 def test_the_owner_cannot_change_or_remove_a_receipt(
     postgres_database: PostgresDatabase, statement: str
 ) -> None:
-    with psycopg.connect(postgres_database.owner.conninfo().reveal()) as owner:
+    with pg_connect(postgres_database.owner.conninfo()) as owner:
         owner.execute(
             "INSERT INTO cairn.store_activation VALUES (1, %s, NULL, %s)",
             (_uuid(1), AT),

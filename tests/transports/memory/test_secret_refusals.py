@@ -11,7 +11,7 @@ import pytest
 from memory_support import SCOPE, Api, Instance, serve
 
 from cairn.authority.gate import SECRET_REJECTED_MESSAGE
-from cairn.screening import POLICY_VERSION
+from cairn.screening import POLICY_VERSION, SecretScreen
 
 SECRET = "AKIATTD4UVLFC705B0VV"
 TEXT = f"the key is {SECRET}"
@@ -179,6 +179,42 @@ async def test_every_secret_refusal_names_policy_rule_and_field(
             assert correlation in err
         stored = instance.rows("SELECT canonical_event FROM audit_events")
         assert SECRET not in repr(stored)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_a_turn_refused_at_commit_names_the_observations_it_was_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """A turn prepared under older rules, which let the text through."""
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    in_session = {
+        "scope": SCOPE,
+        "expected_instance_id": str(instance.config.instance_id),
+        "session_id": str(uuid4()),
+    }
+    turn = {**in_session, "turn_id": str(uuid4())}
+    attempt = {**turn, "attempt_id": str(uuid4())}
+    observations = [{"body": "Batch is 32."}, {"body": TEXT}]
+    prepare = {**attempt, "response": "Done.", "observations": observations}
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        opened = {**in_session, "classification": "internal"}
+        await api.call("session-open", opened, key=str(uuid4()))
+        await api.call("turn-begin", attempt, key=str(uuid4()))
+        with monkeypatch.context() as older:
+            older.setattr(SecretScreen, "screen", lambda *_: ())
+            prepared = await api.call("turn-prepare", prepare, key=str(uuid4()))
+        assert prepared.get("outcome") == "committed", prepared
+        refused = await api.call("turn-commit", turn, key=str(uuid4()))
+    assert refused["failure"]["code"] == "secret_rejected"
+    assert refused["failure"]["detail"] == {
+        "policy": POLICY_VERSION,
+        "rule": RULE,
+        "field_path": "observations[1].body",
+    }
+    assert instance.rows("SELECT count(*) FROM facts") == [(0,)]
 
 
 @pytest.mark.anyio

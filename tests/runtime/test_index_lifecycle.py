@@ -101,7 +101,7 @@ class RecordingIndex:
         return FactProjected()
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         return ()
 

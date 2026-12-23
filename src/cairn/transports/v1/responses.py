@@ -20,6 +20,12 @@ from cairn.authority.credentials import PrincipalKind
 from cairn.catalogue.audit import (
     AUDIT_SCHEMA,
     AUDIT_SCHEMA_V2,
+    AUDIT_SCHEMA_V3,
+    CUSTODY_ACTIONS,
+    CUSTODY_CHECKPOINT_ACTION,
+    MAX_SCOPE_SEGMENTS,
+    REFERENCE_ACTIONS,
+    ZERO_HASH,
     ActionKind,
     ChainKind,
     Classification,
@@ -54,7 +60,32 @@ _TIMESTAMP: dict[str, object] = {
     "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$",
 }
 _DIGEST: dict[str, object] = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-_UUID: dict[str, object] = {"type": "string", "format": "uuid"}
+# Cairn's own identities are lowercase version-four UUIDs. A caller's
+# idempotency key may be any version.
+_UUID: dict[str, object] = {
+    "type": "string",
+    "format": "uuid",
+    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+}
+_IDEMPOTENCY_UUID: dict[str, object] = {
+    **_UUID,
+    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+}
+# A realm, a segment kind and an action code share one syntax.
+_LABEL: dict[str, object] = {
+    "type": "string",
+    "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+}
+_REASON_CODE: dict[str, object] = {
+    "type": "string",
+    "pattern": "^[a-z](?:[a-z0-9_]{0,61}[a-z0-9])?$",
+}
+_SEGMENT_ID: dict[str, object] = {
+    "type": "string",
+    "pattern": r"^[A-Za-z0-9][A-Za-z0-9._~:/@+%\-]{0,254}$",
+}
+_NULL: dict[str, object] = {"type": "null"}
+_NOT_NULL: dict[str, object] = {"type": "string"}
 
 
 def _nullable(schema: dict[str, object]) -> dict[str, object]:
@@ -65,7 +96,7 @@ def _nullable(schema: dict[str, object]) -> dict[str, object]:
 
 
 def _uuid_array() -> dict[str, object]:
-    return {"type": "array", "items": dict(_UUID)}
+    return {"type": "array", "items": dict(_UUID), "uniqueItems": True}
 
 
 def _transition(members: type[StrEnum]) -> dict[str, object]:
@@ -97,15 +128,16 @@ _AUDIT_SCOPE = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "realm": {"type": "string"},
+        "realm": dict(_LABEL),
         "segments": {
             "type": "array",
+            "maxItems": MAX_SCOPE_SEGMENTS,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "id": {"type": "string"},
-                    "kind": {"type": "string"},
+                    "id": dict(_SEGMENT_ID),
+                    "kind": dict(_LABEL),
                 },
                 "required": ["id", "kind"],
             },
@@ -115,7 +147,7 @@ _AUDIT_SCOPE = {
 }
 
 _AUDIT_EVENT_PROPERTIES: dict[str, object] = {
-    "action_code": {"type": "string"},
+    "action_code": dict(_LABEL),
     "action_kind": {"type": "string", **vocabulary(ActionKind)},
     "affected_assertion_ids": _uuid_array(),
     "affected_evidence_ids": _uuid_array(),
@@ -131,29 +163,139 @@ _AUDIT_EVENT_PROPERTIES: dict[str, object] = {
     "evidence_digest": _nullable(_DIGEST),
     "evidence_reference": _nullable(_UUID),
     "grant_id": _nullable(_UUID),
-    "idempotency_key": _nullable(_UUID),
+    "idempotency_key": _nullable(_IDEMPOTENCY_UUID),
     "mutation_id": _nullable(_UUID),
     "outcome": {"type": "string", **vocabulary(Outcome)},
     "previous_hash": dict(_DIGEST),
     "principal_id": _nullable(_UUID),
-    "reason_code": {"type": "string"},
+    "reason_code": dict(_REASON_CODE),
     "recorded_at": dict(_TIMESTAMP),
     "replay_of_mutation_id": _nullable(_UUID),
     "requested_scope": _nullable(_AUDIT_SCOPE),
     "safe_request_fingerprint": _nullable(_DIGEST),
-    "schema": {"type": "string", "enum": [AUDIT_SCHEMA, AUDIT_SCHEMA_V2]},
+    "schema": {
+        "type": "string",
+        "enum": [AUDIT_SCHEMA, AUDIT_SCHEMA_V2, AUDIT_SCHEMA_V3],
+    },
     "sequence": {"type": "integer", "minimum": 1},
     "source_scope": _nullable(_AUDIT_SCOPE),
     "target_scope": _nullable(_AUDIT_SCOPE),
     "trust_transition": _nullable(_transition(TrustClass)),
 }
 
+_DATA_ALLOWED: dict[str, object] = {
+    "action_kind": {"const": ActionKind.DATA.value},
+    "outcome": {"const": Outcome.ALLOW.value},
+}
+# What the parser requires of a linked correction and a schema can state.
+# That the two mutation IDs differ stays with the parser.
+_LINKED_CORRECTION: dict[str, object] = {
+    **_DATA_ALLOWED,
+    "referenced_fact_ids": {"maxItems": 0},
+    "chain_kind": {"const": ChainKind.REALM.value},
+    "action_code": {"const": "invalidate"},
+    "mutation_id": _NOT_NULL,
+    "replay_of_mutation_id": _NULL,
+}
+_MEMORY_READ: dict[str, object] = {
+    **_DATA_ALLOWED,
+    "referenced_fact_ids": {"minItems": 1},
+    "chain_kind": {"const": ChainKind.REALM.value},
+    "action_code": {"enum": sorted(REFERENCE_ACTIONS)},
+    "affected_fact_ids": {"minItems": 1},
+}
+# That the checkpoint's target is its own realm stays with the parser.
+_CUSTODY_CHECKPOINT: dict[str, object] = {
+    "action_kind": {"const": ActionKind.SYSTEM.value},
+    "action_code": {"const": CUSTODY_CHECKPOINT_ACTION},
+    "parent_mutation_id": _NULL,
+    "source_scope": _NULL,
+    "requested_scope": _NULL,
+    "target_scope": {"type": "object", "properties": {"segments": {"maxItems": 0}}},
+    "affected_assertion_ids": {"maxItems": 0},
+    "affected_evidence_ids": {"maxItems": 0},
+    "affected_fact_ids": {"maxItems": 0},
+    "affected_grant_ids": {"maxItems": 0},
+}
+_CUSTODY_EVENT: dict[str, object] = {
+    "required": ["custody_digest", "parent_mutation_id", "referenced_fact_ids"],
+    "properties": {
+        "referenced_fact_ids": {"maxItems": 0},
+        "chain_kind": {"const": ChainKind.REALM.value},
+        "outcome": {"const": Outcome.ALLOW.value},
+        "replay_of_mutation_id": _NULL,
+    },
+    "if": {"properties": {"action_kind": {"const": ActionKind.DATA.value}}},
+    "then": {
+        "properties": {
+            "action_code": {"enum": sorted(CUSTODY_ACTIONS)},
+            "mutation_id": _NOT_NULL,
+        },
+        "if": {"properties": {"parent_mutation_id": _NOT_NULL}},
+        "then": {"properties": _LINKED_CORRECTION},
+    },
+    "else": {"properties": _CUSTODY_CHECKPOINT},
+}
+# The rules that hold in every version.
+_EVERY_VERSION: list[dict[str, object]] = [
+    # A promotion names its evidence, an ingest may, and nothing else does.
+    {
+        "if": {"properties": {**_DATA_ALLOWED, "action_code": {"const": "promote"}}},
+        "then": {
+            "properties": {
+                "evidence_reference": _NOT_NULL,
+                "evidence_digest": _NOT_NULL,
+            }
+        },
+        "else": {
+            "if": {
+                "properties": {
+                    **_DATA_ALLOWED,
+                    "action_code": {"const": "ingest"},
+                    "evidence_reference": _NOT_NULL,
+                }
+            },
+            "then": {"properties": {"evidence_digest": _NOT_NULL}},
+            "else": {
+                "properties": {"evidence_reference": _NULL, "evidence_digest": _NULL}
+            },
+        },
+    },
+    {
+        "if": {"properties": {"chain_kind": {"const": ChainKind.INSTANCE.value}}},
+        "then": {
+            "properties": {
+                "chain_identity": dict(_UUID),
+                "source_scope": _NULL,
+                "requested_scope": _NULL,
+                "target_scope": _NULL,
+            }
+        },
+        "else": {"properties": {"chain_identity": dict(_LABEL)}},
+    },
+    {
+        "if": {"properties": {"sequence": {"const": 1}}},
+        "then": {"properties": {"previous_hash": {"const": ZERO_HASH.hex()}}},
+    },
+    # A checkpoint without a digest would claim to bind rows and bind none.
+    {
+        "if": {
+            "properties": {
+                "action_kind": {"const": ActionKind.SYSTEM.value},
+                "action_code": {"const": CUSTODY_CHECKPOINT_ACTION},
+            }
+        },
+        "then": {"required": ["custody_digest"]},
+    },
+]
+
 AUDIT_EVENT_SCHEMA: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "description": (
         "The canonical audit event. Every key for its schema version is present; "
-        "a value that does not apply is null. The hash chain covers its canonical bytes."
+        "a value that does not apply is null. The hash chain covers its canonical bytes. "
+        "The contract lists the rules of the canonical form that a schema cannot state."
     ),
     "properties": {
         **_AUDIT_EVENT_PROPERTIES,
@@ -163,38 +305,36 @@ AUDIT_EVENT_SCHEMA: dict[str, object] = {
         },
         "referenced_fact_ids": {
             **_uuid_array(),
-            "uniqueItems": True,
             "description": "Predecessor IDs emitted in supersedes fields and, on a recall, the IDs named in omitted.folded. The IDs of returned fact bodies are in affected_fact_ids. Empty on a correction.",
+        },
+        "custody_digest": {
+            **_DIGEST,
+            "description": "SHA-256 over the assertion, fact and invalidation rows the mutation wrote and its stored result. On a bind-custody event, over the realm's earlier writes that no event binds. Version three only.",
         },
     },
     "required": sorted(_AUDIT_EVENT_PROPERTIES),
+    "allOf": _EVERY_VERSION,
     # A version-two event carries both keys and uses exactly one of them.
     "if": {"properties": {"schema": {"const": AUDIT_SCHEMA_V2}}},
     "then": {
         "required": ["parent_mutation_id", "referenced_fact_ids"],
-        "if": {"properties": {"parent_mutation_id": {"type": "null"}}},
-        "then": {"properties": {"referenced_fact_ids": {"minItems": 1}}},
-        # What the parser requires of a linked correction and a schema can
-        # state. That the two mutation IDs differ stays with the parser.
-        "else": {
-            "properties": {
-                "referenced_fact_ids": {"maxItems": 0},
-                "chain_kind": {"const": ChainKind.REALM.value},
-                "action_kind": {"const": ActionKind.DATA.value},
-                "action_code": {"const": "invalidate"},
-                "outcome": {"const": Outcome.ALLOW.value},
-                "mutation_id": {"type": "string"},
-                "replay_of_mutation_id": {"type": "null"},
-            }
-        },
+        "not": {"required": ["custody_digest"]},
+        "if": {"properties": {"parent_mutation_id": _NULL}},
+        "then": {"properties": _MEMORY_READ},
+        "else": {"properties": _LINKED_CORRECTION},
     },
     "else": {
-        "not": {
-            "anyOf": [
-                {"required": ["parent_mutation_id"]},
-                {"required": ["referenced_fact_ids"]},
-            ]
-        }
+        "if": {"properties": {"schema": {"const": AUDIT_SCHEMA_V3}}},
+        "then": _CUSTODY_EVENT,
+        "else": {
+            "not": {
+                "anyOf": [
+                    {"required": ["custody_digest"]},
+                    {"required": ["parent_mutation_id"]},
+                    {"required": ["referenced_fact_ids"]},
+                ]
+            }
+        },
     },
 }
 

@@ -298,6 +298,13 @@ cannot read the data. Only `stream` may differ from the recorded configuration;
 without `stream`, the add gets the values `garden-add` sets. Without
 `--garden-config`, `resume` refuses and names this command.
 
+A first `install --garden-config` that recorded such a `max_age` and never
+finished is corrected with the same command. Here only `max_age` may differ:
+keep `stream` in the file, with its recorded `max_bytes`. If Garden already has
+a stream, an interrupted correction had reached it: `resume` then only records
+that stream's settings, and refuses a file that asks for others. An installation
+that finished is not changed.
+
 This cannot help an installation with a SQLite catalogue, which installers
 from 3.0.0 on refuse. An older installer cannot correct the add either, and
 `garden-remove` refuses an unfinished add. There is no supported repair that

@@ -160,7 +160,7 @@ func (q *quietTTY) read(prompt string) ([]byte, error) {
 }
 
 // readLine reads up to a newline, byte by byte so nothing past it is consumed, at most 4 KiB.
-func readLine(f *os.File) ([]byte, error) {
+func readLine(f io.Reader) ([]byte, error) {
 	var line []byte
 	b := make([]byte, 1)
 	for len(line) <= 4096 {

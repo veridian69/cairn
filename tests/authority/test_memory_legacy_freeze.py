@@ -177,6 +177,18 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     as_given = schemas["RecallRequest"]["properties"]["as_given"]
     assert _constraints(as_given) == {"type": "boolean", "default": False}
     request["properties"]["as_given"] = as_given
+    # The fifteenth (Operator, 23 December 2026): recall takes an optional author
+    # filter, up to 16 distinct principal ids; a request without it is unchanged.
+    assert "source_principal_ids" not in request["properties"]
+    assert "source_principal_ids" not in schemas["RecallRequest"].get("required", [])
+    authors = schemas["RecallRequest"]["properties"]["source_principal_ids"]
+    assert _constraints(authors) == {
+        "type": "array",
+        "items": {"type": "string", "format": "uuid"},
+        "maxItems": 16,
+        "uniqueItems": True,
+    }
+    request["properties"]["source_principal_ids"] = authors
     packet = frozen["schemas"]["RecallBody"]
     assert "omitted" not in packet["properties"]
     assert packet["properties"]["hits"]["items"] == {
@@ -385,6 +397,15 @@ def test_legacy_schemas_and_paths_are_byte_identical() -> None:
     # 2026). It is optional and sent only when there are any, so a v3.1.x
     # client refuses only such a packet (docs/clients.md).
     omitted_body["properties"]["excerpt_skipped"] = {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+    }
+    # The fourteenth (v3.2.0 to v3.3.0): omitted gains unreadable, the facts
+    # whose stored body is damaged (Operator's ruling of 22 December
+    # 2026). Optional and sent only when there are any, so an older client
+    # refuses only a packet that the server before could not send at all.
+    omitted_body["properties"]["unreadable"] = {
         "type": "integer",
         "minimum": 0,
         "default": 0,

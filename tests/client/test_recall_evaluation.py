@@ -47,6 +47,7 @@ def test_cli_evaluates_and_removes_its_disposable_postgres(tmp_path: Path) -> No
         docker.remove([identifier for identifier, _, _ in docker.labelled(label)])
 
     assert finished.returncode == 0, "Recall evaluation CLI failed"
+    postgres.own_server()
     starts = docker.run(
         "events",
         "--since",

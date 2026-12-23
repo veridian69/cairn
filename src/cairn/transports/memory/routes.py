@@ -5,7 +5,6 @@ from uuid import UUID
 
 import anyio
 from fastapi import FastAPI
-from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -101,8 +100,3 @@ def register_routes(
         application.add_api_route(
             entry.path, endpoint(entry), methods=["POST"], name=entry.operation.value
         )
-
-
-async def refuse_mcp_slash(request: Request) -> Response:
-    """Keep the memory MCP spelling exact without changing old v1 redirects."""
-    raise HTTPException(status_code=404)

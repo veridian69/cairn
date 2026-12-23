@@ -37,8 +37,8 @@ facts arrive faster than they are delivered, its retries wait.
 
 ## Graded memory recall
 
-Memory `recall`, `recall-page` and `suggest` rank admitted, trust-filtered
-facts with `fused/v2` when PostgreSQL's staged semantic source answered (it
+Memory `recall`, `recall-page` and `suggest` rank admitted facts that
+pass the trust filter, and for the two recalls the author filter, with `fused/v2` when PostgreSQL's staged semantic source answered (it
 supplies pooled whole-body grades; an answer holding none is still
 `fused/v2`, its vector list scoring nothing) and with `fused/v1` otherwise
 (`cairn.authority.recall_pipeline`). Each fuses up to
@@ -77,7 +77,8 @@ rank if it is within 256. Ties go to the newer fact, then the fact UUID. With
 a graded fact or member of the semantic evidence (on PostgreSQL, only if it
 holds one of the body-vector list's 256 places), or shares a word. On
 fused/v2 that is a content token held by at most 20 percent of the facts the
-caller may read that pass `trust_filters`, or by at most 50 of them when that
+caller may read that pass `trust_filters` and `source_principal_ids`, or by at
+most 50 of them when that
 is more, counted once per fact over body and descriptors; on fused/v1 any raw word when a grading source answered,
 otherwise a content token. Raw words and content
 tokens are defined in `cairn.authority.lexical`; content tokens drop common
@@ -152,9 +153,9 @@ from what authors wrote. It never runs in the write path. It is the one
 place Cairn sends memory text to a model for generation.
 
 Derived descriptors are read as author descriptors are: on PostgreSQL's
-`fused/v2` path, every recipe's rows take part in ranking beside the
-author's ([Graded memory recall](#graded-memory-recall)), so they change
-which facts count as relevant and in what order. Unlike author descriptors,
+`fused/v2` path, the rows of every recipe this release knows take part in
+ranking beside the author's ([Graded memory recall](#graded-memory-recall)),
+so they change which facts count as relevant and in what order. Unlike author descriptors,
 which `history` lists, they are never disclosed: neither recall nor
 `history` shows them. The provider controls the subject and question text of
 every fact it answers, so a misleading fact body or a misleading provider can
@@ -198,18 +199,36 @@ on the same host, the embedding provider's credential, nor one of the files
 the guided installer keeps in the credentials directory (`admin.token`,
 `curl.conf`, and the captures `bootstrap.json`, `recover.json` and their
 numbered retries such as `recover-2.json`), nor hold a Cairn bearer token
-(`cairn1.…`). The command decides this set once, before anything is sent,
-and holds it for the run: each file by device and inode and by content, and
-the store password as the command's store login read it when it started.
-A symlink, a hard link or a copy of a secret held at construction is
-refused, as is an alias of the password file left behind when that file
-is later replaced or removed. For providers on different hosts, the
-content check covers the embedding key held when the provider was built.
-It misses copies of an embedding key rotated afterwards. The
-installer's files are refused by name too, and the files are looked at again
-before each request. The legacy `openai-api-key` file stays refused by name
-and by device and inode only. Any of these is refused (`provider_key_refused`)
-before anything is sent.
+(`cairn1.…`). The command looks at these files when it starts, before
+anything is sent, and again before each request, and holds what it finds for
+the run: each file by content, by device and inode as they were at the start
+and are at that request, and the store password also as the command's store
+login read it when it started. A symlink, a hard link or a copy of a secret so
+held is refused, as is an alias of the password file left behind when that file
+is later replaced or removed. Apart from that password, the command knows a secret only by what it
+finds at its path on this machine during the run. It cannot detect a copy of
+any other version of a rotated embedding key: one replaced before the run
+started, one replaced again between two requests, or one that exists only on
+another machine.
+After rotating a key, check yourself that `credential_file` holds the
+descriptor provider's own.
+
+A file with one of the installer's names is refused whatever it holds, a
+provider's own key included: rename such a file and change `credential_file` to
+match. The legacy `openai-api-key` file is refused by name and by device and
+inode only: a copy of that key is accepted, and so is a link to one that was
+put there after the start and has since been replaced or removed. If the
+command cannot look at one of these files for any reason but that it does not
+exist (a permission, a symlink loop, a read error), it refuses every
+credential, because it cannot tell what is forbidden. A failure at the start
+holds for the run; correct it and run again.
+
+A refused credential, whether for its name, its identity, its content or a
+look that failed, stops the run with `provider_key_refused` before the request
+that would carry it is sent. The server's embedding client makes the same check of a compatible
+provider's `semantic.credential_file` before each request, but of the files as
+they are then: between requests it holds only the store password it loaded
+([Variant A](compose-deployment.md#variant-a-a-compatible-provider)).
 
 ```yaml
 descriptor_provider:
@@ -243,8 +262,9 @@ abandoned, not waited for. The run stops with a partial report on stdout
 credential failure, a deadline passed, any HTTP status other than success
 (an HTTP 400 included, since no structured signal common to compatible
 providers says a 400 concerns one fact alone, while a wrong model or schema
-answers 400 to every fact), or an answer that is not `application/json`, is
-encoded (compressed) or exceeds the size cap. A first Ctrl-C (SIGINT) lets
+answers 400 to every fact), or an answer that is not `application/json`, or
+claims to be and is not JSON, is encoded (compressed) or exceeds the size cap.
+A first Ctrl-C (SIGINT) lets
 the fact in hand finish and stops before the next, with a partial report
 (`stopped: interrupted`, exit 4). Two cases end without a report: a second
 Ctrl-C ends the run at once, and a lease lost while the run holds it
@@ -265,9 +285,11 @@ before that (the host name not resolved, every connect refused or timed out,
 the TLS handshake failed, the credential refused) is not counted.
 
 **What is stored.** An answer is kept only if, after the recipe trims list
-items that break a rule (and repeats after casefolding), it is a legal
-descriptor under the same limits as an author's (subject up to 160 bytes, up
-to five questions of 8 to 200 bytes, up to 16 identifiers of up to 128
+items that break a rule (and repeats after casefolding), its subject holds no
+control character or direction override (a question that holds one is
+trimmed; `cairn verify` still accepts a row stored before this rule), it is a
+legal descriptor under the same limits as an author's (subject up to 160
+bytes, up to five questions of 8 to 200 bytes, up to 16 identifiers of up to 128
 bytes, 2048 bytes in all) and every field passes the same secret screen
 (`cairn.secret/v2`). The trim also drops every identifier the body does not
 support. A derived identifier joins the identifier keys ranking matches
@@ -313,8 +335,8 @@ or more; an answer that reaches the cap is refused as `answer_incomplete`.
 
 **Undo.** Derived descriptors are immutable rows, as author descriptors are:
 the catalogue refuses UPDATE, DELETE and TRUNCATE on the table, and a backup
-carries them. There is no command that removes them, and ranking reads every
-recipe's rows alike, so there is no switch that stops a run's rows taking
-part either: once written, a recipe's rows are permanent input to ranking,
+carries them. There is no command that removes them, and ranking reads the
+rows of every known recipe alike, so there is no switch that stops a run's rows
+taking part either: once written, a recipe's rows are permanent input to ranking,
 and restoring the backup taken before the run is the only undo. Take a
 backup before the first run, and try a small `--max-requests` first.

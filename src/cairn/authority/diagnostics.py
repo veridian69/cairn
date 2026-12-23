@@ -39,6 +39,7 @@ from cairn.catalogue.timestamps import parse_timestamp
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     FailureCode,
+    MutationRejection,
     Rejected,
     RetryClass,
     StableFailure,
@@ -103,125 +104,137 @@ class CairnDiagnostics:
     def diagnose(
         self, actor: Actor, command: Diagnose, *, correlation_id: UUID
     ) -> DiagnosticSnapshot | Rejected:
-        with self._store.read() as connection:
-            fetch = fetch_from(connection)
-            now = self._clock()
-            identity = instance_id(fetch)
+        # A denial is raised out of the read, which has closed before it is
+        # appended: one store connection at a time.
+        try:
+            with self._store.read() as connection:
+                fetch = fetch_from(connection)
+                now = self._clock()
+                identity = instance_id(fetch)
 
-            def refuse(code: FailureCode) -> Rejected:
-                return self._transactions.reject(
-                    instance_denial_draft(
-                        identity,
-                        actor,
-                        "memory-diagnose",
-                        code.value,
-                        correlation_id,
+                def refuse(code: FailureCode) -> MutationRejection:
+                    return MutationRejection(
+                        StableFailure(
+                            code,
+                            "The diagnostic request could not be completed.",
+                            correlation_id,
+                            RetryClass.NEVER,
+                        ),
+                        instance_denial_draft(
+                            identity,
+                            actor,
+                            "memory-diagnose",
+                            code.value,
+                            correlation_id,
+                            action_kind=ActionKind.DATA,
+                        ),
+                    )
+
+                if (
+                    _scope_shape_failure(command.scope) is not None
+                    or type(command.classification) is not Classification
+                ):
+                    raise refuse(FailureCode.INVALID_REQUEST)
+                kind = principal_kind(fetch, actor.principal_id)
+                # The transport verified the secret. Recheck identity/expiry/revocation
+                # at the snapshot instant without accepting a caller's identity claim.
+                expiry = fetch(
+                    "SELECT expires_at FROM credentials WHERE credential_id = ?",
+                    (str(actor.credential_id),),
+                )
+                if (
+                    kind is None
+                    or credential_principal(fetch, actor.credential_id)
+                    != actor.principal_id
+                    or credential_revoked(fetch, actor.credential_id)
+                    or not expiry
+                    or (
+                        isinstance(expiry[0][0], str)
+                        and now >= parse_timestamp(expiry[0][0])
+                    )
+                ):
+                    raise refuse(FailureCode.AUTHENTICATION_FAILED)
+                try:
+                    grants = _sorted_grants(
+                        fetch, actor.principal_id, command.scope.realm
+                    )
+                except AuditValueError:
+                    raise refuse(FailureCode.AUTHORISATION_DENIED) from None
+
+                def permitted(operation: GrantOperation) -> bool:
+                    grant = find_authorising_grant(
+                        grants,
+                        realm_id=command.scope.realm,
+                        segments=command.scope.segments,
+                        operation=operation,
+                        at=now,
+                    )
+                    return grant is not None and (
+                        operation is GrantOperation.INVALIDATE
+                        or command.classification in grant.write_classifications
+                    )
+
+                permissions = Permissions(
+                    retrieve=any(
+                        CLEARANCE_ORDER[g.read_clearance]
+                        >= CLEARANCE_ORDER[command.classification]
+                        for g in _covering_retrieve_grants(grants, command.scope, now)
+                    ),
+                    ingest=permitted(GrantOperation.INGEST),
+                    promote=permitted(GrantOperation.PROMOTE),
+                    invalidate=permitted(GrantOperation.INVALIDATE),
+                )
+                if realm_exists(fetch, command.scope.realm):
+                    draft = realm_draft(
+                        realm_id=command.scope.realm,
+                        actor=actor,
+                        grant_id=None,
                         action_kind=ActionKind.DATA,
-                    ),
-                    StableFailure(
-                        code,
-                        "The diagnostic request could not be completed.",
-                        correlation_id,
-                        RetryClass.NEVER,
-                    ),
+                        action_code="memory-diagnose",
+                        requested_scope=command.scope,
+                        outcome=Outcome.ALLOW,
+                        reason_code="memory_diagnostics_completed",
+                        correlation_id=correlation_id,
+                    )
+                else:
+                    fingerprint = hashlib.sha256(
+                        json.dumps(
+                            [
+                                command.scope.realm,
+                                [
+                                    (s.kind, s.identifier)
+                                    for s in command.scope.segments
+                                ],
+                                command.classification.value,
+                            ],
+                            separators=(",", ":"),
+                        ).encode()
+                    ).digest()
+                    draft = replace(
+                        instance_denial_draft(
+                            identity,
+                            actor,
+                            "memory-diagnose",
+                            "memory_diagnostics_completed",
+                            correlation_id,
+                            action_kind=ActionKind.DATA,
+                            safe_request_fingerprint=fingerprint,
+                        ),
+                        outcome=Outcome.ALLOW,
+                    )
+                result = DiagnosticSnapshot(
+                    UUID(identity),
+                    actor.principal_id,
+                    kind,
+                    command.scope,
+                    command.classification,
+                    permissions,
+                    now,
+                    self._embedding_drift()
+                    if command.include_embedding_drift
+                    else None,
                 )
-
-            if (
-                _scope_shape_failure(command.scope) is not None
-                or type(command.classification) is not Classification
-            ):
-                return refuse(FailureCode.INVALID_REQUEST)
-            kind = principal_kind(fetch, actor.principal_id)
-            # The transport verified the secret. Recheck identity/expiry/revocation
-            # at the snapshot instant without accepting a caller's identity claim.
-            expiry = fetch(
-                "SELECT expires_at FROM credentials WHERE credential_id = ?",
-                (str(actor.credential_id),),
-            )
-            if (
-                kind is None
-                or credential_principal(fetch, actor.credential_id)
-                != actor.principal_id
-                or credential_revoked(fetch, actor.credential_id)
-                or not expiry
-                or (
-                    isinstance(expiry[0][0], str)
-                    and now >= parse_timestamp(expiry[0][0])
-                )
-            ):
-                return refuse(FailureCode.AUTHENTICATION_FAILED)
-            try:
-                grants = _sorted_grants(fetch, actor.principal_id, command.scope.realm)
-            except AuditValueError:
-                return refuse(FailureCode.AUTHORISATION_DENIED)
-
-            def permitted(operation: GrantOperation) -> bool:
-                grant = find_authorising_grant(
-                    grants,
-                    realm_id=command.scope.realm,
-                    segments=command.scope.segments,
-                    operation=operation,
-                    at=now,
-                )
-                return grant is not None and (
-                    operation is GrantOperation.INVALIDATE
-                    or command.classification in grant.write_classifications
-                )
-
-            permissions = Permissions(
-                retrieve=any(
-                    CLEARANCE_ORDER[g.read_clearance]
-                    >= CLEARANCE_ORDER[command.classification]
-                    for g in _covering_retrieve_grants(grants, command.scope, now)
-                ),
-                ingest=permitted(GrantOperation.INGEST),
-                promote=permitted(GrantOperation.PROMOTE),
-                invalidate=permitted(GrantOperation.INVALIDATE),
-            )
-            if realm_exists(fetch, command.scope.realm):
-                draft = realm_draft(
-                    realm_id=command.scope.realm,
-                    actor=actor,
-                    grant_id=None,
-                    action_kind=ActionKind.DATA,
-                    action_code="memory-diagnose",
-                    requested_scope=command.scope,
-                    outcome=Outcome.ALLOW,
-                    reason_code="memory_diagnostics_completed",
-                    correlation_id=correlation_id,
-                )
-            else:
-                fingerprint = hashlib.sha256(
-                    json.dumps(
-                        [
-                            command.scope.realm,
-                            [(s.kind, s.identifier) for s in command.scope.segments],
-                            command.classification.value,
-                        ],
-                        separators=(",", ":"),
-                    ).encode()
-                ).digest()
-                draft = replace(
-                    instance_denial_draft(
-                        identity,
-                        actor,
-                        "memory-diagnose",
-                        "memory_diagnostics_completed",
-                        correlation_id,
-                        action_kind=ActionKind.DATA,
-                        safe_request_fingerprint=fingerprint,
-                    ),
-                    outcome=Outcome.ALLOW,
-                )
-            result = DiagnosticSnapshot(
-                UUID(identity),
-                actor.principal_id,
-                kind,
-                command.scope,
-                command.classification,
-                permissions,
-                now,
-                self._embedding_drift() if command.include_embedding_drift else None,
-            )
+        except MutationRejection as refused:
+            return self._transactions.reject(refused.denial_draft, refused.failure)
         self._transactions.append_audit(draft)
         return result

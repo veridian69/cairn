@@ -30,6 +30,7 @@ from uuid import UUID
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
+from mcp.shared import version as sdk_version
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
@@ -44,6 +45,7 @@ from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
 from cairn.transports.mcp.framing import (
     FRAME_REJECTION_STATUS,
+    SUPPORTED_PROTOCOL_VERSIONS,
     FrameAdmission,
 )
 from cairn.transports.mcp.mount import MOUNT_PATH
@@ -218,7 +220,8 @@ def make_scope(
 
     ``declared_length`` lets a test lie about ``Content-Length`` relative
     to what the socket actually delivers, numerically or as a value that
-    is not decimal at all.
+    is not decimal at all. ``Accept`` is always sent: a frame that passes
+    the screen is refused without it.
     """
     length = body_length if declared_length is None else declared_length
     if type(length) is int:
@@ -228,7 +231,11 @@ def make_scope(
         "method": method,
         "path": "/v1/mcp",
         "query_string": b"",
-        "headers": [*headers, (b"content-length", length)],
+        "headers": [
+            *headers,
+            (b"accept", b"application/json"),
+            (b"content-length", length),
+        ],
         "state": {"correlation_id": CORRELATION_ID},
     }
 
@@ -768,3 +775,9 @@ def test_every_admission_rule_has_a_pinned_json_rpc_code() -> None:
         RULE_MALFORMED_JSON: JSONRPC_PARSE_ERROR,
         RULE_DUPLICATE_JSON_KEY: JSONRPC_PARSE_ERROR,
     }
+
+
+def test_the_protocol_versions_are_those_of_the_pinned_sdk() -> None:
+    """One missing here would refuse a client that the SDK serves; one too
+    many would leave the SDK's own refusal, which repeats the header."""
+    assert SUPPORTED_PROTOCOL_VERSIONS == set(sdk_version.SUPPORTED_PROTOCOL_VERSIONS)

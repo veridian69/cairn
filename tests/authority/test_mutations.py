@@ -16,10 +16,12 @@ from support.catalogue_fixture import Catalogue
 from support.catalogue_rows import utf8
 from support.catalogue_scan import Needle
 from support.store import catalogue_store
+from support.store_scopes import released_store
 
 from cairn.authority import mutations
 from cairn.authority.credentials import GrantOperation, PrincipalKind
 from cairn.authority.custody import FactDraft, SourceType
+from cairn.authority.diagnostics import CairnDiagnostics, Diagnose
 from cairn.authority.gate import Actor
 from cairn.authority.grants import is_scope_prefix
 from cairn.authority.mutations import (
@@ -200,9 +202,10 @@ def _transactions(
     data_path: Path,
     *,
     now: datetime = _NOW,
+    store: CatalogueStore | None = None,
 ) -> CatalogueTransactions:
     return CatalogueTransactions(
-        catalogue_store(data_path),
+        store or catalogue_store(data_path),
         writer_gate=threading.Lock(),
         clock=lambda: now,
         uuid_factory=_uuid_seq(0x10000000),
@@ -218,9 +221,12 @@ def _authority(
     transactions: CatalogueTransactions | None = None,
     screen: SecretScreen | None = None,
 ) -> CairnAuthority:
+    """Without ``transactions`` of its own, a test here also proves that no
+    write is entered while a read is open (``released_store``)."""
+    store = released_store(catalogue_store(data_path))
     return CairnAuthority(
-        catalogue_store(data_path),
-        transactions or _transactions(data_path, now=now),
+        store,
+        transactions or _transactions(data_path, now=now, store=store),
         clock=lambda: now,
         uuid_factory=uuid_factory or _uuid_seq(0x20000000),
         exact_evidence_enabled=exact_evidence_enabled,
@@ -4995,7 +5001,7 @@ def test_a_deny_invalidate_denial_also_names_the_invalidate_grant(
     catalogue: Catalogue,
     tmp_path: Path,
 ) -> None:
-    """Pins the divergence from _deny_promotion, which always leaves
+    """Pins the divergence from _promotion_denial, which always leaves
     grant_id None: invalidation has only one relevant grant, already settled
     by the time _deny_invalidate is reachable (superseded_by_unknown is the
     one denial routed through it), and naming it is the acting principal's
@@ -6718,3 +6724,44 @@ def test_a_secret_rejected_invalidation_writes_no_invalidation_row(
 
     assert _custody_rows(tmp_path) == before
     _assert_never_stored(catalogue, tmp_path, sent, b"PRIVATE KEY")
+
+
+# --- diagnostics --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("classification", FailureCode.INVALID_REQUEST),
+        ("credential", FailureCode.AUTHENTICATION_FAILED),
+        ("grant_row", FailureCode.AUTHORISATION_DENIED),
+    ],
+)
+def test_no_read_is_open_while_a_diagnostic_denial_is_appended(
+    catalogue: Catalogue, tmp_path: Path, case: str, code: FailureCode
+) -> None:
+    _seed_invalidatable(tmp_path)
+    if case == "grant_row":
+        _plant_hostile_grant(tmp_path)
+    actor = _agent_actor()
+    if case == "credential":
+        actor = Actor(principal_id=actor.principal_id, credential_id=uuid4())
+    store = released_store(catalogue_store(tmp_path))
+    diagnostics = CairnDiagnostics(
+        store, _transactions(tmp_path, store=store), lambda: _NOW
+    )
+    classification: object = (
+        "internal" if case == "classification" else Classification.INTERNAL
+    )
+
+    outcome = diagnostics.diagnose(
+        actor,
+        Diagnose(_SOURCE_SCOPE, cast(Classification, classification)),
+        correlation_id=_CORRELATION_ID,
+    )
+
+    assert isinstance(outcome, Rejected)
+    assert outcome.failure.code is code
+    assert _audit_rows(tmp_path) == [
+        ("instance", "data", "memory-diagnose", "deny", code.value)
+    ]

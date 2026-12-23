@@ -139,6 +139,7 @@ class DurableMemorySession:
                 "transport_unavailable",
                 "invalid_response",
                 "http_error",
+                "internal_error",
                 "dependency_unavailable",
                 "commit_outcome_unknown",
                 "session_interrupted",

@@ -12,6 +12,8 @@ from memory_support import SCOPE, Api, Instance, serve
 from cairn.authority.memory import CairnMemory
 from cairn.catalogue.transactions import CatalogueContention
 from cairn.transports.mcp.server import MAX_FRAME_DEPTH, _nests_beyond, screen_frame
+from cairn.transports.memory.operations import BY_TOOL
+from cairn.transports.memory.server import build_memory_tool
 from cairn.transports.v1.parsing import MAX_REQUEST_BYTES, WireRejection
 
 
@@ -706,3 +708,124 @@ def test_a_refused_frame_is_not_kept_by_the_exception() -> None:
         with pytest.raises(WireRejection) as caught:
             screen_frame(frame)
         assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/memory/v2/recall/",
+        "/memory/v2/remember/",
+        "/memory/v2/mcp/",
+        "/v1/ingest/",
+        "/v1/retrieve/",
+    ],
+)
+async def test_a_trailing_slash_is_an_unknown_path(tmp_path: Path, path: str) -> None:
+    """The router's redirect sent the caller to whatever host it had named,
+    before authentication."""
+    instance = Instance(tmp_path)
+    async with serve(instance) as http:
+        unknown = await http.post("/memory/v2/missing", json={})
+        response = await http.post(path, headers={"Host": "elsewhere.example"}, json={})
+        operational = await http.get(
+            "/health/live/", headers={"Host": "elsewhere.example"}
+        )
+    assert response.status_code == unknown.status_code == 404
+    assert "location" not in response.headers
+    refused, expected = response.json()["failure"], unknown.json()["failure"]
+    del refused["correlation_id"], expected["correlation_id"]
+    assert refused == expected
+    assert operational.status_code == 404
+    assert "location" not in operational.headers
+
+
+PING = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/memory/v2/mcp", "/v1/mcp"])
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("Accept", None),
+        ("Accept", "text/html"),
+        ("Accept", "*/*"),
+        ("Accept", "text/event-stream"),
+        ("MCP-Protocol-Version", "submitted-value"),
+        ("MCP-Protocol-Version", ""),
+    ],
+)
+async def test_a_header_the_sdk_would_refuse_is_refused_as_a_cairn_failure(
+    tmp_path: Path, path: str, header: str, value: str | None
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with serve(instance) as http:
+        # The client library adds an Accept of its own when none is given.
+        request = http.build_request("POST", path, headers=_headers(token), json=PING)
+        request.headers.pop(header, None)
+        if value is not None:
+            request.headers[header] = value
+        response = await http.send(request)
+    _protocol_refusal(response, request_id=7, field=header)
+    assert response.json()["error"]["code"] == -32600
+    assert "submitted-value" not in response.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/memory/v2/mcp", "/v1/mcp"])
+@pytest.mark.parametrize(
+    ("method", "extra"),
+    [
+        ("ping", {}),
+        ("ping", {"Accept": "application/json, text/event-stream"}),
+        ("ping", {"Accept": "text/event-stream, application/json;q=0.9"}),
+        ("ping", {"MCP-Protocol-Version": "2024-11-05"}),
+        ("ping", {"MCP-Protocol-Version": "2025-11-25"}),
+        # The handshake names its revision in the body; the header is not read.
+        ("initialize", {"MCP-Protocol-Version": "submitted-value"}),
+    ],
+)
+async def test_every_header_the_sdk_serves_is_still_served(
+    tmp_path: Path, path: str, method: str, extra: dict[str, str]
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    frame: dict[str, Any] = {**PING, "method": method}
+    if method == "initialize":
+        frame["params"] = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        }
+    async with serve(instance) as http:
+        response = await http.post(path, headers=_headers(token, **extra), json=frame)
+    assert response.status_code == 200, response.text
+    assert "result" in response.json()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_suggest_takes_exactly_one_input_and_its_description_says_so(
+    tmp_path: Path, transport: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    base = {"scope": SCOPE, "expected_instance_id": str(instance.config.instance_id)}
+    observation = {"observation": "The kiln is booked for Friday."}
+    identity = {"fact_ids": [str(uuid4())]}
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        for refused in ({}, {**observation, **identity}):
+            answer = await api.call("suggest", {**base, **refused})
+            assert answer["failure"]["detail"] == {
+                "field_path": "body",
+                "rule": "invalid_value",
+            }
+        accepted = await api.call("suggest", {**base, **observation})
+        assert "items" in accepted, accepted
+    described = build_memory_tool(BY_TOOL["suggest"]).description
+    assert described is not None
+    assert "send either observation" in described
+    assert "never both and never neither" in described

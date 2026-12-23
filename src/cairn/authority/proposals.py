@@ -21,7 +21,6 @@ from cairn.authority.gate import (
     instance_denial_draft,
     instance_id,
     realm_draft,
-    realm_exists,
     secret_detail,
 )
 from cairn.authority.grants import GrantRecord, find_authorising_grant, is_scope_prefix
@@ -198,10 +197,9 @@ class CairnProposals:
         now: datetime,
         correlation_id: UUID,
     ) -> tuple[tuple[GrantRecord, ...], int]:
-        if _scope_shape_failure(command.scope) is not None or not realm_exists(
-            fetch, command.scope.realm
-        ):
+        if _scope_shape_failure(command.scope) is not None:
             raise self._refuse(fetch, actor, command, correlation_id)
+        # A realm that does not exist has no grants: as ``CairnMemory._access``.
         grants = _decode_stored(
             _sorted_grants, fetch, actor.principal_id, command.scope.realm
         )

@@ -58,6 +58,7 @@ from cairn.catalogue.verification import (
 from cairn.runtime.config import CairnConfig
 from support import catalogue_rows, pg_catalogue, tamper
 from support import store as store_factory
+from support.postgres import Conninfo
 
 STATEMENT_LOG_ENV = "CAIRN_TEST_PG_STATEMENT_LOG"
 CAPTURE_MISSES_ENV = "CAIRN_TEST_PG_CAPTURE_MISSES"
@@ -322,11 +323,11 @@ class CheckedStore(PostgresStore):
         return _CheckedBlock(super().resolve(), self._read_rule_blobs)
 
 
-def blob_columns(superuser_conninfo: str) -> frozenset[tuple[int, int]]:
+def blob_columns(superuser_conninfo: Conninfo) -> frozenset[tuple[int, int]]:
     """The BLOB columns of one database, as (table OID, column number)."""
     from support.pg_catalogue import UTF8_BYTES_COLUMNS
 
-    with psycopg.connect(superuser_conninfo) as connection:
+    with tamper.connect(superuser_conninfo) as connection:
         rows = connection.execute(_BLOB_COLUMNS).fetchall()
     return frozenset(
         (oid, number)
@@ -358,8 +359,9 @@ class Catalogue:
     # The handle of every application composed on one of these databases
     # (``support.served``), with the catalogue's name.
     _served: list[tuple[str, Any]] = field(default_factory=list)
-    # Held while ``store`` looks for a store and builds a missing one.
-    _building: threading.Lock = field(default_factory=threading.Lock)
+    # Held while ``store`` looks for a store and builds a missing one, and
+    # while one is closed and its lease released; ``release`` closes under it.
+    _building: threading.RLock = field(default_factory=threading.RLock)
 
     @property
     def admissions(self) -> int:
@@ -375,9 +377,7 @@ class Catalogue:
 
             name = self.server.create_database()
             try:
-                with psycopg.connect(
-                    self.server.database(name).conninfo().reveal()
-                ) as admin:
+                with tamper.connect(self.server.database(name).conninfo()) as admin:
                     found = _EXTENDED[key] = extended_registry(admin, texts, site)
             finally:
                 self.server.drop_database(name)
@@ -490,9 +490,7 @@ class Catalogue:
     def _blob_columns(self, name: str) -> frozenset[tuple[int, int]]:
         blobs = self._blobs.get(name)
         if blobs is None:
-            blobs = self._blobs[name] = blob_columns(
-                self._databases[name].conninfo().reveal()
-            )
+            blobs = self._blobs[name] = blob_columns(self._databases[name].conninfo())
         return blobs
 
     def _register(self, name: str) -> None:
@@ -505,7 +503,7 @@ class Catalogue:
         database = self.server.database(self.server.create_database())
         built = CheckedStore(
             database.app.login(),
-            blob_columns(database.conninfo().reveal()),
+            blob_columns(database.conninfo()),
             lease=self._leases.lease(database.app.login()),
             registry=self._registry,
             statement_log=self.statement_log,
@@ -520,14 +518,15 @@ class Catalogue:
     def _close(self, name: str) -> None:
         """Close the catalogue's store. Its path stays registered: the next
         ``catalogue_store(path)`` or ``store(name)`` builds a new one."""
-        found = self._stores.pop(name, None)
-        if found is not None:
-            found.close()
-        database = self._databases.get(name)
-        if database is not None:
-            # With the store goes its ownership: a copy needs the database
-            # to itself, and the next store publishes anew.
-            self._leases.release(database.app.login())
+        with self._building:
+            found = self._stores.pop(name, None)
+            if found is not None:
+                found.close()
+            database = self._databases.get(name)
+            if database is not None:
+                # With the store goes its ownership: a copy needs the database
+                # to itself, and the next store publishes anew.
+                self._leases.release(database.app.login())
 
     def reopen(self, name: str) -> None:
         """Close the catalogue's store, as a restart of the process would:
@@ -568,11 +567,12 @@ class Catalogue:
     def release(self, name: str) -> None:
         """Close the catalogue's store and drop its
         database, for a test that makes many catalogues."""
-        self._close(name)
-        store_factory.unregister(self.path(name))
-        database = self._databases.pop(name, None)
-        if database is not None:
-            self.server.drop_database(database.dbname)
+        with self._building:
+            self._close(name)
+            store_factory.unregister(self.path(name))
+            database = self._databases.pop(name, None)
+            if database is not None:
+                self.server.drop_database(database.dbname)
 
     def copy(self, source: str, name: str) -> None:
         if not self.path(source).exists():
@@ -586,7 +586,7 @@ class Catalogue:
     @property
     def schema_version(self) -> int:
         """The packaged PostgreSQL head version."""
-        return 2
+        return 4
 
     def verify(self, name: str, instance_id: UUID) -> VerificationReport:
         return verify_store(self.store(name), instance_id)

@@ -26,7 +26,8 @@ An undelivered projection outbox row means a fact has yet to be indexed.
 A query embedding failure leaves the catalogue and Attic available.
 Answering such a request emits a safe log event with a closed code and
 increments an unlabelled counter. Other index failures answer
-``dependency_unavailable`` with the after-delay retry class. A store that
+``dependency_unavailable`` with the after-delay retry class, also when their
+denial cannot be recorded, which is then logged. A store that
 is unreachable or fenced leaves as itself, at whichever step it is found,
 with no denial event and no write attempted (I-104).
 A candidate naming an identity the catalogue has never held is evidence
@@ -96,6 +97,7 @@ from cairn.catalogue.store import (
 )
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
+    AuditReceipt,
     CatalogueTransactions,
     FailureCode,
     FailureDetail,
@@ -201,6 +203,14 @@ class RetrievalResult:
     budget_exhausted: bool
 
 
+@dataclass(frozen=True, slots=True)
+class UnrecordedRejected(Rejected):
+    """A dependency failure whose denial could not be recorded, so there is
+    no receipt. Never a refusal over authority, which fails closed."""
+
+    audit_receipt: None = None  # type: ignore[assignment]
+
+
 # --- the pipeline ------------------------------------------------------------
 
 
@@ -248,24 +258,43 @@ def retrieve(
     # ancestry chain, the realm root through the request scope itself.
     # The limit is the budget: a disclosed fact costs at least one body
     # byte, so no query can disclose more than ``budget`` facts — a
-    # deterministic bound owed nothing by the adapter. No read is open.
+    # deterministic bound owed nothing by the adapter. The index is told
+    # A's ceiling, the trust filters and the time, so that a fact admission
+    # would refuse on one of them takes no place under that limit; read D
+    # still decides what is disclosed. No read is open.
     # On PostgreSQL a query embedding failure leaves catalogue words and
     # the Attic available. Other index failures are audited against the
     # admitting grant and end the request, but an outage of the store is not
     # audited (I-104). A BaseException propagates.
     degraded: QueryEmbeddingCode | None = None
+    index_failed = False
     try:
         candidates = index.search(
-            command.query, command.budget, _ancestry_partitions(scope)
+            command.query,
+            command.budget,
+            _ancestry_partitions(scope),
+            classifications=frozenset(
+                level
+                for level in Classification
+                if CLEARANCE_ORDER[level] <= admission.ceiling
+            ),
+            trust=trust_filters,
+            at=as_of,
         )
     except (StoreUnavailable, StoreFenced):
         raise
     except Exception as error:
+        candidates = ()
         if isinstance(error, QueryEmbeddingError):
-            candidates = ()
             degraded = _embedding_code(error)
         else:
-            refusal = _deny(
+            index_failed = True
+    if index_failed:
+        # Outside the handler: whatever leaves the audit write must not hold
+        # the index's error, which may carry the query.
+        return _refused(
+            transactions,
+            _deny(
                 actor,
                 scope,
                 admission.grant_id,
@@ -274,8 +303,9 @@ def retrieve(
                 code=FailureCode.DEPENDENCY_UNAVAILABLE,
                 message=_DEPENDENCY_UNAVAILABLE_MESSAGE,
                 retry=RetryClass.AFTER_DELAY,
-            )
-            return transactions.reject(refusal.draft, refusal.failure)
+            ),
+            logger,
+        )
     unique = tuple(dict.fromkeys(candidates))
 
     # P-43: the second retrieval modality. Attic returns evidence
@@ -344,6 +374,14 @@ def retrieve(
                     candidate_id=candidate,
                     correlation_id=correlation_id,
                 )
+
+    if disclosure.unreadable and logger is not None:
+        logger.emit(
+            LogEvent.FACT_BODY_UNREADABLE,
+            level=logging.WARNING,
+            transport=None,
+            correlation_id=correlation_id,
+        )
 
     admitted = [
         _disclosed(fact, as_of)
@@ -524,12 +562,14 @@ def _admit_retrieve(
 class _Disclosure:
     """What read D carries out: its own first covering grant and ceiling,
     the candidates' stored state, all sources merged, and the index
-    candidates the catalogue holds at all (P-47's present set)."""
+    candidates the catalogue holds at all (P-47's present set), and whether
+    a fact that would be admitted has a body that cannot be read."""
 
     grant_id: UUID
     ceiling: int
     stored: tuple[RetrievedFact, ...]
     present: frozenset[UUID]
+    unreadable: bool
 
 
 def _disclose(
@@ -586,14 +626,17 @@ def _disclose(
                 )
             grant_id = covering[0].grant_id
             ceiling = max(CLEARANCE_ORDER[grant.read_clearance] for grant in covering)
-            stored, present = _load_candidates(fetch, index_ids)
+            # A fact whose body cannot be read is left out and logged;
+            # ``cairn verify`` names it.
+            stored, present, unreadable = _load_facts(fetch, index_ids)
             if evidence_ids and ceiling >= admission.ceiling:
                 # The present-set is the index modality's stale-index signal
                 # (P-47) and means nothing here: these identities came from the
                 # catalogue's own join in this snapshot.
-                mapped, _ = _load_candidates(
+                mapped, _, more = _load_facts(
                     fetch, _assertion_fact_ids(fetch, evidence_ids)
                 )
+                unreadable += more
                 # Deduplicated against what the index modality loaded: a fact
                 # both modalities reach is one hit costing its body once.
                 from_index = {fact.fact_id for fact in stored}
@@ -602,7 +645,7 @@ def _disclose(
                 )
             seen = {fact.fact_id for fact in stored}
             try:
-                word_facts, _ = _load_candidates(
+                word_facts, _, more = _load_facts(
                     fetch,
                     tuple(
                         identity
@@ -615,6 +658,7 @@ def _disclose(
                     raise
                 # A refusal leaves read D before retrieve writes its audit.
                 return _store_refusal(actor, scope, grant_id, correlation_id)
+            unreadable += more
             stored += tuple(
                 fact
                 for fact in word_facts
@@ -625,7 +669,13 @@ def _disclose(
         if isinstance(error, StoreUnavailable):
             raise
         return _store_refusal(actor, scope, grant_id, correlation_id, error)
-    return _Disclosure(grant_id, ceiling, stored, present)
+    return _Disclosure(
+        grant_id,
+        ceiling,
+        stored,
+        present,
+        any(_admitted(f, scope, ceiling, trust_filters, as_of) for f in unreadable),
+    )
 
 
 def _covering_retrieve_grants(
@@ -913,8 +963,22 @@ def _ancestry_fact_ids(fetch: _Fetch, scope: Scope) -> tuple[UUID, ...]:
 def _load_candidates(
     fetch: _Fetch, fact_ids: tuple[UUID, ...]
 ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID]]:
-    """The stored state of every candidate the catalogue knows, and the set
-    of identities it holds at all.
+    """``_load_facts`` for a read that needs every body it asks for: one that
+    is not valid UTF-8 fails the read."""
+    loaded, present, unreadable = _load_facts(fetch, fact_ids)
+    if unreadable:
+        raise StoreError("store_value_unreadable")
+    return loaded, present
+
+
+def _load_facts(
+    fetch: _Fetch, fact_ids: tuple[UUID, ...]
+) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID], tuple[RetrievedFact, ...]]:
+    """The stored state of every candidate the catalogue knows, the set
+    of identities it holds at all, and apart from the first the facts whose
+    body is not valid UTF-8, each with an empty body in its place. An empty
+    body is never stored, and no caller may disclose or rank one: they are
+    given so that a caller can count them, or use what is not the body.
 
     The set is what separates P-47's two cases: an identity outside it has
     never been in the catalogue — the stale-index signal — while a row the
@@ -923,6 +987,7 @@ def _load_candidates(
     corruption reporting.
     """
     loaded: list[RetrievedFact] = []
+    unreadable: list[RetrievedFact] = []
     present: set[UUID] = set()
     scopes: dict[tuple[str, str], Scope] = {}
     for start in range(0, len(fact_ids), _SELECT_CHUNK):
@@ -938,7 +1003,9 @@ def _load_candidates(
             )
         }
         rows = fetch(
-            "SELECT fact_id, realm_id, scope_segments, body, trust, "
+            # As octets, so that one damaged body fails neither the statement
+            # nor the other facts' rows.
+            "SELECT fact_id, realm_id, scope_segments, cairn.octets(body), trust, "
             "classification, assertion_id, derived_from, promoted_by, "
             "evidence_id, valid_from, valid_to, recorded_at "
             f"FROM facts WHERE fact_id IN ({placeholders})",
@@ -947,14 +1014,20 @@ def _load_candidates(
         for row in rows:
             present.add(UUID(cast(str, row[0])))
             try:
-                loaded.append(_stored_fact(row, invalidations, scopes))
+                body = cast(bytes, row[3]).decode("utf-8")
+            except UnicodeDecodeError:
+                body = ""
+            try:
+                fact = _stored_fact(row, body, invalidations, scopes)
             except (CustodyValueError, AuditValueError):
                 continue
-    return tuple(loaded), frozenset(present)
+            (loaded if body else unreadable).append(fact)
+    return tuple(loaded), frozenset(present), tuple(unreadable)
 
 
 def _stored_fact(
     row: tuple[object, ...],
+    body: str,
     invalidations: dict[str, str],
     scopes: dict[tuple[str, str], Scope],
 ) -> RetrievedFact:
@@ -962,7 +1035,7 @@ def _stored_fact(
         fact_id,
         realm_id,
         scope_segments,
-        body,
+        _,
         trust,
         classification,
         assertion_id,
@@ -977,7 +1050,7 @@ def _stored_fact(
             str,
             str,
             str,
-            str,
+            bytes,
             str,
             str,
             str | None,
@@ -1164,14 +1237,17 @@ def _store_refusal(
 def _refused(
     transactions: CatalogueTransactions, refusal: _Refusal, logger: SafeLogger | None
 ) -> Rejected:
-    """Records the refusal and answers it. One with a ``cause`` raises that
-    instead, and also when the denial cannot be recorded: the audit write's
-    failure is then logged by its class name and never replaces the cause."""
-    if refusal.cause is None:
+    """Records the refusal and answers it. A refusal over authority whose
+    denial cannot be recorded fails closed: the audit write's failure leaves.
+    A dependency failure keeps its own outcome instead, its ``cause`` raised
+    or its stable failure returned, and the audit write's failure is logged
+    by its class name alone."""
+    if refusal.failure.code is not FailureCode.DEPENDENCY_UNAVAILABLE:
         return transactions.reject(refusal.draft, refusal.failure)
+    receipt: AuditReceipt | None = None
     unrecorded: str | None = None
     try:
-        transactions.append_audit(refusal.draft)
+        receipt = transactions.append_audit(refusal.draft)
     except Exception as error:
         unrecorded = type(error).__name__
     if unrecorded is not None and logger is not None:
@@ -1183,7 +1259,11 @@ def _refused(
                 exception_type=unrecorded,
                 correlation_id=refusal.failure.correlation_id,
             )
-    raise refusal.cause
+    if refusal.cause is not None:
+        raise refusal.cause
+    if receipt is None:
+        return UnrecordedRejected(refusal.failure)
+    return Rejected(failure=refusal.failure, audit_receipt=receipt)
 
 
 def _screen_denial(

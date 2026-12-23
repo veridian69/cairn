@@ -23,6 +23,7 @@ import test_pg_checks as checks
 from support import pg_catalogue
 from support.pg_schema_expectations import COLUMNS, FOREIGN_KEYS
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 
 SCHEMA = pg_catalogue.SCHEMA
 Row = dict[str, Any]
@@ -36,6 +37,7 @@ DESCRIPTOR_MESSAGE = "immutable_fact_descriptor"
 DERIVED_MESSAGE = "immutable_fact_derived_descriptor"
 OWNERSHIP_MESSAGE = "instance_gate_ownership"
 OWNERSHIP_FUNCTION = "instance_gate_ownership"
+RECEIPT_MESSAGE = "store_activation_ownership"
 # pg_trigger.tgtype bits (src/include/catalog/pg_trigger.h).
 _ROW, _BEFORE, _INSERT, _DELETE, _UPDATE, _TRUNCATE = 1, 2, 4, 8, 16, 32
 
@@ -99,6 +101,7 @@ _IMMUTABLE = {
     "trg_principals": "immutable_principal",
     "trg_realms": "immutable_realm",
     "trg_schema_migrations": "immutable_schema_migration",
+    "trg_text_hashes": "immutable_text_hash",
 }
 _FROZEN_COLUMNS = {
     "evidence_outbox": (
@@ -197,7 +200,14 @@ def _trigger_expectations() -> list[Trigger]:
         OWNERSHIP_MESSAGE,
         "ownership_guard",
     )
-    return [*immutable, *freezes, *guards, ownership]
+    receipt = Trigger(
+        "trg_store_activation_ownership",
+        "store_activation",
+        "INSERT",
+        RECEIPT_MESSAGE,
+        "ownership_guard",
+    )
+    return [*immutable, *freezes, *guards, ownership, receipt]
 
 
 TRIGGERS = _trigger_expectations()
@@ -223,6 +233,11 @@ def _immutable(event: str) -> list[Trigger]:
         for trigger in _triggers(event)
         if trigger.category == "immutability" and trigger.table not in covered_elsewhere
     ]
+
+
+def _insert_guards() -> list[Trigger]:
+    # The receipt's ownership guard has its tests in test_pg_privileges.
+    return [trigger for trigger in TRIGGERS if trigger.category == "insert_guard"]
 
 
 def _freezes() -> list[Trigger]:
@@ -377,9 +392,7 @@ def plain_role(postgres_database: PostgresDatabase) -> Iterator[str]:
     the CHECKs call as the role whose statement they check (the privilege
     manifest revokes PUBLIC's EXECUTE), nothing else."""
     role = f"cairn_test_dml_{uuid4().hex[:12]}"
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         created = False
         try:
             admin.execute(f'CREATE ROLE "{role}" NOLOGIN NOSUPERUSER NOINHERIT')
@@ -404,7 +417,7 @@ def plain_role(postgres_database: PostgresDatabase) -> Iterator[str]:
 def _postgres_side(
     stack: ExitStack, database: PostgresDatabase, role: str, rows: list[tuple[str, Row]]
 ) -> PostgresSide:
-    connection = stack.enter_context(psycopg.connect(database.conninfo().reveal()))
+    connection = stack.enter_context(pg_connect(database.conninfo()))
     pg_catalogue.without_recorded_baseline(connection)
     side = PostgresSide(connection, role)
     side.inner.write(rows)
@@ -501,7 +514,7 @@ def _pg_triggers(connection: psycopg.Connection[Any]) -> dict[str, dict[str, Any
 
 @pytest.fixture
 def pg(postgres_database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         yield connection
 
 
@@ -602,23 +615,27 @@ def test_the_trigger_functions_are_invoker_with_a_fixed_search_path(
         "WHERE n.nspname = %s AND NOT t.tgisinternal)",
         (SCHEMA,),
     ).fetchall()
-    guards = {t.name for t in _triggers("INSERT")}
-    assert {row[0] for row in rows} == guards | {"refuse", OWNERSHIP_FUNCTION}
+    guards = {t.name for t in _insert_guards()}
+    assert {row[0] for row in rows} == guards | {
+        "refuse",
+        OWNERSHIP_FUNCTION,
+        RECEIPT_MESSAGE,
+    }
     for name, definer, config, language in rows:
         assert (definer, config[0], language) == (
             False,
             PINNED_SEARCH_PATH,
             "plpgsql",
         ), name
-    # One function per insert guard and one for the gate's ownership, the
-    # generic one for everything else.
+    # One function per insert guard and per ownership guard, the generic one
+    # for everything else.
     live = _pg_triggers(pg)
     for trigger in TRIGGERS:
         expected = "refuse"
         if trigger.category == "insert_guard":
             expected = trigger.name
         elif trigger.category == "ownership_guard":
-            expected = OWNERSHIP_FUNCTION
+            expected = trigger.message
         assert live[trigger.name]["function"] == expected, trigger.name
 
 
@@ -637,7 +654,7 @@ def test_every_function_pins_its_settings(pg: psycopg.Connection[Any]) -> None:
         "p.prosecdef FROM pg_proc p WHERE p.pronamespace = %s::regnamespace",
         (SCHEMA,),
     ).fetchall()
-    assert len(rows) == 11, rows
+    assert len(rows) == 12, rows
     assert {name for _, name, _, _ in rows} >= LITERAL_BODIES
     for signature, name, config, definer in rows:
         wanted = [PINNED_SEARCH_PATH]
@@ -689,7 +706,7 @@ def test_json_valid_answers_the_same_in_any_session(
     both overloads, in a fresh session so neither body is cached."""
     assert len(_DEEP_VALID) - len(_DEEP_VALID.replace("[", "")) > 1000
     expected = [(valid, valid) for _, valid in _JSON_PROBES]
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         connection.execute(session)
         assert _json_valid_answers(connection) == expected
 
@@ -1269,7 +1286,7 @@ GUARD_CASES = _guard_cases()
 
 
 def test_every_insert_guard_has_its_cases() -> None:
-    guards = {t.name: t for t in _triggers("INSERT")}
+    guards = {t.name: t for t in _insert_guards()}
     assert set(GUARD_CASES) == set(guards)
     for name, cases in GUARD_CASES.items():
         assert {case.table for case in cases} == {guards[name].table}, name

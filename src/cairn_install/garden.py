@@ -478,6 +478,11 @@ def with_add_defaults(
     Garden refuses to open a kept stream under other settings, so its own are
     the default and a different request is refused before anything changes.
     """
+    use_kept = (
+        "Remove stream from the Garden configuration"
+        if operation == "garden-add"
+        else "Leave out --garden-config"
+    )
     result = dict(options)
     result.setdefault("stream", dict(kept or ADD_RETENTION))
     requested = result["stream"]
@@ -486,22 +491,28 @@ def with_add_defaults(
             f"Garden's kept data uses stream max_age {kept['max_age']} and max_bytes "
             f"{kept['max_bytes']}; {operation} cannot change that to max_age "
             f"{requested['max_age']} and max_bytes {requested['max_bytes']}. Nothing "
-            "was changed. Remove stream from the Garden configuration to use the "
-            "kept settings",
+            f"was changed. {use_kept} to use the kept settings",
             "invalid_arguments",
         )
     return result
 
 
+def recorded_stream(options: dict[str, Any]) -> dict[str, Any]:
+    """The stream settings of a record, validated."""
+    stream: dict[str, Any] = options.get("stream", {})
+    try:
+        _stream(stream)
+    except ValueError as error:
+        raise InstallError(f"Recorded Garden options are invalid: {error}") from None
+    return stream
+
+
 def add_needs_kept_retention(
     options: dict[str, Any], kept: dict[str, Any] | None
 ) -> bool:
-    """Whether an unfinished add records settings its kept stream refuses."""
-    try:
-        _stream(options.get("stream"))
-    except ValueError as error:
-        raise InstallError(f"Recorded Garden options are invalid: {error}") from None
-    return kept is not None and not _same_retention(options["stream"], kept)
+    """Whether an unfinished Garden records settings its kept stream refuses."""
+    stream = recorded_stream(options)
+    return kept is not None and not _same_retention(stream, kept)
 
 
 def max_age_too_short(stream: dict[str, Any]) -> bool:
@@ -510,7 +521,7 @@ def max_age_too_short(stream: dict[str, Any]) -> bool:
 
 
 def adopt_retention(ctx: Context, stream: dict[str, Any], reason: str) -> None:
-    """Give an unfinished add the stream settings Garden can start with.
+    """Give an unfinished add or first install a stream Garden can start with.
 
     The file goes first: an interruption then repeats this.
     """

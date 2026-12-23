@@ -394,6 +394,10 @@ made by the test rig's provisioner).
   `CREATE SCHEMA cairn_vector;` line and write `public` for `cairn_vector`
   in its `CREATE EXTENSION` and `GRANT USAGE` lines. For any other schema
   name, write that name for `cairn_vector` in all three lines.
+- **On an instance's own PostgreSQL that `cairn store bootstrap` provisions**,
+  use neither script: give that command the bundle's `pgvector_schema` as
+  `--vector-schema`. It cannot move pgvector later: on a database that already
+  has it in another schema, the command refuses with `extension_invalid`.
 - **On a cluster that already has the three roles** (the script refuses
   existing roles), run the rest of it as a superuser, from the maintenance
   database, with the new database's name and, here, a bundle whose
@@ -469,6 +473,11 @@ On success it prints one JSON line on standard output:
 ```
 
 `run_id` is the activation receipt's.
+
+A bundle whose catalogue v3.3.0 or later has not yet served, one of an earlier
+release included, holds writes that no custody digest covers. Restore accepts
+it. `cairn verify` then counts them in `unbound_write_count`, and the first
+start [writes their checkpoint](postgres-store.md#the-first-start-after-the-upgrade).
 
 ### Bundles from an earlier schema version
 
@@ -697,15 +706,21 @@ same command again on the new empty database with
 texts as they are, activates the target, and reports how many cannot be read
 under `unreadable_texts` in its success line; keep that line, because the
 activation receipt has no room for it. The option accepts this finding
-and no other. Afterwards Cairn starts, and `cairn verify` keeps refusing the
+and no other: a further change to what the same custody digest covers, or a
+fault in the kept text hashes, is `verification_failed`. If the bundle is from
+before the first start of v3.3.0 or later on its catalogue, repair what you can
+before you start Cairn on the restored one: that
+[start](postgres-store.md#the-first-start-after-the-upgrade) fixes the texts as
+they are. Afterwards Cairn starts, and `cairn verify` keeps refusing the
 catalogue unless it is given the same option. A bundle taken from the
 restored catalogue needs the option again.
 
-Expect more than failed reads of the affected facts. While a fact body
-cannot be read, `recall` answers `internal_error` to every query whose scope
-covers that fact, which for a fact at the realm's root is every query in the
-realm, and projection delivery stops when it reaches a queued entry of that
-fact. An invalidation reason that cannot be read fails only a `history` that
+While a fact body cannot be read, `recall` leaves the fact out and counts it in
+`omitted.unreadable`, projection delivery passes its queued entry, and a
+`history` of the fact fails: see
+[Refusals as the operator sees them](postgres-store.md#refusals-as-the-operator-sees-them).
+In v3.2.0 and before, one such body fails every `recall` whose scope covers it.
+An invalidation reason that cannot be read fails only a `history` that
 includes its fact.
 
 An earlier release is not a way round the refusal: a release that does not

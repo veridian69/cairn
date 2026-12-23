@@ -22,6 +22,30 @@
         ],
         "created": []
       }
+    },
+    {
+      "version": 3,
+      "name": "text_hashes",
+      "resource": "0003_text_hashes.sql",
+      "sha256": "e9c4c4312760754ec89d1469bf9903d2691b2b4f298611174e5cc5f291190e4a",
+      "definition_digest": "4eb3bb033fee7a3e163cd7e224114d0cc588cba3419245734a4d3b70d9fda4ed",
+      "tables": {
+        "dropped": [],
+        "created": [
+          "cairn.text_hashes"
+        ]
+      }
+    },
+    {
+      "version": 4,
+      "name": "activation_guard",
+      "resource": "0004_activation_guard.sql",
+      "sha256": "a862e79529e80e2d6feaa36dbb84318a681d947c71d7df3b1b49d11379b28667",
+      "definition_digest": "7d756a48e0943c8ab95d35c436c555ef44c6262c3aed71366900d212d5becc84",
+      "tables": {
+        "dropped": [],
+        "created": []
+      }
     }
   ],
   "roles": {
@@ -29,7 +53,7 @@
     "app": "cairn_app",
     "backup": "cairn_backup"
   },
-  "definition_digest": "09aaac4729111aeefcc08741195fc75bceb9212794c5945f7eb02091561aeeee",
+  "definition_digest": "7d756a48e0943c8ab95d35c436c555ef44c6262c3aed71366900d212d5becc84",
   "triggers": [
     {
       "name": "trg_assertions_no_delete",
@@ -398,6 +422,14 @@
       "timing": "BEFORE",
       "message": "immutable_store_activation",
       "class": "immutability"
+    },
+    {
+      "name": "trg_store_activation_ownership",
+      "table": "store_activation",
+      "event": "INSERT",
+      "timing": "BEFORE",
+      "message": "store_activation_ownership",
+      "class": "ownership_guard"
     },
     {
       "name": "trg_attic_payloads_no_update",
@@ -894,6 +926,30 @@
       "timing": "BEFORE",
       "message": "immutable_schema_migration",
       "class": "immutability"
+    },
+    {
+      "name": "trg_text_hashes_no_delete",
+      "table": "text_hashes",
+      "event": "DELETE",
+      "timing": "BEFORE",
+      "message": "immutable_text_hash",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_text_hashes_no_truncate",
+      "table": "text_hashes",
+      "event": "TRUNCATE",
+      "timing": "BEFORE",
+      "message": "immutable_text_hash",
+      "class": "immutability"
+    },
+    {
+      "name": "trg_text_hashes_no_update",
+      "table": "text_hashes",
+      "event": "UPDATE",
+      "timing": "BEFORE",
+      "message": "immutable_text_hash",
+      "class": "immutability"
     }
   ],
   "utf8_bytes_columns": [
@@ -1208,6 +1264,16 @@
               "SELECT": "the store reads the marker before it admits a write (slice 3, PR C)"
             }
           },
+          "cairn.text_hashes": {
+            "privileges": [
+              "INSERT",
+              "SELECT"
+            ],
+            "reasons": {
+              "INSERT": "each ingest, promotion and invalidation keeps the hashes of the texts it writes, in its own transaction",
+              "SELECT": "start-up takes the hash of a damaged text from here to check its custody digest, and cairn verify checks every row"
+            }
+          },
           "cairn_index.attic_search": {
             "privileges": [
               "INSERT",
@@ -1480,6 +1546,11 @@
             ]
           },
           "cairn.store_marker": {
+            "privileges": [
+              "SELECT"
+            ]
+          },
+          "cairn.text_hashes": {
             "privileges": [
               "SELECT"
             ]

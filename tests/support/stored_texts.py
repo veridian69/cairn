@@ -4,7 +4,8 @@ stored-text check counts, for the tests that damage those texts."""
 from __future__ import annotations
 
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
+from itertools import count
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -21,7 +22,13 @@ from cairn.authority.mutations import (
 from cairn.authority.proposal_types import AcceptProposal, ProposeMemory
 from cairn.authority.proposals import CairnProposals
 from cairn.authority.sessions import CairnSessions
-from cairn.catalogue.audit import Classification, Scope, ScopeSegment
+from cairn.catalogue.audit import (
+    Classification,
+    Scope,
+    ScopeSegment,
+    parse_canonical_audit_bytes,
+)
+from cairn.catalogue.custody_binding import covered_rows
 from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.screening import SecretScreen
@@ -46,21 +53,54 @@ DAMAGE = {
 }
 
 
+def require_bound(connection: Any, fact: str, text: str) -> None:
+    """That a version-three event covers this text and its hash is kept, on a
+    psycopg connection. Before a test damages the text: without it, a writer
+    that binds nothing would pass every test that expects the damage to be
+    excused."""
+    table = {"body": "facts", "reason": "fact_invalidations"}[text]
+    events = connection.execute(
+        "SELECT canonical_event FROM cairn.audit_events"
+    ).fetchall()
+    drafts = [parse_canonical_audit_bytes(raw).draft for (raw,) in events]
+    assert any(
+        draft.schema == "cairn.audit/v3" and (table, fact) in covered_rows(draft)
+        for draft in drafts
+    ), (fact, text)
+    kept = connection.execute(
+        f"SELECT k.sha256 = sha256(t.{text}) FROM cairn.text_hashes k "
+        f"JOIN cairn.{table} t USING (fact_id) WHERE k.fact_id = %s AND k.text = %s",
+        (fact, text),
+    ).fetchall()
+    assert kept == [(True,)], (fact, text)
+
+
 def write_every_text(
-    store: CatalogueStore, actor: Actor, realm: str, now: datetime
+    store: CatalogueStore,
+    actor: Actor,
+    realm: str,
+    now: datetime,
+    *,
+    step: timedelta = timedelta(0),
 ) -> dict[str, UUID]:
     """Through the product's own commands. ``actor`` may ingest, retrieve,
-    invalidate and promote at the realm's root."""
+    invalidate and promote at the realm's root. Each clock reading is ``step``
+    after the one before."""
+    readings = count()
+
+    def clock() -> datetime:
+        return now + next(readings) * step
+
     root = Scope(realm, ())
     job = Scope(realm, (ScopeSegment("job", "stored-texts"),))
     internal = Classification.INTERNAL
     transactions = CatalogueTransactions(
-        store, writer_gate=threading.Lock(), clock=lambda: now, uuid_factory=uuid4
+        store, writer_gate=threading.Lock(), clock=clock, uuid_factory=uuid4
     )
     screen = SecretScreen()
-    authority = CairnAuthority(store, transactions, lambda: now, uuid4, True, screen)
-    proposals = CairnProposals(store, transactions, lambda: now, screen, authority)
-    sessions = CairnSessions(store, transactions, lambda: now, uuid4, screen, authority)
+    authority = CairnAuthority(store, transactions, clock, uuid4, True, screen)
+    proposals = CairnProposals(store, transactions, clock, screen, authority)
+    sessions = CairnSessions(store, transactions, clock, uuid4, screen, authority)
 
     def call(service: Any, method: str, command: Any, **options: Any) -> Any:
         result = getattr(service, method)(

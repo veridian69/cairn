@@ -20,6 +20,7 @@ from cairn.authority.session_codec import (
     decode,
     encode,
     future_ingest,
+    observation_path,
     observations_from,
 )
 from cairn.authority.session_types import CommitTurn, PrepareTurn, SessionSnapshot
@@ -283,7 +284,11 @@ def commit_turn(
                 commit_guard=custody_fence,
             )
             if isinstance(result, Rejected):
-                return result
+                detail = result.failure.detail
+                if detail is None:
+                    return result
+                detail = replace(detail, field_path=observation_path(detail.field_path))
+                return replace(result, failure=replace(result.failure, detail=detail))
             custody = result
 
         def record(transaction: _MutationTransaction) -> SessionSnapshot:

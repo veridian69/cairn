@@ -31,9 +31,10 @@ from psycopg import sql
 from support import pg_catalogue
 from support.postgres import PostgresDatabase
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 
-from cairn.catalogue import pg_migration, pg_startup
-from cairn.catalogue.migration_common import Migrated
+from cairn.catalogue import pg_migration, pg_provisioning, pg_startup
+from cairn.catalogue.migration_common import Current, Migrated
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import (
     Roles,
@@ -41,6 +42,7 @@ from cairn.catalogue.pg_migration import (
     initialise_instance,
     load_pg_migration_set,
 )
+from cairn.catalogue.pg_privileges import apply_privileges
 from cairn.catalogue.pg_startup import PgStartupError, preflight
 from cairn.catalogue.pg_statements import load_document as packaged_registry_document
 from cairn.runtime import ownership
@@ -63,22 +65,31 @@ def at_version_1() -> None:
 
 
 @pytest.fixture
+def at_version_2() -> None:
+    """Requested by a test whose ``database`` is at schema version 2."""
+
+
+@pytest.fixture
 def database(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> PostgresDatabase:
-    if "at_version_1" not in request.fixturenames:
+    root = tmp_path_factory.mktemp("release")
+    if "at_version_1" in request.fixturenames:
+        fixture, release = "version_1", pg_catalogue.write_version_1(root)
+    elif "at_version_2" in request.fixturenames:
+        fixture, release = "version_2", pg_catalogue.write_version_2(root)
+    else:
         head: PostgresDatabase = request.getfixturevalue("postgres_database")
         initialise_instance(head.owner.login(), INSTANCE, NOW)
         return head
-    older: PostgresDatabase = request.getfixturevalue("postgres_version_1_database")
-    release = pg_catalogue.write_version_1(tmp_path_factory.mktemp("release-1"))
+    older: PostgresDatabase = request.getfixturevalue(f"postgres_{fixture}_database")
     initialise_instance(older.owner.login(), INSTANCE, NOW, root=release)
     return older
 
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[Connection]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 
@@ -419,6 +430,24 @@ def test_each_extension_rule_is_store_extension_invalid(
 
 
 _RUNBOOK = Path(__file__).resolve().parents[2] / "docs/operations/postgres-store.md"
+
+
+def test_the_runbook_lists_the_settings_the_store_pins() -> None:
+    """The guide's list is kept by hand; the DBA document's is generated
+    from the same table of pins."""
+    (item,) = re.findall(
+        r"^- Leave no role or database setting (.*?)`store_role_defaults`\.$",
+        _RUNBOOK.read_text(),
+        re.MULTILINE | re.DOTALL,
+    )
+    own_value, never = item.split("; and none at")
+    pins = pg_startup.PINNED_ROLE_DEFAULTS
+    listed = [set(re.findall(r"`([a-z_]+)`", part)) for part in (own_value, never)]
+    assert listed == [
+        # The first part names the application role as well.
+        {name for name, value in pins.items() if value is not None} | {ROLES.app},
+        {name for name, value in pins.items() if value is None},
+    ]
 
 
 def test_the_runbooks_grants_restore_the_proofs_privileges(
@@ -822,9 +851,97 @@ def test_the_packaged_release_refuses_version_1_until_it_is_migrated(
     assert _refused(database) == "catalogue_schema_behind"
     login = database.owner.login()
     assert pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW) == Migrated(
-        1, 2, ("drop_projection_caches",)
+        1, 4, ("drop_projection_caches", "text_hashes", "activation_guard")
     )
+    apply_privileges(login, instance_id=INSTANCE)
     assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+
+
+@pytest.mark.usefixtures("at_version_2")
+def test_a_migration_interrupted_before_its_grants_is_refused_until_run_again(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``cairn store migrate`` commits the steps, then the grants. Between the
+    two the application role holds nothing on ``cairn.text_hashes``, so every
+    write would fail: no start gets that far, and the command mends it."""
+    config = _store_config(tmp_path / "owner", database)
+    password = tmp_path / "owner-password"
+    password.write_text(database.owner.password + "\n", encoding="utf-8")
+    password.chmod(0o600)
+
+    def interrupted(*args: object, **options: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pg_provisioning, "apply_privileges", interrupted)
+        with pytest.raises(pg_provisioning.PgProvisionError) as stopped:
+            pg_provisioning.migrate_store(config.store, INSTANCE, password)
+    assert stopped.value.code == "provisioning_interrupted"
+    assert _refused(database) == "catalogue_schema_behind"
+    owner = open_owner(config)
+    with pytest.raises(LeaseError) as caught:
+        owner.acquire()
+    assert caught.value.detail == "catalogue_schema_behind"
+    assert _verify_prints(tmp_path, database, monkeypatch, capsys) == (
+        3,
+        '{"code": "catalogue_unavailable", "detail": "catalogue_schema_behind", '
+        '"status": "error"}',
+    )
+    assert pg_provisioning.migrate_store(config.store, INSTANCE, password) == Current(4)
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+
+
+@pytest.mark.parametrize("privilege", ["INSERT", "SELECT"])
+def test_a_grant_missing_on_a_steps_table_is_catalogue_schema_behind(
+    database: PostgresDatabase, admin: Connection, privilege: str
+) -> None:
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+    admin.execute(
+        sql.SQL("REVOKE {} ON cairn.text_hashes FROM cairn_app").format(
+            sql.SQL(privilege)
+        )
+    )
+    assert _refused(database) == "catalogue_schema_behind"
+
+
+@pytest.mark.usefixtures("at_version_2")
+def test_the_packaged_release_and_v3_2_0_each_refuse_the_others_catalogue(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """This release refuses v3.2.0's catalogue as behind until it is
+    migrated, and v3.2.0, played by its own packaged set, then refuses it as
+    ahead. ``verify`` prints each refusal."""
+
+    def printed(name: str) -> tuple[int, str]:
+        return _verify_prints(tmp_path / name, database, monkeypatch, capsys)
+
+    def refusal(detail: str) -> tuple[int, str]:
+        return 3, (
+            f'{{"code": "catalogue_unavailable", "detail": "{detail}", '
+            '"status": "error"}'
+        )
+
+    assert _refused(database) == "catalogue_schema_behind"
+    assert printed("behind") == refusal("catalogue_schema_behind")
+    login = database.owner.login()
+    assert pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW) == Migrated(
+        2, 4, ("text_hashes", "activation_guard")
+    )
+    apply_privileges(login, instance_id=INSTANCE)
+    assert preflight(database.app.login(), ROLES) == str(INSTANCE)
+    older = pg_catalogue.write_version_2(tmp_path / "v3.2.0")
+    _release(monkeypatch, older)
+    assert _refused(database) == "catalogue_schema_ahead"
+    assert printed("ahead") == refusal("catalogue_schema_ahead")
+    with pytest.raises(pg_migration.PgMigrationError) as caught:
+        pg_migration.migrate_catalogue(login, INSTANCE, lambda: NOW, root=older)
+    assert caught.value.code == "catalogue_schema_ahead"
 
 
 @pytest.mark.usefixtures("at_version_1")
@@ -913,7 +1030,7 @@ def test_a_history_one_row_short_at_the_head_passes_start_up_and_fails_verify(
     definition with its last history row gone passes the preflight, and
     the verifier, which compares the history, refuses it."""
     admin.execute("SET session_replication_role = replica")
-    admin.execute("DELETE FROM cairn.schema_migrations WHERE version = 2")
+    admin.execute("DELETE FROM cairn.schema_migrations WHERE version = 4")
     admin.execute("SET session_replication_role = origin")
     assert preflight(database.app.login(), ROLES) == str(INSTANCE)
     status, printed = _verify_prints(tmp_path, database, monkeypatch, capsys)

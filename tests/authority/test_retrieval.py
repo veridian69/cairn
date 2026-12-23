@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import itertools
 import json
+import logging
 import sys
 import threading
 import time
@@ -26,7 +27,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from typing import Any, NoReturn, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import pytest
@@ -63,6 +64,7 @@ from cairn.authority.retrieval import (
     RetrievalResult,
     Retrieve,
     RetrievedFact,
+    UnrecordedRejected,
     _admitted,
     _assemble,
 )
@@ -119,7 +121,7 @@ from cairn.projection.pg_index import (
     PostgresIndex,
     PostgresIndexError,
 )
-from cairn.runtime.logging import SafeLogger, configure_logging
+from cairn.runtime.logging import LogEvent, SafeLogger, configure_logging
 from cairn.screening import POLICY_VERSION, RULES, SecretScreen, audit_reason_code
 from cairn.transports.v1.wire import failure_envelope
 
@@ -185,7 +187,7 @@ class _ScriptedIndex:
         raise AssertionError("the serving path must never project")
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         self.calls.append((query, limit, partition_keys))
         return self.results
@@ -2099,7 +2101,7 @@ class _ProbedIndex(_ScriptedIndex):
         self.meanwhile = meanwhile
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         self.scopes.at_index.append(self.scopes.reads)
         if self.meanwhile is not None:
@@ -2760,7 +2762,7 @@ class _HookedIndex(_ScriptedIndex):
         self.fails = fails
 
     def search(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
     ) -> tuple[UUID, ...]:
         if self.scopes is not None:
             self.scopes.at_index.append(self.scopes.reads)
@@ -3513,7 +3515,7 @@ def test_index_store_failure_still_denies_retrieve_once(
     assert _degraded_count(0) in metrics.render()[0]
 
 
-@pytest.mark.parametrize("fault", ["ancestry_statement", "unreadable_body", "bad_id"])
+@pytest.mark.parametrize("fault", ["ancestry_statement", "bad_id"])
 def test_word_read_failure_denies_once_against_the_disclosure_grant(
     catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -3526,30 +3528,20 @@ def test_word_read_failure_denies_once_against_the_disclosure_grant(
         read_clearance=Classification.INTERNAL,
     )
     (visible,) = _ingest_facts(tmp_path, bodies=("quartz",))
-    (hidden,) = _ingest_facts(
-        tmp_path, bodies=("quartz hidden",), classification=Classification.RESTRICTED
-    )
-    if fault == "unreadable_body":
-        name = catalogue.name_of(tmp_path)
-        assert name is not None
-        with catalogue.tamper(name, "data") as connection:
-            sql = "UPDATE facts SET body = ? WHERE fact_id = ?"
-            connection.execute(sql, (b"\xff", str(hidden)))
-    else:
-        ancestry_fact_ids = retrieval._ancestry_fact_ids
+    ancestry_fact_ids = retrieval._ancestry_fact_ids
 
-        def faulted_fetch(
-            sql: str, parameters: Sequence[object]
-        ) -> tuple[tuple[object, ...], ...]:
-            assert sql.startswith("SELECT fact_id FROM facts WHERE realm_id = ?")
-            if fault == "ancestry_statement":
-                raise StoreError("store_statement_timeout")
-            return (("unparseable fact identity",),)
+    def faulted_fetch(
+        sql: str, parameters: Sequence[object]
+    ) -> tuple[tuple[object, ...], ...]:
+        assert sql.startswith("SELECT fact_id FROM facts WHERE realm_id = ?")
+        if fault == "ancestry_statement":
+            raise StoreError("store_statement_timeout")
+        return (("unparseable fact identity",),)
 
-        def faulted_ancestry(fetch: Fetch, scope: Scope) -> tuple[UUID, ...]:
-            return ancestry_fact_ids(faulted_fetch, scope)
+    def faulted_ancestry(fetch: Fetch, scope: Scope) -> tuple[UUID, ...]:
+        return ancestry_fact_ids(faulted_fetch, scope)
 
-        monkeypatch.setattr(retrieval, "_ancestry_fact_ids", faulted_ancestry)
+    monkeypatch.setattr(retrieval, "_ancestry_fact_ids", faulted_ancestry)
 
     scopes = Scopes()
     index = _HookedIndex((visible,), scopes=scopes)
@@ -3617,12 +3609,11 @@ def test_every_disclosure_store_failure_is_recorded_once_and_reaches_the_caller(
     (fact_id,), evidence_id = _ingest_with_evidence(tmp_path, bodies=("quartz",))
     expected = f"injected {fault}"
     if fault == "index_candidates":
-        name = catalogue.name_of(tmp_path)
-        assert name is not None
-        with catalogue.tamper(name, "data") as connection:
-            sql = "UPDATE facts SET body = ? WHERE fact_id = ?"
-            connection.execute(sql, (b"\xff", str(fact_id)))
-        expected = "store_value_unreadable"
+
+        def faulted_load(fetch: Fetch, ids: tuple[UUID, ...]) -> NoReturn:
+            raise StoreError(expected)
+
+        monkeypatch.setattr(retrieval, "_load_facts", faulted_load)
     elif fault == "grants":
         calls = itertools.count(1)
 
@@ -3669,7 +3660,7 @@ def test_every_disclosure_store_failure_is_recorded_once_and_reaches_the_caller(
 
 _RECONCILE = "SELECT realm_id, scope_segments, classification, payload_digest"
 _INVALIDATIONS = "SELECT fact_id, invalidated_at FROM fact_invalidations"
-_CANDIDATES = "SELECT fact_id, realm_id, scope_segments, body"
+_CANDIDATES = "SELECT fact_id, realm_id, scope_segments, cairn.octets(body)"
 _ANCESTRY = "SELECT fact_id FROM facts WHERE realm_id"
 _GRANTS = GRANT_SELECT.split(" FROM ")[0]
 _MAPPING = "SELECT facts.fact_id FROM facts JOIN evidence_records"
@@ -3699,7 +3690,7 @@ class _FaultedStore:
         error: Exception,
         *,
         nth: int = 1,
-        write_error: Exception | None = None,
+        write_error: BaseException | None = None,
     ) -> None:
         self.inner, self.at, self.error, self.nth = inner, at, error, nth
         self.write_error = write_error
@@ -3735,6 +3726,7 @@ def _faulted_retrieve(
     index: IndexAdapter,
     attic: AtticAdapter,
     logger: SafeLogger | None = None,
+    command: Retrieve | None = None,
 ) -> RetrievalResult | Rejected:
     faulted = cast(CatalogueStore, store)
     seed = next(_UUID_SEEDS)
@@ -3755,7 +3747,9 @@ def _faulted_retrieve(
         logger=logger,
     )
     return authority.retrieve(
-        _agent_actor(), _command(query="quartz"), correlation_id=_CORRELATION_ID
+        _agent_actor(),
+        command or _command(query="quartz"),
+        correlation_id=_CORRELATION_ID,
     )
 
 
@@ -3919,6 +3913,127 @@ def test_a_failed_log_write_does_not_replace_the_original_failure(
     assert raised.value is error and stream.failed
 
 
+class _FailingIndex(_ScriptedIndex):
+    def search(
+        self, query: str, limit: int, partition_keys: tuple[str, ...], **_: object
+    ) -> NoReturn:
+        raise StoreError("index text")
+
+
+def _dependency_failure(
+    data_path: Path, failure: str, write_error: BaseException
+) -> tuple[_FaultedStore, _ScriptedIndex, _ScriptedAttic]:
+    """The index or the word scan fails, and so does every write."""
+    indexed, attic = _seed_every_source(data_path)
+    store = _FaultedStore(
+        catalogue_store(data_path),
+        _ANCESTRY if failure == "word_scan" else 0,
+        StoreError("scan text"),
+        write_error=write_error,
+    )
+    index = _FailingIndex() if failure == "index" else _ScriptedIndex((indexed,))
+    return store, index, attic
+
+
+@pytest.mark.parametrize("failure", ["index", "word_scan"])
+@pytest.mark.parametrize(
+    "write_error", [StoreError, StoreCommitUnknown, StoreContention, StoreUnavailable]
+)
+def test_a_dependency_failure_keeps_its_answer_when_its_denial_cannot_be_written(
+    catalogue: Catalogue, tmp_path: Path, failure: str, write_error: type[Exception]
+) -> None:
+    """The stable answer, without a receipt, and one log line naming
+    the audit write's failure by its class alone."""
+    store, index, attic = _dependency_failure(
+        tmp_path, failure, write_error("audit text")
+    )
+    before, stream = _audit_rows(tmp_path), StringIO()
+
+    outcome = _faulted_retrieve(
+        tmp_path, store, index, attic, configure_logging(stream)
+    )
+
+    assert isinstance(outcome, UnrecordedRejected)
+    assert outcome.audit_receipt is None
+    assert outcome.failure == StableFailure(
+        FailureCode.DEPENDENCY_UNAVAILABLE,
+        "Dependency unavailable.",
+        _CORRELATION_ID,
+        RetryClass.AFTER_DELAY,
+    )
+    assert store.writes == 1
+    assert _audit_rows(tmp_path) == before
+    assert "text" not in stream.getvalue()
+    assert [
+        (line["event"], line["exception_type"], line["correlation_id"])
+        for line in _logged(stream)
+    ] == [("retrieve_denial_unrecorded", write_error.__name__, str(_CORRELATION_ID))]
+
+
+@pytest.mark.parametrize("failure", ["index", "word_scan"])
+def test_a_failed_log_write_does_not_replace_a_dependency_failures_answer(
+    catalogue: Catalogue, tmp_path: Path, failure: str
+) -> None:
+    store, index, attic = _dependency_failure(tmp_path, failure, StoreError("audit"))
+    stream = _FailsOnce()
+    outcome = _faulted_retrieve(
+        tmp_path, store, index, attic, configure_logging(stream)
+    )
+    assert isinstance(outcome, UnrecordedRejected) and stream.failed
+
+
+class _Stopped(BaseException):
+    """What still leaves the audit write: not an ``Exception``."""
+
+
+@pytest.mark.parametrize("failure", ["index", "word_scan"])
+def test_what_leaves_the_audit_write_does_not_hold_the_dependencys_error(
+    catalogue: Catalogue, tmp_path: Path, failure: str
+) -> None:
+    """The index's error may carry the query or a server message."""
+    error = _Stopped()
+    store, index, attic = _dependency_failure(tmp_path, failure, error)
+    with pytest.raises(_Stopped) as raised:
+        _faulted_retrieve(tmp_path, store, index, attic)
+    assert raised.value is error
+    assert error.__context__ is None and error.__cause__ is None
+
+
+@pytest.mark.parametrize("case", ["realm", "scope", "screen", "revoked", "disclosure"])
+def test_a_refusal_over_authority_fails_closed_when_it_cannot_be_recorded(
+    catalogue: Catalogue, tmp_path: Path, case: str
+) -> None:
+    """The audit write's failure leaves, and never an answer: only a
+    dependency failure is answered without its record."""
+    indexed, attic = _seed_every_source(tmp_path)
+    index = _HookedIndex((indexed,))
+    command = _command(query="quartz")
+    if case == "realm":
+        command = _command(scope=Scope("unknown-realm", ()))
+    elif case == "scope":
+        command = _command(scope=Scope(_REALM, ()))
+    elif case == "screen":
+        command = _command(query=_PEM_QUERY)
+    elif case == "revoked":
+        _revoke_row(tmp_path, _DATA_GRANT_ID)
+    else:
+        index.meanwhile = lambda: _revoke_row(tmp_path, _DATA_GRANT_ID)
+    before, stream = _audit_rows(tmp_path), StringIO()
+    error = StoreError("audit")
+    store = _FaultedStore(
+        catalogue_store(tmp_path), 0, StoreError("unused"), write_error=error
+    )
+
+    with pytest.raises(StoreError) as raised:
+        _faulted_retrieve(
+            tmp_path, store, index, attic, configure_logging(stream), command
+        )
+
+    assert raised.value is error
+    assert store.writes == 1 and stream.getvalue() == ""
+    assert _audit_rows(tmp_path) == before
+
+
 def test_a_reconciliation_store_failure_is_recorded_once_and_leaves_as_itself(
     catalogue: Catalogue, tmp_path: Path
 ) -> None:
@@ -3965,7 +4080,14 @@ def test_unexpected_query_worker_fault_denies_retrieve_once(
 
     try:
         with pytest.raises(PostgresIndexError) as raised:
-            index.search("quartz", 6, (canonical_partition(_REALM, "[]"),))
+            index.search(
+                "quartz",
+                6,
+                (canonical_partition(_REALM, "[]"),),
+                classifications=frozenset(Classification),
+                trust=frozenset(TrustClass),
+                at=_NOW,
+            )
         assert type(raised.value) is PostgresIndexError
         assert raised.value.args == ("query_embedding_failed",)
         assert raised.value.__cause__ is raised.value.__context__ is None
@@ -3990,3 +4112,34 @@ def test_unexpected_query_worker_fault_denies_retrieve_once(
         _DATA_GRANT_ID,
     )
     assert event.draft.affected_fact_ids == () and attic.calls == []
+
+
+def test_a_damaged_body_is_left_out_of_retrieve(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Found by the index or by its words, it is discarded like
+    any row the value layer refuses, and the other facts answer."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path)
+    good, damaged = (
+        _ingest_facts(tmp_path, bodies=(body,))[0]
+        for body in ("build went well", "build went badly")
+    )
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "UPDATE facts SET body = ? WHERE fact_id = ?", (b"\xff", str(damaged))
+        )
+    for index in (_ScriptedIndex((damaged, good)), _ScriptedIndex(())):
+        logger = Mock()
+        result = _retrieve(tmp_path, _command(), index=index, logger=logger)
+        assert isinstance(result, RetrievalResult)
+        assert [hit.fact_id for hit in result.hits] == [good]
+        # The operator is told, once and without the fact's identity.
+        logger.emit.assert_called_once_with(
+            LogEvent.FACT_BODY_UNREADABLE,
+            level=logging.WARNING,
+            transport=None,
+            correlation_id=_CORRELATION_ID,
+        )

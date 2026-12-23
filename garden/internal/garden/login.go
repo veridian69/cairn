@@ -71,7 +71,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 func (s *Server) startLogin(w http.ResponseWriter, r *http.Request, data []byte) {
 	var req login.StartRequest
 	if checkJSON(data, reflect.TypeOf(req)) != nil || json.Unmarshal(data, &req) != nil {
-		enrolError(w, http.StatusBadRequest, "invalid_request", "expected public_key and harness")
+		enrolError(w, http.StatusBadRequest, "invalid_request", "expected protocol, public_key and harness")
+		return
+	}
+	if req.Protocol != login.Protocol {
+		enrolError(w, http.StatusUpgradeRequired, "upgrade_required", "this gateway needs a Garden client with login answer codes")
 		return
 	}
 	key, err := login.DecodeKey(req.PublicKey)

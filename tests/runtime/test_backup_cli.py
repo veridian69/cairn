@@ -45,7 +45,8 @@ from support.pg_relay import Relay
 from support.pg_tools import postgres_tools, use_container_runner
 from support.postgres import EmptyDatabase, PostgresDatabase, PostgresLogin
 from support.served import lease_free
-from support.stored_texts import STORED_TEXTS, write_every_text
+from support.stored_texts import STORED_TEXTS, require_bound, write_every_text
+from support.tamper import connect as pg_connect
 from test_serving import (
     _BEST,
     _GRADED_POLICY,
@@ -75,6 +76,7 @@ from cairn.catalogue import (
     pg_startup,
     postgres_store,
     postgres_verifier,
+    transactions,
     verification,
 )
 from cairn.catalogue.audit import (
@@ -85,6 +87,7 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
     ScopeSegment,
+    commits_custody,
 )
 from cairn.catalogue.pg_definition import definition_digest
 from cairn.catalogue.pg_lease import READ_GATE, LeaseHolder, PostgresLease
@@ -111,6 +114,7 @@ from cairn.catalogue.verification import (
     UnreadableTexts,
     VerificationError,
     verify_catalogue,
+    verify_store,
 )
 from cairn.evidence.pg_attic import PostgresAttic
 from cairn.operations import pg_backup, pg_restore, pg_tables, pg_tools
@@ -2075,7 +2079,7 @@ def test_pg_backup_live_snapshot_refusals_precede_output(
     if change == "different-instance":
         config = config.model_copy(update={"instance_id": OTHER_INSTANCE_ID})
     else:
-        with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+        with pg_connect(postgres_database.conninfo()) as admin:
             match change:
                 case "function":
                     admin.execute(
@@ -2188,14 +2192,15 @@ def _pg_fact(
     that accounts for it, with its stored result, under a lease of its own
     once the last owner of ``database`` has let it go."""
     fact_id = uuid4()
-    connection.execute(
+    row = connection.execute(
         "INSERT INTO cairn.facts (fact_id, realm_id, scope_segments, body, trust, "
         "classification, assertion_id, recorded_at) "
         "SELECT %s, e.realm_id, '[]', %s, 'candidate', 'internal', e.assertion_id, %s "
         "FROM cairn.evidence_records e JOIN cairn.attic_payloads p USING (evidence_id) "
-        "WHERE p.id = %s",
+        "WHERE p.id = %s RETURNING assertion_id",
         (str(fact_id), b"pending projection", TS, payload_id),
-    )
+    ).fetchone()
+    assert row is not None
     lease_free(database)
     owner = ownership.open_owner(config)
     try:
@@ -2218,7 +2223,7 @@ def _pg_fact(
                 target_scope=None,
                 outcome=Outcome.ALLOW,
                 reason_code="assertion_ingested",
-                affected_assertion_ids=(),
+                affected_assertion_ids=(UUID(row[0]),),
                 affected_fact_ids=(fact_id,),
                 affected_evidence_ids=(),
                 affected_grant_ids=(),
@@ -2290,7 +2295,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
     principal = bootstrap(REALM)
     source = postgres_database.conninfo()
     archive_payload = b"before export\x00\xff"
-    with psycopg.connect(source.reveal()) as writer:
+    with pg_connect(source) as writer:
         first_id = _pg_payload(
             writer, realm=REALM, principal=principal, payload=archive_payload
         )
@@ -2298,7 +2303,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
             "INSERT INTO cairn_index.attic_search (payload_id, vector) VALUES (%s, NULL)",
             (first_id,),
         )
-    with psycopg.connect(source.reveal(), autocommit=True) as observer:
+    with pg_connect(source, autocommit=True) as observer:
         before_heads = pg_backup._audit_boundary(observer)
         before_rows = _pg_data_rows(observer)
         before_payloads = observer.execute(
@@ -2320,7 +2325,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
     def after_export(control: PgConnection) -> tuple[AuditChainHead, ...]:
         assert control.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
         bootstrap("after-export")
-        with psycopg.connect(source.reveal(), autocommit=True) as committed:
+        with pg_connect(source, autocommit=True) as committed:
             # The commit moved a head that the snapshot's head read must not see.
             assert read_heads(committed) != before_heads
         return read_heads(control)
@@ -2333,8 +2338,8 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
     ) -> BundleMember:
         with ThreadPoolExecutor(max_workers=1) as executor:
             with (
-                psycopg.connect(source.reveal()) as blocker,
-                psycopg.connect(source.reveal(), autocommit=True) as observer,
+                pg_connect(source) as blocker,
+                pg_connect(source, autocommit=True) as observer,
             ):
                 blocker.execute(
                     "LOCK TABLE cairn.memory_proposal_decisions "
@@ -2361,9 +2366,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
 
                 # The writer uses only its tables. Opening a new serving
                 # owner here would run a definition check on the locked table.
-                with psycopg.connect(
-                    postgres_database.app.conninfo().reveal()
-                ) as writer:
+                with pg_connect(postgres_database.app.conninfo()) as writer:
                     # Fail, not hang, if the writer ever meets the locked table.
                     writer.execute("SET lock_timeout = '15s'")
                     writer.execute(
@@ -2394,7 +2397,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
     assert result.audit_boundary == before_heads
     assert manifest["audit_boundary"] == [asdict(head) for head in before_heads]
     assert member_digests_verify(result.bundle_path, manifest)
-    with psycopg.connect(source.reveal()) as observer:
+    with pg_connect(source) as observer:
         assert read_heads(observer) != before_heads
         assert observer.execute(
             "SELECT realm_id FROM cairn.realms ORDER BY realm_id"
@@ -2430,7 +2433,7 @@ def test_pg_backup_restores_the_exported_snapshot_while_writes_commit(
                 "--exit-on-error",
             ),
         )
-    with psycopg.connect(target.conninfo().reveal()) as restored:
+    with pg_connect(target.conninfo()) as restored:
         assert read_heads(restored) == before_heads
         assert _pg_data_rows(restored) == before_rows
         assert restored.execute("SELECT realm_id FROM cairn.realms").fetchall() == [
@@ -4004,7 +4007,7 @@ def test_pg_restore_keeps_and_verifies_denials_with_and_without_digests(
         owner.release()
 
     def events(database: PostgresDatabase) -> list[tuple[Any, ...]]:
-        with psycopg.connect(database.conninfo().reveal()) as connection:
+        with pg_connect(database.conninfo()) as connection:
             return connection.execute(
                 "SELECT canonical_event, event_hash FROM cairn.audit_events "
                 "ORDER BY sequence"
@@ -4043,7 +4046,7 @@ def test_pg_restore_live_loads_historical_rows_and_attic_bytes_without_activatio
     )
     principal, grant = uuid4(), uuid4()
     payload = b"attic bye\x00\xff\x80"
-    with psycopg.connect(source.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(source.conninfo(), autocommit=True) as admin:
         admin.execute(
             "INSERT INTO cairn.principals (principal_id, kind, label, created_at) "
             "VALUES (%s, 'workload', 'historical-workload', %s)",
@@ -4080,7 +4083,7 @@ def test_pg_restore_live_loads_historical_rows_and_attic_bytes_without_activatio
     target_config, owner_password = _restore_config(tmp_path, target)
     _restore_action(target_config, bundle, owner_password)
 
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as restored:
+    with pg_connect(target.conninfo(), autocommit=True) as restored:
         assert _schemas(restored) == (2,)
         assert restored.execute(
             "SELECT principal_id, expires_at FROM cairn.grants WHERE grant_id = %s",
@@ -4160,7 +4163,7 @@ def test_pg_restore_live_target_preflight_refuses_drift(
         config, tmp_path, backup_password_file=backup_password, clock=lambda: NOW
     ).bundle_path
     target_config, owner_password = _restore_config(tmp_path, target)
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(target.conninfo(), autocommit=True) as admin:
         if drift == "populated":
             admin.execute("CREATE SCHEMA cairn_index")
         elif drift == "other_schema":
@@ -4217,7 +4220,7 @@ def test_pg_restore_live_refuses_and_names_event_triggers(
         config, tmp_path, backup_password_file=backup_password, clock=lambda: NOW
     ).bundle_path
     target_config, owner_password = _restore_config(tmp_path, target)
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(target.conninfo(), autocommit=True) as admin:
         # A foreign schema alone is allowed; only the event triggers refuse.
         admin.execute("""
             CREATE SCHEMA restore_test;
@@ -4294,13 +4297,11 @@ def _wait_for(condition: Callable[[], bool], failure: str) -> None:
 def _settled_test_session(
     target: PostgresDatabase, login: PostgresLogin | None = None
 ) -> Iterator[PgConnection]:
-    with psycopg.connect((login or target).conninfo().reveal(), autocommit=True) as raw:
+    with pg_connect((login or target).conninfo(), autocommit=True) as raw:
         pid = raw.info.backend_pid
         yield raw
     # The observer connects to a different database, outside the restore guard.
-    with psycopg.connect(
-        target.conninfo("postgres").reveal(), autocommit=True
-    ) as observer:
+    with pg_connect(target.conninfo("postgres"), autocommit=True) as observer:
         _wait_for(
             lambda: (
                 observer.execute(
@@ -4315,9 +4316,7 @@ def _settled_test_session(
 def _wait_for_test_app_sessions(target: PostgresDatabase) -> None:
     # The test opens an application owner between tenures. It can open several
     # connections and the target should have no app sessions at this point.
-    with psycopg.connect(
-        target.conninfo("postgres").reveal(), autocommit=True
-    ) as observer:
+    with pg_connect(target.conninfo("postgres"), autocommit=True) as observer:
         _wait_for(
             lambda: (
                 observer.execute(
@@ -4351,8 +4350,8 @@ def test_pg_restore_live_distinguishes_rollback_from_running_commit(
     target_config, owner_password = _restore_config(tmp_path, target)
     with (
         Relay(target.host, target.port) as relay,
-        psycopg.connect(target.conninfo().reveal(), autocommit=True) as blocker,
-        psycopg.connect(target.conninfo().reveal(), autocommit=True) as observer,
+        pg_connect(target.conninfo(), autocommit=True) as blocker,
+        pg_connect(target.conninfo(), autocommit=True) as observer,
     ):
         if mode == "running":
             blocker.execute(
@@ -5488,15 +5487,23 @@ def test_pg_restore_scrubs_a_retained_startup_driver_error(
     assert unexpected == []
 
 
-def _damage_every_text(
-    admin: PgConnection, config: CairnConfig, bootstrapped: BootstrapResult
-) -> None:
+def _write_every_text(
+    config: CairnConfig, bootstrapped: BootstrapResult
+) -> dict[str, UUID]:
     actor = Actor(bootstrapped.principal_id, bootstrapped.credential_id)
     owner = ownership.open_owner(config)
     try:
-        facts = write_every_text(owner.acquire().store, actor, REALM, NOW)
+        return write_every_text(owner.acquire().store, actor, REALM, NOW)
     finally:
         owner.release()
+
+
+def _damage_every_text(
+    admin: PgConnection, config: CairnConfig, bootstrapped: BootstrapResult
+) -> None:
+    facts = _write_every_text(config, bootstrapped)
+    for name, column in STORED_TEXTS.items():
+        require_bound(admin, str(facts[name]), column)
     admin.execute("SET session_replication_role = replica")
     for name, column in STORED_TEXTS.items():
         table = {"body": "facts", "reason": "fact_invalidations"}[column]
@@ -5547,7 +5554,10 @@ def pg_restore_finish_case(
         entropy=os.urandom,
     )
     pending = str(uuid4())
-    with psycopg.connect(source.conninfo().reveal(), autocommit=True) as admin:
+    if damage.startswith("older_release"):
+        # It wrote no custody digest.
+        monkeypatch.setattr(transactions, "commits_custody", lambda _: False)
+    with pg_connect(source.conninfo(), autocommit=True) as admin:
         payload_id = _pg_payload(
             admin,
             realm=REALM,
@@ -5572,13 +5582,40 @@ def pg_restore_finish_case(
             admin.execute("UPDATE cairn.facts SET body = %s", (b"\xff secret",))
         elif damage == "every_text":
             _damage_every_text(admin, source_config, bootstrapped)
+        elif damage == "uncovered_hash":
+            # The reason of a fact that is still valid.
+            admin.execute(
+                "INSERT INTO cairn.text_hashes VALUES (%s, 'reason', sha256('x'))",
+                (fact,),
+            )
+        elif damage.startswith("bound_"):
+            facts = _write_every_text(source_config, bootstrapped)
+            require_bound(admin, str(facts["replacement"]), "body")
+            admin.execute("SET session_replication_role = replica")
+            for statement in _BOUND_DAMAGE[damage]:
+                changed = admin.execute(statement, (str(facts["replacement"]),))
+                assert changed.rowcount == 1, statement
+        elif damage == "orphan_hash":
+            admin.execute("SET session_replication_role = replica")
+            _insert_text_hashes(admin, str(uuid4()))
+        elif damage == "bound" or damage.startswith("older_release"):
+            facts = _write_every_text(source_config, bootstrapped)
+            if damage.startswith("older_release_started"):
+                # This release's first start, and what became of a row later.
+                monkeypatch.setattr(transactions, "commits_custody", commits_custody)
+                assert _start_and_count_checkpoints(source_config, source) == 1
+            change = damage.partition(":")[2]
+            if change:
+                admin.execute("SET session_replication_role = replica")
+                statement, name = _COVERED_CHANGES[change]
+                assert admin.execute(statement, (str(facts[name]),)).rowcount == 1
     bundle = create_pg_backup(
         source_config,
         tmp_path,
         backup_password_file=source_password,
         clock=lambda: NOW,
     ).bundle_path
-    if damage in {"identity", "heads"}:
+    if damage in {"identity", "heads", "older_release_heads"}:
         manifest = read_manifest(bundle)
         if damage == "identity":
             manifest["instance_id"] = str(INSTANCE_ID)
@@ -5587,6 +5624,85 @@ def pg_restore_finish_case(
         (bundle / MANIFEST_FILENAME).write_text(json.dumps(manifest))
     config, password = _restore_config(tmp_path, postgres_empty_database)
     return _LiveFinish(config, bundle, password, postgres_empty_database, pending)
+
+
+_UNREADABLE_BODY = b"UPDATE cairn.facts SET body = '\\xff' WHERE fact_id = %s"
+_NO_HASH = b"DELETE FROM cairn.text_hashes WHERE fact_id = %s"
+_WRONG_HASH = (
+    b"UPDATE cairn.text_hashes SET sha256 = sha256('other') WHERE fact_id = %s"
+)
+_OTHER_CHANGE = b"UPDATE cairn.facts SET trust = 'validated' WHERE fact_id = %s"
+_BOUND_DAMAGE = {
+    "bound_text": (_UNREADABLE_BODY,),
+    "bound_text_no_hash": (_UNREADABLE_BODY, _NO_HASH),
+    "bound_text_wrong_hash": (_UNREADABLE_BODY, _WRONG_HASH),
+    "bound_text_and_change": (_UNREADABLE_BODY, _OTHER_CHANGE),
+    "bound_no_hash": (_NO_HASH,),
+    "bound_wrong_hash": (_WRONG_HASH,),
+}
+_TEXT_HASHES = [
+    ("body", hashlib.sha256(b"pending projection").digest()),
+    ("reason", hashlib.sha256(b"a reason").digest()),
+]
+
+
+# One change to each kind of row that a checkpoint covers and to a stored
+# result, and the text of ``STORED_TEXTS`` it is made for.
+_COVERED_CHANGES = {
+    "fact": (
+        b"UPDATE cairn.facts SET trust = 'validated' WHERE fact_id = %s",
+        "ingested",
+    ),
+    "assertion": (
+        b"UPDATE cairn.assertions SET source_type = 'human' WHERE assertion_id = "
+        b"(SELECT assertion_id FROM cairn.facts WHERE fact_id = %s)",
+        "ingested",
+    ),
+    "invalidation": (
+        b"UPDATE cairn.fact_invalidations SET reason = 'edited' WHERE fact_id = %s",
+        "withdrawn",
+    ),
+    "result": (
+        b"UPDATE cairn.idempotency_records SET result_schema = 'cairn.another/v1' "
+        b"WHERE operation = 'ingest' "
+        b"AND position(convert_to(%s, 'UTF8') IN result_bytes) > 0",
+        "ingested",
+    ),
+    "text": (
+        b"UPDATE cairn.facts SET body = '\\xff' WHERE fact_id = %s",
+        "ingested",
+    ),
+}
+
+
+def _start_and_count_checkpoints(
+    config: CairnConfig, database: PostgresDatabase
+) -> int:
+    """A server's start and stop, then the catalogue's checkpoints."""
+
+    async def run() -> None:
+        async with LifespanManager(build_application(config), startup_timeout=60):
+            pass
+
+    lease_free(database)
+    anyio.run(run)
+    lease_free(database)
+    return cast(
+        int,
+        _pg_single(
+            database,
+            "SELECT count(*) FROM cairn.audit_events "
+            "WHERE action_code = 'bind-custody'",
+        ),
+    )
+
+
+def _insert_text_hashes(admin: PgConnection, fact: str) -> None:
+    for text, digest in _TEXT_HASHES:
+        admin.execute(
+            "INSERT INTO cairn.text_hashes (fact_id, text, sha256) VALUES (%s, %s, %s)",
+            (fact, text, digest),
+        )
 
 
 def _refuses_app_open(
@@ -5631,7 +5747,7 @@ def test_pg_restore_finish_live_activates_and_preserves_pending_without_provider
     assert result.pending_projection == 1
     assert provider_calls == []
 
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         ((run, digest, created_at),) = admin.execute(
             "SELECT run_id, archive_sha256, created_at FROM cairn.store_activation"
         ).fetchall()
@@ -5672,6 +5788,85 @@ def test_pg_restore_finish_live_activates_and_preserves_pending_without_provider
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("pg_restore_finish_case", ["bound"], indirect=True)
+def test_pg_restore_finish_live_carries_the_text_hashes(
+    pg_restore_finish_case: _LiveFinish,
+) -> None:
+    case = pg_restore_finish_case
+    case.run()
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
+        kept = admin.execute(
+            "SELECT fact_id, text, sha256 FROM cairn.text_hashes"
+        ).fetchall()
+        texts = admin.execute(
+            "SELECT fact_id, 'body', sha256(body) FROM cairn.facts UNION ALL "
+            "SELECT fact_id, 'reason', sha256(reason) FROM cairn.fact_invalidations"
+        ).fetchall()
+    assert len(kept) > len(STORED_TEXTS) and set(kept) == set(texts)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("accept", [False, True])
+@pytest.mark.parametrize(
+    ("pg_restore_finish_case", "found"),
+    [
+        ("bound_text", "stored_text_unreadable"),
+        ("bound_text_no_hash", "custody_binding_mismatch"),
+        ("bound_text_wrong_hash", "custody_binding_mismatch"),
+        ("bound_text_and_change", "custody_binding_mismatch"),
+        ("bound_no_hash", "custody_text_hash_invalid"),
+        ("bound_wrong_hash", "custody_text_hash_invalid"),
+        ("uncovered_hash", "custody_text_hash_invalid"),
+    ],
+    indirect=["pg_restore_finish_case"],
+)
+def test_pg_restore_finish_live_judges_the_text_hashes_before_activation(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_restore_finish_case: _LiveFinish,
+    found: str,
+    accept: bool,
+) -> None:
+    """As ``cairn verify`` judges them, and nothing but a damaged text whose
+    hash still proves it is accepted."""
+    case = pg_restore_finish_case
+    codes: list[str] = []
+
+    def recorded(*args: Any, **options: Any) -> Any:
+        try:
+            return verify_store(*args, **options)
+        except VerificationError as error:
+            codes.append(error.code)
+            raise
+
+    monkeypatch.setattr(pg_restore, "verify_store", recorded)
+    run = partial(_accepting, case) if accept else case.run
+    if found == "stored_text_unreadable" and accept:
+        counted = run().unreadable_texts
+        assert counted is not None and counted.bodies == 1
+        assert codes == []
+        return
+    unreadable = found == "stored_text_unreadable"
+    _finish_error(run, found if unreadable else "verification_failed")
+    assert codes == [found]
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
+        assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
+    _refuses_app_open(case.config, case.target, "store_not_activated")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("pg_restore_finish_case", ["orphan_hash"], indirect=True)
+def test_pg_restore_refuses_a_text_hash_of_no_fact(
+    pg_restore_finish_case: _LiveFinish,
+) -> None:
+    """The foreign key is part of the archive, so the load itself fails and
+    leaves the target empty."""
+    case = pg_restore_finish_case
+    _finish_error(case.run, "load_failed")
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
+        assert _schemas(admin) == (0,)
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("pg_restore_finish_case", "code", "detail"),
     [
@@ -5689,7 +5884,7 @@ def test_pg_restore_finish_live_refuses_inconsistent_archive(
 ) -> None:
     case = pg_restore_finish_case
     _finish_error(case.run, code)
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
         if code == "instance_mismatch":
             row = admin.execute(
@@ -5709,7 +5904,7 @@ def test_pg_restore_finish_live_refuses_and_names_an_unreadable_text(
     used again: the run with the option needs an empty one."""
     case = pg_restore_finish_case
     error = _finish_error(case.run, "stored_text_unreadable")
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
         ((fact,),) = admin.execute("SELECT fact_id FROM cairn.facts").fetchall()
     assert error.unreadable == UnreadableTexts(1, 0, 1, (fact,))
@@ -5741,7 +5936,7 @@ def test_pg_restore_finish_live_restores_and_counts_accepted_texts(
     result = _accepting(case)
     assert result.unreadable_texts is not None
     assert result.unreadable_texts.bodies == result.unreadable_texts.facts == bodies
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         ((run, _),) = admin.execute(pg_restore._ACTIVATION_ROWS).fetchall()
         assert run == str(result.run_id)
         ((body,),) = admin.execute("SELECT body FROM cairn.facts").fetchall()
@@ -5777,10 +5972,97 @@ def test_pg_restore_finish_live_accepts_a_damaged_text_of_every_writer(
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
+    ("pg_restore_finish_case", "schemas"),
+    [
+        ("bound", {"cairn.audit/v1", "cairn.audit/v3"}),
+        ("older_release", {"cairn.audit/v1", "cairn.audit/v2"}),
+    ],
+    indirect=["pg_restore_finish_case"],
+)
+def test_pg_restore_finish_live_verifies_events_with_and_without_a_custody_digest(
+    pg_restore_finish_case: _LiveFinish, schemas: set[str]
+) -> None:
+    case = pg_restore_finish_case
+    case.run()
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
+        rows = admin.execute(
+            "SELECT DISTINCT convert_from(canonical_event, 'UTF8')::json->>'schema' "
+            "FROM cairn.audit_events"
+        ).fetchall()
+    assert {schema for (schema,) in rows} == schemas
+    verify_catalogue(case.config)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("pg_restore_finish_case", "unbound", "checkpoints"),
+    [
+        ("older_release", True, 1),
+        ("older_release_started", False, 1),
+        ("bound", False, 0),
+    ],
+    indirect=["pg_restore_finish_case"],
+)
+def test_the_first_start_after_a_restore_writes_the_checkpoint_a_bundle_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_restore_finish_case: _LiveFinish,
+    unbound: bool,
+    checkpoints: int,
+) -> None:
+    """The bundle of an upgraded catalogue from before its first start, of
+    one from after it, and of one that this release wrote alone."""
+    monkeypatch.setattr(transactions, "commits_custody", commits_custody)
+    case = pg_restore_finish_case
+    case.run()
+    assert (verify_catalogue(case.config).unbound_write_count > 0) is unbound
+    for _ in range(2):
+        assert _start_and_count_checkpoints(case.config, case.target) == checkpoints
+        assert verify_catalogue(case.config).unbound_write_count == 0
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("accept", [False, True])
+@pytest.mark.parametrize(
+    "pg_restore_finish_case",
+    [f"older_release_started:{change}" for change in _COVERED_CHANGES],
+    indirect=True,
+)
+def test_pg_restore_finish_live_judges_the_rows_a_checkpoint_covers(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    pg_restore_finish_case: _LiveFinish,
+    accept: bool,
+) -> None:
+    case = pg_restore_finish_case
+    codes: list[str] = []
+
+    def recorded(*args: Any, **options: Any) -> Any:
+        try:
+            return verify_store(*args, **options)
+        except VerificationError as error:
+            codes.append(error.code)
+            raise
+
+    monkeypatch.setattr(pg_restore, "verify_store", recorded)
+    run = partial(_accepting, case) if accept else case.run
+    if not request.node.callspec.params["pg_restore_finish_case"].endswith(":text"):
+        _finish_error(run, "verification_failed")
+        assert codes == ["custody_binding_mismatch"]
+    elif accept:
+        found = run().unreadable_texts
+        assert found is not None and found.bodies == 1
+        assert _start_and_count_checkpoints(case.config, case.target) == 1
+    else:
+        _finish_error(run, "stored_text_unreadable")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
     ("pg_restore_finish_case", "code"),
     [
         ("payload_digest", "verification_failed"),
         ("heads", "audit_boundary_mismatch"),
+        ("older_release_heads", "audit_boundary_mismatch"),
     ],
     indirect=["pg_restore_finish_case"],
 )
@@ -5814,7 +6096,7 @@ def test_pg_restore_finish_live_waits_for_its_own_lease_to_end(
 
 
 def _terminate_owner_lease(case: _LiveFinish) -> None:
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(
             "SELECT pg_catalog.pg_terminate_backend(l.pid, 5000) "
             "FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) "
@@ -5843,9 +6125,7 @@ def test_pg_restore_finish_live_refuses_when_owner_lease_is_lost(
         if kwargs.get("login") is None:
             restore(*args, **kwargs)
             return
-        with psycopg.connect(
-            case.target.conninfo().reveal(), autocommit=True
-        ) as blocker:
+        with pg_connect(case.target.conninfo(), autocommit=True) as blocker:
             _pause_restore_commit(blocker)
             blocker.execute(
                 "SELECT pg_catalog.pg_advisory_lock(%s)", (_COMMIT_PAUSE_LOCK,)
@@ -5853,8 +6133,8 @@ def test_pg_restore_finish_live_refuses_when_owner_lease_is_lost(
 
             def end_lease_during_commit() -> None:
                 try:
-                    with psycopg.connect(
-                        case.target.conninfo().reveal(), autocommit=True
+                    with pg_connect(
+                        case.target.conninfo(), autocommit=True
                     ) as observer:
                         _wait_for(
                             lambda: (
@@ -5930,7 +6210,7 @@ def test_pg_restore_finish_live_refuses_when_owner_lease_is_lost(
         replace_lease.release()
     assert unexpected == []
     assert lease_ended.is_set()
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(READ_GATE).fetchall() == []
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
     _refuses_app_open(case.config, case.target, None)
@@ -5956,7 +6236,7 @@ def test_pg_restore_finish_live_interruption_between_tenures(
     assert caught.value.__cause__ is caught.value.__context__ is None
     _assert_pg_frames_clean(caught.value, "restore_pg_bundle")
     assert interrupt.__traceback__ is None
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         row = admin.execute(READ_GATE).fetchone()
         assert row is not None and row[0] == int(checkpoint == "_activate")
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
@@ -6012,9 +6292,7 @@ def test_pg_restore_finish_live_rechecks_before_writing_receipt(
                     == 1
                 )
         elif change == "app_default":
-            with psycopg.connect(
-                case.target.conninfo("postgres").reveal(), autocommit=True
-            ) as raw:
+            with pg_connect(case.target.conninfo("postgres"), autocommit=True) as raw:
                 raw.execute(
                     psycopg.sql.SQL(
                         "ALTER ROLE cairn_app IN DATABASE {} "
@@ -6037,7 +6315,7 @@ def test_pg_restore_finish_live_rechecks_before_writing_receipt(
         _finish_error(case.run, code)
     finally:
         competing.release()
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == (
             [receipt] if change == "receipt" else []
         )
@@ -6090,7 +6368,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
     xid: list[str] = []
     probes: list[str] = []
     unexpected: list[str] = []
-    commit_waits: list[float] = []
+    commit_overruns: list[float] = []
     landed_without_reply = {
         "discarded",
         "interrupt_landed",
@@ -6111,7 +6389,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
         if mode == "aborted_with_receipt":
             if receipt is None:
                 _reached(unexpected, "activation settled without a receipt")
-            with psycopg.connect(target.conninfo().reveal(), autocommit=True) as other:
+            with pg_connect(target.owner.conninfo(), autocommit=True) as other:
                 other.execute(
                     "INSERT INTO cairn.store_activation VALUES (1, %s, %s, %s)",
                     (str(receipt.run_id), bytes.fromhex(receipt.archive_sha256), TS),
@@ -6123,9 +6401,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
 
     with (
         Relay(target.host, target.port) as relay,
-        psycopg.connect(
-            target.conninfo("postgres").reveal(), autocommit=True
-        ) as observer,
+        pg_connect(target.conninfo("postgres"), autocommit=True) as observer,
         ExitStack() as resources,
     ):
         if mode == "refused" or paused:
@@ -6161,7 +6437,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
         def at_commit(raw: PgConnection) -> None:
             if paused:
                 blocker = resources.enter_context(
-                    psycopg.connect(target.conninfo().reveal(), autocommit=True)
+                    pg_connect(target.conninfo(), autocommit=True)
                 )
                 blocker.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (lock,))
                 blockers.append(blocker)
@@ -6197,8 +6473,8 @@ def test_pg_restore_finish_live_resolves_owner_commit(
                         lambda: status() == "aborted", "the writer did not roll back"
                     )
                     if mode == "neutral_gate":
-                        with psycopg.connect(
-                            target.owner.conninfo().reveal(), autocommit=True
+                        with pg_connect(
+                            target.owner.conninfo(), autocommit=True
                         ) as other:
                             other.execute(
                                 "INSERT INTO cairn.instance_gate VALUES (1, 0, NULL)"
@@ -6214,7 +6490,6 @@ def test_pg_restore_finish_live_resolves_owner_commit(
                     return SimpleNamespace(fetchone=lambda: row)
                 if text != "COMMIT":
                     return cursor
-                started = time.monotonic()
                 try:
                     return execute(text, *args, **kwargs)
                 except psycopg.Error as error:
@@ -6222,7 +6497,11 @@ def test_pg_restore_finish_live_resolves_owner_commit(
                         raise interrupt from error
                     raise
                 finally:
-                    commit_waits.append(time.monotonic() - started)
+                    ended = time.monotonic()
+                    # The product's own deadline, set before this call began.
+                    assert isinstance(raw, pg_restore._RestoreConnection)
+                    assert raw.deadline is not None
+                    commit_overruns.append(ended - raw.deadline)
 
             if mode == "lease_loss":
                 pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
@@ -6332,10 +6611,12 @@ def test_pg_restore_finish_live_resolves_owner_commit(
                 watchdog.cancel()
                 watchdog.join()
             assert not expired.is_set(), "the writer's commit deadline did not fire"
-            assert len(commit_waits) == 1 and 2.0 <= commit_waits[0] < 3.0
+            resolution = time.get_clock_info("monotonic").resolution
+            (overrun,) = commit_overruns
+            assert -resolution <= overrun < 1.0
             assert bool(error.detail) == (phase == "activate")
             assert status() == "in progress"
-            with psycopg.connect(target.conninfo().reveal(), autocommit=True) as check:
+            with pg_connect(target.conninfo(), autocommit=True) as check:
                 assert check.execute(side_effect).fetchall() == []
             blockers[0].close()
             _wait_for(
@@ -6345,7 +6626,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
         elif mode == "running":
             error = _finish_error(case.run, unknown)
             assert bool(error.detail) == (phase == "activate")
-            with psycopg.connect(target.conninfo().reveal(), autocommit=True) as check:
+            with pg_connect(target.conninfo(), autocommit=True) as check:
                 assert check.execute(side_effect).fetchall() == []
             blockers[0].close()
             _wait_for(
@@ -6367,7 +6648,7 @@ def test_pg_restore_finish_live_resolves_owner_commit(
         assert len(xid) == 1
         assert probes == ([] if mode in {"refused", "lease_loss"} else xid)
         assert not relay.armed and not relay.errors
-        with psycopg.connect(target.conninfo().reveal(), autocommit=True) as check:
+        with pg_connect(target.conninfo(), autocommit=True) as check:
             rows = check.execute(side_effect).fetchall()
             present = mode in landed_without_reply | {
                 "running",
@@ -6549,8 +6830,8 @@ def test_pg_restore_live_ignores_an_autovacuum_worker(
             AS SELECT n, repeat('x', 128) FROM generate_series(1, 300000) n
         """)
     with (
-        psycopg.connect(target.conninfo("postgres").reveal(), autocommit=True) as admin,
-        psycopg.connect(target.owner.conninfo().reveal(), autocommit=True) as owner,
+        pg_connect(target.conninfo("postgres"), autocommit=True) as admin,
+        pg_connect(target.owner.conninfo(), autocommit=True) as owner,
     ):
         deadline = time.monotonic() + 90  # The fixture uses the one-minute naptime.
         identity = "SELECT usesysid, backend_type FROM pg_catalog.pg_stat_activity WHERE pid = %s"
@@ -6590,9 +6871,7 @@ def test_pg_restore_live_refuses_a_connected_app_backend(
 
     def with_app(*args: Any) -> None:
         raw = args[-1]
-        with psycopg.connect(
-            case.target.app.conninfo().reveal(), autocommit=True
-        ) as app:
+        with pg_connect(case.target.app.conninfo(), autocommit=True) as app:
             datid = app.execute(
                 "SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()"
             ).fetchone()
@@ -6615,7 +6894,7 @@ def test_pg_restore_live_refuses_a_connected_app_backend(
         ) -> None:
             pg_privileges.check_object_privileges(raw, manifest)
             app = held.enter_context(
-                psycopg.connect(case.target.app.conninfo().reveal(), autocommit=True)
+                pg_connect(case.target.app.conninfo(), autocommit=True)
             )
             observed.append(app.info.backend_pid)
 
@@ -6625,7 +6904,7 @@ def test_pg_restore_live_refuses_a_connected_app_backend(
             monkeypatch.setattr(pg_restore, method, with_app)
         _finish_error(case.run, "target_in_use")
     assert len(observed) == 1
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == []
         assert bool(admin.execute(READ_GATE).fetchall()) == (phase != "prepare")
 
@@ -6661,7 +6940,7 @@ def test_pg_restore_live_guards_relations_before_the_digest(
     )
     _finish_error(case.run, "catalogue_definition_mismatch")
     assert unexpected == []
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(READ_GATE).fetchall() == []
 
 
@@ -6755,7 +7034,7 @@ def test_pg_restore_live_rechecks_under_activation_lease(
     _finish_error(case.run, code)
     assert unexpected == []
     assert changed == [mode]
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(pg_restore._ACTIVATION_ROWS).fetchall() == (
             [foreign] if mode == "receipt" else []
         )
@@ -6794,7 +7073,7 @@ def test_pg_restore_live_blocks_writers_after_activation_table_locks(
     assert unexpected == []
     assert checked == ["store_activation", "audit_heads", "projection_outbox"]
     assert result.pending_projection == 1
-    with psycopg.connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(case.target.conninfo(), autocommit=True) as admin:
         assert admin.execute(
             "SELECT run_id FROM cairn.store_activation"
         ).fetchall() == [(str(result.run_id),)]
@@ -6910,7 +7189,7 @@ def test_pg_restore_live_pins_both_owner_transactions(
     if setting == "quote_all_identifiers":
         # The role default reaches the load's pg_restore session too, which
         # would store every function's search_path quoted.
-        with connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+        with pg_connect(case.target.conninfo(), autocommit=True) as admin:
             assert admin.execute(
                 "SELECT DISTINCT c FROM pg_catalog.pg_proc p, "
                 "pg_catalog.unnest(p.proconfig) c "
@@ -6918,7 +7197,7 @@ def test_pg_restore_live_pins_both_owner_transactions(
                 "AND c LIKE 'search\\_path=%'"
             ).fetchall() == [("search_path=pg_catalog, pg_temp",)]
     elif setting == "synchronous_commit":
-        with connect(case.target.conninfo().reveal(), autocommit=True) as admin:
+        with pg_connect(case.target.conninfo(), autocommit=True) as admin:
             assert admin.execute(
                 "SELECT DISTINCT value FROM restore_test.load_setting"
             ).fetchall() == [("on",)]
@@ -7254,9 +7533,7 @@ def test_pg_restore_live_checks_manifest_heads_on_the_custody_snapshot(
     def verify_then_cut(*args: Any, **kwargs: Any) -> verification.VerificationReport:
         result = original(*args, **kwargs)
         if lose_lease:
-            with psycopg.connect(
-                case.target.conninfo().reveal(), autocommit=True
-            ) as admin:
+            with pg_connect(case.target.conninfo(), autocommit=True) as admin:
                 if admin.execute(
                     "SELECT pg_catalog.pg_terminate_backend(l.pid, 5000) "
                     "FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING (pid) "
@@ -7381,7 +7658,7 @@ def _token(config: CairnConfig, database: PostgresDatabase) -> str:
 
 
 def _facts(login: PostgresLogin | PostgresDatabase) -> set[str]:
-    with psycopg.connect(login.conninfo().reveal(), autocommit=True) as raw:
+    with pg_connect(login.conninfo(), autocommit=True) as raw:
         return {str(row[0]) for row in raw.execute("SELECT fact_id FROM cairn.facts")}
 
 
@@ -7389,7 +7666,7 @@ def _dump_waits_on(database: PostgresDatabase, blocker: int) -> bool:
     """A ``cairn_backup`` backend waits on ``blocker``'s lock. The backup's
     control session only reads the catalogue before pg_dump starts, so the
     waiting backend is pg_dump's."""
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as observer:
+    with pg_connect(database.conninfo(), autocommit=True) as observer:
         return observer.execute(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity "
             "WHERE datname = pg_catalog.current_database() "
@@ -7461,7 +7738,7 @@ def test_pg_backup_and_restore_through_the_command_while_serving(
                     )
                 )
 
-            blocker = psycopg.connect(case.source.conninfo().reveal())
+            blocker = pg_connect(case.source.conninfo())
             try:
                 blocker.execute(
                     "LOCK TABLE cairn.memory_proposal_decisions "
@@ -7801,7 +8078,7 @@ def test_pg_restore_resumes_pending_work_and_keeps_decisions_at_most_once(
 
 
 def _pg_single(database: PostgresDatabase, statement: str) -> object:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as raw:
+    with pg_connect(database.conninfo(), autocommit=True) as raw:
         row = raw.execute(statement).fetchone()
     assert row is not None
     return row[0]
@@ -8021,13 +8298,13 @@ def test_pg_restore_through_the_command_spends_only_on_inherited_work(
 
 
 def _source_indexed(database: PostgresDatabase) -> set[str]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as raw:
+    with pg_connect(database.conninfo(), autocommit=True) as raw:
         return _indexed(raw)
 
 
 # --- Restore across schema versions ---------------------------------------------
 #
-# The packaged step has its own tests at the end. The others play a release
+# The packaged steps have their own tests at the end. The others play a release
 # with the real baseline and two synthetic steps, as the runner's own tests
 # prove it, from a database at version 1. Version 2 creates two probe tables,
 # each with an identity column and so a sequence; version 3 drops one of them.
@@ -8055,7 +8332,10 @@ _CACHES = frozenset(
         ("cairn", "projection_embedding_cache"),
     }
 )
-_VERSION_1_TABLES = frozenset(TARGET_TABLES) | _CACHES
+# Step 4 creates and drops no table; version 2 lacks the table step 3 creates.
+_VERSION_3_TABLES = frozenset(TARGET_TABLES)
+_VERSION_2_TABLES = _VERSION_3_TABLES - {("cairn", "text_hashes")}
+_VERSION_1_TABLES = _VERSION_2_TABLES | _CACHES
 # The head's table set of the release that packages the first n steps.
 _PROBE_HEAD_TABLES = {
     0: _VERSION_1_TABLES,
@@ -8134,17 +8414,32 @@ def _probe_pins(
     return seen
 
 
-def _play_release(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+def _play_release(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+    head_tables: frozenset[tuple[str, str]] | None = None,
+) -> None:
     """This process plays the release that packages ``root``'s set: backup,
     restore, start-up, the verifier and the privileges read it, and the
-    head's table set is that release's."""
+    head's table set is that release's: ``head_tables``, or the probe
+    release's of as many steps."""
     real_set, real_privileges = (
         load_pg_migration_set,
         pg_privileges.load_privilege_manifest,
     )
-    steps = len(real_set(root).migrations) - 1
+    if head_tables is None:
+        head_tables = _PROBE_HEAD_TABLES[len(real_set(root).migrations) - 1]
     for module in (pg_backup, pg_restore, pg_startup, postgres_verifier):
         monkeypatch.setattr(module, "load_pg_migration_set", lambda *_: real_set(root))
+    if ("cairn", "text_hashes") not in head_tables:
+        # A release whose head lacks the table has no verifier that reads it.
+        monkeypatch.setattr(verification, "_hash_page", lambda *_: [])
+    triggers = json.loads((root / "manifest.json").read_text())["triggers"]
+    monkeypatch.setattr(
+        postgres_verifier,
+        "_manifest_triggers",
+        lambda: frozenset((entry["table"], entry["name"]) for entry in triggers),
+    )
     for module in (pg_privileges, pg_restore):
         monkeypatch.setattr(
             module, "load_privilege_manifest", lambda *_: real_privileges(root)
@@ -8157,10 +8452,7 @@ def _play_release(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     monkeypatch.setattr(
         pg_tables,
         "TARGET_TABLES",
-        {
-            table: TARGET_TABLES.get(table, "copied")
-            for table in _PROBE_HEAD_TABLES[steps]
-        },
+        {table: TARGET_TABLES.get(table, "copied") for table in head_tables},
     )
     monkeypatch.setattr(
         pg_tables, "TABLE_SEQUENCES", {**pg_tables.TABLE_SEQUENCES, **_PROBE_SEQUENCES}
@@ -8205,10 +8497,13 @@ def test_the_table_set_at_each_version_is_derived_from_the_steps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``tables_at`` walks back from the head's set: this release's head is
-    ``TARGET_TABLES``, and its version 1 still has the caches."""
+    ``TARGET_TABLES``, as is its version 3, its version 2 has no text hashes,
+    and its version 1 still has the caches."""
     packaged = load_pg_migration_set()
-    assert packaged.head == 2 and not _CACHES & set(TARGET_TABLES)
-    assert pg_tables.tables_at(packaged, 2) == frozenset(TARGET_TABLES)
+    assert packaged.head == 4 and not _CACHES & set(TARGET_TABLES)
+    assert pg_tables.tables_at(packaged, 4) == frozenset(TARGET_TABLES)
+    assert pg_tables.tables_at(packaged, 3) == _VERSION_3_TABLES
+    assert pg_tables.tables_at(packaged, 2) == _VERSION_2_TABLES
     assert pg_tables.tables_at(packaged, 1) == _VERSION_1_TABLES
     root = _write_release(tmp_path / "set", _PROBE_STEPS)
     _play_release(monkeypatch, root)
@@ -8234,7 +8529,7 @@ def test_the_sequence_set_at_each_version_follows_its_tables(
     }
     one, two = ("cairn", "probe_one_a_seq"), ("cairn", "probe_two_b_seq")
     packaged = load_pg_migration_set()
-    for version in (1, 2):
+    for version in (1, 2, 3, 4):
         tables = pg_tables.tables_at(packaged, version)
         assert pg_tables.sequences_of(tables) == baseline
     root = _write_release(tmp_path / "set", _PROBE_STEPS)
@@ -8262,7 +8557,7 @@ def test_the_declared_sequences_are_the_catalogues_own(
         (postgres_version_1_database, 1),
         (postgres_database, packaged.head),
     ):
-        with psycopg.connect(database.conninfo().reveal()) as admin:
+        with pg_connect(database.conninfo()) as admin:
             owned = admin.execute(
                 "SELECT n.nspname::text, t.relname::text, s.relname::text "
                 "FROM pg_catalog.pg_class s "
@@ -8281,7 +8576,7 @@ def test_the_declared_sequences_are_the_catalogues_own(
         )
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 @pytest.mark.parametrize("kind", ["SEQUENCE", "SEQUENCE SET"])
 @pytest.mark.parametrize("damage", ["intact", "missing", "extra"])
 def test_the_packaged_versions_archives_hold_exactly_their_sequences(
@@ -8548,7 +8843,7 @@ def _older_bundle(
 
 
 def _target_state(target: PostgresDatabase) -> dict[str, Any]:
-    with psycopg.connect(target.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(target.conninfo(), autocommit=True) as admin:
         return {
             "digest": definition_digest(admin),
             "history": [
@@ -8665,33 +8960,61 @@ def test_pg_restore_step_failure_after_the_load_leaves_the_bundles_version(
 
 
 @pytest.mark.postgres
-def test_the_packaged_release_restores_a_version_1_bundle_without_the_caches(
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_the_packaged_release_restores_an_older_releases_bundle(
     tmp_path: Path,
     pytestconfig: pytest.Config,
     monkeypatch: pytest.MonkeyPatch,
-    postgres_version_1_database: PostgresDatabase,
+    request: pytest.FixtureRequest,
     postgres_empty_database: PostgresDatabase,
+    version: int,
 ) -> None:
     """The upgrade's own path, with nothing synthetic but the older release:
-    a store at version 1, whose caches hold rows, is refused by this
-    release's backup until it is migrated. The bundle its own release took
-    restores into this one at the head, without the caches, and the restored
-    store starts and gives a head bundle."""
+    a store at version 1, whose caches hold rows, or at version 2 or 3, is
+    refused by this release's backup until it is migrated. The bundle its own
+    release took restores into this one at the head and activated, without the
+    caches and with no text hash, and the restored store starts and gives a
+    head bundle."""
     tools = postgres_tools(pytestconfig)
     use_container_runner(monkeypatch, tools.docker, tools.container, tmp_path)
-    source, target = postgres_version_1_database, postgres_empty_database
-    older = _write_release(tmp_path / "release-1", ())
+    source: PostgresDatabase = request.getfixturevalue(
+        f"postgres_version_{version}_database"
+    )
+    target = postgres_empty_database
+    write, tables = {
+        1: (pg_catalogue.write_version_1, _VERSION_1_TABLES),
+        2: (pg_catalogue.write_version_2, _VERSION_2_TABLES),
+        3: (pg_catalogue.write_version_3, _VERSION_3_TABLES),
+    }[version]
+    older = write(tmp_path / "older-release")
     initialise_instance(source.owner.login(), INSTANCE_ID, NOW, root=older)
-    with psycopg.connect(source.conninfo().reveal()) as admin:
-        admin.execute(
-            "INSERT INTO cairn.projection_extraction_cache VALUES ('k', 'f', '{}', %s)",
-            (TS,),
-        )
-        admin.execute(
-            "INSERT INTO cairn.projection_embedding_cache VALUES ('k', '[]', %s)",
-            (TS,),
-        )
+    if version == 1:
+        with pg_connect(source.conninfo()) as admin:
+            admin.execute(
+                "INSERT INTO cairn.projection_extraction_cache "
+                "VALUES ('k', 'f', '{}', %s)",
+                (TS,),
+            )
+            admin.execute(
+                "INSERT INTO cairn.projection_embedding_cache VALUES ('k', '[]', %s)",
+                (TS,),
+            )
     source_config, password = _pg_backup_config(tmp_path, source)
+    source_config = source_config.model_copy(update={"instance_id": INSTANCE_ID})
+    with monkeypatch.context() as patch:
+        # The custody that release wrote, without a digest.
+        _play_release(patch, older, tables)
+        patch.setattr(transactions, "commits_custody", lambda _: False)
+        bootstrapped = bootstrap_realm(
+            source_config,
+            realm_id=REALM,
+            label=REALM,
+            clock=lambda: NOW,
+            uuid_factory=uuid4,
+            entropy=os.urandom,
+        )
+        _write_every_text(source_config, bootstrapped)
+    lease_free(source)
 
     def back_up(config: CairnConfig, name: str, secret: Path) -> Path:
         return create_pg_backup(
@@ -8702,32 +9025,34 @@ def test_the_packaged_release_restores_a_version_1_bundle_without_the_caches(
         back_up(source_config, "refused", password)
     _assert_closed_pg_error(caught.value, "catalogue_schema_behind")
     with monkeypatch.context() as patch:
-        _play_release(patch, older)
+        _play_release(patch, older, tables)
         bundle = back_up(source_config, "older", password)
     packaged = load_pg_migration_set()
     recorded = read_manifest(bundle)
-    assert [row["version"] for row in recorded["migration_history"]] == [1]
-    assert recorded["definition_digest"] == packaged.digests[0]
+    assert len(recorded["migration_history"]) == version
+    assert recorded["definition_digest"] == packaged.digests[version - 1]
 
     config, owner_password = _restore_config(tmp_path, target)
-    _finish_restore(config, bundle, owner_password)
+    result = _finish_restore(config, bundle, owner_password)
     state = _target_state(target)
     assert state["digest"] == packaged.definition_digest
-    assert state["history"] == ["baseline", "drop_projection_caches"]
+    assert state["history"] == [m.name for m in packaged.migrations]
+    assert state["receipts"] == [
+        (str(result.run_id), bytes.fromhex(recorded["members"][0]["sha256"]))
+    ]
     assert state["app_reads"] == (True,)
-    with psycopg.connect(target.conninfo().reveal()) as admin:
-        tables = admin.execute(
+    with pg_connect(target.conninfo()) as admin:
+        restored = admin.execute(
             "SELECT schemaname::text, tablename::text FROM pg_catalog.pg_tables "
             "WHERE schemaname IN ('cairn', 'cairn_index')"
         ).fetchall()
-    assert set(tables) == set(TARGET_TABLES)
-    server = ownership.open_owner(config)
-    try:
-        assert isinstance(server.acquire().store, postgres_store.PostgresStore)
-    finally:
-        server.release()
-    lease_free(target)
+        assert admin.execute("SELECT * FROM cairn.text_hashes").fetchall() == []
+    assert set(restored) == set(TARGET_TABLES)
+    assert verify_catalogue(config).unbound_write_count > 0
+    assert _start_and_count_checkpoints(config, target) == 1
+    assert _start_and_count_checkpoints(config, target) == 1
+    assert verify_catalogue(config).unbound_write_count == 0
     after = back_up(config, "head", owner_password.with_name("cairn_backup"))
     head = read_manifest(after)
-    assert [row["version"] for row in head["migration_history"]] == [1, 2]
+    assert [row["version"] for row in head["migration_history"]] == [1, 2, 3, 4]
     assert head["definition_digest"] == packaged.definition_digest

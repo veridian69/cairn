@@ -50,6 +50,7 @@ class RecallPage:
     budget: int = 16384
     limit: int = DEFAULT_PAGE_LIMIT
     trust_filters: frozenset[TrustClass] = frozenset()
+    source_principals: frozenset[UUID] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)

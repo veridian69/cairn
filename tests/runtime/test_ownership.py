@@ -33,6 +33,7 @@ from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from support.postgres import PostgresDatabase
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue import pg_lease, pg_secrets, postgres_store
 from cairn.catalogue.pg_lease import PostgresLease
@@ -1561,7 +1562,7 @@ def database(postgres_database: PostgresDatabase) -> PostgresDatabase:
 
 @pytest.fixture
 def admin(database: PostgresDatabase) -> Iterator[psycopg.Connection[Any]]:
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as connection:
+    with pg_connect(database.conninfo(), autocommit=True) as connection:
         yield connection
 
 

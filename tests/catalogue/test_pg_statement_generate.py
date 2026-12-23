@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from support import pg_statements as tool
+from support.tamper import connect as pg_connect
 
 
 def _report(given: str | None) -> Path | None:
@@ -19,14 +20,13 @@ def _report(given: str | None) -> Path | None:
 
 @pytest.mark.postgres
 def test_generate(pytestconfig: pytest.Config, postgres_database: Any) -> None:
-    import psycopg
 
     directory = pytestconfig.getoption(tool.PG_GENERATE_OPTION)
     if directory is None:
         pytest.skip(f"the generator runs with {tool.PG_GENERATE_OPTION}=DIR")
     output = pytestconfig.getoption(tool.OUTPUT_OPTION)
     assert output is not None, f"{tool.PG_GENERATE_OPTION} needs {tool.OUTPUT_OPTION}"
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         document = tool.generate_postgres(connection, Path(directory))
     try:
         packaged = json.loads(tool.REGISTRY_PATH.read_text(encoding="utf-8"))

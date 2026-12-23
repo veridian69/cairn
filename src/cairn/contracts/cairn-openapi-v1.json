@@ -3,21 +3,278 @@
     "schemas": {
       "AuditEvent": {
         "additionalProperties": false,
-        "description": "The canonical audit event. Every key for its schema version is present; a value that does not apply is null. The hash chain covers its canonical bytes.",
-        "else": {
-          "not": {
-            "anyOf": [
-              {
-                "required": [
-                  "parent_mutation_id"
-                ]
+        "allOf": [
+          {
+            "else": {
+              "else": {
+                "properties": {
+                  "evidence_digest": {
+                    "type": "null"
+                  },
+                  "evidence_reference": {
+                    "type": "null"
+                  }
+                }
               },
-              {
-                "required": [
-                  "referenced_fact_ids"
-                ]
+              "if": {
+                "properties": {
+                  "action_code": {
+                    "const": "ingest"
+                  },
+                  "action_kind": {
+                    "const": "data"
+                  },
+                  "evidence_reference": {
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "const": "allow"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "evidence_digest": {
+                    "type": "string"
+                  }
+                }
               }
-            ]
+            },
+            "if": {
+              "properties": {
+                "action_code": {
+                  "const": "promote"
+                },
+                "action_kind": {
+                  "const": "data"
+                },
+                "outcome": {
+                  "const": "allow"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "evidence_digest": {
+                  "type": "string"
+                },
+                "evidence_reference": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "else": {
+              "properties": {
+                "chain_identity": {
+                  "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "chain_kind": {
+                  "const": "instance"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "chain_identity": {
+                  "format": "uuid",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "requested_scope": {
+                  "type": "null"
+                },
+                "source_scope": {
+                  "type": "null"
+                },
+                "target_scope": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "sequence": {
+                  "const": 1
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "previous_hash": {
+                  "const": "0000000000000000000000000000000000000000000000000000000000000000"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "action_code": {
+                  "const": "bind-custody"
+                },
+                "action_kind": {
+                  "const": "system"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "custody_digest"
+              ]
+            }
+          }
+        ],
+        "description": "The canonical audit event. Every key for its schema version is present; a value that does not apply is null. The hash chain covers its canonical bytes. The contract lists the rules of the canonical form that a schema cannot state.",
+        "else": {
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "custody_digest"
+                  ]
+                },
+                {
+                  "required": [
+                    "parent_mutation_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "referenced_fact_ids"
+                  ]
+                }
+              ]
+            }
+          },
+          "if": {
+            "properties": {
+              "schema": {
+                "const": "cairn.audit/v3"
+              }
+            }
+          },
+          "then": {
+            "else": {
+              "properties": {
+                "action_code": {
+                  "const": "bind-custody"
+                },
+                "action_kind": {
+                  "const": "system"
+                },
+                "affected_assertion_ids": {
+                  "maxItems": 0
+                },
+                "affected_evidence_ids": {
+                  "maxItems": 0
+                },
+                "affected_fact_ids": {
+                  "maxItems": 0
+                },
+                "affected_grant_ids": {
+                  "maxItems": 0
+                },
+                "parent_mutation_id": {
+                  "type": "null"
+                },
+                "requested_scope": {
+                  "type": "null"
+                },
+                "source_scope": {
+                  "type": "null"
+                },
+                "target_scope": {
+                  "properties": {
+                    "segments": {
+                      "maxItems": 0
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "action_kind": {
+                  "const": "data"
+                }
+              }
+            },
+            "properties": {
+              "chain_kind": {
+                "const": "realm"
+              },
+              "outcome": {
+                "const": "allow"
+              },
+              "referenced_fact_ids": {
+                "maxItems": 0
+              },
+              "replay_of_mutation_id": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "custody_digest",
+              "parent_mutation_id",
+              "referenced_fact_ids"
+            ],
+            "then": {
+              "if": {
+                "properties": {
+                  "parent_mutation_id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "properties": {
+                "action_code": {
+                  "enum": [
+                    "ingest",
+                    "invalidate",
+                    "promote"
+                  ]
+                },
+                "mutation_id": {
+                  "type": "string"
+                }
+              },
+              "then": {
+                "properties": {
+                  "action_code": {
+                    "const": "invalidate"
+                  },
+                  "action_kind": {
+                    "const": "data"
+                  },
+                  "chain_kind": {
+                    "const": "realm"
+                  },
+                  "mutation_id": {
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "const": "allow"
+                  },
+                  "referenced_fact_ids": {
+                    "maxItems": 0
+                  },
+                  "replay_of_mutation_id": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
           }
         },
         "if": {
@@ -29,6 +286,7 @@
         },
         "properties": {
           "action_code": {
+            "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
             "type": "string"
           },
           "action_kind": {
@@ -42,30 +300,38 @@
           "affected_assertion_ids": {
             "items": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           },
           "affected_evidence_ids": {
             "items": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           },
           "affected_fact_ids": {
             "items": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           },
           "affected_grant_ids": {
             "items": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           },
           "chain_identity": {
             "type": "string"
@@ -119,17 +385,25 @@
           },
           "correlation_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
           "credential_verifier_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
             ]
           },
+          "custody_digest": {
+            "description": "SHA-256 over the assertion, fact and invalidation rows the mutation wrote and its stored result. On a bind-custody event, over the realm's earlier writes that no event binds. Version three only.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
           "event_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
           "evidence_digest": {
@@ -141,6 +415,7 @@
           },
           "evidence_reference": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -148,6 +423,7 @@
           },
           "grant_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -155,6 +431,7 @@
           },
           "idempotency_key": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -162,6 +439,7 @@
           },
           "mutation_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -178,6 +456,7 @@
           "parent_mutation_id": {
             "description": "On a correction recorded by a superseding ingest, that ingest's mutation_id. Null on a memory read.",
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -189,12 +468,14 @@
           },
           "principal_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
             ]
           },
           "reason_code": {
+            "pattern": "^[a-z](?:[a-z0-9_]{0,61}[a-z0-9])?$",
             "type": "string"
           },
           "recorded_at": {
@@ -206,6 +487,7 @@
             "description": "Predecessor IDs emitted in supersedes fields and, on a recall, the IDs named in omitted.folded. The IDs of returned fact bodies are in affected_fact_ids. Empty on a correction.",
             "items": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
             "type": "array",
@@ -213,6 +495,7 @@
           },
           "replay_of_mutation_id": {
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": [
               "string",
               "null"
@@ -222,6 +505,7 @@
             "additionalProperties": false,
             "properties": {
               "realm": {
+                "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                 "type": "string"
               },
               "segments": {
@@ -229,9 +513,11 @@
                   "additionalProperties": false,
                   "properties": {
                     "id": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._~:/@+%\\-]{0,254}$",
                       "type": "string"
                     },
                     "kind": {
+                      "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                       "type": "string"
                     }
                   },
@@ -241,6 +527,7 @@
                   ],
                   "type": "object"
                 },
+                "maxItems": 16,
                 "type": "array"
               }
             },
@@ -263,7 +550,8 @@
           "schema": {
             "enum": [
               "cairn.audit/v1",
-              "cairn.audit/v2"
+              "cairn.audit/v2",
+              "cairn.audit/v3"
             ],
             "type": "string"
           },
@@ -275,6 +563,7 @@
             "additionalProperties": false,
             "properties": {
               "realm": {
+                "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                 "type": "string"
               },
               "segments": {
@@ -282,9 +571,11 @@
                   "additionalProperties": false,
                   "properties": {
                     "id": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._~:/@+%\\-]{0,254}$",
                       "type": "string"
                     },
                     "kind": {
+                      "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                       "type": "string"
                     }
                   },
@@ -294,6 +585,7 @@
                   ],
                   "type": "object"
                 },
+                "maxItems": 16,
                 "type": "array"
               }
             },
@@ -310,6 +602,7 @@
             "additionalProperties": false,
             "properties": {
               "realm": {
+                "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                 "type": "string"
               },
               "segments": {
@@ -317,9 +610,11 @@
                   "additionalProperties": false,
                   "properties": {
                     "id": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._~:/@+%\\-]{0,254}$",
                       "type": "string"
                     },
                     "kind": {
+                      "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                       "type": "string"
                     }
                   },
@@ -329,6 +624,7 @@
                   ],
                   "type": "object"
                 },
+                "maxItems": 16,
                 "type": "array"
               }
             },
@@ -441,12 +737,37 @@
               }
             }
           },
+          "not": {
+            "required": [
+              "custody_digest"
+            ]
+          },
           "required": [
             "parent_mutation_id",
             "referenced_fact_ids"
           ],
           "then": {
             "properties": {
+              "action_code": {
+                "enum": [
+                  "memory-history",
+                  "memory-recall",
+                  "memory-recall-page",
+                  "memory-suggest"
+                ]
+              },
+              "action_kind": {
+                "const": "data"
+              },
+              "affected_fact_ids": {
+                "minItems": 1
+              },
+              "chain_kind": {
+                "const": "realm"
+              },
+              "outcome": {
+                "const": "allow"
+              },
               "referenced_fact_ids": {
                 "minItems": 1
               }

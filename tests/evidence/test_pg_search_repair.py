@@ -27,7 +27,6 @@ from typing import Any, cast
 from uuid import UUID
 
 import anyio
-import psycopg
 import pytest
 from support.catalogue_fixture import Catalogue
 from support.catalogue_scan import (
@@ -40,6 +39,7 @@ from support.catalogue_scan import (
 )
 from support.pg_custody import EXACT, NOW, World, canary_in, canary_probe, world_for
 from support.pg_statements import SEARCH_CANDIDATES
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue import verification
 from cairn.catalogue.sql_scan import to_numbered
@@ -173,8 +173,8 @@ def _payload_id(world: World, identity: UUID) -> int:
 def _search(world: World) -> dict[int, dict[str, list[int]] | None]:
     """Each search row by payload id: None when NULL, else its lexemes with
     their positions."""
-    conninfo = world.catalogue.database("main").conninfo().reveal()
-    with psycopg.connect(conninfo) as connection:
+    conninfo = world.catalogue.database("main").conninfo()
+    with pg_connect(conninfo) as connection:
         found: dict[int, dict[str, list[int]] | None] = {
             payload_id: None if null else {}
             for payload_id, null in connection.execute(
@@ -307,10 +307,10 @@ def test_a_row_written_between_r1b_and_k_is_skipped(world: World) -> None:
     ids = _seed(world, *(SENTENCE for _ in range(11)))
     logger, kept = _logger()
     assert world.attic.repair_search(logger=logger) == (10, 1)
-    conninfo = world.catalogue.database("main").conninfo().reveal()
+    conninfo = world.catalogue.database("main").conninfo()
 
     def act(sending: Callable[[Any], Any], pgconn: Any, values: Any) -> Any:
-        with psycopg.connect(conninfo, autocommit=True) as admin:
+        with pg_connect(conninfo, autocommit=True) as admin:
             admin.execute(
                 "INSERT INTO cairn_index.attic_search (payload_id) VALUES (%s)",
                 (ids[10],),
@@ -342,8 +342,8 @@ def test_the_gate_row_held_stops_the_pass_with_nothing_written(
     )
     attic = PostgresAttic(transactions)
     logger, kept = _logger()
-    conninfo = world.catalogue.database("main").conninfo().reveal()
-    with psycopg.connect(conninfo) as session:
+    conninfo = world.catalogue.database("main").conninfo()
+    with pg_connect(conninfo) as session:
         session.execute("SELECT * FROM cairn.instance_gate FOR UPDATE")
         assert attic.repair_search(logger=logger) == (0, 1)
         session.rollback()
@@ -687,8 +687,8 @@ OTHER_WORDS = "other words"
 
 def _offline(world: World, sql: str, *parameters: object) -> None:
     """One change to the search table, as its owner could make offline."""
-    conninfo = world.catalogue.database("main").conninfo().reveal()
-    with psycopg.connect(conninfo, autocommit=True) as admin:
+    conninfo = world.catalogue.database("main").conninfo()
+    with pg_connect(conninfo, autocommit=True) as admin:
         admin.execute(sql, parameters)
 
 

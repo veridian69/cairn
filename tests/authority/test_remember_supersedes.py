@@ -22,12 +22,12 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
-import psycopg
 import pytest
 import test_mutations as h
 import test_own_supersession as own
 from support.catalogue_fixture import Catalogue, CheckedStore
 from support.store import catalogue_store
+from support.tamper import connect as pg_connect
 from test_memory import _memory, _seed, _verify
 from test_memory_pages import _page
 from test_retrieval import (
@@ -1300,8 +1300,7 @@ def test_verifier_requires_the_parent_receipt_to_claim_every_linked_child(
     assert [child["parent_mutation_id"] for child in children] == [
         parent["mutation_id"]
     ] * 2
-    assert {child["schema"] for child in children} == {"cairn.audit/v2"}
-    assert parent["schema"] == "cairn.audit/v1"
+    assert {event["schema"] for event in (parent, *children)} == {"cairn.audit/v3"}
     with catalogue.tamper(str(tmp_path.resolve()), "data") as connection:
         [(stored,)] = connection.execute(
             "SELECT result_bytes FROM idempotency_records "
@@ -1660,7 +1659,7 @@ def test_predecessor_lookup_bounds_rows_in_sql_and_batches_the_page(
     name = catalogue.name_of(tmp_path)
     assert name is not None
     database = catalogue.database(name)
-    with psycopg.connect(database.conninfo().reveal()) as pg:
+    with pg_connect(database.conninfo()) as pg:
         pg.execute("SET LOCAL search_path = cairn, pg_catalog")
         pg.execute("ANALYZE cairn.fact_invalidations")
         pg.execute("ANALYZE cairn.facts")

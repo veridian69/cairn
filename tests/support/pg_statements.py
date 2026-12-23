@@ -310,6 +310,40 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/catalogue/verification.py::_reason_page#1": (
         "a page of invalidation keys, each with whether its reason is valid UTF-8"
     ),
+    "src/cairn/catalogue/verification.py::_bodies_valid#1": (
+        "whether each of some bodies is valid UTF-8, once a custody digest differs"
+    ),
+    "src/cairn/catalogue/verification.py::_reasons_valid#1": (
+        "whether each of some reasons is, once a custody digest differs"
+    ),
+    "src/cairn/catalogue/verification.py::_hash_page#1": (
+        "a page of the kept text hashes, after the last key read"
+    ),
+    # The custody digest's rows, for the writer and the verifier alike.
+    "src/cairn/catalogue/custody_binding.py::_assertions#1": (
+        "the assertions an event names, each column as its digest covers it"
+    ),
+    "src/cairn/catalogue/custody_binding.py::_facts#1": (
+        "the facts an event names, each body as its SHA-256"
+    ),
+    "src/cairn/catalogue/custody_binding.py::_invalidations#1": (
+        "the invalidations an event names, each reason as its SHA-256"
+    ),
+    "src/cairn/catalogue/custody_binding.py::_keep_bodies#1": (
+        "the SHA-256 of each body a mutation wrote"
+    ),
+    "src/cairn/catalogue/custody_binding.py::_keep_reasons#1": (
+        "the SHA-256 of each reason a mutation wrote"
+    ),
+    "src/cairn/catalogue/custody_binding.py::kept_text_hashes#1": (
+        "the kept hashes of some facts, once a custody digest differs"
+    ),
+    "src/cairn/catalogue/custody_binding.py::read_results#1": (
+        "the stored results a custody checkpoint covers, each as its SHA-256"
+    ),
+    "src/cairn/catalogue/verification.py::verify_written_checkpoint#1": (
+        "the custody checkpoint read back before its commit"
+    ),
     # Search repair after custody.
     "src/cairn/evidence/pg_attic.py::PostgresAttic._candidates#1": (
         "R1a, the first page of payloads with no search row"
@@ -1616,6 +1650,10 @@ CALLED_FUNCTIONS: dict[str, str] = {
         "StoreConnection.octet_length on a bytea column"
     ),
     "pg_catalog.octet_length(text)": ("StoreConnection.octet_length on a text column"),
+    "pg_catalog.sha256(bytea)": (
+        "the digest of a body or reason, for the custody digest: the text "
+        "itself stays on the server"
+    ),
     "pg_catalog.sum(integer)": (
         "sum over an integer expression, such as length(bytea)"
     ),
@@ -1788,19 +1826,34 @@ SUPPORT_ROUTINES: dict[str, str] = {
 # Shapes allowed an operator or sort over text whose input collation is
 # not C, each with its reason.
 COLLATION_EXCEPTIONS: dict[str, str] = {
-    json.dumps([text], ensure_ascii=False): (
+    json.dumps(list(segments), ensure_ascii=False): (
         "encode()'s result has the database's collation; it is hexadecimal "
         "digits, and the pattern's ranges are of ASCII digits and letters, "
         "which the server compares by code point under any collation"
     )
-    for text in (
-        "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts "
-        "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
-        "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations "
-        "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
-        "SELECT cairn.octets(p.body)=cairn.octets(s.body), "
-        "encode(p.body, 'hex') ~ ?, encode(s.body, 'hex') ~ ? "
-        "FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
+    for segments in (
+        (
+            "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts "
+            "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        ),
+        (
+            "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations "
+            "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        ),
+        (
+            "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts WHERE fact_id IN ",
+            "",
+        ),
+        (
+            "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations "
+            "WHERE fact_id IN ",
+            "",
+        ),
+        (
+            "SELECT cairn.octets(p.body)=cairn.octets(s.body), "
+            "encode(p.body, 'hex') ~ ?, encode(s.body, 'hex') ~ ? "
+            "FROM facts p, facts s WHERE p.fact_id=? AND s.fact_id=?",
+        ),
     )
 }
 # Shapes allowed an expression in an assigned position, each with its
@@ -1841,6 +1894,27 @@ ASSIGNMENT_EXCEPTIONS.update(
             "UPDATE evidence_outbox SET attempts = attempts + 1, "
             "last_attempt_at = ?, last_failure_code = ? WHERE work_id = ? "
             "AND evidence_id = ? AND attempts = ? RETURNING work_id",
+        )
+    }
+)
+ASSIGNMENT_EXCEPTIONS.update(
+    {
+        json.dumps(
+            [
+                "INSERT INTO text_hashes (fact_id, text, sha256) "
+                f"SELECT {row}.fact_id, '{text}'::text, sha256({row}.{text}) "
+                f"FROM {table} AS {row} WHERE {row}.fact_id IN ",
+                " AND NOT EXISTS (SELECT 1 FROM text_hashes AS k "
+                f"WHERE k.fact_id = {row}.fact_id AND k.text = '{text}')",
+            ]
+        ): (
+            "INSERT ... SELECT: the SHA-256 the server takes of texts the same "
+            "transaction wrote, in one statement for a whole batch; its "
+            "parameters are only the identities in the WHERE clause"
+        )
+        for table, row, text in (
+            ("facts", "f", "body"),
+            ("fact_invalidations", "i", "reason"),
         )
     }
 )
@@ -1925,6 +1999,15 @@ _CHUNK_DISTANCE = (
     "THEN cosine_distance(c.embedding, ?::text::vector) END"
 )
 
+# Every search scores only what clearance, trust and time let the caller read.
+_READABLE = (
+    "AND f.classification IN (?) AND f.trust IN (?) "
+    "AND f.recorded_at <= ? AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+    "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+    "AND NOT EXISTS (SELECT 1 FROM fact_invalidations i "
+    "WHERE i.fact_id = f.fact_id AND i.invalidated_at <= ?)"
+)
+
 VECTOR_CANDIDATES = {
     "W1": "DELETE FROM fact_chunk WHERE fact_id = ?",
     "W2": "DELETE FROM fact_state WHERE fact_id = ?",
@@ -1936,7 +2019,7 @@ VECTOR_CANDIDATES = {
     "FROM fact_state WHERE fact_id = ?",
     "R2": "SELECT count(*), max(ordinal), min(vector_dims(embedding)), "
     "max(vector_dims(embedding)) FROM fact_chunk WHERE fact_id = ?",
-    "A1": "SELECT f.fact_id, f.body, s.space, s.identity, s.fingerprint, s.slot_count, vector_dims(s.pooled) "
+    "A1": "SELECT f.fact_id, cairn.octets(f.body), s.space, s.identity, s.fingerprint, s.slot_count, vector_dims(s.pooled) "
     "FROM facts f LEFT JOIN fact_state s ON s.fact_id = f.fact_id "
     "WHERE f.realm_id = ? AND f.scope_segments = ?",
     "A2": "SELECT c.fact_id, count(*), max(c.ordinal), "
@@ -1973,15 +2056,15 @@ VECTOR_CANDIDATES = {
     f"(2 - (SELECT NULLIF(min({_CHUNK_DISTANCE}), 'NaN'::double precision) "
     "FROM fact_chunk c WHERE c.fact_id = s.fact_id)) / 2 END "
     "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
-    "WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ?",
+    f"WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ? {_READABLE}",
     "S2": f"SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, {_POOLED_GRADE} "
     "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
     "WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ? "
     f"AND {_POOLED_GRADE} > ?::double precision "
-    f"AND {_POOLED_GRADE} <= '1'::double precision",
-    "S3": f"SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, {_POOLED_GRADE}, f.body "
+    f"AND {_POOLED_GRADE} <= '1'::double precision {_READABLE}",
+    "S3": f"SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, {_POOLED_GRADE}, cairn.octets(f.body) "
     "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
-    "WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ?",
+    f"WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ? {_READABLE}",
 }
 
 
@@ -2346,6 +2429,8 @@ class Walker:
         self.facts = Facts()
         self._queries: list[Node] = []
         self._arrays: set[int] = set()
+        # The columns a listed INSERT ... SELECT copies from its source.
+        self._copied: set[int] = set()
         # Depth inside an ONCONFLICTEXPR's exclRelTlist, the one place a
         # whole-row reference (excluded's) is admitted.
         self._excluded_tlist = 0
@@ -2621,7 +2706,7 @@ class Walker:
             self.facts.command = command
         self._queries.append(node)
         try:
-            arms = self._set_operation(node)
+            arms = self._set_operation(node) | self._insert_source(node, command)
             if command in ("insert", "update"):
                 self._assignments(node, command)
             self._range_table(node, command, arms)
@@ -2653,7 +2738,7 @@ class Walker:
         columns = self.catalogue.columns(entry.get("relid"))
         if command == "insert":
             fromlist = query.get("jointree").get("fromlist")
-            if fromlist:
+            if fromlist and self.shape_key not in self.policy.assignment_exceptions:
                 raise PolicyRefusal("assignment", "INSERT reads a range-table entry")
         targets = [t for t in query.get("targetList") or [] if not t.get("resjunk")]
         conflict = query.get("onConflict")
@@ -2842,6 +2927,31 @@ class Walker:
                     self.families(opno, "set-operation key")
         return frozenset(arms)
 
+    def _insert_source(self, query: Node, command: str) -> frozenset[int]:
+        """The range-table index of the sub-select that a listed INSERT ...
+        SELECT writes from. It is that INSERT's one source, and it is walked
+        with the range table, under the whole policy. A source column that is
+        assigned as it stands may have any collation: an assignment compares
+        nothing, and the value takes the target column's collation."""
+        if (
+            command != "insert"
+            or self.shape_key not in self.policy.assignment_exceptions
+        ):
+            return frozenset()
+        source = query.get("jointree").get("fromlist") or []
+        if not source:
+            return frozenset()
+        if len(source) != 1 or source[0].kind != "RANGETBLREF":
+            raise PolicyRefusal("assignment", "INSERT reads more than one source")
+        index = source[0].get("rtindex")
+        self._copied |= {
+            id(target.get("expr"))
+            for target in query.get("targetList") or []
+            if target.get("expr").kind == "VAR"
+            and target.get("expr").get("varno") == index
+        }
+        return frozenset({index})
+
     def _range_table(self, query: Node, command: str, arms: frozenset[int]) -> None:
         result = query.get("resultRelation")
         for index, entry in enumerate(query.get("rtable") or [], start=1):
@@ -2984,7 +3094,8 @@ class Walker:
                 raise PolicyRefusal("field_value", f"VAR.vartypmod = {typmod[1]!r}")
             if id(node) not in self._search_vars:
                 self.type_(node.get("vartype"), "column")
-        self.collation_known(node.get("varcollid"))
+        if id(node) not in self._copied:
+            self.collation_known(node.get("varcollid"))
 
     def collation_known(self, collid: int) -> None:
         # A column's own collation: C for text (PR A), none otherwise.

@@ -19,6 +19,7 @@ from typing import Any
 import psycopg
 import pytest
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 
 from cairn.catalogue.pg_statements import (
     load_document,
@@ -59,7 +60,7 @@ def _explain(cursor: Any, sql: str) -> None:
 
 
 def _app(database: PostgresDatabase) -> psycopg.Connection[Any]:
-    connection = psycopg.connect(database.app.conninfo().reveal())
+    connection = pg_connect(database.app.conninfo())
     connection.execute(f"SET search_path = {SEARCH_PATH.format('public')}")
     connection.commit()
     return connection
@@ -86,9 +87,7 @@ def test_a_revoked_grant_fails_the_explain_with_42501(
             _prepare(cursor, sql)
             _explain(cursor, sql)
         app.rollback()
-        with psycopg.connect(
-            postgres_database.conninfo().reveal(), autocommit=True
-        ) as admin:
+        with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
             admin.execute("REVOKE SELECT ON cairn.realms FROM cairn_app")
             held = admin.execute(
                 "SELECT pg_catalog.has_any_column_privilege("

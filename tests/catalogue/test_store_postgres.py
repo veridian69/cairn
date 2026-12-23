@@ -39,6 +39,7 @@ from psycopg_pool import PoolTimeout
 from support import pg_catalogue
 from support import pg_statements as tool
 from support.postgres import PostgresDatabase
+from support.tamper import connect as pg_connect
 from test_pg_triggers import _operation
 
 from cairn.catalogue import postgres_store
@@ -148,7 +149,7 @@ def _registry(database: PostgresDatabase) -> StatementRegistry:
     """The packaged registry and the test shapes, extended once per process
     through the tool, on a clone of the template, under the same policy."""
     if not _REGISTRY:
-        with psycopg.connect(database.conninfo().reveal()) as admin:
+        with pg_connect(database.conninfo()) as admin:
             _REGISTRY.append(
                 tool.extended_registry(
                     admin, TEST_SHAPES, "tests/catalogue/test_store_postgres.py"
@@ -189,7 +190,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[Sent]:
 
 
 def _admin(database: PostgresDatabase) -> psycopg.Connection[Any]:
-    return psycopg.connect(database.conninfo().reveal(), autocommit=True)
+    return pg_connect(database.conninfo(), autocommit=True)
 
 
 @pytest.fixture
@@ -203,7 +204,7 @@ def instance(postgres_database: PostgresDatabase) -> PostgresDatabase:
 def world(postgres_database: PostgresDatabase) -> PostgresDatabase:
     """A clone holding the differential tests' world: a session whose
     PREPARE_TURN and ABANDON_TURN are begun only, TURN prepared."""
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         pg_catalogue.without_recorded_baseline(admin)
         checks.PostgresSide(admin).write(checks._world())
         admin.commit()
@@ -300,7 +301,7 @@ def _operations(database: PostgresDatabase, *names: str) -> list[str]:
         mutation, held = _operation(name)
         mutations.append(mutation)
         rows += held
-    with psycopg.connect(database.conninfo().reveal()) as admin:
+    with pg_connect(database.conninfo()) as admin:
         checks.PostgresSide(admin).write(rows)
         admin.commit()
     return mutations
@@ -693,6 +694,38 @@ def test_a_lost_server_answering_on_an_open_connection_is_commit_unknown(
     with store.read() as connection:
         assert connection._pgconn is not pgconn  # type: ignore[attr-defined]
         assert _realms(connection) == (["alpha"] if landed else [])
+
+
+@PG
+def test_an_error_after_a_confirmed_commit_is_commit_unknown(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server gives the COMMIT tag and then an ERROR of a class that
+    refuses a COMMIT when it comes alone. The write is stored, so the error
+    must not say that nothing was committed."""
+    real = postgres_store._libpq
+    tags: list[tuple[Any, Any]] = []
+
+    def answer(pgconn: Any, text: bytes, *rest: Any) -> list[Any]:
+        if text != b"COMMIT":
+            return real(pgconn, text, *rest)
+        raising = b"COMMIT; DO $$BEGIN RAISE SQLSTATE '53200'; END$$"
+        results = real(pgconn, raising, *rest)
+        tags.extend((result.status, result.command_status) for result in results)
+        assert pgconn.status == pq.ConnStatus.OK
+        return results
+
+    monkeypatch.setattr(postgres_store, "_send", answer)
+    with store.write() as connection:
+        connection.execute(INSERT_REALM, ("alpha", AT))
+        pgconn = connection._pgconn  # type: ignore[attr-defined]
+        with pytest.raises(StoreCommitUnknown):
+            connection.commit()
+        assert pgconn.status == pq.ConnStatus.BAD
+    assert tags[0] == (pq.ExecStatus.COMMAND_OK, b"COMMIT")
+    assert [status for status, _ in tags[1:]] == [pq.ExecStatus.FATAL_ERROR]
+    with store.read() as reader:
+        assert _realms(reader) == ["alpha"]
 
 
 @PG
@@ -1357,7 +1390,7 @@ def test_a_role_default_does_not_reach_the_transaction(
             f'ALTER ROLE cairn_app IN DATABASE "{instance.dbname}" '
             "SET search_path = public, pg_catalog"
         )
-    with psycopg.connect(instance.app.conninfo().reveal()) as raw:
+    with pg_connect(instance.app.conninfo()) as raw:
         assert raw.execute("SHOW synchronous_commit").fetchone() == ("off",)
     store = make_store()
     for opening, expected in (
@@ -1509,7 +1542,7 @@ def test_what_the_server_alone_does_with_a_mismatched_type(
     parameter assigned to a text column becomes its hex text, which only
     the column's CHECK refuses here; a text
     parameter assigned to a bytea column is refused (42804)."""
-    with psycopg.connect(instance.app.conninfo().reveal(), autocommit=True) as raw:
+    with pg_connect(instance.app.conninfo(), autocommit=True) as raw:
         pgconn = raw.pgconn
         postgres_store._libpq(pgconn, b"BEGIN", None, None, 5.0)
         (stored,) = postgres_store._libpq(
@@ -1592,7 +1625,7 @@ def test_utf8_columns_read_as_str_and_blobs_as_bytes(
 def test_a_cte_is_refused_by_the_policy(instance: PostgresDatabase) -> None:
     """Task C3 Step 5 names a CTE; the addendum's policy refuses every CTE
     (round 1, answer 1), so no CTE read can be registered or sent."""
-    with psycopg.connect(instance.conninfo().reveal()) as admin:
+    with pg_connect(instance.conninfo()) as admin:
         _, refused = tool.build_document(admin, {normalise(CTE)[0]: {"test"}})
     assert list(refused) == [normalise(CTE)[0]]
 
@@ -1760,8 +1793,8 @@ def test_the_gate_serialises_the_insert_guards(
             for v in _values(world, table, row)
         ]
 
-    conninfo = world.app.conninfo().reveal()
-    with psycopg.connect(conninfo) as one, psycopg.connect(conninfo) as two:
+    conninfo = world.app.conninfo()
+    with pg_connect(conninfo) as one, pg_connect(conninfo) as two:
         for raw in (one, two):
             raw.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
             raw.execute(
@@ -2419,7 +2452,7 @@ def test_role_defaults_do_not_make_a_write_read_only_or_strings_nonstandard(
     try:
         _role_default(instance, "default_transaction_read_only = on")
         _role_default(instance, "standard_conforming_strings = off")
-        with psycopg.connect(instance.app.conninfo().reveal()) as raw:
+        with pg_connect(instance.app.conninfo()) as raw:
             assert raw.execute("SHOW default_transaction_read_only").fetchone() == (
                 "on",
             )
@@ -2664,7 +2697,7 @@ def test_a_valid_row_before_a_corrupt_one_is_returned(
     # The greatest canonical version 4 UUID: the corrupt row sorts last.
     mutation = "ffffffff-ffff-4fff-bfff-ffffffffffff"
     name, key = "session-abandon", checks._uuid(0xE0FF)
-    with psycopg.connect(world.conninfo().reveal()) as admin:
+    with pg_connect(world.conninfo()) as admin:
         checks.PostgresSide(admin).write(
             [
                 ("idempotency_records", checks._idempotency_row(name, key, mutation)),
@@ -3591,7 +3624,7 @@ def test_costs(instance: PostgresDatabase, store: PostgresStore) -> None:
         lambda: registry.bind("SELECT 1 FROM realms WHERE realm_id = ?", ("alpha",)),
         10_000,
     )
-    with psycopg.connect(instance.app.conninfo().reveal()) as raw:
+    with pg_connect(instance.app.conninfo()) as raw:
         raw.execute("SET search_path = pg_catalog, cairn, cairn_index, pg_temp")
         plain = median(
             lambda: raw.execute(

@@ -402,12 +402,14 @@ def test_the_audit_event_schema_matches_the_canonical_document() -> None:
     event_schema = schemas()["AuditEvent"]
     canonical = json.loads(canonical_audit_bytes(_event()))
     memory_read = json.loads(canonical_audit_bytes(_memory_read_event()))
+    bound = json.loads(canonical_audit_bytes(_custody_checkpoint_event()))
 
-    assert set(event_schema["properties"]) == set(memory_read)
+    assert set(event_schema["properties"]) == set(bound)
     assert event_schema["additionalProperties"] is False
     assert event_schema["properties"]["schema"]["enum"] == [
         canonical["schema"],
         memory_read["schema"],
+        bound["schema"],
     ]
     assert event_schema["properties"]["action_kind"]["enum"] == [
         kind.value for kind in ActionKind
@@ -417,37 +419,25 @@ def test_the_audit_event_schema_matches_the_canonical_document() -> None:
     ]
     # Every key for each version is required, with a closed schema.
     assert event_schema["required"] == sorted(canonical)
+    extra = sorted(set(memory_read) - set(canonical))
+    assert extra == ["parent_mutation_id", "referenced_fact_ids"]
+    assert sorted(set(bound) - set(memory_read)) == ["custody_digest"]
     assert event_schema["if"] == {
         "properties": {"schema": {"const": memory_read["schema"]}}
     }
-    extra = sorted(set(memory_read) - set(canonical))
-    assert extra == ["parent_mutation_id", "referenced_fact_ids"]
-    # A version-two event has both keys and uses one: a read lists the
-    # predecessors it emitted, a child correction names its parent.
-    assert event_schema["then"] == {
-        "required": extra,
-        "if": {"properties": {"parent_mutation_id": {"type": "null"}}},
-        "then": {"properties": {"referenced_fact_ids": {"minItems": 1}}},
-        "else": {
-            "properties": {
-                "referenced_fact_ids": {"maxItems": 0},
-                "chain_kind": {"const": "realm"},
-                "action_kind": {"const": "data"},
-                "action_code": {"const": "invalidate"},
-                "outcome": {"const": "allow"},
-                "mutation_id": {"type": "string"},
-                "replay_of_mutation_id": {"type": "null"},
-            }
-        },
+    assert event_schema["then"]["required"] == extra
+    assert event_schema["then"]["not"] == {"required": ["custody_digest"]}
+    otherwise = event_schema["else"]
+    assert otherwise["if"] == {"properties": {"schema": {"const": bound["schema"]}}}
+    assert otherwise["then"]["required"] == ["custody_digest", *extra]
+    assert otherwise["else"] == {
+        "not": {"anyOf": [{"required": [key]} for key in ["custody_digest", *extra]]}
     }
-    assert event_schema["else"] == {
-        "not": {"anyOf": [{"required": [key]} for key in extra]}
-    }
-    assert memory_read["parent_mutation_id"] is None
     assert event_schema["properties"]["parent_mutation_id"]["type"] == [
         "string",
         "null",
     ]
+    assert event_schema["properties"]["custody_digest"]["type"] == "string"
 
 
 def test_the_audit_event_schema_reads_the_documents_own_null_form() -> None:
@@ -511,12 +501,20 @@ def test_real_audit_documents_satisfy_the_published_schema() -> None:
     """
     event_schema = schemas()["AuditEvent"]
 
-    for event in (_event(), _populated_event(), _memory_read_event()):
+    for event in (
+        _event(),
+        _populated_event(),
+        _memory_read_event(),
+        _bound_correction_event(),
+        _custody_checkpoint_event(),
+    ):
         document = json.loads(canonical_audit_bytes(event))
 
         expected = set(event_schema["required"])
         if document["schema"] == "cairn.audit/v2":
             expected.update(event_schema["then"]["required"])
+        if document["schema"] == "cairn.audit/v3":
+            expected.update(event_schema["else"]["then"]["required"])
         assert set(document) == expected
         for name, value in document.items():
             _satisfies(value, event_schema["properties"][name], name)
@@ -569,6 +567,210 @@ def test_the_schema_refuses_the_linked_corrections_the_parser_refuses() -> None:
             parse_canonical_audit_bytes(
                 json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
             )
+
+
+def _bound_correction_event() -> AuditEvent:
+    event = _child_correction_event()
+    return replace(event, draft=replace(event.draft, custody_digest=bytes(range(32))))
+
+
+def _custody_checkpoint_event() -> AuditEvent:
+    event = _event()
+    return replace(
+        event,
+        sequence=2,
+        previous_hash=bytes(range(32)),
+        draft=replace(
+            event.draft,
+            chain_kind=ChainKind.REALM,
+            chain_identity="acme",
+            action_code="bind-custody",
+            target_scope=Scope(realm="acme", segments=()),
+            outcome=Outcome.ALLOW,
+            reason_code="custody_bound",
+            custody_digest=bytes(range(32)),
+        ),
+    )
+
+
+def _parser_accepts(document: dict[str, Any]) -> bool:
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    try:
+        parse_canonical_audit_bytes(encoded)
+    except AuditValueError:
+        return False
+    return True
+
+
+def test_a_page_mixing_the_three_audit_versions_satisfies_the_published_schema() -> (
+    None
+):
+    """An upgrade leaves older events in the chain, so one page holds all
+    three versions."""
+    events = [
+        json.loads(canonical_audit_bytes(event))
+        for event in (
+            _populated_event(),
+            _memory_read_event(),
+            _child_correction_event(),
+            _bound_correction_event(),
+            _custody_checkpoint_event(),
+        )
+    ]
+    assert {event["schema"] for event in events} == {
+        "cairn.audit/v1",
+        "cairn.audit/v2",
+        "cairn.audit/v3",
+    }
+    validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/ReadAuditEventsResult",
+            "components": {"schemas": schemas()},
+        }
+    )
+    validator.validate({"events": events, "next_after_sequence": None})
+
+
+def test_the_schema_refuses_the_custody_digests_the_parser_refuses() -> None:
+    validator = Draft202012Validator(schemas()["AuditEvent"])
+    correction = json.loads(canonical_audit_bytes(_bound_correction_event()))
+    checkpoint = json.loads(canonical_audit_bytes(_custody_checkpoint_event()))
+    plain = json.loads(canonical_audit_bytes(_event()))
+    linked = json.loads(canonical_audit_bytes(_child_correction_event()))
+    identity = [correction["mutation_id"]]
+    digest = correction["custody_digest"]
+    root = checkpoint["target_scope"]
+    own = {**correction, "parent_mutation_id": None}
+    for document in (correction, own, checkpoint):
+        validator.validate(document)
+        assert _parser_accepts(document)
+
+    for document in (
+        {**plain, "custody_digest": digest},
+        {**linked, "custody_digest": digest},
+        {**correction, "custody_digest": None},
+        {**correction, "schema": "cairn.audit/v2"},
+        {**correction, "schema": "cairn.audit/v1"},
+        {key: correction[key] for key in correction if key != "custody_digest"},
+        {**correction, "action_code": "ingest"},
+        {**own, "outcome": "deny"},
+        {**own, "mutation_id": None},
+        {**own, "replay_of_mutation_id": identity[0]},
+        {**own, "action_kind": "administration"},
+        {**own, "action_code": "derive-descriptors"},
+        {**own, "referenced_fact_ids": identity},
+        {**checkpoint, "action_code": "realm-genesis"},
+        {**checkpoint, "action_kind": "administration"},
+        {**checkpoint, "target_scope": None},
+        {**checkpoint, "target_scope": correction["target_scope"]},
+        {**checkpoint, "source_scope": root},
+        {**checkpoint, "requested_scope": root},
+        {**checkpoint, "affected_fact_ids": identity},
+        {**checkpoint, "affected_assertion_ids": identity},
+        {**checkpoint, "affected_evidence_ids": identity},
+        {**checkpoint, "affected_grant_ids": identity},
+        {**checkpoint, "parent_mutation_id": identity[0]},
+        {**plain, "action_kind": "system", "action_code": "bind-custody"},
+    ):
+        assert not validator.is_valid(document), document
+        assert not _parser_accepts(document), document
+
+
+def test_the_schema_refuses_the_inherited_fields_the_parser_refuses() -> None:
+    validator = Draft202012Validator(schemas()["AuditEvent"])
+    promote = json.loads(canonical_audit_bytes(_populated_event()))
+    linked = json.loads(canonical_audit_bytes(_child_correction_event()))
+    read = json.loads(canonical_audit_bytes(_memory_read_event()))
+    instance = json.loads(canonical_audit_bytes(_event()))
+    ingest = {**promote, "action_code": "ingest"}
+    bare = {**ingest, "evidence_reference": None, "evidence_digest": None}
+    zero = "0" * 64
+    segment = {"id": "acme-repo", "kind": "repository"}
+    genesis = {**promote, "sequence": 1, "previous_hash": zero}
+    # Any RFC 4122 version, for a caller's idempotency key alone.
+    caller_key = "aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa"
+    keyed = {**promote, "idempotency_key": caller_key}
+    deepest = {**promote, "source_scope": {"realm": "acme", "segments": [segment] * 16}}
+    for document in (ingest, bare, genesis, keyed, deepest, read, instance):
+        validator.validate(document)
+        assert _parser_accepts(document)
+
+    for document in (
+        # Evidence on an event whose action forbids it, or half of a pair.
+        {**linked, "evidence_reference": promote["evidence_reference"]},
+        {**linked, "evidence_digest": promote["evidence_digest"]},
+        {**promote, "outcome": "deny"},
+        {**promote, "action_kind": "administration"},
+        {**promote, "evidence_digest": None},
+        {**promote, "evidence_reference": None},
+        {**ingest, "evidence_digest": None},
+        {**ingest, "evidence_reference": None},
+        # Identities.
+        {**promote, "grant_id": promote["idempotency_key"].upper()},
+        {**promote, "principal_id": caller_key},
+        {**promote, "idempotency_key": caller_key.upper()},
+        *(
+            {**promote, name: promote[name] * 2}
+            for name in promote
+            if name.startswith("affected_")
+        ),
+        # The first event of a chain.
+        {**promote, "sequence": 1},
+        # Labels, codes and scopes.
+        {**promote, "action_code": "Promote"},
+        {**promote, "reason_code": "promote-committed"},
+        {**promote, "chain_identity": "Acme"},
+        {**promote, "target_scope": {"realm": "Acme", "segments": []}},
+        {
+            **promote,
+            "target_scope": {"realm": "acme", "segments": [{**segment, "id": "a b"}]},
+        },
+        {
+            **promote,
+            "target_scope": {"realm": "acme", "segments": [{**segment, "kind": "R"}]},
+        },
+        {**promote, "source_scope": {"realm": "acme", "segments": [segment] * 17}},
+        {**instance, "chain_identity": "acme"},
+        {**instance, "target_scope": {"realm": "acme", "segments": []}},
+        # What a memory read must be to name referenced facts.
+        {**read, "action_code": "retrieve"},
+        {**read, "outcome": "deny"},
+        {**read, "action_kind": "system"},
+        {**read, "affected_fact_ids": []},
+    ):
+        assert not validator.is_valid(document), document
+        assert not _parser_accepts(document), document
+
+
+def test_the_contract_names_the_checks_a_schema_leaves_to_the_parser() -> None:
+    """Each document here satisfies the schema and is no canonical event, so
+    the contract's list of parser-only checks has to name it."""
+    validator = Draft202012Validator(schemas()["AuditEvent"])
+    promote = json.loads(canonical_audit_bytes(_populated_event()))
+    linked = json.loads(canonical_audit_bytes(_child_correction_event()))
+    checkpoint = json.loads(canonical_audit_bytes(_custody_checkpoint_event()))
+    unsorted = [promote["mutation_id"], promote["principal_id"]]
+    for document in (
+        {**promote, "affected_fact_ids": unsorted},
+        {**promote, "recorded_at": "2026-02-30T12:00:00.000000Z"},
+        {**linked, "parent_mutation_id": linked["mutation_id"]},
+        {**checkpoint, "target_scope": {"realm": "other", "segments": []}},
+        {**promote, "sequence": 2.0},
+    ):
+        validator.validate(document)
+        assert not _parser_accepts(document), document
+
+    contract = " ".join(
+        (REPOSITORY_ROOT / "docs/specs/cairn-v0.1-contract.md").read_text().split()
+    )
+    for check in (
+        "each identity array is sorted",
+        "`recorded_at` is a real date and time",
+        "`parent_mutation_id` differs from the event's own `mutation_id`",
+        "a checkpoint's `target_scope` names its own chain's realm",
+        "the bytes are the canonical form",
+    ):
+        assert check in contract, check
 
 
 def _satisfies(value: object, spec: Any, where: str) -> None:

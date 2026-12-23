@@ -113,6 +113,8 @@ def memory_value(value: object) -> object:
                 if value.excerpt_skipped
                 else {}
             ),
+            # Absent rather than 0 too: only a damaged catalogue has any.
+            **({"unreadable": value.unreadable} if value.unreadable else {}),
         }
     if isinstance(value, MemoryHistory) and not value.descriptors:
         # Absent rather than empty, so a history without descriptors shows

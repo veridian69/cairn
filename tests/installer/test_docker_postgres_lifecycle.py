@@ -429,6 +429,41 @@ def test_full_postgres_install_runs_every_stage_and_command_in_order(
     assert "POSTGRES_PASSWORD:" not in compose and "password_file:" not in compose
 
 
+def test_resume_of_a_verified_installation_only_starts_it_with_a_replaced_ca(
+    tmp_path: Path, sim: PgSim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guide ends a CA replacement with ``resume``: it must neither
+    generate secrets nor publish, so the new files stay as the guide left
+    them, and the set-aside directory does not stop it."""
+
+    def ingest(ctx: Context, token: str) -> dict[str, Any]:
+        ctx.state["receipts"]["ingest"] = {"synthetic": "receipt"}
+        return {"synthetic": "receipt"}
+
+    monkeypatch.setattr(workflow, "ready", lambda ctx: TOKEN)
+    monkeypatch.setattr(workflow, "ingest", ingest)
+    monkeypatch.setattr(workflow, "validate_ingest", lambda receipt: None)
+    monkeypatch.setattr(workflow, "verify_reads", lambda ctx, python, saved: None)
+    with _open(tmp_path, create=True) as ctx:
+        _bind(ctx, sim)
+        workflow.run_install(ctx)
+        secrets = ctx.root / "postgres" / "secrets"
+        retired = ctx.root / "retired-tls"
+        retired.mkdir(mode=0o700)
+        for name in ("ca.key", "ca.crt", "server.key", "server.crt"):
+            (secrets / name).rename(retired / name)
+            (secrets / name).write_bytes(b"new " + name.encode())
+            (secrets / name).chmod(0o600)
+        replaced = _secret_values(ctx)
+    done = len(sim.log)
+    with _open(tmp_path) as ctx:
+        _bind(ctx, sim)
+        workflow.run_install(ctx)
+        assert ctx.state["status"] == "verified"
+        assert _secret_values(ctx) == replaced
+    assert [s for s in map(_summary, sim.log[done:]) if s is not None] == ["up all"]
+
+
 @pytest.mark.parametrize(
     ("point", "when", "repeated"),
     [

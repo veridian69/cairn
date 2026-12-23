@@ -31,12 +31,14 @@ runs on a clone as tests receive it unless it says otherwise:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,8 +53,10 @@ from psycopg import sql
 from support import pg_app_privileges, pg_catalogue
 from support.postgres import PostgresDatabase
 from support.served import lease_free
+from support.tamper import connect as pg_connect
 
-from cairn.catalogue import pg_migration, pg_privileges
+from cairn.catalogue import pg_migration, pg_privileges, pg_startup
+from cairn.catalogue.migration_common import Migrated
 from cairn.catalogue.pg_definition import SCHEMAS
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import apply_baseline
@@ -97,7 +101,7 @@ def _one(connection: Connection, query: Any, parameters: Any = None) -> Any:
 def admin(postgres_database: PostgresDatabase) -> Iterator[Connection]:
     """The bootstrap superuser on the test's clone, in a transaction the
     test rolls back or commits itself."""
-    with psycopg.connect(postgres_database.conninfo().reveal()) as connection:
+    with pg_connect(postgres_database.conninfo()) as connection:
         yield connection
 
 
@@ -227,7 +231,7 @@ def test_on_a_database_the_owner_role_owns_only_the_owners_part_differs(
     database = postgres_empty_database
     apply_baseline(database.owner.login(), lambda: datetime.now(UTC))
     apply_privileges(database.owner.login())
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         assert (
             _one(
                 connection,
@@ -689,7 +693,7 @@ def test_only_the_owner_can_insert_an_activation_receipt(
     postgres_database: PostgresDatabase, role: str
 ) -> None:
     login = postgres_database.app if role == "app" else postgres_database.backup
-    with psycopg.connect(login.conninfo().reveal()) as reader:
+    with pg_connect(login.conninfo()) as reader:
         assert reader.execute("SELECT * FROM cairn.store_activation").fetchall() == []
         with pytest.raises(psycopg.errors.InsufficientPrivilege) as refused:
             reader.execute(
@@ -701,6 +705,183 @@ def test_only_the_owner_can_insert_an_activation_receipt(
             "permission denied for table store_activation"
         )
         reader.rollback()
+
+
+RECEIPT = "INSERT INTO cairn.store_activation VALUES (1, %s, NULL, %s)"
+RECEIPT_ROW = (1, str(INSTANCE), None, "2026-11-27T00:00:00.000000Z")
+RECEIPT_VALUES = (RECEIPT_ROW[1], RECEIPT_ROW[3])
+RECEIPT_REFUSED = ("23Q01", triggers.RECEIPT_MESSAGE)
+
+
+@contextmanager
+def _member_login(database: PostgresDatabase, granted: str) -> Iterator[Connection]:
+    """A session of a login outside the manifest that may connect to
+    ``database`` and is a member of ``granted``, and nothing else."""
+    role, password = _scratch_name("member"), uuid.uuid4().hex
+    name = sql.Identifier(role)
+    with pg_connect(database.conninfo(), autocommit=True) as admin:
+        verifier = admin.pgconn.encrypt_password(
+            password.encode(), role.encode(), b"scram-sha-256"
+        )
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+                name, sql.Literal(verifier.decode())
+            )
+        )
+        try:
+            admin.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database.dbname), name
+                )
+            )
+            admin.execute(
+                sql.SQL("GRANT {} TO {}").format(sql.Identifier(granted), name)
+            )
+            login = dataclasses.replace(database.nobody, user=role, password=password)
+            with pg_connect(login.conninfo(), autocommit=True) as member:
+                assert _one(member, "SELECT session_user::text") == role
+                yield member
+        finally:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(name))
+            admin.execute(sql.SQL("DROP ROLE {}").format(name))
+
+
+def _receipts(database: PostgresDatabase) -> list[tuple[Any, ...]]:
+    with pg_connect(database.conninfo()) as admin:
+        return admin.execute("SELECT * FROM cairn.store_activation").fetchall()
+
+
+def _guard_refusal(run: Callable[[], object]) -> tuple[str | None, str | None]:
+    with pytest.raises(psycopg.Error) as refused:
+        run()
+    assert refused.value.diag.schema_name == "cairn"
+    assert refused.value.diag.table_name == "store_activation"
+    return refused.value.sqlstate, refused.value.diag.message_primary
+
+
+def _start_up_code(database: PostgresDatabase) -> str:
+    with pytest.raises(pg_startup.PgStartupError) as refused:
+        pg_startup.preflight(
+            database.app.login(), pg_migration.load_pg_migration_set().roles
+        )
+    return refused.value.code
+
+
+def test_a_member_of_pg_write_all_data_cannot_insert_a_receipt(
+    postgres_database: PostgresDatabase,
+) -> None:
+    """The predefined role may insert into every table with no grant on it,
+    so only the guard keeps such a login from activating a catalogue that
+    holds no receipt. INSERT, MERGE and COPY are refused alike, and start-up
+    refuses the catalogue before and after."""
+
+    def copy(member: Connection) -> None:
+        with (
+            member.cursor() as cursor,
+            cursor.copy("COPY cairn.store_activation FROM STDIN") as rows,
+        ):
+            rows.write_row(RECEIPT_ROW)
+
+    merge = (
+        "MERGE INTO cairn.store_activation USING (SELECT 1) AS one ON false "
+        "WHEN NOT MATCHED THEN INSERT VALUES (1, %s, NULL, %s)"
+    )
+    assert _start_up_code(postgres_database) == "store_not_activated"
+    with _member_login(postgres_database, "pg_write_all_data") as member:
+        for attempt in (
+            lambda: member.execute(RECEIPT, RECEIPT_VALUES),
+            lambda: member.execute(merge, RECEIPT_VALUES),
+            lambda: copy(member),
+        ):
+            assert _guard_refusal(attempt) == RECEIPT_REFUSED
+    assert _receipts(postgres_database) == []
+    assert _start_up_code(postgres_database) == "store_not_activated"
+
+
+def test_version_3_let_a_member_of_pg_write_all_data_insert_a_receipt(
+    postgres_version_3_database: PostgresDatabase,
+) -> None:
+    """The fault step 4 closes. It closes it for later inserts only: a
+    receipt already present is kept, and start-up accepts it."""
+    database = postgres_version_3_database
+    with _member_login(database, "pg_write_all_data") as member:
+        member.execute(RECEIPT, RECEIPT_VALUES)
+    assert _receipts(database) == [RECEIPT_ROW]
+    owner = database.owner.login()
+    assert apply_baseline(owner, lambda: datetime.now(UTC)) == Migrated(
+        3, 4, ("activation_guard",)
+    )
+    apply_privileges(owner)
+    assert _receipts(database) == [RECEIPT_ROW]
+    pg_startup.preflight(
+        database.app.login(), pg_migration.load_pg_migration_set().roles
+    )
+
+
+def test_a_receipt_needs_the_owner_as_the_current_role(
+    postgres_database: PostgresDatabase,
+) -> None:
+    """A superuser and a member of the owner role are refused until they act
+    as the owner, and the owner's own login is accepted. The membership is
+    never committed: roles belong to the server all workers share, where a
+    migration or a start-up refuses while the owner role has a member."""
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
+        assert (
+            _guard_refusal(lambda: admin.execute(RECEIPT, RECEIPT_VALUES))
+            == RECEIPT_REFUSED
+        )
+        admin.execute(f"SET ROLE {OWNER}")
+        with admin.transaction(force_rollback=True):
+            admin.execute(RECEIPT, RECEIPT_VALUES)
+        admin.execute("RESET ROLE")
+
+        def insert() -> None:
+            with admin.transaction():
+                admin.execute(RECEIPT, RECEIPT_VALUES)
+
+        with admin.transaction(force_rollback=True):
+            member = f"cairn_test_member_{uuid.uuid4().hex}"
+            admin.execute(f"CREATE ROLE {member} IN ROLE {OWNER}")
+            admin.execute(f"SET SESSION AUTHORIZATION {member}")
+            assert _guard_refusal(insert) == RECEIPT_REFUSED
+            admin.execute(f"SET ROLE {OWNER}")
+            admin.execute(RECEIPT, RECEIPT_VALUES)
+    assert _receipts(postgres_database) == []
+    with pg_connect(postgres_database.owner.conninfo(), autocommit=True) as owner:
+        owner.execute(RECEIPT, RECEIPT_VALUES)
+    assert _receipts(postgres_database) == [RECEIPT_ROW]
+
+
+def test_the_receipt_guard_reads_the_owner_and_names_no_role(
+    postgres_database: PostgresDatabase,
+) -> None:
+    """With the table given to another role, that role inserts and the
+    manifest's owner does not."""
+    created: list[str] = []
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
+        try:
+            other = _role(admin, created, "owner")
+            admin.execute(f"ALTER TABLE cairn.store_activation OWNER TO {other}")
+            admin.execute(f"GRANT INSERT ON cairn.store_activation TO {OWNER}")
+            admin.execute(f"SET ROLE {OWNER}")
+            assert (
+                _guard_refusal(lambda: admin.execute(RECEIPT, RECEIPT_VALUES))
+                == RECEIPT_REFUSED
+            )
+            admin.execute(f"SET ROLE {other}")
+            admin.execute(RECEIPT, RECEIPT_VALUES)
+            admin.execute("RESET ROLE")
+            assert _receipts(postgres_database) == [RECEIPT_ROW]
+        finally:
+            admin.execute("RESET ROLE")
+            for role in created:
+                admin.execute(
+                    sql.SQL("REASSIGN OWNED BY {} TO {}").format(
+                        sql.Identifier(role), sql.Identifier(OWNER)
+                    )
+                )
+                admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
 
 
 @_cases((BACKUP,), BACKUP_PROBES)
@@ -715,19 +896,15 @@ def test_the_nobody_role_cannot_connect_until_granted_connect(
 ) -> None:
     """A login cannot see an uncommitted grant, so this one is committed,
     on the test's own clone, which is dropped with it."""
-    with pytest.raises(
-        psycopg.OperationalError, match="permission denied for database"
-    ):
-        psycopg.connect(postgres_database.nobody.conninfo().reveal()).close()
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pytest.raises(ConnectionError, match="permission denied for database"):
+        pg_connect(postgres_database.nobody.conninfo()).close()
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         admin.execute(
             sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 sql.Identifier(postgres_database.dbname), sql.Identifier(NOBODY)
             )
         )
-    with psycopg.connect(postgres_database.nobody.conninfo().reveal()) as login:
+    with pg_connect(postgres_database.nobody.conninfo()) as login:
         assert _one(login, "SELECT session_user::text") == NOBODY
 
 
@@ -753,9 +930,9 @@ def test_each_insert_guard_works_as_the_app_role(
 ) -> None:
     """The guards read as the inserting role (SECURITY INVOKER), so this
     holds the manifest's SELECT grants to what they read."""
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         checks.PostgresSide(admin).write([*checks._world(), *case.prepare])
-    with psycopg.connect(postgres_database.app.conninfo().reveal()) as app:
+    with pg_connect(postgres_database.app.conninfo()) as app:
         assert _one(app, "SELECT session_user::text") == APP
         try:
             _app_insert(app, case.table, case.row)
@@ -781,7 +958,7 @@ def test_the_app_role_inserts_into_the_outbox_without_naming_the_identity(
     an identity column's own allocation is not checked against the role."""
     (outbox,) = [row for table, row in triggers.FULL if table == "projection_outbox"]
     assert "sequence" not in outbox
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         # FULL holds a schema_migrations row of its own.
         pg_catalogue.without_recorded_baseline(admin)
         checks.PostgresSide(admin).write(
@@ -802,7 +979,7 @@ def test_the_app_role_inserts_into_the_outbox_without_naming_the_identity(
             is False
         )
         admin.rollback()
-    with psycopg.connect(postgres_database.app.conninfo().reveal()) as app:
+    with pg_connect(postgres_database.app.conninfo()) as app:
         _app_insert(app, "projection_outbox", outbox)
         app.commit()
         assert _one(app, "SELECT count(*) FROM cairn.projection_outbox") == 1
@@ -811,7 +988,7 @@ def test_the_app_role_inserts_into_the_outbox_without_naming_the_identity(
 def test_the_app_role_locks_the_gate_row(postgres_database: PostgresDatabase) -> None:
     """FOR UPDATE needs UPDATE on at least one column: the column grant on
     epoch and run_id is enough."""
-    with psycopg.connect(postgres_database.app.conninfo().reveal()) as app:
+    with pg_connect(postgres_database.app.conninfo()) as app:
         assert app.execute(
             "SELECT singleton FROM cairn.instance_gate FOR UPDATE"
         ).fetchall() == [(1,)]
@@ -845,7 +1022,8 @@ def test_the_app_tables_are_the_derivations_output() -> None:
         for name, grant in MANIFEST.roles[APP].tables.items()
         if set(grant.reasons) == grant.privileges | set(grant.columns)
     }
-    assert {k: v for k, v in listed.items() if k not in reasoned} == derived
+    unused = reasoned - set(derived)
+    assert {k: v for k, v in listed.items() if k not in unused} == derived
     assert set(listed) - set(derived) == {
         "cairn.instance_gate",
         "cairn.store_activation",
@@ -940,6 +1118,7 @@ def test_the_statically_derived_writes_are_these() -> None:
         "principals",
         "projection_outbox",
         "realms",
+        "text_hashes",
     }
     assert verbs["UPDATE"] == {
         "audit_heads",
@@ -977,12 +1156,12 @@ ORDER BY 1, 2
 
 
 def _acls(database: PostgresDatabase) -> list[tuple[Any, ...]]:
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         return connection.execute(_ACLS, {"schemas": list(SCHEMAS)}).fetchall()
 
 
 def _effective(database: PostgresDatabase) -> dict[str, frozenset[Privilege]]:
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         return {
             role: effective_privileges(connection, role) for role in (*FOUR, PUBLIC)
         }
@@ -1014,9 +1193,7 @@ EXTRA_GRANTS = (
 def test_applying_removes_extra_grants_and_restores_missing_ones(
     postgres_database: PostgresDatabase,
 ) -> None:
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         for statement in EXTRA_GRANTS:
             admin.execute(statement)
         changed = {role: _differences(admin, role) for role in (APP, BACKUP, NOBODY)}
@@ -1027,13 +1204,13 @@ def test_applying_removes_extra_grants_and_restores_missing_ones(
     for role in (APP, BACKUP, NOBODY):
         assert changed[role][0], role
     apply_privileges(postgres_database.owner.login())
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         for role in (*FOUR, PUBLIC):
             _assert_equal(admin, role)
 
 
 def _columns(database: PostgresDatabase, table: str) -> list[str]:
-    with psycopg.connect(database.conninfo().reveal()) as connection:
+    with pg_connect(database.conninfo()) as connection:
         return [
             row[0]
             for row in connection.execute(
@@ -1186,14 +1363,12 @@ RECONCILED = {
 def test_applying_removes_an_owner_issued_option_and_column_grant(
     postgres_database: PostgresDatabase, change: Any
 ) -> None:
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         change(admin, [])
         before = {role: _differences(admin, role) for role in (*FOUR, PUBLIC)}
     assert any(extra for extra, _ in before.values())
     apply_privileges(postgres_database.owner.login())
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         for role in (*FOUR, PUBLIC):
             _assert_equal(admin, role)
 
@@ -1332,9 +1507,7 @@ def test_a_grant_only_another_role_could_revoke_is_refused_and_kept(
     case alone."""
     created: list[str] = []
     try:
-        with psycopg.connect(
-            postgres_database.conninfo().reveal(), autocommit=True
-        ) as admin:
+        with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
             detail, survivors = change(admin, created)
         acls = _acls(postgres_database)
         with pytest.raises(PgPrivilegeError) as caught:
@@ -1342,7 +1515,7 @@ def test_a_grant_only_another_role_could_revoke_is_refused_and_kept(
         assert caught.value.code == "privilege_drift"
         assert detail in caught.value.detail, caught.value.detail
         assert _acls(postgres_database) == acls
-        with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+        with pg_connect(postgres_database.conninfo()) as admin:
             for role, column, privilege in survivors:
                 held = (
                     _one(
@@ -1359,9 +1532,7 @@ def test_a_grant_only_another_role_could_revoke_is_refused_and_kept(
                 )
                 assert held is True, (role, column, privilege)
     finally:
-        with psycopg.connect(
-            postgres_database.conninfo().reveal(), autocommit=True
-        ) as admin:
+        with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
             for role in created:
                 admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
@@ -1378,16 +1549,12 @@ def test_a_grant_committed_after_the_first_provenance_check_is_refused(
     created: list[str] = []
     after: list[list[tuple[Any, ...]]] = []
     try:
-        with psycopg.connect(
-            postgres_database.conninfo().reveal(), autocommit=True
-        ) as admin:
+        with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
             holder = _role(admin, created, "holder")
             admin.execute(f"GRANT SELECT ON cairn.realms TO {holder} WITH GRANT OPTION")
 
         def interleave(connection: Connection) -> None:
-            with psycopg.connect(
-                postgres_database.conninfo().reveal(), autocommit=True
-            ) as other:
+            with pg_connect(postgres_database.conninfo(), autocommit=True) as other:
                 _as(other, holder, f"GRANT SELECT ON cairn.realms TO {APP}")
             after.append(_acls(postgres_database))
 
@@ -1400,9 +1567,7 @@ def test_a_grant_committed_after_the_first_provenance_check_is_refused(
         assert len(after) == 1
         assert _acls(postgres_database) == after[0]
     finally:
-        with psycopg.connect(
-            postgres_database.conninfo().reveal(), autocommit=True
-        ) as admin:
+        with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
             for role in created:
                 admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
@@ -1421,9 +1586,7 @@ def test_drift_a_revoke_cannot_repair_is_refused_and_changes_nothing(
 ) -> None:
     """cairn_backup made the owner of a table: the owner role's revokes and
     grants on it do nothing, and the check before commit refuses."""
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         admin.execute(f"ALTER TABLE cairn.realms OWNER TO {BACKUP}")
         admin.execute(f"GRANT DELETE ON cairn.facts TO {APP}")
     acls = _acls(postgres_database)
@@ -1439,9 +1602,7 @@ def test_applying_waits_on_the_runners_lock_for_a_bounded_time(
 ) -> None:
     monkeypatch.setattr(pg_migration, "LOCK_TIMEOUT", "300ms")
     acls = _acls(postgres_database)
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as holder:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as holder:
         holder.execute("SELECT pg_advisory_lock(%s)", (pg_migration.MIGRATION_LOCK,))
         with pytest.raises(PgPrivilegeError) as caught:
             apply_privileges(postgres_database.owner.login())
@@ -1508,7 +1669,7 @@ def test_a_misspelt_column_is_refused_and_applying_grants_nothing(
 
     root = _edited(tmp_path, misspell)
     manifest = load_privilege_manifest(root)
-    with psycopg.connect(postgres_database.conninfo().reveal()) as admin:
+    with pg_connect(postgres_database.conninfo()) as admin:
         with pytest.raises(PgPrivilegeError) as caught:
             expected_privileges(admin, manifest, APP)
     assert caught.value.code == "privilege_object_missing"
@@ -1586,7 +1747,7 @@ def test_applying_after_a_runner_under_repeatable_read_sees_the_baseline(
     transaction is READ COMMITTED from the first statement, so once the
     runner commits it reads the baseline instead of an older snapshot."""
     database = postgres_empty_database
-    with psycopg.connect(database.conninfo().reveal(), autocommit=True) as admin:
+    with pg_connect(database.conninfo(), autocommit=True) as admin:
         admin.execute(
             sql.SQL(
                 "ALTER ROLE {} IN DATABASE {} "
@@ -1624,7 +1785,7 @@ def test_applying_after_a_runner_under_repeatable_read_sees_the_baseline(
     try:
         assert inside.wait(60)
         applier.start()
-        with psycopg.connect(database.conninfo().reveal(), autocommit=True) as admin:
+        with pg_connect(database.conninfo(), autocommit=True) as admin:
             deadline = time.monotonic() + 30
             waiting = 0
             while time.monotonic() < deadline and not waiting:
@@ -1652,9 +1813,7 @@ def test_an_extra_procedure_loses_publics_execute(
     default EXECUTE; the reconcile's revoke on ALL ROUTINES removes it and
     the comparison passes. The definition digest
     differs on this clone, which apply does not read."""
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         admin.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(OWNER)))
         admin.execute(
             "CREATE PROCEDURE cairn.probe_procedure() LANGUAGE sql AS $$ SELECT 1 $$"
@@ -1675,9 +1834,7 @@ def test_a_role_outside_the_manifest_keeps_its_grant_from_the_owner(
     reconcile removes grants for the manifest's roles and PUBLIC only."""
     monitor = _scratch_name("monitor")
     name = sql.Identifier(monitor)
-    with psycopg.connect(
-        postgres_database.conninfo().reveal(), autocommit=True
-    ) as admin:
+    with pg_connect(postgres_database.conninfo(), autocommit=True) as admin:
         created = False
         try:
             admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(name))

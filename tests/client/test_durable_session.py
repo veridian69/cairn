@@ -46,6 +46,7 @@ class Intercept(httpx.AsyncBaseTransport):
     def __init__(self, upstream: httpx.AsyncBaseTransport) -> None:
         self.upstream = upstream
         self.lose: str | None = None
+        self.fail: str | None = None
         self.damage: Callable[[dict[str, Any]], object] | None = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -54,6 +55,20 @@ class Intercept(httpx.AsyncBaseTransport):
         if request.url.path.endswith("/" + str(self.lose)):
             self.lose = None
             raise httpx.ReadError("synthetic lost acknowledgement")
+        if request.url.path.endswith("/" + str(self.fail)):
+            self.fail = None
+            assert response.status_code == 200
+            return httpx.Response(
+                500,
+                json={
+                    "failure": {
+                        "code": "internal_error",
+                        "message": "The request could not be completed.",
+                        "retry": "same-request",
+                        "correlation_id": str(uuid4()),
+                    }
+                },
+            )
         if request.url.path.endswith("/session-read") and self.damage is not None:
             data = response.json()
             self.damage(data)
@@ -543,6 +558,54 @@ async def test_lost_acknowledgement_never_regenerates(
                 assert recovered.persistence.result is not None
                 fact_ids = recovered.persistence.result["fact_ids"]
                 assert isinstance(fact_ids, tuple) and len(fact_ids) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["turn-begin", "turn-prepare"])
+async def test_internal_error_after_a_stored_checkpoint_is_pending_and_repeatable(
+    operation: str, tmp_path: Path, memory_support: ModuleType
+) -> None:
+    """The server stored the checkpoint and then failed to answer. Repeating
+    the identical turn meets the stored one and never generates again."""
+    instance = memory_support.Instance(tmp_path)
+    _, token = instance.add_actor()
+    calls = 0
+
+    async def callback(value: TurnInput) -> ModelTurn:
+        nonlocal calls
+        calls += 1
+        return ModelTurn("Exact output", (DurableObservation("The port is 8123."),))
+
+    async with memory_support.serve(instance) as upstream:
+        transport = Intercept(upstream._transport)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=upstream.base_url,
+            headers={"Authorization": f"Bearer {token}"},
+        ) as http:
+            session = DurableMemorySession(
+                bound_client(http, instance.config.instance_id), session_id=uuid4()
+            )
+            await session.open()
+            tid, attempt = uuid4(), uuid4()
+            transport.fail = operation
+            with pytest.raises(DurableSessionFailure) as raised:
+                await session.run_turn(
+                    "Which port?", callback, turn_id=tid, attempt_id=attempt
+                )
+            assert raised.value.failure.code == "internal_error"
+            assert raised.value.operation == operation
+            assert raised.value.state == "pending"
+            progress = session.persistence_progress(tid)
+            assert progress is not None and progress.phase == "pending"
+            generated = calls
+            repeated = await session.run_turn(
+                "Which port?", callback, turn_id=tid, attempt_id=attempt
+            )
+            assert calls == generated == (0 if operation == "turn-begin" else 1)
+            assert repeated.state == (
+                "interrupted" if operation == "turn-begin" else "committed"
+            )
 
 
 @pytest.mark.anyio

@@ -62,7 +62,7 @@ install -d -m 0700 "$HOME/cairn"
 cat > "$HOME/cairn/helpers.sh" <<'END_OF_HELPERS'
 # Load in every new Bash shell: . ~/cairn/helpers.sh && use_instance NAME
 cairn_home="$HOME/cairn"
-release=v3.2.0
+release=v3.3.0
 checkout="$cairn_home/release-$release"
 
 # Choose the instance that the other functions act on. One name is one Compose
@@ -144,7 +144,7 @@ Whenever you open a new shell, load that file and choose the instance again:
   git -C "$checkout" log -1 --format='%H %D'
 ```
 
-You should see a commit and `tag: v3.2.0`. Cairn publishes no image of its own,
+You should see a commit and `tag: v3.3.0`. Cairn publishes no image of its own,
 so build it from this release. PostgreSQL's image is published, and its exact
 version is fixed in `deploy/images.lock`.
 
@@ -153,19 +153,21 @@ docker build --pull=false --tag "$(cairn_image)" "$checkout" &&
   docker image inspect --format '{{.RepoTags}}' "$(cairn_image)"
 ```
 
-You should see the image's name, `[cairn:v3.2.0]`. If the build fails while
+You should see the image's name, `[cairn:v3.3.0]`. If the build fails while
 fetching packages, run it again; finished parts are kept.
 
 ## Step 3: Create the instance
 
 Choose a name and the two ports. The name must be lower case and new on this
-machine.
+machine. Leave the last two lines as they are; only a restore (step 9) sets them
+differently.
 
 ```bash
 use_instance cairn
 http_port=8080
 database_port=55432
 instance_id="$(cat /proc/sys/kernel/random/uuid)"
+vector_schema=public
 ```
 
 In a new shell, repeat that block too. The next one **creates secrets**: four database passwords, and a private
@@ -174,7 +176,7 @@ certificate authority with the database's TLS certificate, all in
 
 ```bash
 if [ -z "$instance" ] || [ -z "$http_port" ] || [ -z "$database_port" ] ||
-  [ -z "$instance_id" ]; then
+  [ -z "$instance_id" ] || [ -z "$vector_schema" ]; then
   echo "Stop: first repeat the block that chooses the name and the ports" >&2
 elif [ -e "$instance" ] || docker volume ls --quiet |
   grep -qxE "${project}_(cairn-data|pgdata|store-secrets)" ||
@@ -194,6 +196,7 @@ CAIRN_CREDENTIALS_DIR=$instance/credentials
 POSTGRES_HOST_PORT=$database_port
 POSTGRES_SECRETS_DIR=$instance/secrets
 CAIRN_RIG_ID=$instance_id
+VECTOR_SCHEMA=$vector_schema
 END_OF_ENV
   printf 'services:\n  cairn:\n    logging:\n      driver: none\n' \
     > "$instance/no-logging.yaml"
@@ -205,7 +208,9 @@ fi
 
 You should see one line with `"status": "ok"` and the names of the files. The
 certificate is valid for 397 days:
-[renew it in time](postgres-store.md#the-stores-tls-certificates).
+[renew it in time](postgres-store.md#the-stores-tls-certificates). The certificate
+authority itself is valid for 825 days:
+[replace it in time](#replace-the-certificate-authority).
 
 | You see | Do this |
 | --- | --- |
@@ -215,18 +220,11 @@ certificate is valid for 397 days:
 
 ## Step 4: Start the database
 
-This creates the containers and volumes, and gives Cairn the two files that it
-needs to reach the database: its own password and the CA certificate.
+This gives Cairn the two files that it needs to reach the database, its own
+password and the CA certificate, and starts PostgreSQL.
 
 ```bash
-compose create &&
-  docker run --rm --network none --user 0:0 --cap-drop ALL \
-  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --entrypoint sh \
-  --mount "type=bind,source=$instance/secrets,target=/source,readonly" \
-  --mount "type=volume,source=${project}_store-secrets,target=/target" \
-  "$(cairn_image)" -euc '
-    install -o 65532 -g 0 -m 0444 /source/ca.crt /target/ca.crt
-    install -o 65532 -g 0 -m 0400 /source/cairn_app /target/cairn_app' &&
+compose run --rm --no-deps -T store-secret-init </dev/null &&
   compose up -d --wait --wait-timeout 180 postgres
 ```
 
@@ -240,7 +238,8 @@ Now make the empty database, with its three users and the vector extension:
 docker run --rm --network "${project:?first run: use_instance NAME}_default" --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$instance/secrets,target=/secrets" \
   "$(cairn_image)" store bootstrap --dir /secrets --host postgres \
-  --database cairn --instance-id "$(sed -n 's/^instance_id: //p' "$instance/config.yaml")"
+  --database cairn --instance-id "$(sed -n 's/^instance_id: //p' "$instance/config.yaml")" \
+  --vector-schema "$(sed -n 's/^VECTOR_SCHEMA=//p' "$instance/instance.env" | grep . || echo public)"
 ```
 
 You should see `"outcome": "created"`. To restore a backup, go back to
@@ -368,6 +367,16 @@ END_OF_SEMANTIC
   mv "$instance/config.new" "$instance/config.yaml"
 ```
 
+The key must be the provider's own. Cairn refuses the store's password, any
+Cairn token and the files the guided installer keeps in the credentials
+directory (`admin.token`, `curl.conf`, `bootstrap.json`, `recover.json` and
+its numbered retries), under their own names, through a link or as a copy. It
+refuses a file with one of these names even when it holds the provider's own
+key: rename the file, and change `credential_file` to match. Cairn also refuses
+every key while it cannot check one of these secrets, for example because it may
+not read a file of such a name in the credentials directory: move that file out
+of the directory.
+
 If the provider needs no key, delete the `credential_file` line from
 `$instance/config.yaml`. If its certificate comes from a public authority,
 delete the `tls_ca_file` line. Otherwise store its CA certificate; replace the
@@ -454,7 +463,7 @@ compose logs --no-log-prefix cairn |
 | You see | Do this |
 | --- | --- |
 | `embedding_unavailable` | the provider is down, not reachable from the container, or answers with an error, for example because it does not know the model; with OpenAI also when the key is wrong. Cairn goes on by itself once it gets an answer |
-| `embedding_key_refused` | the key is missing or wrong: `save_key` again |
+| `embedding_key_refused` | the key is missing or wrong, or is another secret of this instance: `save_key` again |
 | `embedding_tls_refused` | the CA file is missing, or the provider's certificate does not match it or the host name |
 | `embedding_invalid` | the answer names another model, or its vectors do not have the length in `native_dimension` |
 | `embedding_space_rebuild_required` | the index was made with another model: [Change the model](#change-the-model) |
@@ -538,13 +547,16 @@ old_token="$instance/admin.token"
 bundle="$instance/backups/$(basename "$(jq -r .bundle "$instance/last-backup.json")")"
 ```
 
-Then choose the new instance. Its identifier comes from the bundle:
+Then choose the new instance. Its identifier and the database schema that holds
+the vector extension come from the bundle. A value of the wrong form is left
+empty, and step 3 then stops:
 
 ```bash
 use_instance cairn-restored
 http_port=8081
 database_port=55433
-instance_id="$(jq -er .instance_id "$bundle/manifest.json")"
+instance_id="$(jq -r '.instance_id | select(test("\\A[0-9a-f-]{36}\\z"))' "$bundle/manifest.json")"
+vector_schema="$(jq -r '.pgvector_schema | select(test("\\A[a-z_][a-z0-9_]{0,62}\\z"))' "$bundle/manifest.json")"
 ```
 
 In a new shell, repeat these two blocks before you go on.
@@ -552,28 +564,6 @@ In a new shell, repeat these two blocks before you go on.
 Now do **the second block of step 3 and all of step 4** again, as they stand.
 They use the new name. Do not do step 5: the bundle brings the catalogue and its
 credentials.
-
-A bundle remembers where its source keeps the vector extension. This block
-moves the extension if that is not the usual place, and otherwise only says so:
-
-```bash
-vector_schema="$(jq -er .pgvector_schema "$bundle/manifest.json")"
-if [ -z "$vector_schema" ]; then
-  echo "Stop: first repeat the two blocks that name the bundle" >&2
-elif [ "$vector_schema" = public ]; then
-  echo "Nothing to move"
-else
-  compose exec -T postgres sh -c 'PGPASSWORD="$(cat /run/secrets/postgres_password)" \
-    exec psql -X -q -v ON_ERROR_STOP=1 -v name="$1" -U postgres -d cairn' \
-    sh "$vector_schema" <<'END_OF_SQL' && echo "Moved to $vector_schema"
-BEGIN;
-CREATE SCHEMA :"name";
-ALTER EXTENSION vector SET SCHEMA :"name";
-GRANT USAGE ON SCHEMA :"name" TO cairn_owner, cairn_app, cairn_backup;
-COMMIT;
-END_OF_SQL
-fi
-```
 
 Restore only a bundle that you made yourself and that nobody else could change;
 that is what the last option states:
@@ -624,6 +614,14 @@ In a new shell, first load the helpers and choose the instance:
 | start | `compose up -d --wait --wait-timeout 300` |
 | see the log | `compose logs --no-log-prefix --tail 50 cairn` |
 | check the certificate | see [Reading the expiry dates](postgres-store.md#reading-the-expiry-dates) |
+| replace an expiring, expired, lost or leaked CA | see [Replace the certificate authority](#replace-the-certificate-authority) |
+
+A stop first finishes the requests and the delivery pass in hand, which
+normally takes seconds. A client that never finishes sending its request can
+hold it for longer. After 60 seconds, the `stop_grace_period` of the `cairn`
+service here and in the guided installer's project, Docker kills the container (exit code 137).
+Nothing stored is lost: a fact not yet indexed stays queued and is indexed after
+the next start.
 
 ### Upgrade
 
@@ -631,19 +629,167 @@ Read the new release's notes first. All instances share the helpers' release, so
 upgrade all that are in use together. Leave out one that you have restored
 elsewhere: it must not start again.
 
-1. For **every** such instance, run `compose stop cairn` and then step 8. The new
-   release cannot make these backups. Leave Cairn stopped: if you have to go
-   back, whatever is written later is lost.
+1. For **every** such instance, run `compose stop cairn`, then step 8, and then
+   `offline cairn verify --config /etc/cairn/config.yaml`. The new release cannot
+   make these backups. Leave Cairn stopped: if you have to go back, whatever is
+   written later is lost. If `verify` refuses with `stored_text_unreadable`, a
+   stored text is damaged, and the bundle holds the damage too. Repair it now if
+   you have its original bytes, and do step 8 again. **Keep the first bundle**: it
+   is the way back if the repair goes wrong. If the text cannot be repaired, add
+   `--accept-unreadable-texts` to `verify`, and go on with the bundle you have.
+   If `verify` refuses with anything else, do not upgrade before that is cleared
+   up.
 2. In `~/cairn/helpers.sh`, change the line `release=...` to the new release,
    and load the helpers again.
 3. Run the last two blocks of step 2, which fetch and build the new release
    beside the old one.
-4. For each of them, choose it, run the first block of step 5, and then
-   `compose up -d --wait --wait-timeout 300`.
+4. For each of them, choose it, run the first block of step 5, and then the
+   block below.
+
+The new release checks the store before its first start, and starts only if that
+succeeds:
+
+```bash
+offline cairn verify --config /etc/cairn/config.yaml &&
+  compose up -d --wait --wait-timeout 300
+```
+
+You should see `"status": "ok"`, and then `Healthy`. If it refuses with
+`stored_text_unreadable`, a stored text is damaged. Repair it now if you have
+its original bytes. If the text is of a write that no digest covers yet, the
+first start [covers it as it is](postgres-store.md#the-first-start-after-the-upgrade),
+damage included, and it can never be repaired afterwards. If it cannot be repaired,
+[the option for that](postgres-store.md#refusals-as-the-operator-sees-them)
+lets `verify` accept it.
 
 The migration answers `migrated`, or `current` if there was nothing to change.
 [Upgrading across a schema version](postgres-store.md#upgrading-across-a-schema-version)
 explains every other answer and how to go back to the old release.
+
+### Replace the certificate authority
+
+The private certificate authority (CA) from step 3 cannot be renewed, only
+replaced. [Replacing the CA](postgres-store.md#replacing-the-ca) says when to do
+it, and what to add if a file was lost or leaked. Cairn and the database stop
+for a minute or two. Facts, passwords and credentials stay as they are.
+
+Unless the certificate has already expired, do step 8 first. Use one shell for
+all the blocks. Set the old files aside:
+
+```bash
+if [ ! -d "${instance:?first run: use_instance NAME}/secrets" ]; then
+  echo "Stop: there is no $instance/secrets" >&2; false
+elif [ -d "$instance/retired-tls" ]; then
+  echo "Stop: $instance/retired-tls exists, so nothing was set aside now:" \
+    "finish that replacement first" >&2; false
+elif [ "$(docker info --format '{{.ID}}')" != \
+  "$(docker --host unix:///var/run/docker.sock info --format '{{.ID}}')" ]; then
+  echo "Stop: docker is not on this machine's daemon, which compose uses;" \
+    "unset DOCKER_HOST and DOCKER_CONTEXT, or run: docker context use default" >&2; false
+else
+  compose stop && install -d -m 0700 "$instance/retired-tls.new" &&
+    (for name in ca.key ca.crt server.key server.crt \
+      .tls-ca.staging .tls-leaf.staging .tls-leaf.reissue; do
+      [ ! -e "$instance/secrets/$name" ] ||
+        mv "$instance/secrets/$name" "$instance/retired-tls.new/" || exit 1
+    done) &&
+    mv "$instance/retired-tls.new" "$instance/retired-tls" && echo "Set aside"
+fi
+```
+
+You should see `Set aside`. `Stop: ... retired-tls exists` has two meanings. If
+you were interrupted in this replacement, go on with the next block. If an
+earlier replacement was never finished, **nothing has been replaced for this
+incident**: finish the earlier one with the two blocks after this one first,
+then run this block again. After any other error, correct the cause and run it
+again.
+
+The second block makes a new CA and certificate, gives Cairn the new `ca.crt`,
+and starts both containers:
+
+```bash
+if [ ! -d "${instance:?first run: use_instance NAME}/retired-tls" ]; then
+  echo "Stop: first run the block that sets the old files aside" >&2; false
+else
+  compose stop &&
+    docker --host unix:///var/run/docker.sock run --rm --network none --user "$(id -u):$(id -g)" \
+      --mount "type=bind,source=$instance/secrets,target=/secrets" \
+      "$(cairn_image)" store secrets --dir /secrets &&
+    compose run --rm --no-deps -T store-secret-init </dev/null &&
+    compose up -d --wait --wait-timeout 300 && echo "Started"
+fi
+```
+
+You should see `"created"` with exactly `ca.key`, `ca.crt`, `server.key` and
+`server.crt`, and at the end `Started`. If the block stops, or you are not sure
+that it finished, run it again: `"created"` then lists only what was still
+missing. An empty `"created"` at the **first** run means that nothing was
+replaced: go back to the first block.
+
+If one of the new files is lost before the old ones are deleted, delete all four
+new ones in `$instance/secrets` (never those in `retired-tls`) and run this block again.
+
+Then `recall` something that you know Cairn holds, and do step 8. When both work,
+the third block checks the replacement and deletes the old files. Run it the same
+day:
+
+```bash
+if [ ! -d "${instance:?first run: use_instance NAME}/retired-tls" ]; then
+  echo "Stop: there are no old files to delete" >&2; false
+elif ! ls "$instance/secrets/ca.key" "$instance/secrets/ca.crt" \
+  "$instance/secrets/server.key" "$instance/secrets/server.crt" >/dev/null; then
+  echo "Stop: the new files are not complete" >&2; false
+elif cmp -s "$instance/retired-tls/ca.crt" "$instance/secrets/ca.crt"; then
+  echo "Stop: the CA in use is still the old one" >&2; false
+else
+  docker --host unix:///var/run/docker.sock run --rm --network none --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$instance/secrets,target=/secrets" \
+    "$(cairn_image)" store secrets --dir /secrets &&
+    compose exec -T cairn cat /var/run/secrets/cairn-store/ca.crt </dev/null |
+    cmp - "$instance/secrets/ca.crt" &&
+    started="$(docker --host unix:///var/run/docker.sock inspect \
+      --format '{{.State.StartedAt}}' "$(compose ps --quiet cairn)")" &&
+    log="$(compose logs --no-log-prefix --since "$started" cairn)" &&
+    grep -F '"runtime_started"' <<<"$log" &&
+    rm -r "$instance/retired-tls" &&
+    echo "Old files deleted. In use: the CA made on $(date -r "$instance/secrets/ca.crt")"
+fi
+```
+
+It refuses if the CA did not change, if the new files are incomplete or
+invalid, if Cairn's copy of `ca.crt` is another one, or if Cairn has not
+started completely; it then deletes nothing. You should see a `runtime_started`
+line and then `Old files deleted`, with the time of **this** replacement, not
+of an earlier one. If it refuses, correct the cause and run the second block
+again.
+
+**The way back** exists only until the old files are deleted, and must not be
+used after a leak. This block first checks that the old files are complete and
+still valid, and changes nothing if they are not; then go forward instead, with
+the second block. If it is interrupted, run **this** block again, not the
+second one: the files may be a mixture until it finishes.
+
+```bash
+old="${instance:?first run: use_instance NAME}/retired-tls"
+if ! ls "$old/ca.key" "$old/ca.crt" "$old/server.key" "$old/server.crt" >/dev/null ||
+  ! docker --host unix:///var/run/docker.sock run --rm --network none --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$old,target=/old,readonly" --entrypoint python \
+    "$(cairn_image)" -c 'from pathlib import Path
+from cairn.catalogue.pg_secrets import validate_tls
+validate_tls(Path("/old"))'; then
+  echo "Stop: the old files are not complete and valid; nothing was changed" >&2; false
+else
+  compose stop && rm -rf "$instance/secrets/".tls-* &&
+    cp -p "$old/ca.key" "$old/ca.crt" "$old/server.key" "$old/server.crt" \
+      "$instance/secrets/" &&
+    compose run --rm --no-deps -T store-secret-init </dev/null &&
+    compose up -d --wait --wait-timeout 300 &&
+    rm -r "$old" && echo "The old CA is in use again"
+fi
+```
+
+You should see `The old CA is in use again`. The new files and `retired-tls`
+are gone, so a later replacement begins with the first block.
 
 ### Remove
 
@@ -654,7 +800,7 @@ its directory. Copy the bundles that you want to keep first.
 if [ ! -d "${instance:?first run: use_instance NAME}" ]; then
   echo "Stop: there is no $instance; volumes of that name are not from this guide" >&2
 else
-  if [ -e "$instance/instance.env" ]; then compose down --volumes; fi &&
+  if [ -e "$instance/instance.env" ]; then compose down --volumes --remove-orphans; fi &&
     docker volume rm --force "${project}_cairn-data" "${project}_pgdata" \
       "${project}_store-secrets" >/dev/null &&
     rm -rf "$instance" && echo "Removed $project"

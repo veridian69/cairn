@@ -141,34 +141,62 @@ gateway. Restart the gateway after enabling the login routes.
   the requester and keep it running. The client checks whether the name is
   free in its home and holds the temporary private key.
 - The requester reads out the code shown by `garden login` over a trusted
-  channel. The operator types exactly that code. Never read out or copy a code
-  from the output of `garden approve`, and never approve a code the requester
-  did not dictate. The list shows the harness, age, expiry and socket peer address.
-- Approve with `garden approve CODE --name zen --admin-token-file FILE`, or
-  remove the request with `garden approve --deny CODE`. Approval uses the
-  same issuance ledger, `--expires`, `--reload-unit` and `--reissue` rules as
-  an invite. The name passed to `garden approve --name` must match the name
-  passed to `garden login --name`. For a mismatch, use `--reissue` with the name
-  actually issued to revoke the stranded credential and grant. If less than two
+  channel. The operator types exactly that code, and never approves a code the
+  requester did not dictate.
+- Approve with `garden approve CODE --name zen --admin-token-file FILE`.
+  Approval uses the same issuance ledger, `--expires`, `--reload-unit` and
+  `--reissue` rules as an invite. The code covers the name, so the name passed
+  to `garden approve --name` must match the name passed to `garden login --name`.
+  A mismatch matches no request and issues nothing. If less than two
   minutes remain, ask the requester to start again. If reload fails or is
   skipped, reload the gateway within the remaining time so the client can collect.
-- The requester receives the same home files as with `garden join`. Use a
-  terminal for the `cli` harness. Only the requester sets the passphrase, and
-  the client writes the passphrase-sealed identity locally.
+- `garden approve` prints an answer code. The operator reads it back to the
+  requester, who types it into `garden login`. Until it matches, the client asks
+  for no passphrase and writes nothing. If the requester never typed the answer,
+  or it was lost, start a new login and approve it with `--reissue`, which also
+  revokes the unused credential and grant. The answer code is printed even if
+  that revocation fails: check that `garden approve` reported no error before
+  you treat the earlier credential as revoked.
+- The requester receives the same home files as with `garden join`. Only the
+  requester sets the passphrase of a `cli` identity, and the client writes the
+  passphrase-sealed identity locally.
 
-`garden login` trusts the gateway it reaches on first contact. Use it only
-against a gateway address you know to be yours, on a network path you trust.
-An impostor gateway can install its own CA and identity in a new home. If `garden login` finishes in a home this run initialised (a new
-directory or an existing empty one) before the operator confirms approval for
-your code, remove what the run created: `garden.json`, `tls/internal-ca.pem`
-and the identity file, `identities/NAME.token` or `identities/NAME.sealed`
-for a `cli` login. A home that already pinned its gateway CA needs no
-clean-up: a gateway presenting another CA is refused before any request is
-sent, so an approval that arrives there came from the pinned gateway. A requester-typed answer code is planned.
+To refuse a request, run `garden approve` with no argument. It lists each
+pending request's ID, harness, age, expiry and socket peer address, without its
+code. Then run `garden approve --deny REQUEST-ID`.
 
-A home with a pinned CA for the same endpoint checks that CA before sending
-the request. The displayed code binds the requester's public key to the CA
-presented during the TLS handshake.
+`garden login` needs a terminal for the answer code and refuses to start without
+one. With `--answer-stdin` it reads one answer per line from standard input
+instead, for an agent whose person relays the answer. The `cli` harness always
+needs a terminal, for its passphrase.
+
+The displayed code binds the requester's public key and the agreed name to the
+CA presented during the TLS handshake. The answer code is derived from the secret
+that seals the credential, so an impostor gateway cannot produce the answer the
+real operator reads out. This holds only if the requester takes the answer from
+the operator, over a channel where they know who is speaking. The answer need not
+be secret. Neither the answer nor a pinned CA tells the gateway from another
+server that holds a certificate for the same host name from the same CA, so keep
+the CA's key and the server's key to the gateway. The answer does not help if
+the operator approves an attacker's code: the requester is not enrolled, but the
+attacker holds a real credential. Revoke it.
+
+A home with a pinned CA for the same endpoint checks that CA before sending the
+request. For a new home, pass `--ca-digest` to `garden login` for the same check.
+On the gateway host, print the value from the CA certificate, the last one in the
+chain, and use the part after `=`:
+
+```sh
+openssl x509 -in internal-ca.pem -noout -fingerprint -sha256
+```
+
+The client and the gateway must both run a release with answer codes. Upgrade
+and restart the gateway first, then the clients. An older client gets HTTP 426
+from an upgraded gateway, and a newer client says that the gateway is older.
+A login not yet approved when the gateway restarts must be started again. One
+approved before that still completes in the older client, without an answer. A
+client without answer codes stays exposed to an impostor gateway until it is
+upgraded.
 
 `POST /login` and `POST /login/collect` are unauthenticated. They use separate
 rate limits and a 4 KiB request-body cap. A source is one IPv4 address or IPv6

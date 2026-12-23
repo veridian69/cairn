@@ -56,13 +56,13 @@ type Request struct {
 	Approval  *Approval `json:"approval,omitempty"`
 }
 
-// Code gives the confirmation code for a stored request with a validated public key.
-func (r Request) Code() string {
+// Code gives the confirmation code under name for a stored request with a validated public key.
+func (r Request) Code(name string) string {
 	key, err := DecodeKey(r.PublicKey)
 	if err != nil {
 		return ""
 	}
-	return ConfirmationCode(key, r.CADigest)
+	return ConfirmationCode(key, r.CADigest, name)
 }
 
 // Approval holds the gateway's ephemeral public key and the sealed credential.

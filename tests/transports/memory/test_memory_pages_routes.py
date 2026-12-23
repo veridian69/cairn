@@ -348,6 +348,7 @@ def test_the_initial_only_fields_are_the_documented_ones() -> None:
         "order",
         "query",
         "relevant_only",
+        "source_principal_ids",
         "time_basis",
         "trust_filters",
     ]

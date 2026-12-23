@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import psycopg
 import pytest
 from psycopg import pq
 from psycopg import sql as pgsql
@@ -28,6 +27,7 @@ from cairn.catalogue.pg_statements import RegisteredStatement, packaged_registry
 from cairn.catalogue.sql_scan import to_numbered
 from support import catalogue_rows
 from support import store as store_factory
+from support.tamper import connect as pg_connect
 
 if TYPE_CHECKING:
     from support.catalogue_fixture import Catalogue
@@ -705,11 +705,11 @@ def disconnecting_at(path: Path, statement: str) -> Iterator[Fault]:
     terminated process number and what the send met."""
     _registered(statement)
     catalogue, name = _registered_catalogue(path)
-    conninfo = catalogue.database(name).conninfo().reveal()
+    conninfo = catalogue.database(name).conninfo()
 
     def act(sending: Callable[[Values], Any], pgconn: Any, values: Values) -> Any:
         pid = pgconn.backend_pid
-        with psycopg.connect(conninfo, autocommit=True) as admin:
+        with pg_connect(conninfo, autocommit=True) as admin:
             granted = admin.execute(
                 "SELECT pg_terminate_backend(%s)", (pid,)
             ).fetchone()
@@ -818,7 +818,7 @@ def blocked_at(path: Path, statement: str, table: str) -> Iterator[Fault]:
     if f"cairn.{table}" not in entry["reads"]:
         raise TypeError(f"the statement does not read cairn.{table}")
     catalogue, name = _registered_catalogue(path)
-    conninfo = catalogue.database(name).conninfo().reveal()
+    conninfo = catalogue.database(name).conninfo()
     fault: Fault | None = None
 
     def around(
@@ -834,7 +834,7 @@ def blocked_at(path: Path, statement: str, table: str) -> Iterator[Fault]:
         fault.matched += 1
         if fault.matched != 1:
             return sending(values)
-        with psycopg.connect(conninfo) as admin:
+        with pg_connect(conninfo) as admin:
             admin.execute("SET LOCAL lock_timeout = 2000")
             admin.execute(
                 pgsql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(
