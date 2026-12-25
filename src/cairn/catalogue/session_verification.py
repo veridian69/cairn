@@ -8,12 +8,19 @@ checked at its historical boundary, never against the current live counters.
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
+from functools import partial
 from typing import Any, cast
 from uuid import RFC_4122, UUID, uuid5
 
 from cairn.catalogue.audit import AuditEvent, hash_audit_event
 from cairn.catalogue.errors import CatalogueStorageError
-from cairn.catalogue.store import UNDECODABLE_TEXT, StoreConnection, StoreError
+from cairn.catalogue.paged_reads import keyed_pages, row_count
+from cairn.catalogue.store import (
+    UNDECODABLE_TEXT,
+    StoreConnection,
+    StoreResult,
+)
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 
@@ -72,10 +79,91 @@ def _data_audit(event: AuditEvent) -> None:
     )
 
 
-def _rows(connection: StoreConnection, table: str) -> list[dict[str, Any]]:
-    cursor = connection.execute(f"SELECT * FROM {table}")
+def named_rows(cursor: StoreResult) -> list[dict[str, Any]]:
     names = [column[0] for column in cursor.description or ()]
     return [dict(zip(names, row, strict=True)) for row in cursor]
+
+
+def table_pages(
+    connection: StoreConnection, table: str
+) -> Iterator[list[dict[str, Any]]]:
+    """Every row of a table whose ``mutation_id`` is unique, a page of
+    ``_PAGE_ROWS`` at a time."""
+    return keyed_pages(
+        partial(_table_page, connection, table),
+        lambda row: cast(str, row["mutation_id"]),
+        partial(row_count, connection, table),
+    )
+
+
+def table_rows(connection: StoreConnection, table: str) -> list[dict[str, Any]]:
+    return [row for page in table_pages(connection, table) for row in page]
+
+
+def _table_page(
+    connection: StoreConnection, table: str, after: str | None
+) -> list[dict[str, Any]]:
+    return named_rows(
+        connection.execute(
+            f"SELECT * FROM {table} WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?",
+            # "" sorts before every mutation_id.
+            (after or "", _PAGE_ROWS),
+        )
+    )
+
+
+def operation_records(
+    connection: StoreConnection, operations: Iterable[str]
+) -> dict[str, dict[str, Any]]:
+    """The ``idempotency_records`` of these operations by mutation, a page of
+    ``_PAGE_ROWS`` at a time. The others stay in the catalogue: they grow with
+    every write."""
+    names = sorted(operations)
+    pages = keyed_pages(
+        partial(_operation_page, connection, names),
+        lambda row: cast(str, row["mutation_id"]),
+        partial(_operation_count, connection, names),
+    )
+    return {row["mutation_id"]: row for page in pages for row in page}
+
+
+def _operation_page(
+    connection: StoreConnection, names: Sequence[str], after: str | None
+) -> list[dict[str, Any]]:
+    placeholders = ", ".join("?" for _ in names)
+    return named_rows(
+        connection.execute(
+            "SELECT * FROM idempotency_records "
+            f"WHERE operation IN ({placeholders}) AND mutation_id > ? "
+            "ORDER BY mutation_id LIMIT ?",
+            # "" sorts before every mutation_id, which the verifier has found
+            # canonical.
+            (*names, after or "", _PAGE_ROWS),
+        )
+    )
+
+
+def _operation_count(connection: StoreConnection, names: Sequence[str]) -> int:
+    """Read from the table itself, as in ``row_count``: an index could answer
+    a condition on ``operation``, but none holds its hash."""
+    placeholders = ", ".join("?" for _ in names)
+    rows = connection.execute(
+        "SELECT count(*) FROM idempotency_records "
+        f"WHERE md5(operation) IN ({placeholders}) "
+        "AND CAST(octet_length(result_bytes) AS bigint) >= 0",
+        tuple(
+            hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()
+            for name in names
+        ),
+    )
+    return int(rows.fetchall()[0][0])
+
+
+def _custody_key(session_id: str, turn_id: str) -> str:
+    """The idempotency key of a turn's ingest."""
+    return str(
+        uuid5(UUID("4e14ee38-0e14-5069-8d36-502c18b1c324"), f"{session_id}:{turn_id}")
+    )
 
 
 _TABLE_ACTIONS = {
@@ -88,13 +176,18 @@ _TABLE_ACTIONS = {
     "memory_session_commit_claims": "session-commit-claim",
     "memory_session_terminals": "session-commit",
 }
+# The actions whose allowed events this module judges, whatever else they say.
+SESSION_ACTIONS = frozenset({"ingest", *_TABLE_ACTIONS.values()})
+# How many rows one statement reads.
+_PAGE_ROWS = 256
 _CUSTODY_FIELDS = ("custody_result", "custody_audit_receipt", "custody_idempotency_key")
 
 
 def verify_sessions(
     connection: StoreConnection, instance_id: UUID, events: dict[str, AuditEvent]
 ) -> None:
-    """Called after structural, audit-chain and general custody verification."""
+    """Called after structural, audit-chain and general custody verification.
+    A read that fails goes on to the caller as it is."""
     try:
         _History(connection, instance_id, events).verify()
     except SessionVerificationError:
@@ -106,7 +199,6 @@ def verify_sessions(
         OverflowError,
         AttributeError,
         RecursionError,
-        StoreError,
     ) as error:
         raise SessionVerificationError("session_integrity_invalid") from error
 
@@ -121,30 +213,34 @@ class _History:
         self.connection = connection
         self.instance_id = str(instance_id)
         self.events = events
-        self.records = {
-            r["mutation_id"]: r for r in _rows(connection, "idempotency_records")
-        }
-        self.ingests = {
-            (r["principal_id"], r["idempotency_key"]): r
-            for r in self.records.values()
-            if r["operation"] == "ingest"
-        }
-        self.ingest_events: dict[tuple[str, str], list[AuditEvent]] = {}
-        for event in events.values():
-            draft = event.draft
-            if draft.action_code == "ingest" and draft.outcome.value == "allow":
-                self.ingest_events.setdefault(
-                    (str(draft.principal_id), str(draft.idempotency_key)), []
-                ).append(event)
+        self.records = operation_records(connection, _TABLE_ACTIONS.values())
         self.operations = {
-            r["mutation_id"]: r for r in _rows(connection, "memory_session_operations")
+            r["mutation_id"]: r
+            for r in table_rows(connection, "memory_session_operations")
         }
         self.entities: dict[str, tuple[str, dict[str, Any]]] = {}
         for table, action in _TABLE_ACTIONS.items():
-            for row in _rows(connection, table):
+            for row in table_rows(connection, table):
                 mid = row["mutation_id"]
                 _require(mid not in self.entities)
                 self.entities[mid] = action, row
+        turns = {
+            _custody_key(row["session_id"], row["turn_id"])
+            for action, row in self.entities.values()
+            if action == "session-prepare"
+        }
+        # The ingests at a turn's key. No other is judged here.
+        self.ingest_events: dict[tuple[str, str], list[AuditEvent]] = {}
+        for event in events.values():
+            draft = event.draft
+            if (
+                draft.action_code == "ingest"
+                and draft.outcome.value == "allow"
+                and (key := str(draft.idempotency_key)) in turns
+            ):
+                self.ingest_events.setdefault(
+                    (str(draft.principal_id), key), []
+                ).append(event)
         self.sessions: dict[str, dict[str, Any]] = {}
         self.turns: dict[tuple[str, str], dict[str, Any]] = {}
         self.preparations: dict[tuple[str, str], dict[str, Any]] = {}
@@ -393,13 +489,19 @@ class _History:
             session["prepared_bytes"] += len(payload)
         elif action == "session-abandon":
             turn = self.turns[key]
+            reason = row["reason"]
+            if reason is UNDECODABLE_TEXT:
+                # The stored result repeats it, and the command digest judges
+                # it there. The stored-text check counts the damaged one.
+                stored = _document(self.records[mid]["result_bytes"])
+                reason = stored["snapshot"]["abandonment_reason"]
             _require(
                 turn["state"] == "started"
-                and type(row["reason"]) is str
-                and 1 <= len(row["reason"].encode()) <= 4096
+                and type(reason) is str
+                and 1 <= len(reason.encode()) <= 4096
             )
-            command["reason"] = row["reason"]
-            turn.update(state="abandoned", abandonment_reason=row["reason"])
+            command["reason"] = reason
+            turn.update(state="abandoned", abandonment_reason=reason)
         elif action == "session-issue-visit":
             _uuid(row["visit_id"])
             _timestamp(row["issued_at"])
@@ -555,7 +657,14 @@ class _History:
         command can reserve it legitimately, but an original successful event
         can never lose its record or be replaced by a second mutation.
         """
-        record = self.ingests.get((principal, key))
+        found = named_rows(
+            self.connection.execute(
+                "SELECT * FROM idempotency_records WHERE principal_id = ? "
+                "AND operation = 'ingest' AND idempotency_key = ?",
+                (principal, key),
+            )
+        )
+        record = found[0] if found else None
         events = self.ingest_events.get((principal, key), [])
         if not events:
             _require(record is None)
@@ -603,9 +712,7 @@ class _History:
     ) -> dict[str, Any] | None:
         session = self.sessions[key[0]]
         observations = _document(preparation["payload"])["command"]["observations"]
-        stable_key = str(
-            uuid5(UUID("4e14ee38-0e14-5069-8d36-502c18b1c324"), f"{key[0]}:{key[1]}")
-        )
+        stable_key = _custody_key(*key)
         record = self._ingest_record(session["principal_id"], stable_key)
         if not observations:
             # Empty turns never invoke ingest. A separately ingested command

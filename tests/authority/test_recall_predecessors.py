@@ -30,6 +30,7 @@ from cairn.authority.memory_types import MAX_OMITTED_FOLDED, RecallOmitted
 from cairn.authority.mutations import InvalidateFacts
 from cairn.catalogue.audit import Classification, Scope, TrustClass
 from cairn.catalogue.transactions import Committed
+from cairn.client.validation import validate_recall
 
 _LATER = _NOW + timedelta(seconds=1)
 _CANDIDATE = frozenset({TrustClass.CANDIDATE})
@@ -348,6 +349,162 @@ def test_the_trust_filter_keeps_a_readable_predecessor_out_of_the_hits(
         trust=frozenset({TrustClass.CANDIDATE, TrustClass.VALIDATED}),
     )
     assert _ids(widened) == [(new, None), (old, new)]
+
+
+# --- an inferred history gives eligible hits the budget first ------------------
+
+
+def _packet(
+    path: Path,
+    intent: str | None,
+    budget: int,
+    *,
+    cap: int | None = None,
+    detail: str | None = None,
+) -> memory.RecallResult:
+    query = "the quartz oven formerly called furnace"
+    assert recall_pipeline.read_query(query) == "history"
+    result = _memory(path, now=_LATER).recall(
+        _agent_actor(),
+        memory.Recall(
+            _SCOPE, query, budget, intent=intent, max_hit_bytes=cap, detail=detail
+        ),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(result, memory.RecallResult)
+    validate_recall(
+        json.loads(memory._json(memory_value(result))),
+        budget=budget,
+        max_hit_bytes=cap,
+        intent=intent,
+        detail=detail,
+    )
+    return result
+
+
+def _furnaces(path: Path) -> tuple[list[UUID], list[UUID]]:
+    """Four ranked live facts of falling overlap, and what the first two
+    replaced; every body is long enough for an excerpt."""
+    _seed(path)
+    pad = " padding" * 60
+    live = [
+        _one(path, body + pad)
+        for body in (
+            "quartz oven called furnace alpha",
+            "quartz oven furnace bravo",
+            "quartz oven charlie",
+            "quartz delta",
+        )
+    ]
+    olds = [_one(path, f"retired note {n}" + pad) for n in range(2)]
+    for old, new in zip(olds, live, strict=False):
+        _supersede(path, old, new)
+    return live, olds
+
+
+@pytest.mark.parametrize("detail", [None, "brief"])
+@pytest.mark.parametrize("cap", [None, 256])
+def test_an_inferred_history_never_costs_a_hit_that_current_returns(
+    catalogue: Catalogue, tmp_path: Path, cap: int | None, detail: str | None
+) -> None:
+    live, olds = _furnaces(tmp_path)
+    whole = _packet(tmp_path, None, 65536, cap=cap, detail=detail)
+    placed = [
+        (live[0], None),
+        (olds[0], live[0]),
+        (live[1], None),
+        (olds[1], live[1]),
+        (live[2], None),
+        (live[3], None),
+    ]
+    # With room for all, an inferred history is the requested one.
+    assert _ids(whole) == placed
+    assert whole == _packet(tmp_path, "history", 65536, cap=cap, detail=detail)
+    sizes = [len(memory._json(memory_value(hit))) for hit in whole.hits]
+    # At every budget, from nothing to room for all, the live hits are those
+    # of ``current``.
+    seen: set[int] = set()
+    for budget in range(1, sum(sizes) + 64, 61):
+        current = _packet(tmp_path, "current", budget, cap=cap, detail=detail)
+        inferred = _packet(tmp_path, None, budget, cap=cap, detail=detail)
+        assert inferred.intent == "history" and current.intent == "current"
+        assert (
+            tuple(hit for hit in inferred.hits if hit.superseded_by is None)
+            == current.hits
+        )
+        assert inferred.omitted == current.omitted
+        assert inferred.policy == current.policy
+        assert inferred.budget_consumed == sum(
+            len(memory._json(memory_value(hit))) for hit in inferred.hits
+        )
+        assert inferred.budget_exhausted or not current.budget_exhausted
+        shown = _ids(inferred)
+        assert shown == [pair for pair in placed if pair in shown]
+        seen.add(len(inferred.hits) - len(current.hits))
+    assert seen == {0, 1, 2}
+
+
+def test_a_requested_history_still_admits_in_the_order_shown(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    live, olds = _furnaces(tmp_path)
+    whole = _packet(tmp_path, "history", 65536)
+    sizes = [len(memory._json(memory_value(hit))) for hit in whole.hits]
+    budget = sum(sizes[:3])
+    requested = _packet(tmp_path, "history", budget)
+    assert _ids(requested) == [(live[0], None), (olds[0], live[0]), (live[1], None)]
+    assert requested.omitted.budget_skipped == 2
+    inferred = _packet(tmp_path, None, budget)
+    assert _ids(inferred)[:3] == [(fact, None) for fact in live[:3]]
+    assert inferred.budget_exhausted
+
+
+def test_an_inferred_history_can_leave_less_room_for_a_disagreement(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Relationship records come after every hit, so a predecessor can take
+    their room. The hits stay, and say that their context is cut."""
+    live, olds = _furnaces(tmp_path)
+    recorded = _memory(tmp_path, now=_NOW).disagree(
+        _agent_actor(),
+        memory.Disagree(_SCOPE, live[0], live[1], Classification.INTERNAL, "differ"),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(recorded, Committed)
+    # Room for the live hits and one predecessor, which is larger than the
+    # record. Admission reserves two flags at a byte more than they take.
+    whole = _packet(tmp_path, None, 65536)
+    budget = 2 + sum(
+        len(memory._json(memory_value(hit)))
+        for hit in whole.hits
+        if hit.superseded_by is None or hit.fact.fact_id == olds[0]
+    )
+    current = _packet(tmp_path, "current", budget)
+    inferred = _packet(tmp_path, None, budget)
+    assert len(current.disagreements) == 1 and inferred.disagreements == ()
+    shown = [hit for hit in inferred.hits if hit.superseded_by is None]
+    assert [hit.fact for hit in shown] == [hit.fact for hit in current.hits]
+    assert (olds[0], live[0]) in _ids(inferred)
+    assert shown[0].has_disagreement and shown[0].disagreement_context_incomplete
+    assert not current.hits[0].disagreement_context_incomplete
+    assert inferred.budget_exhausted and not current.budget_exhausted
+
+
+def test_an_inferred_history_searches_predecessors_for_excerpts_last(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, olds = _furnaces(tmp_path)
+    current = _packet(tmp_path, "current", 65536, cap=256)
+    searched = sum(cast(int, hit.body_bytes) for hit in current.hits)
+    monkeypatch.setattr(memory, "MAX_EXCERPT_SEARCH_BYTES", searched)
+    inferred = _packet(tmp_path, None, 65536, cap=256)
+    # The bound is spent on the live hits. A predecessor left out at it is in
+    # no count, and the budget left nothing out.
+    assert _ids(inferred) == [(fact, None) for fact in live]
+    assert inferred.hits == current.hits
+    assert inferred.omitted == current.omitted == RecallOmitted()
+    assert not inferred.budget_exhausted
 
 
 # --- omitted: folded and subject_capped ----------------------------------------

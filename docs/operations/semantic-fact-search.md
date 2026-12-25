@@ -51,7 +51,8 @@ descriptors (author and derived alike) of the facts the caller may read:
 their identifiers join the identifier keys, and their subjects and
 questions join the fact's body-words document, so BM25 reads body and
 descriptors as one text with statistics over every allowed fact. Two
-independent conditions change the policy string: when the query has a
+independent conditions change the full policy string, which `suggest` returns
+(`recall` and `recall-page` name the family and the lists only): when the query has a
 content token and some allowed fact has a descriptor subject or question,
 it names body words "over body and descriptors" and a descriptor-words
 list that orders nothing and confers no eligibility of its own (the label is
@@ -86,7 +87,7 @@ words and fold endings. The filter is therefore broad: the ranking and the
 byte budget decide what a caller sees. Admission/currentness precedes eligible-body binding
 and final ranking/budget accounting. Scores are advice, not authority.
 Enabled source/envelope/coverage failure discards all semantic advice, drops
-the body-vectors list, appends `semantic-unavailable` to the policy and sets
+the body-vectors list, appends `semantic-unavailable` to the full policy and sets
 `semantic_degraded: true`. There is no legacy-search/provider retry. Healthy
 empty evidence is not degraded. To see whether embedding drift is the cause, ask
 `diagnose` with `include_embedding_drift` true
@@ -286,8 +287,8 @@ the TLS handshake failed, the credential refused) is not counted.
 
 **What is stored.** An answer is kept only if, after the recipe trims list
 items that break a rule (and repeats after casefolding), its subject holds no
-control character or direction override (a question that holds one is
-trimmed; `cairn verify` still accepts a row stored before this rule), it is a
+control character or direction override (a question or identifier that holds
+one is trimmed; `cairn verify` still accepts a row stored before this rule), it is a
 legal descriptor under the same limits as an author's (subject up to 160
 bytes, up to five questions of 8 to 200 bytes, up to 16 identifiers of up to 128
 bytes, 2048 bytes in all) and every field passes the same secret screen

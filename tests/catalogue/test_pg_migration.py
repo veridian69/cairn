@@ -1389,6 +1389,7 @@ def test_adverse_role_defaults_in_the_database_do_not_reach_the_baseline(
         "DateStyle": ("German, DMY", "ISO, MDY"),
         "IntervalStyle": ("iso_8601", "postgres"),
         "TimeZone": ("Europe/Zurich", "UTC"),
+        "jit": ("on", "off"),
     }
     with _superuser(postgres_empty_database) as admin:
         admin.execute("CREATE SCHEMA shadow")

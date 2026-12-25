@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from cairn.transports.v1.wire import (
     RULE_BODY_NOT_OBJECT,
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_IDEMPOTENCY_KEY_DUPLICATED,
@@ -37,6 +38,7 @@ from cairn.transports.v1.wire import (
 
 _RULE_CONSTANTS = (
     RULE_BODY_NOT_OBJECT,
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_IDEMPOTENCY_KEY_DUPLICATED,

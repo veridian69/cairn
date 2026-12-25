@@ -1,5 +1,6 @@
 """One translation for REST and MCP; attribution only comes from authority."""
 
+from dataclasses import replace
 from typing import Literal, cast
 from uuid import UUID
 
@@ -29,7 +30,7 @@ from cairn.authority.mutations import (
     Supersede,
     SupersedingIngested,
 )
-from cairn.authority.recall_pipeline import question_shaped
+from cairn.authority.recall_pipeline import named_lists, question_shaped
 from cairn.catalogue.audit import Classification, Scope
 from cairn.catalogue.transactions import Committed, Replayed
 from cairn.transports.memory.models import (
@@ -381,7 +382,9 @@ def resolve_command(model: ResolveRequest) -> Resolve:
 
 
 def recall_result(value: RecallResult) -> RecallBody:
-    return RecallBody.model_validate(memory_value(value))
+    return RecallBody.model_validate(
+        memory_value(replace(value, policy=named_lists(value.policy)))
+    )
 
 
 def history_result(value: MemoryHistory) -> HistoryBody:
@@ -423,7 +426,9 @@ def recall_page_command(model: RecallPageRequest) -> RecallPage | RecallContinue
 
 
 def recall_page_result(value: RecallPageResult) -> RecallPageBody:
-    return RecallPageBody.model_validate(memory_value(value))
+    return RecallPageBody.model_validate(
+        memory_value(replace(value, policy=named_lists(value.policy)))
+    )
 
 
 def evidence_window_command(model: EvidenceWindowRequest) -> EvidenceWindow:

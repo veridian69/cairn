@@ -45,6 +45,8 @@ STATUS_DAMAGE: list[tuple[str, Any]] = [
     ("steps", MISSING),
     ("steps", []),
     ("file_replacements", {"/file": SECRET}),
+    ("garden_unrevoked", [SECRET]),
+    ("garden_unrevoked", [{"valid_until": SECRET}]),
     ("garden", None),
     ("garden.options", MISSING),
     ("garden.options.expires_at", SECRET),

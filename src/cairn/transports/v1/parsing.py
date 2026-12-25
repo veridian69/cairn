@@ -1,12 +1,13 @@
 """Strict ``/v1`` body admission — the fail-before-custody boundary.
 
 Everything here runs before any application call: the I-30 2 MiB
-whole-request cap, content-type discipline per P-28 and
-duplicate-key-rejecting JSON parsing per I-71. A refusal raises
+whole-request cap, the limit on a body that stops arriving, content-type
+discipline per P-28 and duplicate-key-rejecting JSON parsing per I-71. A
+refusal raises
 ``WireRejection``, which each transport's own error rendering turns into
-its failure shape — REST under the I-73 status refinements (413 for the
-cap, 415 for the media type); the future MCP adapter under the I-88
-JSON-RPC error mapping.
+its failure shape — REST under the I-73 status refinements (408 for the
+silent body, 413 for the cap, 415 for the media type); the future MCP
+adapter under the I-88 JSON-RPC error mapping.
 
 Moved here transport-neutral per P-50, ahead of that MCP adapter: only
 REST calls ``admit_body`` today (``cairn.transports.rest.v1.routes``), but
@@ -26,12 +27,14 @@ field path on both transports for the same reason a refusal here is.
 import json
 import re
 
+import anyio
 from pydantic import ValidationError
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from cairn.transports.v1.wire import (
     RULE_BODY_NOT_OBJECT,
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_INVALID_CONTENT_TYPE,
@@ -46,6 +49,10 @@ _WIRE_FIELD_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 # I-30: the complete request is capped at 2 MiB before JSON parsing.
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+# How long a request body may be silent. Each received chunk starts it
+# again, so it bounds a pause and not the whole body.
+BODY_SILENCE_SECONDS = 30.0
 
 _CONTENT_TYPE_HEADER = "Content-Type"
 
@@ -97,8 +104,9 @@ async def admit_body(request: Request) -> dict[str, object]:
 
     Order is deliberate: media type first (415 without reading the body),
     then the byte cap (413, checked against the declared length and again
-    while streaming, so a lying ``Content-Length`` cannot bypass it), then
-    UTF-8 decoding, then duplicate-key-rejecting JSON parsing.
+    while streaming, so a lying ``Content-Length`` cannot bypass it) and
+    the limit on silence (408) while the body arrives, then UTF-8 decoding,
+    then duplicate-key-rejecting JSON parsing.
     """
     _require_json_content_type(request.headers)
     declared = request.headers.get("content-length")
@@ -107,7 +115,14 @@ async def admit_body(request: Request) -> dict[str, object]:
             raise WireRejection(413, RULE_BODY_TOO_LARGE, "body")
 
     received = bytearray()
-    async for chunk in request.stream():
+    stream = request.stream()
+    while True:
+        with anyio.move_on_after(BODY_SILENCE_SECONDS) as silence:
+            chunk = await anext(stream, None)
+        if silence.cancelled_caught:
+            raise WireRejection(408, RULE_BODY_TIMEOUT, "body")
+        if chunk is None:
+            break
         received.extend(chunk)
         if len(received) > MAX_REQUEST_BYTES:
             raise WireRejection(413, RULE_BODY_TOO_LARGE, "body")

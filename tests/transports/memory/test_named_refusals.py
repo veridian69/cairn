@@ -166,6 +166,42 @@ async def test_a_refused_write_says_whether_the_body_or_the_date_was_at_fault(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        pytest.param({"subject": "the \x1b[2J screen"}, id="subject"),
+        pytest.param({"questions": ["Where is the \u202ekiln?"]}, id="question"),
+        pytest.param({"identifiers": ["invoice \u202egnp.exe"]}, id="identifier"),
+    ],
+)
+async def test_descriptor_text_a_body_may_not_hold_is_named_after_the_write_grant(
+    tmp_path: Path, transport: str, descriptor: dict[str, object]
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    _, reader = instance.add_actor(operations=["retrieve"])
+    request = {
+        "scope": SCOPE,
+        "classification": "internal",
+        "facts": [{"body": "The kiln is in hall B.", **descriptor}],
+    }
+    async with serve(instance) as http:
+        _named(
+            await Api(http, token, transport).call(
+                "remember", request, key=str(uuid4())
+            ),
+            "invalid_descriptor_text",
+        )
+        denied = await Api(http, reader, transport).call(
+            "remember", request, key=str(uuid4())
+        )
+        assert denied["failure"]["code"] == "authorisation_denied"
+        assert "detail" not in denied["failure"]
+    assert instance.rows("SELECT COUNT(*) FROM facts") == [(0,)]
+
+
+@pytest.mark.anyio
 async def test_a_body_of_one_private_use_glyph_is_text_and_an_empty_one_is_the_wire(
     tmp_path: Path,
 ) -> None:

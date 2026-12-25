@@ -39,6 +39,9 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
         def preflight(self) -> None:
             calls.append("preflight")
 
+        def restore_images(self) -> None:
+            calls.append("images")
+
         def start(self) -> None:
             calls.append("start")
             self.running = True
@@ -83,7 +86,7 @@ def test_verified_resume_checks_live_persistent_service_without_new_writes(
             assert ctx.state["status"] == "failed"
         else:
             assert workflow.run_install(ctx)["status"] == "verified"
-        assert "start" in calls
+        assert calls.index("images") < calls.index("start")
         assert "identity" in calls
         assert ("reads" in calls) != failure
         assert ctx.state["receipts"]["ingest"] == receipt

@@ -118,6 +118,13 @@ def test_recall_says_what_its_score_is_relative_to() -> None:
     assert expected in recall["summary"]
 
 
+def test_the_recall_tool_points_to_a_shorter_answer() -> None:
+    # Both halves: at an unchanged budget, brief hits only make room for more hits.
+    expected = "For a shorter answer set detail=brief and budget=8192"
+    (tool,) = (t for t in manifest_document()["tools"] if t["name"] == "recall")
+    assert expected in tool["description"]
+
+
 def test_operations_returning_other_principals_text_call_it_untrusted() -> None:
     from cairn.transports.memory.operations import OPERATIONS
 

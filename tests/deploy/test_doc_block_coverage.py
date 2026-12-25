@@ -50,7 +50,18 @@ NO_SEMANTIC_PROVIDER = (
 )
 
 # Blocks other tests execute: (guide, heading, index) -> test module.
-EXECUTED_ELSEWHERE: dict[tuple[str, str, int], str] = {}
+EXECUTED_ELSEWHERE: dict[tuple[str, str, int], str] = {
+    (
+        "docs/operations/guided-installation.md",
+        "Tell agents which realm to use",
+        1,
+    ): "tests/installer/test_instructions_realm.py",
+    (
+        "docs/operations/compose-deployment.md",
+        "Tell agents which realm to use",
+        1,
+    ): "tests/installer/test_instructions_realm.py",
+}
 
 # Blocks deliberately not executed, each with the reason.
 EXCUSED = {
@@ -75,6 +86,8 @@ EXCUSED = {
             ("Upgrade Garden", 2),
             ("Back up Garden", 1),
             ("Remove Garden only", 1),
+            ("Remove Garden only", 2),
+            ("Remove Garden only", 3),
         )
     },
     ("docs/install.md", "Quick install with the guided installer", 1): EXAMPLE,
@@ -154,6 +167,7 @@ EXCUSED = {
     ("docs/operations/managed-garden.md", "Recovery and removal", 1): EXAMPLE,
     ("docs/operations/managed-garden.md", "Recovery", 1): EXAMPLE,
     ("docs/operations/managed-garden.md", "Recovery", 2): EXAMPLE,
+    ("docs/operations/managed-garden.md", "Recovery", 3): EXAMPLE,
 }
 
 

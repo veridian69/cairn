@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,6 +23,7 @@ from support import catalogue_rows
 from support.catalogue_fixture import Catalogue
 from support.catalogue_scan import failing_at
 from support.store import catalogue_store
+from test_memory import _answer, _damage_body, _refusal
 from test_sessions import NewerScreen
 
 from cairn.authority.credentials import GrantOperation
@@ -28,6 +31,7 @@ from cairn.authority.gate import Actor
 from cairn.authority.mutations import CairnAuthority
 from cairn.authority.proposal_codec import digest
 from cairn.catalogue.audit import Classification
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import (
     Committed,
     FailureCode,
@@ -35,6 +39,7 @@ from cairn.catalogue.transactions import (
     Rejected,
     Replayed,
 )
+from cairn.runtime.logging import LogEvent
 from cairn.screening import SecretScreen
 
 
@@ -1284,3 +1289,243 @@ def test_another_principal_cannot_tell_stored_content_from_a_wrong_guess(
     assert stored.failure == guess.failure
     assert stored.failure.code is FailureCode.SECRET_REJECTED
     assert _stored(tmp_path) == before
+
+
+def _naming(path: Path, method: str, actor: Actor) -> Callable[[], Any]:
+    """One operation by ``actor`` on a proposal, or, for ``propose``, on its
+    source."""
+    p = proposal()
+    if method != "propose":
+        assert isinstance(invoke(service(path), "propose", p), Committed)
+    command = {
+        "propose": p,
+        "read": api().ReadProposal(p.scope, p.proposal_id),
+        "list": api().ListProposals(p.scope, after=p.proposal_id),
+        "accept": accept(p),
+        "reject": api().RejectProposal(p.scope, p.proposal_id, "No"),
+    }[method]
+    key = uuid4()
+    return lambda: invoke(service(path), method, command, key=key, actor=actor)
+
+
+@pytest.mark.parametrize("method", ["propose", "read", "list", "accept", "reject"])
+def test_damage_to_a_source_the_caller_may_not_read_is_not_told(
+    catalogue: Catalogue, tmp_path: Path, method: str
+) -> None:
+    seed(tmp_path)
+    actor = reviewer(tmp_path, clearance=Classification.PUBLIC)
+    operation = _naming(tmp_path, method, actor)
+    operation()  # The first use of a store sends the store's own checks too.
+    intact = _refusal(tmp_path, operation)
+    _damage_body(catalogue, tmp_path, h._SOURCE_FACT_ID)
+    assert _refusal(tmp_path, operation) == intact
+
+
+@pytest.mark.parametrize("method", ["propose", "read", "accept", "reject"])
+def test_a_damaged_source_the_caller_may_read_still_fails_the_operation(
+    catalogue: Catalogue, tmp_path: Path, method: str
+) -> None:
+    seed(tmp_path)
+    operation = _naming(tmp_path, method, reviewer(tmp_path))
+    _damage_body(catalogue, tmp_path, h._SOURCE_FACT_ID)
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        operation()
+
+
+def _damage_reason(
+    catalogue: Catalogue, path: Path, whose: str, *proposals: UUID
+) -> None:
+    """The stored reason of each proposal, or of its rejection, no longer
+    valid UTF-8."""
+    table = {
+        "proposal": "memory_proposals",
+        "rejection": "memory_proposal_decisions",
+    }[whose]
+    with h._tampered(catalogue, path, "data") as connection:
+        for identity in proposals:
+            changed = connection.execute(
+                f"UPDATE {table} SET reason = ? WHERE proposal_id = ?",
+                (b"\xff", str(identity)),
+            )
+            assert changed.rowcount == 1
+
+
+def _rejected(path: Path, p: Any) -> None:
+    command = api().RejectProposal(p.scope, p.proposal_id, "No")
+    assert isinstance(invoke(service(path), "reject", command), Committed)
+
+
+@pytest.mark.parametrize("whose", ["proposal", "rejection"])
+@pytest.mark.parametrize("method", ["propose", "read", "list", "accept", "reject"])
+def test_damage_to_a_reason_the_caller_may_not_read_is_not_told(
+    catalogue: Catalogue, tmp_path: Path, method: str, whose: str
+) -> None:
+    """``propose`` names the hidden proposal's ID with a source of its own."""
+    seed(tmp_path)
+    p, own = proposal(), uuid4()
+    assert isinstance(invoke(service(tmp_path), "propose", p), Committed)
+    _rejected(tmp_path, p)
+    actor = reviewer(tmp_path, clearance=Classification.PUBLIC)
+    h._insert_fact_row(tmp_path, own, classification=Classification.PUBLIC)
+    command = {
+        "propose": replace(p, source_fact_id=own),
+        "read": api().ReadProposal(p.scope, p.proposal_id),
+        "list": api().ListProposals(p.scope, after=p.proposal_id),
+        "accept": accept(p),
+        "reject": api().RejectProposal(p.scope, p.proposal_id, "No"),
+    }[method]
+    key = uuid4()
+
+    def operation() -> Any:
+        return invoke(service(tmp_path), method, command, key=key, actor=actor)
+
+    operation()  # The first use of a store sends the store's own checks too.
+    intact = _refusal(tmp_path, operation)
+    _damage_reason(catalogue, tmp_path, whose, p.proposal_id)
+    assert _refusal(tmp_path, operation) == intact
+
+
+@pytest.mark.parametrize("whose", ["proposal", "rejection"])
+@pytest.mark.parametrize("method", ["read", "accept", "reject"])
+def test_a_damaged_reason_the_caller_may_read_still_fails_the_operation(
+    catalogue: Catalogue, tmp_path: Path, method: str, whose: str
+) -> None:
+    seed(tmp_path)
+    p = proposal()
+    assert isinstance(invoke(service(tmp_path), "propose", p), Committed)
+    _rejected(tmp_path, p)
+    _damage_reason(catalogue, tmp_path, whose, p.proposal_id)
+    command = {
+        "read": api().ReadProposal(p.scope, p.proposal_id),
+        "accept": accept(p),
+        "reject": api().RejectProposal(p.scope, p.proposal_id, "No"),
+    }[method]
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        invoke(service(tmp_path), method, command, actor=reviewer(tmp_path))
+
+
+def _listed(path: Path, count: int, source: UUID, *, first: int = 1) -> list[UUID]:
+    """That many rejected proposals of ``source``, in the list's order, with
+    room between their IDs."""
+    found = []
+    for n in range(count):
+        p = replace(
+            proposal(), proposal_id=UUID(int=first + 2 * n), source_fact_id=source
+        )
+        assert isinstance(invoke(service(path), "propose", p), Committed)
+        _rejected(path, p)
+        found.append(p.proposal_id)
+    return found
+
+
+@pytest.mark.parametrize("whose", ["proposal", "rejection"])
+def test_a_list_counts_the_damaged_proposals_and_pages_past_them(
+    catalogue: Catalogue, tmp_path: Path, whose: str
+) -> None:
+    seed(tmp_path)
+    ids = _listed(tmp_path, 5, h._SOURCE_FACT_ID)
+    s, actor = service(tmp_path), reviewer(tmp_path)
+    s._logger = logger = Mock()
+
+    def pages(limit: int) -> list[Any]:
+        found: list[Any] = []
+        after = None
+        while not found or after is not None:
+            command = api().ListProposals(h._SOURCE_SCOPE, limit=limit, after=after)
+            found.append(invoke(s, "list", command, actor=actor))
+            after = found[-1].next_cursor
+        return found
+
+    (whole,) = pages(5)
+    assert whole.unreadable == 0
+    assert logger.mock_calls == []
+    # In the middle, side by side, and the last.
+    _damage_reason(catalogue, tmp_path, whose, ids[1], ids[2], ids[4])
+    (page,) = pages(5)
+    assert page.items == (whole.items[0], whole.items[3])
+    assert (page.unreadable, page.next_cursor) == (3, None)
+    paged = pages(1)
+    assert [item for page in paged for item in page.items] == list(page.items)
+    assert [page.unreadable for page in paged] == [0, 1, 1, 0, 1]
+    assert [page.next_cursor for page in paged] == [*ids[:4], None]
+    # The operator is told which, once each: never for the row beyond a page.
+    told = [
+        (
+            (LogEvent.PROPOSAL_REASON_UNREADABLE,),
+            {
+                "level": logging.WARNING,
+                "transport": None,
+                "correlation_id": h._CORRELATION_ID,
+                "proposal_id": identity,
+            },
+        )
+        for identity in (ids[1], ids[2], ids[4])
+    ]
+    assert logger.emit.call_args_list == told * 2
+    assert [(len(p.items), p.unreadable) for p in pages(2)] == [(1, 1), (1, 1), (0, 1)]
+    assert logger.emit.call_args_list == told * 3
+
+
+@pytest.mark.parametrize("whose", ["proposal", "rejection"])
+def test_a_list_tells_nothing_of_damage_the_caller_may_not_read(
+    catalogue: Catalogue, tmp_path: Path, whose: str
+) -> None:
+    """Hidden proposals lie between, before and after those it may read."""
+    seed(tmp_path)
+    public = uuid4()
+    h._insert_fact_row(tmp_path, public, classification=Classification.PUBLIC)
+    hidden = _listed(tmp_path, 4, h._SOURCE_FACT_ID, first=1)
+    shown = _listed(tmp_path, 3, public, first=2)
+    s = service(tmp_path)
+    s._logger = logger = Mock()
+    actor = reviewer(tmp_path, clearance=Classification.PUBLIC)
+
+    def operations() -> list[tuple[object, ...]]:
+        return [
+            _answer(
+                tmp_path,
+                lambda limit=limit, after=after: invoke(  # type: ignore[misc]
+                    s,
+                    "list",
+                    api().ListProposals(h._SOURCE_SCOPE, limit=limit, after=after),
+                    actor=actor,
+                ),
+            )
+            for limit, after in ((1, None), (1, shown[0]), (2, None), (50, None))
+        ]
+
+    operations()  # The first use of a store sends the store's own checks too.
+    intact = operations()
+    assert [answer[0].next_cursor for answer in intact] == [  # type: ignore[attr-defined]
+        shown[0],
+        shown[1],
+        shown[1],
+        None,
+    ]
+    _damage_reason(catalogue, tmp_path, whose, *hidden)
+    assert operations() == intact
+    assert logger.mock_calls == []
+
+
+def test_a_list_and_its_pages_show_a_proposal_whose_source_is_damaged(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """A proposal holds nothing of its source's body, so none is left out."""
+    seed(tmp_path)
+    other = uuid4()
+    h._insert_fact_row(tmp_path, other)
+    s, actor = service(tmp_path), reviewer(tmp_path)
+    for source in (h._SOURCE_FACT_ID, other, h._SOURCE_FACT_ID):
+        p = replace(proposal(), source_fact_id=source)
+        assert isinstance(invoke(s, "propose", p), Committed)
+    whole = invoke(s, "list", api().ListProposals(p.scope), actor=actor)
+    assert len(whole.items) == 3
+    _damage_body(catalogue, tmp_path, h._SOURCE_FACT_ID)
+    assert invoke(s, "list", api().ListProposals(p.scope), actor=actor) == whole
+    paged, after = [], None
+    for _ in whole.items:
+        command = api().ListProposals(p.scope, limit=1, after=after)
+        page = invoke(s, "list", command, actor=actor)
+        paged.extend(page.items)
+        after = page.next_cursor
+    assert tuple(paged) == whole.items and after is None

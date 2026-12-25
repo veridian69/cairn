@@ -36,7 +36,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
@@ -625,8 +625,9 @@ class CairnAuthority:
             # The fresh-write rules, here for the screen's first reason: a
             # replay never runs this callback, so the retry of a write
             # committed before the rules existed is served from its record.
-            unreadable = _unreadable_write_failure(command, effective_at)
+            unreadable = _unreadable_write_failure(command, effective_at, descriptors)
             if unreadable is not None:
+                reason, field_path = unreadable
                 raise _denial(
                     FailureCode.INVALID_REQUEST,
                     _INVALID_REQUEST_MESSAGE,
@@ -637,16 +638,10 @@ class CairnAuthority:
                     action_kind=ActionKind.DATA,
                     action_code=_INGEST,
                     requested_scope=scope,
-                    reason_code=unreadable,
+                    reason_code=reason,
                     # The reason restates the caller's own request, and is
                     # reached only after its write grant held.
-                    detail=FailureDetail(
-                        policy="",
-                        rule=unreadable,
-                        field_path=(
-                            "facts" if unreadable == "invalid_body" else "observed_at"
-                        ),
-                    ),
+                    detail=FailureDetail(policy="", rule=reason, field_path=field_path),
                 )
             finding = _screen_ingest_payload(command, self._screen, descriptors)
             if finding is not None:
@@ -767,8 +762,12 @@ class CairnAuthority:
                     value.fact_ids,
                 )
 
+        bodies = {
+            fact.fact_id: hashlib.sha256(fact.body.encode()).digest() for fact in facts
+        }
         keys = _fact_keys(
             facts,
+            bodies,
             dict(_descriptor_digests(fact_ids, descriptors)),
             {
                 item.replacement: tuple(sorted(item.command.fact_ids, key=str))
@@ -792,6 +791,9 @@ class CairnAuthority:
                 stored_keys.update(
                     _fact_keys(
                         _load_sources(transaction.query, value.fact_ids).values(),
+                        _body_digests(
+                            transaction.query, value.fact_ids, bodies.values()
+                        ),
                         stored_digests,
                         dict(value.supersessions)
                         if isinstance(value, SupersedingIngested)
@@ -928,6 +930,7 @@ class CairnAuthority:
                         _AUTHORISATION_DENIED_MESSAGE,
                         _promote_fingerprint(command),
                     )
+                sources = _with_bodies(fetch, sources)
                 if _heterogeneous_batch(command.fact_ids, sources):
                     # A heterogeneous batch may span two realms, so there is no
                     # single realm the event could honestly name.
@@ -1853,15 +1856,16 @@ def _revalidate(
 
 @dataclass(frozen=True, slots=True)
 class _SourceFact:
-    """A fact as stored, rebuilt for promotion to derive from."""
+    """A fact as stored. Judging what the actor may do needs no body."""
 
     fact_id: UUID
     scope: Scope
-    body: str
     trust: TrustClass
     classification: Classification
     valid_from: datetime | None
     valid_to: datetime | None
+    # Empty, which no stored body is, until ``_with_bodies`` reads it.
+    body: str = ""
     # No invalidation flag: it would be read before the writer gate is taken
     # and so could only ever be stale. _revalidate_promotion reads it inside
     # the transaction, which is the only place the answer is authoritative.
@@ -1919,7 +1923,7 @@ def _load_sources(fetch: _Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, _Sour
     # constraining meaning, so those are the two that need reading guards.
     placeholders = ",".join("?" * len(fact_ids))
     rows = fetch(
-        "SELECT fact_id, realm_id, scope_segments, body, trust, classification, "
+        "SELECT fact_id, realm_id, scope_segments, trust, classification, "
         f"valid_from, valid_to FROM facts WHERE fact_id IN ({placeholders})",
         [str(fact_id) for fact_id in fact_ids],
     )
@@ -1929,22 +1933,59 @@ def _load_sources(fetch: _Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, _Sour
             fact_id,
             realm_id,
             scope_segments,
-            body,
             trust,
             classification,
             valid_from,
             valid_to,
-        ) = cast(tuple[str, str, str, str, str, str, str | None, str | None], row)
+        ) = cast(tuple[str, str, str, str, str, str | None, str | None], row)
         sources[UUID(fact_id)] = _SourceFact(
             fact_id=UUID(fact_id),
             scope=_stored_scope(realm_id, scope_segments),
-            body=body,
             trust=TrustClass(trust),
             classification=Classification(classification),
             valid_from=None if valid_from is None else _stored_timestamp(valid_from),
             valid_to=None if valid_to is None else _stored_timestamp(valid_to),
         )
     return sources
+
+
+def _with_bodies(
+    fetch: _Fetch, sources: dict[UUID, _SourceFact]
+) -> dict[UUID, _SourceFact]:
+    """``sources`` with their bodies. One that is not valid UTF-8 fails the
+    read, which tells that its fact exists: call this only once the actor may
+    know that of every fact in ``sources``."""
+    placeholders = ",".join("?" * len(sources))
+    rows = fetch(
+        f"SELECT fact_id, body FROM facts WHERE fact_id IN ({placeholders})",
+        [str(fact_id) for fact_id in sources],
+    )
+    bodies = {UUID(cast(str, row[0])): cast(str, row[1]) for row in rows}
+    return {
+        fact_id: replace(source, body=bodies[fact_id])
+        for fact_id, source in sources.items()
+    }
+
+
+def _body_digests(
+    fetch: _Fetch, fact_ids: tuple[UUID, ...], drafts: Collection[bytes]
+) -> dict[UUID, bytes]:
+    """The SHA-256 of each stored body, or, where that is none of ``drafts``,
+    the one kept in ``cairn.text_hashes``. So a body damaged since it was
+    written changes no index, and fails no replay."""
+    placeholders = ",".join("?" * len(fact_ids))
+    rows = fetch(
+        "SELECT f.fact_id, cairn.octets(sha256(f.body)), k.sha256 FROM facts AS f "
+        "LEFT JOIN text_hashes AS k ON k.fact_id = f.fact_id AND k.text = 'body' "
+        f"WHERE f.fact_id IN ({placeholders})",
+        [str(fact_id) for fact_id in fact_ids],
+    )
+    return {
+        UUID(fact_id): stored if stored in drafts or kept is None else kept
+        for fact_id, stored, kept in cast(
+            tuple[tuple[str, bytes, bytes | None], ...], rows
+        )
+    }
 
 
 class _GrantCache:
@@ -3157,6 +3198,18 @@ def _ingest_screened_fields(
         yield f"facts[{index}].body", draft.body
     # Descriptors are caller text like bodies, screened whole,
     # each string under its own path.
+    yield from _descriptor_fields(descriptors)
+    if command.metadata is not None:
+        yield "metadata", command.metadata
+        yield from _metadata_members(command.metadata)
+    if command.evidence_payload is not None:
+        yield "evidence_payload", command.evidence_payload.decode("utf-8", "replace")
+
+
+def _descriptor_fields(
+    descriptors: tuple[Descriptors | None, ...],
+) -> Iterator[tuple[str, str]]:
+    """Every descriptor string with its field path."""
     for index, entry in enumerate(descriptors):
         if entry is None:
             continue
@@ -3166,11 +3219,6 @@ def _ingest_screened_fields(
             yield f"facts[{index}].questions[{position}]", question
         for position, identifier in enumerate(entry.identifiers):
             yield f"facts[{index}].identifiers[{position}]", identifier
-    if command.metadata is not None:
-        yield "metadata", command.metadata
-        yield from _metadata_members(command.metadata)
-    if command.evidence_payload is not None:
-        yield "evidence_payload", command.evidence_payload.decode("utf-8", "replace")
 
 
 def _metadata_members(canonical: str) -> Iterator[tuple[str, str]]:
@@ -3630,7 +3678,7 @@ def validate_ingest_payload(
     placeholder = UUID("00000000-0000-4000-8000-000000000000")
     unreadable = _unreadable_write_failure(command, effective_at)
     if unreadable is not None:
-        raise CustodyValueError(unreadable)
+        raise CustodyValueError(unreadable[0])
     _ingest_records(
         actor,
         command,
@@ -3705,8 +3753,8 @@ def _ingest_records(
 # A day's grace for a wrong clock or time zone. Past it, an observation
 # dated in the future would head every newest-first ordering for good.
 _OBSERVED_AT_GRACE = timedelta(days=1)
-# C0 and C1 controls a fact has no use for; tab, line feed and carriage
-# return are ordinary text. U+0000 is kept: stores are built to hold it
+# DEL and the C0 and C1 controls a fact has no use for; tab, line feed and
+# carriage return are ordinary text. U+0000 is kept: stores are built to hold it
 # (Operator's ruling, 9 December 2026). U+202D and U+202E override the direction
 # of the text after them, so a reader sees other than what is stored; the
 # marks, embeddings and isolates mixed-direction text needs are not refused.
@@ -3721,15 +3769,21 @@ _BLANK_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cc", "Cf"})
 
 
 def _unreadable_write_failure(
-    command: IngestAssertion, effective_at: datetime
-) -> str | None:
-    """Fresh-write rules a stored row is not held to (v2.0.2): a body must
-    say something and carry no terminal control or direction override, and
-    an observation cannot be dated more than a day ahead. They are not in
-    ``FactRecord`` because records are rebuilt from stored rows, and a fact
-    stored before the rule must still read back; and ingest applies them
-    inside its mutation callback, which a replay never enters, so the retry
-    of a write committed before the rule still returns its receipt."""
+    command: IngestAssertion,
+    effective_at: datetime,
+    descriptors: tuple[Descriptors | None, ...] = (),
+) -> tuple[str, str] | None:
+    """The reason and field path of the first fresh-write rule broken. A
+    stored row is not held to these rules: a body must say something and
+    carry no terminal control or direction override, an observation cannot
+    be dated more than a day ahead, and a descriptor may carry none of the
+    characters a body may not. A blank descriptor is allowed: it is an
+    optional search key, not a claim. The rules are not in ``FactRecord`` or
+    the descriptors' ``shape_failure`` because those also judge stored rows,
+    and a fact stored before the rule must still read back; and ingest
+    applies them inside its mutation callback, which a replay never enters,
+    so the retry of a write committed before the rule still returns its
+    receipt."""
     for draft in command.facts:
         body = draft.body
         if type(body) is str and (
@@ -3739,12 +3793,15 @@ def _unreadable_write_failure(
                 for character in body
             )
         ):
-            return "invalid_body"
+            return "invalid_body", "facts"
     observed_at = _observation_instant(command.observed_at)
     # A difference of two instants cannot overflow; a sum near the last
     # representable one can.
     if observed_at is not None and observed_at - effective_at > _OBSERVED_AT_GRACE:
-        return "invalid_validity"
+        return "invalid_validity", "observed_at"
+    for field_path, text in _descriptor_fields(descriptors):
+        if _UNREADABLE.search(text) is not None:
+            return "invalid_descriptor_text", field_path
     return None
 
 
@@ -3905,21 +3962,22 @@ def _descriptor_digests(
     )
 
 
-# What tells one fact of a batch from another: its body, its validity, the
+# What tells one fact of a batch from another: its body's SHA-256, its validity, the
 # digest of its descriptors and the facts it superseded.
 type _FactKey = tuple[
-    str, datetime | None, datetime | None, str | None, tuple[UUID, ...]
+    bytes, datetime | None, datetime | None, str | None, tuple[UUID, ...]
 ]
 
 
 def _fact_keys(
     facts: Iterable[FactRecord | _SourceFact],
+    bodies: dict[UUID, bytes],
     digests: dict[UUID, str],
     superseded: dict[UUID, tuple[UUID, ...]],
 ) -> dict[UUID, _FactKey]:
     return {
         fact.fact_id: (
-            fact.body,
+            bodies[fact.fact_id],
             fact.valid_from,
             fact.valid_to,
             digests.get(fact.fact_id),

@@ -2170,7 +2170,12 @@ class _StagedSource:
         self.meanwhile = meanwhile
 
     def prepare_evidence(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        *,
+        queue: bool = True,
     ) -> object:
         return query, partition_keys
 

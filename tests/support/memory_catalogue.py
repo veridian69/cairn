@@ -27,6 +27,7 @@ real-work demo.
 
 from __future__ import annotations
 
+import inspect
 import types
 from collections.abc import Callable, Iterator
 from datetime import datetime
@@ -195,6 +196,13 @@ def _codes(code: types.CodeType) -> Iterator[types.CodeType]:
 
 def _function(value: object) -> types.FunctionType | None:
     while not isinstance(value, types.FunctionType):
+        # Only what the object really has. ``unittest.mock.call`` answers any
+        # name with a new object, a chain without an end that fills the memory.
+        if not any(
+            inspect.getattr_static(value, name, None) is not None
+            for name in ("__wrapped__", "_get_wrapped_function")
+        ):
+            return None
         wrapped = (
             getattr(value, "__wrapped__", None)
             or getattr(value, "_get_wrapped_function", lambda: None)()

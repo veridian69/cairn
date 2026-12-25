@@ -371,7 +371,7 @@ def restore_pg_bundle(
 ) -> PgRestoreResult:
     """Restore to a dedicated empty PostgreSQL database.
 
-    A bundle with a fact body or invalidation reason that is not valid UTF-8
+    A bundle with a fact body or a stored reason that is not valid UTF-8
     is refused as ``stored_text_unreadable``, once loaded and before
     activation. ``accept_unreadable_texts`` accepts that finding and no
     other: everything is restored and the result counts them.
@@ -1246,7 +1246,9 @@ def _control(login: PgLogin, *, settlement: bool = False) -> Iterator[Connection
         if settlement:
             control.deadline = monotonic() + _PROBE_TIMEOUT_S
         control.execute("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
-        control.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+        control.execute(
+            "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL jit = off"
+        )
         yield control
     finally:
         with _preserve_interrupt():

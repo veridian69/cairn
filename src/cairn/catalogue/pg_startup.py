@@ -143,7 +143,8 @@ EXTENSION: Final = "vector"
 # list and the isolation and access mode of its BEGIN), with the value; None
 # where it pins more than one value (by kind of transaction, by
 # configuration or, for the path, by where pgvector is), so that any
-# default for it differs from a pin.
+# default for it differs from a pin. The store turns jit off too; it is not
+# listed, because a stored default for it changes no result and refuses nothing.
 PINNED_ROLE_DEFAULTS: Final[dict[str, str | None]] = {
     "search_path": None,
     "synchronous_commit": "on",
@@ -162,6 +163,7 @@ _SET_SEARCH_PATH: Final = "SET LOCAL search_path = pg_catalog, pg_temp"
 _SET_STATEMENT_TIMEOUT: Final = "SET LOCAL statement_timeout = 30000"
 _SET_LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = 5000"
 _SET_IDLE_TIMEOUT: Final = "SET LOCAL idle_in_transaction_session_timeout = 30000"
+_SET_JIT: Final = "SET LOCAL jit = off"
 _IDENTITY: Final = "SELECT session_user::pg_catalog.text, current_user::pg_catalog.text"
 _IN_ROLES: Final = (
     "::pg_catalog.text OPERATOR(pg_catalog.=) ANY (%(roles)s::pg_catalog.text[])"
@@ -332,6 +334,7 @@ STARTUP_STATEMENTS: Final = (
     _SET_STATEMENT_TIMEOUT,
     _SET_LOCK_TIMEOUT,
     _SET_IDLE_TIMEOUT,
+    _SET_JIT,
     _IDENTITY,
     _ROLES,
     _MEMBERSHIPS,
@@ -348,7 +351,7 @@ STARTUP_STATEMENTS: Final = (
     _ACTIVATION,
     _INSTANCE,
 )
-_OPENING: Final = STARTUP_STATEMENTS[:5]
+_OPENING: Final = STARTUP_STATEMENTS[:6]
 
 type Connection = psycopg.Connection[Any]
 
@@ -444,6 +447,10 @@ def _judge(
         return "catalogue_not_migrated"
     digest, current = pinned_definition(raw, packaged.definition_digest)
     if not current:
+        # Not read, or no connection left that could tell a newer catalogue
+        # from drift.
+        if digest.unread or raw.closed:
+            raise LeaseError("data_unavailable")
         return _not_current(raw, roles, packaged, digest.value)
     if _row(raw, _UNGRANTED, _step_grants(roles.app, packaged))[0]:
         return "catalogue_schema_behind"

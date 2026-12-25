@@ -3,7 +3,9 @@
 Add `--garden-config /absolute/path/garden.json` to a new installation; the
 installer makes Docker installations only, on Linux. Garden becomes part of
 the named installation's `status`, `resume`, `rollback` and `blitz` lifecycle.
-This option does not adopt an existing Garden installation.
+This option does not adopt an existing Garden installation; from v3.5.0,
+`garden-add` can take over the data of one from its `garden-backup` archive, see
+[Move Garden to a new installation](#move-garden-to-a-new-installation).
 **Garden is not supported on macOS**, and neither is the installer. The
 installer's native mode, which built Garden on the host, was removed in v3.0.0;
 see
@@ -82,6 +84,10 @@ classification. Preserve any required job/run scope segments. Participants share
 one Garden room; addressed messages route attention, they are not private rooms.
 An OpenCode participant name denotes that participant's OpenCode plugin identity, not a model-family
 identity: choose the real participant name for the agent running there.
+
+A participant name has 1 to 56 lower-case letters, digits and hyphens, and starts
+and ends with a letter or digit; Cairn or Garden refuses any other. From v3.5.0,
+the installer refuses such a name when it reads the configuration.
 
 The expiry is intentional. Resume checks existing credentials and permissions;
 it does not extend expiry, undo revocation or mint replacement credentials behind
@@ -238,6 +244,23 @@ restarts Cairn to attach Garden; the command announces the outage and asks for
 confirmation (`--yes` confirms without a prompt). The result prints the
 participant bundle directory, as a fresh install does.
 
+From v3.5.0, `garden-add` refuses participants whose names Cairn already knows
+from elsewhere, usually from the Garden of the installation a restored backup
+came from. Nothing is changed. Bring that Garden back with `--garden-backup`, as
+[Move Garden to a new installation](#move-garden-to-a-new-installation) shows,
+or use other names for an empty one. Participants of a Garden that was removed
+from this installation can be added again as before. To read the names, Cairn's
+PostgreSQL container must be running; if it is not, run `resume` first.
+
+Cairn also refuses a credential to a participant who holds a live grant in a realm
+that the installation's administrator does not manage. This shows only while the
+add runs, as HTTP 403 from `/v1/issue-credential`. Every such grant has to be
+revoked, with that realm's `realm_id`, by whoever issued it or by an administrator
+with `grant-manage` at the root of that realm. This ends the participant's access
+there, so do it only if nothing else uses the grant. Then run `resume`, before the
+configuration's `expires_at`. An add with `--garden-backup` can be given up with
+`garden-remove` instead; a plain one cannot.
+
 The optional `stream` setting, `{"max_age": "168h", "max_bytes": 1073741824}`,
 limits how long and how much Garden keeps. `max_age` is `"0"`, which sets no
 limit, or at least `5m`: Garden cannot start with a shorter one, so the
@@ -284,8 +307,8 @@ Cairn and Garden stay at the recorded release.
 `resume` reads the settings from the kept stream itself, so it does not matter
 whether the first installation was ever verified. It then corrects the add and
 finishes it. With `--garden-config`, a `stream` that differs from the kept
-settings is refused and nothing is changed. Leave out `stream`, or leave out
-the file.
+settings is refused, and Garden's data and stream settings stay as they are.
+Leave out `stream`, or leave out the file.
 
 An older installer also accepted a `max_age` shorter than `5m`. Garden then
 never starts and has no stream, so there is no setting to keep. Correct
@@ -294,7 +317,10 @@ from a checkout of its own as above: run the same `resume` command and add
 `--garden-config` with the corrected file.
 
 `resume` first checks in Garden's data that no stream exists, and refuses if it
-cannot read the data. Only `stream` may differ from the recorded configuration;
+cannot read the data. The check runs in the Cairn image, so `resume` first
+rebuilds that image if it was pruned. Such a build happens after the options
+are checked as far as possible without the data, and only if the installation's
+recorded volumes are there. The image stays if the check then leads to a refusal. Only `stream` may differ from the recorded configuration;
 without `stream`, the add gets the values `garden-add` sets. Without
 `--garden-config`, `resume` refuses and names this command.
 
@@ -387,10 +413,11 @@ same way, and leaves Garden stopped.
 For Docker installations made before this release, Cairn stays at
 the release it was installed from, which serves only `/memory/v1`, and this
 installer does not upgrade an existing installation. Keep Garden on a release before memory v2,
-where `garden-upgrade` works as before, or create a new installation from this
-release; the installer does not move Cairn's catalogue or Garden's data into
-it. There is no supported in-place cutover
-for an existing installation yet.
+where `garden-upgrade` works as before, or make a new installation from a
+backup: `install --restore-from` moves Cairn's catalogue and, from v3.5.0,
+`garden-add --garden-backup` moves Garden's data. See
+[Move Garden to a new installation](#move-garden-to-a-new-installation). There
+is no in-place cutover for an existing installation.
 
 ### Back up Garden
 
@@ -408,6 +435,117 @@ snapshot label is the installation name with everything except `a-z` and `0-9`
 removed (lower-cased), and must be 1 to 16 characters, so `team-1` becomes
 `team1`. Backup needs Garden 0.8.0 or later.
 
+### Move Garden to a new installation
+
+A guided installation reaches a newer Cairn by backup, `blitz` and
+`install --restore-from`. From v3.5.0, `garden-add --garden-backup` then brings
+its Garden back from a `garden-backup` archive. The whole sequence, for an
+installation named `team`:
+
+1. Let the participants finish; what they send after the next step is lost.
+   With the old checkout, back up Garden outside the installation's directory:
+
+   ```sh
+   ./cairn-install garden-backup --name team --output /safe/garden
+   ```
+
+2. Optional, and the stricter way: revoke the participants' credentials before
+   Cairn's own backup is taken, so that no old token works afterwards. Garden
+   is gone from the old installation then.
+
+   ```sh
+   ./cairn-install garden-remove --name team --yes
+   ```
+
+   This revokes only what this installation issued. If it was itself made this
+   way, tokens from the installation before it are still valid: list and revoke
+   them too, as [Remove Garden only](#remove-garden-only) shows, before you take
+   Cairn's backup.
+
+3. [Back up Cairn](backup-restore.md#in-a-guided-installation), and copy and
+   check the bundle, then remove the old installation, as
+   [Replace a damaged installation on the same host](guided-installation.md#replace-a-damaged-installation-on-the-same-host)
+   describes. `blitz` deletes Garden's and Cairn's data: go on only
+   with the archive, its `.sha256` file and the bundle in place.
+
+   ```sh
+   ./cairn-install blitz --name team
+   ```
+
+4. With the new checkout, v3.5.0 or later, install from the bundle and add
+   Garden from the archive:
+
+   ```sh
+   ./cairn-install install --name team --restore-from /safe/cairn-backup-INSTANCE-TIME \
+     --attest-trusted-source
+   ./cairn-install garden-add --name team --garden-config "$HOME/garden-tls/garden.json" \
+     --garden-backup /safe/garden/garden-backup-STAMP.tar
+   ```
+
+   If the bundle holds more than one realm, add `--restore-realm local` to
+   `install`: Garden can only be added to an installation recovered in `local`.
+
+`garden.json` must name the archive's participants, all of them and no others,
+and its `scope` and `classification`, and have an `expires_at` in the future.
+Leave out `stream`: the messages keep the settings they were stored with, and
+others are refused. Keep the `endpoint` if the agents are to go on without a
+change. Participants can be changed later with `garden-remove` and
+`garden-add`, which keep Garden's data.
+
+- Kept: messages, participants' names, read positions, stream settings, and the
+  tokens agents already have, unless step 2 revoked them.
+- Issued again: a credential and grant for each participant, and the participant
+  bundles. TLS files come from `garden.json`.
+- Lost: messages sent after step 1, earlier Garden releases and cold copies, and
+  the list of earlier backups.
+
+**A later `garden-remove` does not revoke the old installation's credentials.**
+It revokes those `garden-add` issued. The old ones came with Cairn's bundle and
+stay valid until they expire: they read and write memories in Garden's scope,
+and reach a Garden that has the same participants. This includes a credential
+whose grant was revoked but which was not revoked itself: the grant `garden-add`
+issues belongs to the participant, not to one credential, so the old token works
+again. To end a credential earlier, use step 2, or list and revoke it as
+[Remove Garden only](#remove-garden-only) shows.
+
+The installer copies the archive into the installation's directory, checks the
+copy before anything is recorded, and loads Garden's data from it; it deletes
+the copy when the data is loaded. This needs free space there of twice the
+archive's size, and the archive's size again in Docker's volume, which is not
+checked. A refused archive leaves Cairn running without a Garden
+(`garden_backup_refused`). It must be unchanged, complete and owned by you with
+mode `0600`, with its `.sha256` file, also yours, beside it. Its Garden must
+belong to this Cairn instance and be release 0.8.0 or later, but not later than
+the Cairn checkout. The restored Cairn must hold the participants' principals,
+so the bundle has to be from after that Garden was added. An installation that
+still has the data of a removed Garden refuses an archive.
+
+If `garden-add` is interrupted, run `resume --name team`; the archive itself is
+no longer needed. To give up instead, run `garden-remove --name team`, which
+accepts such an unfinished add at any point, revokes what it issued and leaves
+Cairn as it was. The same helps if `resume` cannot go on, for example because a
+one-time credential was lost (`needs_credential_recovery`) or the TLS key was
+renewed meanwhile.
+
+After that, `garden-add` can start again. If the archive's data had already been
+loaded, `garden-remove` keeps it, and `garden-add` then refuses an archive:
+leave out `--garden-backup` to use the loaded data, which needs no archive. To
+load an archive instead, delete that data by running
+`garden-remove --name team --delete-data` in the first place, or afterwards by
+adding Garden without `--garden-backup` and removing it with `--delete-data`.
+
+To go back to the earlier release, keep its checkout, its bundle and its Garden
+archive: a bundle or archive from the newer release is refused there. Remove
+the new installation with `blitz` and repeat step 4 with the newer installer
+and the earlier files, adding `--source /path/to/old/cairn-checkout` to
+`install`; `garden-add` takes the checkout from the record. Everything written
+since those backups is lost.
+
+Afterwards, keep using the newer checkout's `cairn-install` for this
+installation. The v3.4.0 installer cannot handle a Garden added from an archive:
+its `resume` fails with HTTP 400 and marks the installation failed, and its
+`garden-remove` followed by its `garden-add` leaves only `blitz`.
+
 ### Remove Garden only
 
 ```sh
@@ -419,6 +557,61 @@ removed (lower-cased), and must be 1 to 16 characters, so `team-1` becomes
 Garden runtime and verifies Cairn again; distributed participant tokens stop
 working. Garden's data is kept unless `--delete-data` is given. Cairn and its
 catalogue are untouched; `garden-add` can add Garden again later.
+
+Cairn's catalogue decides what there is to revoke, so an interrupted
+`garden-remove` can be repeated, and something you revoked by hand before is no
+obstacle. If the catalogue cannot be read, it stops before Garden is detached;
+run it again once Cairn's PostgreSQL container works.
+
+It does not revoke credentials another installation issued, which came with a
+restored bundle. To find those, list what Garden's participants still hold:
+
+```sh
+docker exec cairn-install-team-postgres-1 sh -c \
+  'PGPASSWORD="$(cat /run/secrets/postgres_password)" \
+   PGOPTIONS="-c default_transaction_read_only=on" \
+   exec psql -X -U postgres -d cairn -c "$1"' sh \
+  "SELECT label, 'credential' AS kind, credential_id AS id, c.created_at, expires_at
+     FROM cairn.credentials c JOIN cairn.principals USING (principal_id)
+    WHERE label LIKE 'garden-%' AND credential_id NOT IN
+          (SELECT credential_id FROM cairn.credential_revocations)
+   UNION ALL
+   SELECT label, 'grant', grant_id, g.created_at, expires_at
+     FROM cairn.grants g JOIN cairn.principals USING (principal_id)
+    WHERE label LIKE 'garden-%' AND grant_id NOT IN
+          (SELECT grant_id FROM cairn.grant_revocations)
+   ORDER BY 1, 4"
+```
+
+While Garden is installed, its own credentials are in the list; their IDs are
+`garden.agents.NAME.credential_id` and `grant_id` in the installation's
+`state.json`. Revoke one with the administrator's credential. For a grant, use
+`/v1/revoke-grant` and `grant_id`:
+
+```sh
+curl --disable --silent --show-error --fail-with-body --noproxy '*' \
+  --config "$HOME/.local/state/cairn-install/team/instance/credentials/curl.conf" \
+  --header 'Content-Type: application/json' \
+  --header "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+  --data '{"realm_id": "local", "credential_id": "ID", "reason_code": "garden_remove"}' \
+  http://127.0.0.1:8000/v1/revoke-credential
+```
+
+From v3.5.0, `garden-remove` also finds and revokes what an unfinished add with
+`--garden-backup` was issued without seeing the answer: Cairn's catalogue keeps the
+ID with the request. It refuses any other unfinished add; see
+[Recovery](#recovery). If Cairn refuses a revocation, `garden-remove` still removes Garden but
+ends with `garden_revocation_incomplete`. It names the ID, whether it is a
+credential or a grant, the participant, the principal and until when it is valid.
+All of these were issued by this installation, never by one a bundle came from.
+
+`status` shows the same under `garden_unrevoked`, and `status`, `resume` and
+`garden-add` end with that error until the matter is settled. Run `resume`, or
+`garden-remove` again while Garden is gone: both try again. If Cairn still
+refuses, revoke the ID as above and repeat. If that is refused with HTTP 403 too,
+the installation's own administrator may no longer revoke: use the credential of
+another administrator who may. An expired ID is revoked like any
+other, so an entry does not end by itself.
 
 ## Recovery and removal
 
@@ -433,7 +626,9 @@ network probe. `resume` freshly verifies both services and retained agent
 credentials. It uses the original pinned options and copied TLS material;
 passing changed options is refused. `rollback` stops/removes owned runtime
 resources while retaining Garden history, inbox state, credentials and config.
-Resume can recreate the owned runtime against that retained data.
+Resume can recreate the owned runtime against that retained data, and rebuilds
+images that were pruned; see
+[Inspect and resume](guided-installation.md#inspect-and-resume).
 Legacy `garden` snapshot/reset commands do not manage this Garden deployment.
 
 ### Recovery
@@ -447,11 +642,28 @@ operator decision rather than a retry:
   extends an authority window in place.
 - `needs_credential_recovery` (`Credential plaintext was not captured` or
   `Garden credential capture differs from enrolment`): the one-time credential
-  capture under `instance/garden/` is missing, altered or does not match the
-  enrolment receipt, so the participant's `agent.token` cannot be proved.
+  capture `instance/credentials/garden/NAME/issue.json` is missing, altered or
+  does not match the enrolment receipt, so the participant's `agent.token`
+  cannot be proved.
 
-There is no in-place re-issue path. Recover by starting the Garden lifecycle
-again with a corrected configuration:
+There is no in-place re-issue path. If Garden's installation or `garden-add` had
+finished, remove Garden and add it again with a corrected configuration, with a
+future `expires_at` and without `stream`:
+
+```sh
+./cairn-install garden-remove --name team --yes
+./cairn-install garden-add --name team --garden-config "$HOME/garden-tls/garden.json"
+```
+
+Cairn, Garden's messages and its read positions stay. The same participants get
+new credentials and grants: distribute the new participant bundles, as the
+previous tokens stop working. `garden-remove` refuses a credential file that
+was altered, rather than missing; restore the file first.
+
+If the installation or the add never finished, `garden-remove` cannot help,
+except for an add with `--garden-backup`; see
+[Move Garden to a new installation](#move-garden-to-a-new-installation). Start
+again:
 
 ```sh
 ./cairn-install rollback --name team --non-interactive
@@ -463,7 +675,8 @@ again with a corrected configuration:
 ```
 
 `blitz` deletes Garden history and inbox state along with Cairn's catalogue,
-and the reinstall enrols fresh principals, credentials and grants. Distribute
+and the reinstall enrols fresh principals, credentials and grants. If Cairn holds
+memories you need, back it up first. Distribute
 the new participant bundles; the previous tokens and profiles stop working.
 
 `blitz` is the destructive removal operation:

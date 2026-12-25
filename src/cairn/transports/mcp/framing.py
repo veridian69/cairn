@@ -69,7 +69,7 @@ from cairn.transports.v1.wire import (
 # The frame rejection is 400 because an admission refusal reaches the
 # caller as a JSON-RPC error object, and 400 is what the SDK itself gives
 # a frame it could not accept (``streamable_http.py:496``). REST's refined
-# 413 and 415 have no counterpart here.
+# 408, 413 and 415 have no counterpart here.
 FRAME_REJECTION_STATUS = 400
 AUTHENTICATION_DENIAL_STATUS = 401
 METHOD_REFUSAL_STATUS = 405

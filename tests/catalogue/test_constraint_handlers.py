@@ -223,16 +223,6 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "which the pool then discards",
         "bdc70af025d55b37",
     ),
-    _catalogue("proposal_verification.py", "verify_proposals"): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "135f9008fbca39d3",
-    ),
-    _catalogue("session_verification.py", "verify_sessions"): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "a88778fd079e115d",
-    ),
     _catalogue("transactions.py", "CatalogueTransactions.mutate_idempotent", 3): (
         "propagates",
         "the try encloses the commit alone; the handler re-raises what the "
@@ -264,7 +254,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "propagates",
         "the try checks coverage with the configured recipe after the custody "
         "snapshot closes. The handlers raise without touching a connection",
-        "1323e2816379c8c9",
+        "51333f856508b783",
     ),
     _catalogue("verification.py", "rebuild_scope_index_store"): (
         "propagates",
@@ -303,23 +293,30 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
     _catalogue("verification.py", "_verify_superseding_command", 2): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "3e2b60cd9570988a",
-    ),
-    _catalogue("verification.py", "_verify_descriptors", 2): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "568ba0c49b2f2ea5",
-    ),
-    _catalogue("verification.py", "_verify_derived_descriptors", 2): (
-        "propagates",
-        _PROPAGATES_VERIFIER,
-        "d6bb2a87c3777b9c",
+        "367bf09fb4ee4cca",
     ),
     _catalogue("verification.py", "_verify_migrations", 2): (
         "propagates",
         _PROPAGATES_VERIFIER,
-        "456eaf348b596d8e",
+        "dcc5faa96a35389e",
     ),
+    # Damage that a check has found goes before a read that did not finish.
+    _catalogue("verification.py", "_found_first"): (
+        "propagates",
+        _PROPAGATES_VERIFIER,
+        "d1033704bd11c3ed",
+    ),
+    # The session and the proposal phase.
+    **{
+        _catalogue("verification.py", "_verify_connection", ordinal): (
+            "propagates",
+            _PROPAGATES_VERIFIER,
+            digest,
+        )
+        for ordinal, digest in ((1, "ce76ceae25479f24"), (2, "201f30f58e4acf8d"))
+    },
+    # Each maps a timeout to catalogue_unavailable first, then raises the
+    # phase's code.
     **{
         _catalogue("verification.py", function): (
             "propagates",
@@ -327,39 +324,36 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
             digest,
         )
         for function, digest in {
-            "_verify_identity": "7fa5427908747962",
-            "_verify_audit": "127dd2fa688f806c",
-            "_verify_scope_projection": "be70fb5a85163de8",
-            "_verify_heads": "aaabd2ce3f738a66",
-            "_verify_idempotency": "1df1dc63545a4630",
-            "_verify_superseding_command": "0a3c69b68d88aba5",
-            "_verify_principals": "18804bd9adf27417",
-            "_verify_credentials": "8b01ee2b85e86606",
-            "_verify_grants": "8c5eb153963f29b7",
-            "_verify_credential_revocations": "31a468ef24c770de",
-            "_verify_grant_revocations": "f27347ca27beee9a",
-            "_verify_assertions": "f3630516afae3ef8",
-            "_verify_evidence_records": "eaf81f4fe89bc4c5",
-            "_verify_facts": "5967d18f6ebc56c4",
-            "_verify_invalidations": "e319564b9184d047",
+            "_verify_identity": "b3d82415bbd20641",
+            "_scope_projected": "84d09a09a0cdb2cc",
+            "_verify_heads": "1dda51747bd0f06b",
+            "_verify_superseding_command": "332dcd5db43707f5",
+            "_verify_principals": "094d91647a04732c",
+            "_verify_credentials": "6e8d464237aae06f",
+            "_verify_grants": "aa2fdcdbe6c56a00",
+            "_verify_credential_revocations": "c64285214d3f5285",
+            "_verify_grant_revocations": "901dcbcde5e36e84",
             # Recall v2's descriptor tables (slice S2), PostgreSQL only.
-            "_verify_descriptors": "393ccf0800f56590",
-            "_verify_derived_descriptors": "639064534a0972ec",
-            # PostgreSQL's custody reads (slice 5): each maps a timeout to
-            # catalogue_unavailable first, then raises the phase's code.
-            "_paged_evidence_outbox": "b220fde9161f21c9",
-            "_verify_attic_payloads": "38662ab9c227bff5",
+            "_verify_descriptors": "568ba0c49b2f2ea5",
+            "_verify_derived_descriptors": "d6bb2a87c3777b9c",
+            # PostgreSQL's custody reads (slice 5).
+            "_paged_evidence_outbox": "52b3e1ef8a469028",
+            "_verify_attic_payloads": "5192dfb387b0e3b4",
             "_verify_outbox_unique": "78f486744daf929c",
             "_verify_copies_agree": "f92c3f24367885e8",
             "_verify_custody_held": "9e11b0506c814793",
             "_verify_custody_batch": "88ad6252a4e5d321",
             "_verify_checkpoint": "f29965ba0973957e",
             "verify_written_checkpoint": "368b06f4de1150a4",
-            "_verify_text_hashes": "583bd53e92121318",
-            "_unreadable_texts": "12ba273dd588ae25",
-            "_verify_projection_outbox": "2f29196db3b709d5",
+            "_verify_text_hashes": "85273f2ec011d53a",
+            "_other_reasons": "8c9cd7fd3106cb76",
         }.items()
     },
+    _catalogue("verification.py", "_pages"): (
+        "propagates",
+        "the handler re-raises, or raises the caller's own finding for the read",
+        "e17b2cdc9f710ef6",
+    ),
     _catalogue("verification.py", "_rebuild_scope_index"): (
         "propagates",
         "each handler only raises: a VerificationError of the rebuild's "
@@ -404,7 +398,7 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "re-raises a statement the store refused unsent and returns the "
         "incomplete check for any other, sending nothing (the StoreFenced "
         "handler beside it raises catalogue_unavailable)",
-        "7938c0ca347583d1",
+        "59fc18e7553dbfff",
     ),
     _catalogue("verification.py", "_verify_index_coverage"): (
         "leaves",
@@ -743,7 +737,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 3, "leaves": 15, "propagates": 51, "row_decode": 2}
+    assert counts == {"attempt": 3, "leaves": 15, "propagates": 44, "row_decode": 2}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 
@@ -780,7 +774,7 @@ class _ExecuteBeforeRaise(ast.NodeTransformer):
 def test_a_statement_before_a_propagating_re_raise_unpins_it() -> None:
     path = "cairn/catalogue/verification.py"
     trees, sources = dict(_trees()), dict(_sources())
-    mutation = _ExecuteBeforeRaise("_verify_audit")
+    mutation = _ExecuteBeforeRaise("_verify_heads")
     mutation.visit(ast.parse(sources[path]))
     assert mutation.inserted == 1
     ((line, column),) = mutation.at
@@ -790,7 +784,7 @@ def test_a_statement_before_a_propagating_re_raise_unpins_it() -> None:
     trees[path] = ast.parse(sources[path])
     unpinned = _unpinned(trees, sources)
     assert [message.split(":")[0] for message in unpinned] == [
-        str(_catalogue("verification.py", "_verify_audit"))
+        str(_catalogue("verification.py", "_verify_heads"))
     ]
     assert "re-review its entry" in unpinned[0]
 
@@ -872,7 +866,7 @@ def test_a_try_moved_one_level_deeper_moves_its_multiline_string_digest() -> Non
 
 def test_a_comment_in_a_pinned_try_unpins_it() -> None:
     path = "cairn/catalogue/verification.py"
-    site = _catalogue("verification.py", "_verify_audit")
+    site = _catalogue("verification.py", "_verify_heads")
     trees, sources = dict(_trees()), dict(_sources())
     node = _found(trees)[site]
     lines = sources[path].splitlines(keepends=True)
@@ -1064,6 +1058,7 @@ def test_the_modules_defining_a_store_exception_are_refused_locally() -> None:
         if isinstance(node, ast.ClassDef) and node.name in _classes()
     }
     assert defining == {
+        "cairn.catalogue.paged_reads",
         "cairn.catalogue.store",
         "cairn.catalogue.pg_statements",
     }

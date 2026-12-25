@@ -118,6 +118,7 @@ READS = {
     "alias": "SELECT a.reason AS why FROM memory_session_abandonments AS a",
     "star": "SELECT * FROM memory_session_abandonments",
 }
+PREPARATIONS = "SELECT * FROM memory_session_preparations"
 RETURNING = INSERT_ABANDONMENT + " RETURNING reason"
 OCTETS_REASON = (
     "SELECT cairn.octets(reason), octet_length(reason) "
@@ -134,7 +135,8 @@ TEST_SHAPES = (
     DELETE_MIGRATION,
     SELECT_VERSION,
     SELECT_SEQUENCE,
-    *(text for name, text in READS.items() if name != "star"),
+    *READS.values(),
+    PREPARATIONS,
     RETURNING,
     OCTETS_REASON,
     OCTETS_REALM,
@@ -1404,6 +1406,55 @@ def test_a_role_default_does_not_reach_the_transaction(
 
 
 @PG
+def test_no_transaction_of_the_store_compiles_its_plans(
+    instance: PostgresDatabase, make_store: Make, sent: list[Sent]
+) -> None:
+    """On a database whose sessions compile every plan, whatever its cost,
+    the store's do not, in any kind of transaction it begins. Another
+    session of the same role compiles as before, also while the store's
+    transaction is open."""
+    explain = "EXPLAIN (ANALYZE) SELECT count(*) FROM cairn.realms"
+    with _admin(instance) as admin:
+        for setting in ("jit = on", "jit_above_cost = 0"):
+            admin.execute(f'ALTER DATABASE "{instance.dbname}" SET {setting}')
+
+    def store_plan(connection: Any) -> str:
+        (result,) = postgres_store._own(connection._pgconn, explain, 5)
+        return "\n".join(
+            result.get_value(row, 0).decode() for row in range(result.ntuples)
+        )
+
+    def other_plan(raw: psycopg.Connection[Any]) -> str:
+        return "\n".join(row[0] for row in raw.execute(explain).fetchall())
+
+    store = make_store()
+    with pg_connect(instance.app.conninfo(), autocommit=True) as other:
+        assert "JIT:" in other_plan(other)
+        for opening in (store.read, store.write, store.resolve):
+            with opening() as connection:
+                plan = store_plan(connection)
+                assert "Aggregate" in plan and "JIT:" not in plan
+                assert "JIT:" in other_plan(other)
+        exporter = _admin(instance)
+        with exporter:
+            exporter.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            row = exporter.execute("SELECT pg_catalog.pg_export_snapshot()").fetchone()
+            assert row is not None
+            with store.read(snapshot=str(row[0])) as connection:
+                assert "JIT:" not in store_plan(connection)
+        assert store.owned_now()
+        assert other.execute("SHOW jit").fetchone() == ("on",)
+    # The lookups at opening and owned_now() too: every BEGIN carries it.
+    begun = [s.text for s in sent if s.text.startswith("BEGIN")]
+    assert len(begun) == 6
+    assert all("; SET LOCAL jit = off; " in text for text in begun)
+    # The setting ended with the transaction, so a pooler's next client
+    # does not inherit it.
+    with store._pool.connection() as raw:
+        assert raw.execute("SHOW jit").fetchone() == ("on",)
+
+
+@PG
 def test_a_session_setting_on_a_pooled_connection_does_not_reach_it(
     make_store: Make, sent: list[Sent], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1609,9 +1660,7 @@ def test_utf8_columns_read_as_str_and_blobs_as_bytes(
             ]
             assert reason in values, name
             assert all(type(v) is str for v in values), name
-        payloads = connection.execute(
-            "SELECT * FROM memory_session_preparations"
-        ).fetchall()
+        payloads = connection.execute(PREPARATIONS).fetchall()
         octets = connection.execute(
             OCTETS_REASON, (checks.REFS["ABANDON_TURN"],)
         ).fetchone()

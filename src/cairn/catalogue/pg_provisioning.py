@@ -201,8 +201,8 @@ _SERVER_POSTURE: Final = (
     "pg_catalog.current_setting('local_preload_libraries')"
 )
 # The HBA file as the server reads it now, rule by rule: it must be exactly
-# the repository's two rules. What the server LOADED is not exposed by
-# PostgreSQL 17, so ``probe_plain_tcp`` checks the effective behaviour too.
+# the repository's two rules. PostgreSQL 17 does not expose the rules it
+# LOADED: ``_HBA_LOADED`` shows that they are the file's.
 _HBA_RULES: Final = (
     "SELECT type, database::text, user_name::text, address, netmask, "
     "auth_method, options::text, error "
@@ -211,6 +211,25 @@ _HBA_RULES: Final = (
 HBA_RULES: Final = (
     ("local", "{all}", "{all}", None, None, "scram-sha-256", None, None),
     ("hostssl", "{all}", "{all}", "all", None, "scram-sha-256", None, None),
+)
+# Whether the file's text, without comments, is the two rules and nothing
+# else: an include or an "@" list could take a rule from another file, which
+# could change without a trace in this one's time.
+_HBA_WHOLE: Final = (
+    "SELECT pg_catalog.regexp_replace("
+    "pg_catalog.pg_read_file(pg_catalog.current_setting('hba_file')), "
+    "'#[^\\n]*', '', 'g') ~ "
+    "'^\\s*local[ \\t]+all[ \\t]+all[ \\t]+scram-sha-256[ \\t]*\\n"
+    "\\s*hostssl[ \\t]+all[ \\t]+all[ \\t]+all[ \\t]+scram-sha-256\\s*$'"
+)
+# Whether the file is unchanged since before the last load the server
+# records, so that every load since then read what is in the file now. Any
+# write sets the inode's change time, which pg_stat_file cuts to the second,
+# hence the added one. Asked after ``_HBA_RULES``: the other way round, a file
+# corrected between the two would pass.
+_HBA_LOADED: Final = (
+    "SELECT change + interval '1 second' <= pg_catalog.pg_conf_load_time() "
+    "FROM pg_catalog.pg_stat_file(pg_catalog.current_setting('hba_file'))"
 )
 _SYSTEM_IDENTIFIER: Final = (
     "SELECT system_identifier::text FROM pg_catalog.pg_control_system()"
@@ -315,8 +334,9 @@ def check_posture(
 ) -> None:
     """The server posture provisioning relies on, each a closed refusal: the
     durability settings and SCRAM; TLS on, at least TLS 1.2; the
-    rig's two HBA rules when it supplies its file path; no preloaded library, which
-    could see a CREATE ROLE's text whatever the log settings say.
+    rig's two HBA rules, in the file and loaded, when it supplies its file path;
+    no preloaded library, which could see a CREATE ROLE's text whatever the log
+    settings say.
 
     Without ``writing``, for a connection that will create nothing, only
     ``fsync`` and ``full_page_writes``, which start-up refuses too and no
@@ -338,8 +358,10 @@ def check_posture(
         if hba != hba_file:
             raise ProvisionError("server_hba_file_invalid")
         rules = tuple(tuple(row) for row in connection.execute(_HBA_RULES).fetchall())
-        if rules != HBA_RULES:
+        if rules != HBA_RULES or _one(connection, _HBA_WHOLE) != (True,):
             raise ProvisionError("server_hba_rule_invalid")
+        if _one(connection, _HBA_LOADED) != (True,):
+            raise ProvisionError("server_hba_rules_stale")
     if (shared, session, local) != ("", "", ""):
         raise ProvisionError("server_preload_libraries")
 
@@ -528,6 +550,7 @@ def provision_database(
         # must see what a holder before us committed.
         connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         connection.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+        connection.execute("SET LOCAL jit = off")
         if not _one(
             connection, "SELECT pg_catalog.pg_try_advisory_xact_lock(%s, %s)", LEASE_KEY
         )[0]:

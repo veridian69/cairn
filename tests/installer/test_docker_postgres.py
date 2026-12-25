@@ -92,9 +92,16 @@ def test_postgres_compose_is_byte_identical(extra: dict[str, Any], digest: str) 
     assert _sha256(render_compose(**arguments)) == digest
 
 
-def test_postgres_config_is_byte_identical() -> None:
-    digest = "a3997cb206eeb843b9acfeaf018cfb8277d5c2bb89b2d13dba7407d33a54bdcc"
-    assert _sha256(render_config(INSTANCE)) == digest
+@pytest.mark.parametrize(
+    ("realm", "digest"),
+    [
+        # What installers before v3.5.0 wrote.
+        (None, "a3997cb206eeb843b9acfeaf018cfb8277d5c2bb89b2d13dba7407d33a54bdcc"),
+        ("local", "06584dbca9a44494310bbfa146f623dc306d9c1bcf98003f632aa649cdd22758"),
+    ],
+)
+def test_postgres_config_is_byte_identical(realm: str | None, digest: str) -> None:
+    assert _sha256(render_config(INSTANCE, realm)) == digest
 
 
 def test_a_missing_postgres_image_is_refused() -> None:
@@ -104,7 +111,8 @@ def test_a_missing_postgres_image_is_refused() -> None:
 
 def test_postgres_config_loads_through_the_runtime_loader(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text(render_config(INSTANCE))
+    # A legal realm name that YAML reads as null unless it is quoted.
+    path.write_text(render_config(INSTANCE, "null"))
 
     config = load_config(path)
 
@@ -114,6 +122,7 @@ def test_postgres_config_loads_through_the_runtime_loader(tmp_path: Path) -> Non
     assert config.store.sslmode == "verify-full"
     assert config.attic.enabled
     assert not config.semantic_enabled
+    assert config.mcp.instructions_realm == "null"
     example = yaml.safe_load((COMPOSE_DIR / "config.example.yaml").read_text())
     rendered = yaml.safe_load(path.read_text())
     assert rendered["store"] == example["store"]

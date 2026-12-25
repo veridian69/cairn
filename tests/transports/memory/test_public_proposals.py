@@ -15,6 +15,7 @@ from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.client.errors import MemoryOperationFailure
 from cairn.client.memory import MemoryClient
+from cairn.client.proposal_validation import page as proposal_page
 
 
 @pytest.fixture
@@ -941,3 +942,48 @@ async def test_real_hundred_item_page_and_canonical_v5_replay(
             len(rows(instance, "facts")) == 1
             and rows(instance, "memory_proposal_decisions") == []
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+async def test_a_list_with_a_damaged_reason_passes_the_strict_client(
+    tmp_path: Path, transport: str
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor(segments=[])
+    ids = [str(UUID(int=n)) for n in (1, 2)]
+    async with serve(instance) as http:
+        api = Api(http, token, transport)
+        source = (await api.remember("Synthetic source"))["result"]["fact_ids"][0]
+        context = {
+            "scope": SCOPE,
+            "expected_instance_id": str(instance.config.instance_id),
+        }
+        for pid in ids:
+            creation = {
+                **context,
+                "proposal_id": pid,
+                "source_fact_id": source,
+                "target_scope": {"realm": "acme", "segments": []},
+                "reason": "Reuse",
+            }
+            await api.call("propose", creation, key=str(uuid4()))
+        listing = {**context, "limit": 1}
+        intact = await api.call("proposal-list", listing)
+        assert set(intact) == {"items", "next_cursor"}
+        with instance.catalogue.tamper(instance.name, "data") as connection:
+            connection.execute(
+                "UPDATE memory_proposals SET reason = ? WHERE proposal_id = ?",
+                (b"\xff", ids[0]),
+            )
+        damaged = await api.call("proposal-list", listing)
+        assert damaged == {"items": [], "next_cursor": ids[0], "unreadable": 1}
+        rest = await api.call("proposal-list", {**listing, "after": ids[0]})
+        assert [item["proposal_id"] for item in rest["items"]] == [ids[1]]
+        assert set(rest) == {"items", "next_cursor"}
+        scope = Scope("acme", (ScopeSegment("repository", "cairn"),))
+        first = proposal_page(damaged, scope=scope, limit=1, after=None)
+        assert (first.items, first.unreadable) == ((), 1)
+        after = first.next_cursor
+        (item,) = proposal_page(rest, scope=scope, limit=1, after=after).items
+        assert str(item.proposal_id) == ids[1]

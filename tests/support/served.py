@@ -158,22 +158,27 @@ def create_private(
     anything is written, so that a caller can remove it whatever fails
     next, with a descriptor of it that the caller closes once it has: while
     that is open the inode cannot be reused, so a file that replaces this
-    one cannot have its identity. Without ``created`` a failed write
-    removes the file here."""
+    one cannot have its identity. Without ``created``, or when it was not
+    reached, a failure removes the file here."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
     same: Identity | None = None
+    handed = False
     try:
         same = identity(os.fstat(descriptor))
         if created is not None:
-            created(same, os.dup(descriptor))
+            # Duplicated first: a failure here (EMFILE) leaves the file to be
+            # removed below, as ``created`` has not been told of it.
+            held = os.dup(descriptor)
+            created(same, held)
+            handed = True
         os.fchmod(descriptor, 0o600)
         view = memoryview(data)
         while view:
             view = view[os.write(descriptor, view) :]
     except BaseException:
         os.close(descriptor)
-        if created is None and same is not None:
+        if not handed and same is not None:
             unlink_if_same(name, same, dir_fd=dir_fd)
         raise
     os.close(descriptor)

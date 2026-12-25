@@ -88,8 +88,13 @@ class ProposalSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ProposalPage:
+    """``unreadable`` counts the proposals of this page left out because
+    their own or their rejection's stored reason is damaged. They take a place
+    in the page, so ``next_cursor`` may name one."""
+
     items: tuple[ProposalSnapshot, ...]
     next_cursor: UUID | None
+    unreadable: int = 0
 
 
 type ProposalCommand = (

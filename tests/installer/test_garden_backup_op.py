@@ -17,7 +17,14 @@ import pytest
 from cairn_install import cli, garden, garden_backup, garden_upgrade, workflow
 from cairn_install.core import Context, InstallError, open_context
 
-from .record_support import garden_options, journal, release
+from .record_support import (
+    GARDEN_DATABASE,
+    GARDEN_SNAPSHOT,
+    garden_archive,
+    garden_options,
+    journal,
+    release,
+)
 
 
 class World:
@@ -525,7 +532,8 @@ def test_output_safety(
     if unsafe == "file":
         env.output.write_text("unowned")
     else:
-        env.output.mkdir(mode=0o755 if unsafe == "mode" else 0o700)
+        env.output.mkdir()
+        env.output.chmod(0o755 if unsafe == "mode" else 0o700)  # whatever the umask
     output = env.output
     if unsafe in {"symlink", "parent-symlink"}:
         link = tmp_path / "link"
@@ -928,3 +936,228 @@ def test_packaged_installer_bundles_the_archive_verifier(tmp_path: Path) -> None
     assert loaded.stdout.strip() == str(
         site / "cairn_install" / "backup_tools" / "garden_common.py"
     )
+
+
+INSTANCE = "0b7c3f6e-5a1d-4c2b-9e8f-7a6b5c4d3e2f"
+PRINCIPAL = "22222222-2222-4222-8222-222222222222"
+
+
+def read_archive(
+    tmp_path: Path, archive: Path, *, version: str = "3.4.0"
+) -> dict[str, Any]:
+    """Read it as garden-add does; the copy stays, as if it had been recorded."""
+    source = tmp_path / "source"
+    source.mkdir(exist_ok=True)
+    (source / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
+    directory = tmp_path / "installation"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    state = {"source": str(source), "instance_id": INSTANCE, "name": "team"}
+    ctx = Context(directory, state, -1)
+    given = archive.read_bytes() if archive.exists() else b""
+    with garden_backup.unrecorded_copy(ctx):
+        restore = garden_backup.read_restore(ctx, archive, garden_options())
+        state["garden"] = {"restore": restore}  # type: ignore[assignment]
+    # The copy alone serves the import; the operator's archive may go.
+    copy = garden_backup.restore_copy(ctx)
+    assert copy.parent.parent == directory and copy.stat().st_mode & 0o777 == 0o600
+    assert copy.read_bytes() == given
+    assert sorted(path.name for path in copy.parent.iterdir()) == [
+        archive.name,
+        archive.name + ".sha256",
+    ]
+    garden_backup.discard_restore(ctx)
+    assert not copy.parent.exists()
+    with pytest.raises(InstallError, match="garden-remove --name team"):
+        garden_backup.restore_copy(ctx)
+    return restore
+
+
+@pytest.mark.parametrize(
+    ("taken", "installed"),
+    [
+        ("0.8.0", "3.4.0"),
+        ("3.4.0", "3.4.0"),
+        # The way back: an earlier release takes the backup it made itself.
+        ("3.2.0", "3.2.0"),
+    ],
+)
+def test_garden_add_reads_an_archive_of_its_own_release_or_an_earlier_one(
+    tmp_path: Path, taken: str, installed: str
+) -> None:
+    archive = garden_archive(
+        tmp_path / "safe",
+        instance_id=INSTANCE,
+        principals={PRINCIPAL: "val"},
+        version=taken,
+        stream={"max_age": "168h", "max_bytes": 1024},
+    )
+    assert read_archive(tmp_path, archive, version=installed) == {
+        "phase": "recorded",
+        "archive": str(archive),
+        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "snapshot_id": GARDEN_SNAPSHOT,
+        "principals": {"val": PRINCIPAL},
+        "stream": {"max_age": "168h", "max_bytes": 1024},
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"instance_id": PRINCIPAL}, "belongs to Cairn instance"),
+        (
+            {"scope": {"realm": "local", "segments": [{"kind": "job"}]}},
+            "another scope than the Garden configuration",
+        ),
+        (
+            {"classification": "restricted"},
+            "another classification than the Garden configuration",
+        ),
+        ({"data_dir": "/srv/garden/data"}, "did not keep its data in"),
+        ({"version": "0.7.21"}, "accepts archives from 0.8.0"),
+        ({"version": "3.4.1"}, "this installation's Garden is 3.4.0"),
+        ({"version": "dev"}, "an unreleased Garden took it"),
+        ({"principals": {INSTANCE: "spike"}}, "its 1 participants are not exactly"),
+        (
+            {"principals": {PRINCIPAL: "val", INSTANCE: "spike"}},
+            "its 2 participants are not exactly those",
+        ),
+        ({"principals": {"not-an-id": "val"}}, "not a valid garden-backup archive"),
+        ({"stream": {"max_age": "soon", "max_bytes": 0}}, "not a valid"),
+        ({"database": None}, "it has no data/state.db"),
+        ({"database": b"no database"}, "not a sound SQLite database"),
+        (
+            {"database": GARDEN_DATABASE[:4096] + b"x" * (len(GARDEN_DATABASE) - 4096)},
+            "not a sound SQLite database",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_garden_add_refuses_an_archive_that_does_not_fit(
+    tmp_path: Path, change: dict[str, Any], reason: str
+) -> None:
+    facts: dict[str, Any] = {
+        "instance_id": INSTANCE,
+        "principals": {PRINCIPAL: "val"},
+    }
+    archive = garden_archive(tmp_path / "safe", **facts | change)
+    with pytest.raises(InstallError, match=reason) as caught:
+        read_archive(tmp_path, archive)
+    assert caught.value.code == "garden_backup_refused"
+    assert not (tmp_path / "installation" / "garden-restore").exists()
+
+
+SECRET = "hunter2\x1b[31m"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"instance_id": SECRET},
+        {"scope": {"realm": SECRET}},
+        {"classification": SECRET},
+        {"data_dir": SECRET},
+        {"version": SECRET},
+        {"version": "3.4.1+hunter2"},
+        {"principals": {PRINCIPAL: SECRET}},
+        {"principals": {SECRET: "val"}},
+        {"stream": {"max_age": SECRET, "max_bytes": 0}},
+        {"stream": {SECRET: 1}},
+    ],
+    ids=lambda change: "-".join(change),
+)
+def test_a_refusal_does_not_quote_the_archive(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    facts: dict[str, Any] = {"instance_id": INSTANCE, "principals": {PRINCIPAL: "val"}}
+    archive = garden_archive(tmp_path / "safe", **facts | change)
+    with pytest.raises(InstallError) as caught:
+        read_archive(tmp_path, archive)
+    assert caught.value.code == "garden_backup_refused"
+    assert "hunter2" not in str(caught.value) and "\x1b" not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
+def test_a_refusal_does_not_quote_an_error_about_the_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = garden_archive(
+        tmp_path / "safe", instance_id=INSTANCE, principals={PRINCIPAL: "val"}
+    )
+
+    def extract_garden(*args: Any) -> Any:
+        raise OSError(36, "File name too long", SECRET)  # a member's name
+
+    monkeypatch.setattr(
+        garden_backup._archive_tools(), "extract_garden", extract_garden
+    )
+    with pytest.raises(InstallError, match=r"cannot read it \(OSError\)") as caught:
+        read_archive(tmp_path, archive)
+    assert "hunter2" not in str(caught.value)
+
+
+def test_an_archive_is_refused_without_room_for_its_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = garden_archive(
+        tmp_path / "safe", instance_id=INSTANCE, principals={PRINCIPAL: "val"}
+    )
+    room = 2 * archive.stat().st_size + 64 * 1024**2
+    usage = SimpleNamespace(free=room - 1)
+    monkeypatch.setattr("shutil.disk_usage", lambda path: usage)
+    with pytest.raises(InstallError, match="needs 65 MiB free in .* has 64 MiB"):
+        read_archive(tmp_path, archive)
+    usage.free = room
+    read_archive(tmp_path, archive)
+
+
+def test_an_archive_replaced_after_it_was_opened_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = garden_archive(
+        tmp_path / "safe", instance_id=INSTANCE, principals={PRINCIPAL: "val"}
+    )
+    sound = archive.read_bytes()
+    real = garden_backup._copy_archive
+
+    def swap(source: Path, directory: Path) -> str:
+        digest = real(source, directory)
+        source.write_bytes(b"replaced after it was opened")
+        return digest
+
+    monkeypatch.setattr(garden_backup, "_copy_archive", swap)
+    read_archive(tmp_path, archive)
+    assert archive.read_bytes() != sound
+
+
+def test_garden_add_refuses_a_file_that_is_not_a_private_verified_archive(
+    tmp_path: Path,
+) -> None:
+    archive = garden_archive(
+        tmp_path / "safe", instance_id=INSTANCE, principals={PRINCIPAL: "val"}
+    )
+    other = archive.with_suffix(".txt")
+    other.write_text("not the archive beside it")
+    other.chmod(0o600)
+    with pytest.raises(InstallError, match="garden-backup-STAMP.tar"):
+        read_archive(tmp_path, other)
+    archive.chmod(0o644)
+    with pytest.raises(InstallError, match="mode 0600"):
+        read_archive(tmp_path, archive)
+    archive.chmod(0o600)
+    archive.with_suffix(".tar.sha256").unlink()
+    with pytest.raises(InstallError, match="sha256"):
+        read_archive(tmp_path, archive)
+    archive.unlink()
+    archive.with_suffix(".tar.sha256").write_text("")
+    with pytest.raises(InstallError, match="No such file"):
+        read_archive(tmp_path, archive)
+
+
+@pytest.mark.parametrize("operation", ["install", "resume", "garden-upgrade"])
+def test_garden_backup_option_belongs_to_garden_add(
+    operation: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = ["--name", "demo", "--state-root", str(tmp_path), "--garden-backup"]
+    assert cli.main([operation, *arguments, "/safe/archive.tar"]) == 2
+    assert "--garden-backup is only valid with garden-add" in capsys.readouterr().err

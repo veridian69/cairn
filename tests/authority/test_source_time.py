@@ -68,7 +68,7 @@ def _project(
 ) -> dict[UUID, SourceProjection]:
     with catalogue_store(path).read() as connection:
         fetch = fetch_from(connection)
-        loaded, _ = _load_candidates(fetch, ids)
+        loaded, _ = _load_candidates(fetch, ids, lambda _: True)
         return project_sources(
             fetch, {f.fact_id: f for f in loaded}, scope, ceiling, _NOW
         )
@@ -158,7 +158,7 @@ def test_projection_agrees_with_legacy_provenance_disclosure(
     for ceiling in (_INTERNAL, _RESTRICTED):
         with catalogue_store(tmp_path).read() as connection:
             fetch = fetch_from(connection)
-            loaded, _ = _load_candidates(fetch, (promoted, plain))
+            loaded, _ = _load_candidates(fetch, (promoted, plain), lambda _: True)
             projections = project_sources(
                 fetch, {f.fact_id: f for f in loaded}, _SCOPE, ceiling, _NOW
             )

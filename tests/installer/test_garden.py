@@ -26,6 +26,7 @@ import uvicorn
 from support.postgres import PostgresDatabase
 from support.served import lease_free, store_block
 
+from cairn.authority.gate import validate_label
 from cairn.bootstrap.procedures import bootstrap_realm
 from cairn.catalogue.pg_migration import initialise_instance
 from cairn.runtime.composition import build_application
@@ -83,7 +84,23 @@ class Authority:
         self.lost_credential = False
         self.revoked_targets: set[str] = set()
         self.lose_response: str | None = None
+        # The path Cairn refuses from now on.
+        self.refuse: str | None = None
         self.admin = "cairn1." + str(uuid4()) + "." + "a" * 43
+
+    def held(self) -> list[list[str]]:
+        """What is issued here and not revoked: request key, kind, principal, ID."""
+        kinds = {"/v1/issue-credential": "credential", "/v1/create-grant": "grant"}
+        issued = {
+            key: [key, kinds[path], body.get("grant", body)["principal_id"], identifier]
+            for path, body, key in self.calls
+            if path in kinds and key in self.results
+            for identifier in [self.results[key]["result"][kinds[path] + "_id"]]
+        }
+        return [row for row in issued.values() if row[3] not in self.revoked_targets]
+
+    def live(self) -> set[str]:
+        return {row[3] for row in self.held()}
 
     def result(
         self, path: str, body: dict[str, Any], bearer: str, key: str
@@ -133,6 +150,8 @@ class Authority:
             }
         assert bearer == self.admin
         assert key
+        if path == self.refuse:
+            return 403, {}
         if key in self.results:
             response = json.loads(json.dumps(self.results[key]))
             response["outcome"] = "replayed"
@@ -291,6 +310,29 @@ def test_options_validate_and_keep_only_file_references(
     path.write_text(json.dumps(raw)[:-1] + ',"port":8443,"port":443}')
     with pytest.raises(InstallError):
         garden.load_options(path, "docker")
+
+
+def test_a_participant_name_must_make_a_label_cairn_accepts(
+    configuration: tuple[Path, dict[str, Any]],
+) -> None:
+    path, raw = configuration
+
+    def load(name: str) -> dict[str, Any]:
+        named = {"spike": "claude", name: "claude"}
+        path.write_text(json.dumps(raw | {"participants": named}))
+        return garden.load_options(path, "docker")
+
+    for name in ("a", "7", "val-2", "a--b", "x" * 56):
+        assert validate_label("garden-" + name) is None
+        assert name in load(name)["participants"]
+    for name in ("Spike", "my_agent", "a.b", "val-", "zo\u00eb", "val\n", "x" * 57):
+        assert validate_label("garden-" + name) == "invalid_label"
+        with pytest.raises(InstallError) as refused:
+            load(name)
+        assert "the name of participant 2" in str(refused.value)
+        # It may be a credential, pasted into the wrong place.
+        assert name not in str(refused.value)
+        assert "1 to 56 lower-case letters, digits and hyphens" in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -1644,7 +1686,7 @@ def test_cli_new_garden_network_options(
         assert message is None, "refused input must not reach the workflow"
         return {"status": "verified"}
 
-    def add(ctx: Context, options: dict[str, Any]) -> dict[str, str]:
+    def add(ctx: Context, options: dict[str, Any], restore: Any) -> dict[str, str]:
         assert message is None, "refused input must not reach the workflow"
         ctx.state["garden"] = {"options": options}
         ctx.save()
@@ -1652,7 +1694,8 @@ def test_cli_new_garden_network_options(
 
     monkeypatch.setattr(workflow, "run_install", install)
     monkeypatch.setattr(workflow, "add_garden", add)
-    monkeypatch.setattr(workflow, "kept_retention", lambda ctx: None)
+    monkeypatch.setattr(workflow, "kept_retention", lambda ctx, **kw: None)
+    monkeypatch.setattr(workflow, "check_new_participants", lambda ctx, options: None)
     monkeypatch.setattr(Context, "command", lambda *a, **kw: pytest.fail("command run"))
     if message is not None:
         assert cli.main(args, default_source=source) == 2
@@ -2123,7 +2166,10 @@ def test_listener_preflight_checks_ipv6_addresses() -> None:
             garden.require_listener_available(port, wildcard=False, address="::1")
 
 
-def test_revoke_removes_credentials_then_grants_with_saved_keys(
+_ID_FIELDS = ("credential_id", "grant_id")
+
+
+def test_revoke_ends_what_the_catalogue_says_is_live(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     path, _ = configuration
@@ -2133,69 +2179,33 @@ def test_revoke_removes_credentials_then_grants_with_saved_keys(
     ):
         garden.prepare(ctx)
         garden.enrol(ctx, fake.admin)
-        garden.revoke(ctx, fake.admin)
-        paths = [p for p, _, _ in fake.calls if p.startswith("/v1/revoke-")]
-        assert paths == ["/v1/revoke-credential", "/v1/revoke-grant"] * 3
-        keys = [k for p, _, k in fake.calls if p.startswith("/v1/revoke-")]
-        assert len(set(keys)) == 6
-        revocations = ctx.state["garden"]["revocations"]
-        assert set(revocations) == {"helper", "spike", "val"}
-        for name, record in revocations.items():
-            agent = ctx.state["garden"]["agents"][name]
-            credential = record["operations"]["revoke-credential"]
-            grant = record["operations"]["revoke-grant"]
-            assert credential["body"]["credential_id"] == agent["credential_id"]
-            assert grant["body"]["grant_id"] == agent["grant_id"]
-            assert (
-                credential["receipt"]["result"]["credential_id"]
-                == agent["credential_id"]
-            )
-            assert grant["receipt"]["result"]["grant_id"] == agent["grant_id"]
-        assert "plaintext" not in json.dumps(ctx.state)
-        before = len(fake.calls)
-        garden.revoke(ctx, fake.admin)
-        assert [
-            p for p, _, _ in fake.calls[before:] if p.startswith("/v1/revoke-")
-        ] == []
+        agents = ctx.state["garden"]["agents"]
 
+        def revoked() -> list[str]:
+            return [
+                str(body.get("credential_id") or body.get("grant_id"))
+                for path, body, _ in fake.calls
+                if path.startswith("/v1/revoke-")
+            ]
 
-def test_revoke_replay_reuses_lost_key_and_never_resends_receipts(
-    tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
-) -> None:
-    path, _ = configuration
-    with (
-        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
-        authority(ctx) as fake,
-    ):
-        garden.prepare(ctx)
-        garden.enrol(ctx, fake.admin)
-        fake.lose_response = "/v1/revoke-grant"
-        with pytest.raises(InstallError):
-            garden.revoke(ctx, fake.admin)
-        lost = ctx.state["garden"]["revocations"]["helper"]["operations"]
-        assert "receipt" not in lost["revoke-grant"]
-        lost_key = lost["revoke-grant"]["key"]
-        garden.revoke(ctx, fake.admin)
-        calls = [(p, b, k) for p, b, k in fake.calls if p.startswith("/v1/revoke-")]
-        assert [p for p, _, _ in calls] == [
-            "/v1/revoke-credential",
-            "/v1/revoke-grant",
-            "/v1/revoke-grant",
-            "/v1/revoke-credential",
-            "/v1/revoke-grant",
-            "/v1/revoke-credential",
-            "/v1/revoke-grant",
+        # A Garden that is not being removed keeps everything.
+        garden.revoke(ctx, fake.admin, fake.held)
+        assert revoked() == []
+        ctx.state["garden"]["remove"] = {"phase": "stopping", "delete_data": False}
+        # Revoked by hand before: done, not an error and not asked for again.
+        fake.revoked_targets.add(agents["helper"]["credential_id"])
+        garden.revoke(ctx, fake.admin, fake.held)
+        assert revoked() == [
+            agents["helper"]["grant_id"],
+            *(agents[n][f] for n in ("spike", "val") for f in _ID_FIELDS),
         ]
-        assert [k for _, b, k in calls if "grant_id" in b].count(lost_key) == 2
-        assert (
-            ctx.state["garden"]["revocations"]["helper"]["operations"]["revoke-grant"][
-                "receipt"
-            ]["outcome"]
-            == "replayed"
-        )
+        assert fake.live() == set() and "garden_unrevoked" not in ctx.state
+        garden.revoke(ctx, fake.admin, fake.held)
+        assert len(revoked()) == 5
+        assert "plaintext" not in json.dumps(ctx.state)
 
 
-def test_revoke_surfaces_refusal_without_inventing_success(
+def test_revoke_leaves_another_issuers_request_under_the_same_key(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     path, _ = configuration
@@ -2205,21 +2215,22 @@ def test_revoke_surfaces_refusal_without_inventing_success(
     ):
         garden.prepare(ctx)
         garden.enrol(ctx, fake.admin)
-        fake.revoked_targets.add(
-            ctx.state["garden"]["agents"]["helper"]["credential_id"]
-        )
-        with pytest.raises(
-            InstallError,
-            match="returned HTTP 400.*already revoked outside the installer",
-        ):
-            garden.revoke(ctx, fake.admin)
-        record = ctx.state["garden"]["revocations"]["helper"]["operations"]
-        assert record["revoke-credential"]["key"]
-        assert "receipt" not in record["revoke-credential"]
-        assert all(p != "/v1/revoke-grant" for p, _, _ in fake.calls)
+        ctx.state["garden"]["remove"] = {"phase": "stopping", "delete_data": False}
+        other = str(uuid4())
+        theirs = [[k, kind, other, str(uuid4())] for k, kind, _, _ in fake.held()]
+        # One key under two kinds is possible as well: the operation is part of it.
+        theirs += [
+            [k, "grant" if kind == "credential" else "credential", p, str(uuid4())]
+            for k, kind, p, _ in fake.held()
+        ]
+        # On both sides of ours, as the catalogue promises no order.
+        garden.revoke(ctx, fake.admin, lambda: [*theirs, *fake.held(), *theirs])
+        assert fake.live() == set()
+        assert not fake.revoked_targets & {row[3] for row in theirs}
+        assert "garden_unrevoked" not in ctx.state
 
 
-def test_revoke_crash_before_request_reuses_saved_key(
+def test_revoke_names_what_cairn_refuses_to_revoke(
     tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
 ) -> None:
     path, _ = configuration
@@ -2229,48 +2240,18 @@ def test_revoke_crash_before_request_reuses_saved_key(
     ):
         garden.prepare(ctx)
         garden.enrol(ctx, fake.admin)
-        real = request
-
-        def interrupted(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            if args[1] == "/v1/revoke-credential":
-                raise KeyboardInterrupt
-            return real(*args, **kwargs)
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(garden, "request", interrupted)
-            with pytest.raises(KeyboardInterrupt):
-                garden.revoke(ctx, fake.admin)
-        saved = ctx.state["garden"]["revocations"]["helper"]["operations"]
-        key = saved["revoke-credential"]["key"]
-        assert "receipt" not in saved["revoke-credential"]
-        assert not [p for p, _, _ in fake.calls if p.startswith("/v1/revoke-")]
-        garden.revoke(ctx, fake.admin)
-        first = next(c for c in fake.calls if c[0] == "/v1/revoke-credential")
-        assert first[2] == key
-
-
-def test_revoke_rejects_mismatched_revocation_result(
-    tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
-) -> None:
-    path, _ = configuration
-    with (
-        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
-        authority(ctx) as fake,
-    ):
-        garden.prepare(ctx)
-        garden.enrol(ctx, fake.admin)
-        real = request
-
-        def mismatched(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            response = real(*args, **kwargs)
-            if args[1] == "/v1/revoke-grant":
-                response["result"]["grant_id"] = str(uuid4())
-            return response
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(garden, "request", mismatched)
-            with pytest.raises(InstallError, match="differs from removal"):
-                garden.revoke(ctx, fake.admin)
+        ctx.state["garden"]["remove"] = {"phase": "stopping", "delete_data": False}
+        fake.refuse = "/v1/revoke-grant"
+        garden.revoke(ctx, fake.admin, fake.held)
+        left = ctx.state["garden_unrevoked"]
+        assert {entry["id"] for entry in left} == fake.live()
+        assert {entry["kind"] for entry in left} == {"grant"} and len(left) == 3
+        with pytest.raises(InstallError, match="removed Garden: grant .* for helper"):
+            garden.require_revoked(ctx.state)
+        # Refused, but gone when the catalogue is asked again: done.
+        fake.revoked_targets |= fake.live()
+        garden.revoke(ctx, fake.admin, fake.held)
+        assert "garden_unrevoked" not in ctx.state
 
 
 def test_re_add_reuses_dormant_principals_and_issues_new_authority(
@@ -2286,7 +2267,8 @@ def test_re_add_reuses_dormant_principals_and_issues_new_authority(
     ):
         garden.prepare(ctx)
         garden.enrol(ctx, fake.admin)
-        garden.revoke(ctx, fake.admin)
+        ctx.state["garden"]["remove"] = {"phase": "stopping", "delete_data": False}
+        garden.revoke(ctx, fake.admin, fake.held)
         first = ctx.state.pop("garden")
         ctx.state["garden_history"] = [first]
         for name in first["agents"]:
@@ -2402,24 +2384,6 @@ def test_garden_fingerprint_uses_cli_length_prefixed_framing(tmp_path: Path) -> 
         expected.update(encoded)
         expected.update((source / "garden" / relative).read_bytes())
     assert garden.garden_fingerprint(source) == expected.hexdigest()
-
-
-def test_revoke_reports_changed_saved_request_neutrally(
-    tmp_path: Path, configuration: tuple[Path, dict[str, Any]]
-) -> None:
-    path, _ = configuration
-    with (
-        installation(tmp_path, garden.load_options(path, "docker")) as ctx,
-        authority(ctx) as fake,
-    ):
-        garden.prepare(ctx)
-        garden.enrol(ctx, fake.admin)
-        garden.revoke(ctx, fake.admin)
-        ctx.state["garden"]["revocations"]["helper"]["operations"]["revoke-credential"][
-            "body"
-        ]["reason_code"] = "other"
-        with pytest.raises(InstallError, match="administration request changed"):
-            garden.revoke(ctx, fake.admin)
 
 
 @pytest.mark.parametrize(

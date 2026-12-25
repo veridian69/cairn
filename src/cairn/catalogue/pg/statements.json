@@ -1096,7 +1096,7 @@
    "parameters": [],
    "reads": [],
    "sites": [
-    "src/cairn/catalogue/verification.py::_rebuild_scope_index_locked#2"
+    "src/cairn/catalogue/verification.py::_rebuild_scope_index_locked#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -2139,7 +2139,7 @@
    "reads": [],
    "sites": [
     "src/cairn/catalogue/transactions.py::CatalogueTransactions._insert_scope#2",
-    "src/cairn/catalogue/verification.py::_rebuild_scope_index_locked#3"
+    "src/cairn/catalogue/verification.py::_rebuild_scope_index_locked#2"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -4511,10 +4511,14 @@
    }
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -4522,30 +4526,102 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    }
+   ],
    "reads": [
     "cairn.idempotency_records"
    ],
    "sites": [
-    "src/cairn/catalogue/proposal_verification.py::_rows#1",
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/proposal_verification.py::_History._source_invalidation#2"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)"
    ],
    "text": [
-    "SELECT * FROM idempotency_records"
+    "SELECT * FROM idempotency_records WHERE mutation_id = ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
+    "ARRAYEXPR",
+    "BOOLEXPR",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.idempotency_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/session_verification.py::_operation_page#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT * FROM idempotency_records WHERE operation IN ",
+    " AND mutation_id > ? ORDER BY mutation_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -4553,331 +4629,580 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    }
+   ],
+   "reads": [
+    "cairn.idempotency_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/session_verification.py::_History._ingest_record#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textin(cstring)"
+   ],
+   "text": [
+    "SELECT * FROM idempotency_records WHERE principal_id = ? AND operation = 'ingest' AND idempotency_key = ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_proposal_decisions"
    ],
    "sites": [
-    "src/cairn/catalogue/proposal_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_proposal_decisions"
+    "SELECT * FROM memory_proposal_decisions WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_proposals"
    ],
    "sites": [
-    "src/cairn/catalogue/proposal_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
     "pg_catalog.btint8cmp(bigint,bigint)",
     "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
     "pg_catalog.btvarstrequalimage(oid)",
-    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)"
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_proposals"
+    "SELECT * FROM memory_proposals WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_abandonments"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_abandonments"
+    "SELECT * FROM memory_session_abandonments WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_acknowledgements"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_acknowledgements"
+    "SELECT * FROM memory_session_acknowledgements WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_commit_claims"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_commit_claims"
+    "SELECT * FROM memory_session_commit_claims WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_operations"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_operations"
+    "SELECT * FROM memory_session_operations WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_preparations"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
     "pg_catalog.btvarstrequalimage(oid)",
     "pg_catalog.bytea_sortsupport(internal)",
-    "pg_catalog.byteacmp(bytea,bytea)"
+    "pg_catalog.byteacmp(bytea,bytea)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_preparations"
+    "SELECT * FROM memory_session_preparations WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_terminals"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_terminals"
+    "SELECT * FROM memory_session_terminals WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_turns"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_turns"
+    "SELECT * FROM memory_session_turns WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_session_visits"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
     "pg_catalog.btint8cmp(bigint,bigint)",
     "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
     "pg_catalog.btvarstrequalimage(oid)",
-    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)"
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_session_visits"
+    "SELECT * FROM memory_session_visits WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_sessions"
    ],
    "sites": [
-    "src/cairn/catalogue/session_verification.py::_rows#1"
+    "src/cairn/catalogue/session_verification.py::_table_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT * FROM memory_sessions"
+    "SELECT * FROM memory_sessions WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -7080,6 +7405,7 @@
     "ALIAS",
     "FROMEXPR",
     "FUNCEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -7088,12 +7414,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.assertions"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_assertions#1"
+    "src/cairn/catalogue/verification.py::_assertion_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -7108,7 +7438,58 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT assertion_id, realm_id, cairn.octets(scope_segments), classification, source_type, principal_id, observed_at, cairn.octets(metadata), recorded_at FROM assertions ORDER BY assertion_id"
+    "SELECT assertion_id, realm_id, cairn.octets(scope_segments), classification, source_type, principal_id, observed_at, cairn.octets(metadata), recorded_at FROM assertions ORDER BY assertion_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "cairn.octets(text)",
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.assertions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_assertion_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT assertion_id, realm_id, cairn.octets(scope_segments), classification, source_type, principal_id, observed_at, cairn.octets(metadata), recorded_at FROM assertions WHERE assertion_id > ? ORDER BY assertion_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -7440,51 +7821,6 @@
    "writes": {}
   },
   {
-   "functions": [],
-   "node_kinds": [
-    "ALIAS",
-    "FROMEXPR",
-    "QUERY",
-    "RANGETBLENTRY",
-    "RANGETBLREF",
-    "RTEPERMISSIONINFO",
-    "SORTGROUPCLAUSE",
-    "TARGETENTRY",
-    "VAR"
-   ],
-   "parameters": [],
-   "reads": [
-    "cairn.audit_events"
-   ],
-   "sites": [
-    "src/cairn/catalogue/verification.py::_rebuild_scope_index_locked#1"
-   ],
-   "support": [
-    "pg_catalog.btequalimage(oid)",
-    "pg_catalog.btint8cmp(bigint,bigint)",
-    "pg_catalog.btint8sortsupport(internal)",
-    "pg_catalog.bttext_pattern_cmp(text,text)",
-    "pg_catalog.bttext_pattern_sortsupport(internal)",
-    "pg_catalog.bttextcmp(text,text)",
-    "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)",
-    "pg_catalog.hashint8(bigint)",
-    "pg_catalog.hashint8extended(bigint,bigint)",
-    "pg_catalog.hashtext(text)",
-    "pg_catalog.hashtextextended(text,bigint)",
-    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
-    "pg_catalog.int8eq(bigint,bigint)",
-    "pg_catalog.int8lt(bigint,bigint)",
-    "pg_catalog.text_lt(text,text)",
-    "pg_catalog.texteq(text,text)"
-   ],
-   "text": [
-    "SELECT canonical_event FROM audit_events ORDER BY chain_kind, chain_identity, sequence"
-   ],
-   "verb": "select",
-   "writes": {}
-  },
-  {
    "functions": [
     "pg_catalog.int8eq(bigint,bigint)",
     "pg_catalog.texteq(text,text)"
@@ -7582,6 +7918,7 @@
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -7590,12 +7927,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.audit_events"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_audit#1"
+    "src/cairn/catalogue/verification.py::_audit_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -7617,7 +7958,133 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, previous_hash, event_hash, action_kind, action_code, outcome, reason_code, canonical_event FROM audit_events ORDER BY chain_kind, chain_identity, sequence"
+    "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, previous_hash, event_hash, action_kind, action_code, outcome, reason_code, canonical_event FROM audit_events ORDER BY chain_kind, chain_identity, sequence LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.int8gt(bigint,bigint)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "BOOLEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.audit_events"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_audit_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashint8(bigint)",
+    "pg_catalog.hashint8extended(bigint,bigint)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int8eq(bigint,bigint)",
+    "pg_catalog.int8lt(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, previous_hash, event_hash, action_kind, action_code, outcome, reason_code, canonical_event FROM audit_events WHERE chain_kind = ? AND chain_identity = ? AND sequence > ? ORDER BY sequence LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.text_gt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "BOOLEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.audit_events"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_audit_page#3"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashint8(bigint)",
+    "pg_catalog.hashint8extended(bigint,bigint)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int8eq(bigint,bigint)",
+    "pg_catalog.int8lt(bigint,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, previous_hash, event_hash, action_kind, action_code, outcome, reason_code, canonical_event FROM audit_events WHERE chain_kind > ? OR (chain_kind = ? AND chain_identity > ?) ORDER BY chain_kind, chain_identity, sequence LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -7969,6 +8436,186 @@
   {
    "functions": [
     "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.assertions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM assertions WHERE CAST(octet_length(classification) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.attic_payloads"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM attic_payloads WHERE CAST(octet_length(payload) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.audit_events"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM audit_events WHERE CAST(octet_length(canonical_event) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.evidence_outbox"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM evidence_outbox WHERE CAST(octet_length(payload) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
@@ -8016,6 +8663,862 @@
   {
    "functions": [
     "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.evidence_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM evidence_records WHERE CAST(octet_length(payload_digest) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.fact_derived_descriptors"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM fact_derived_descriptors WHERE CAST(octet_length(descriptor) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.fact_descriptors"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM fact_descriptors WHERE CAST(octet_length(descriptor) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.fact_invalidations"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM fact_invalidations WHERE CAST(octet_length(reason) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.facts"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM facts WHERE CAST(octet_length(body) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.md5(text)",
+    "pg_catalog.octet_length(bytea)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SUBLINK",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.facts",
+    "cairn.memory_proposals"
+   ],
+   "sites": [
+    "src/cairn/catalogue/proposal_verification.py::_publication_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM facts f WHERE EXISTS (SELECT 1 FROM memory_proposals p WHERE md5(p.source_fact_id) = md5(f.derived_from) AND CAST(octet_length(p.reason) AS bigint) >= 0) AND CAST(octet_length(f.body) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.idempotency_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM idempotency_records WHERE CAST(octet_length(result_bytes) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.md5(text)",
+    "pg_catalog.octet_length(bytea)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "ARRAYEXPR",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.idempotency_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/session_verification.py::_operation_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT count(*) FROM idempotency_records WHERE md5(operation) IN ",
+    " AND CAST(octet_length(result_bytes) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_disagreements"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_disagreements WHERE CAST(octet_length(reason) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_proposal_decisions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_proposal_decisions WHERE CAST(octet_length(command_digest) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_proposals"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_proposals WHERE CAST(octet_length(reason) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_resolutions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_resolutions WHERE CAST(octet_length(reason) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_abandonments"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_abandonments WHERE CAST(octet_length(reason) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_acknowledgements"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_acknowledgements WHERE CAST(octet_length(session_id) AS bigint) >= 0 AND CAST(octet_length(mutation_id) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_commit_claims"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_commit_claims WHERE CAST(octet_length(command_digest) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_operations"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_operations WHERE CAST(octet_length(command_digest) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_preparations"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.bytea_sortsupport(internal)",
+    "pg_catalog.byteacmp(bytea,bytea)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_preparations WHERE CAST(octet_length(payload) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_terminals"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_terminals WHERE CAST(octet_length(result) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_turns"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_turns WHERE CAST(octet_length(turn_id) AS bigint) >= 0 AND CAST(octet_length(mutation_id) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
@@ -8056,6 +9559,187 @@
    ],
    "text": [
     "SELECT count(*) FROM memory_session_turns WHERE session_id = ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_session_visits"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_session_visits WHERE CAST(octet_length(issued_at) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.memory_sessions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM memory_sessions WHERE CAST(octet_length(scope_segments) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(text)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.projection_outbox"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM projection_outbox WHERE CAST(octet_length(work_id) AS bigint) >= 0 AND CAST(octet_length(kind) AS bigint) >= 0"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.count()",
+    "pg_catalog.int8(integer)",
+    "pg_catalog.int84ge(bigint,integer)",
+    "pg_catalog.octet_length(bytea)"
+   ],
+   "node_kinds": [
+    "AGGREF",
+    "ALIAS",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [],
+   "reads": [
+    "cairn.text_hashes"
+   ],
+   "sites": [
+    "src/cairn/catalogue/paged_reads.py::row_count#1"
+   ],
+   "support": [
+    "pg_catalog.btint84cmp(bigint,integer)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.int4in(cstring)",
+    "pg_catalog.int8inc(bigint)",
+    "pg_catalog.int8pl(bigint,bigint)"
+   ],
+   "text": [
+    "SELECT count(*) FROM text_hashes WHERE CAST(octet_length(sha256) AS bigint) >= 0"
    ],
    "verb": "select",
    "writes": {}
@@ -8743,6 +10427,7 @@
     "ALIAS",
     "FROMEXPR",
     "FUNCEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -8751,12 +10436,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.evidence_records"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_evidence_records#1"
+    "src/cairn/catalogue/verification.py::_evidence_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -8771,37 +10460,106 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT evidence_id, realm_id, cairn.octets(scope_segments), classification, payload_digest, assertion_id, payload_length, octet_length(external_uri), recorded_at FROM evidence_records ORDER BY evidence_id"
+    "SELECT evidence_id, realm_id, cairn.octets(scope_segments), classification, payload_digest, assertion_id, payload_length, octet_length(external_uri), recorded_at FROM evidence_records ORDER BY evidence_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "cairn.octets(text)",
+    "pg_catalog.octet_length(text)",
+    "pg_catalog.text_gt(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.evidence_records"
    ],
    "sites": [
-    "src/cairn/catalogue/proposal_verification.py::_rows#1"
+    "src/cairn/catalogue/verification.py::_evidence_page#2"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT evidence_id, realm_id, scope_segments, classification, payload_digest FROM evidence_records"
+    "SELECT evidence_id, realm_id, cairn.octets(scope_segments), classification, payload_digest, assertion_id, payload_length, octet_length(external_uri), recorded_at FROM evidence_records WHERE evidence_id > ? ORDER BY evidence_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "ARRAYEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.evidence_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/proposal_verification.py::_evidence#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT evidence_id, realm_id, scope_segments, classification, payload_digest FROM evidence_records WHERE evidence_id IN ",
+    ""
    ],
    "verb": "select",
    "writes": {}
@@ -9044,6 +10802,61 @@
   },
   {
    "functions": [
+    "cairn.octets(bytea)",
+    "pg_catalog.sha256(bytea)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "ARRAYEXPR",
+    "BOOLEXPR",
+    "CONST",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "JOINEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.facts",
+    "cairn.text_hashes"
+   ],
+   "sites": [
+    "src/cairn/authority/mutations.py::_body_digests#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textin(cstring)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT f.fact_id, cairn.octets(sha256(f.body)), k.sha256 FROM facts AS f LEFT JOIN text_hashes AS k ON k.fact_id = f.fact_id AND k.text = 'body' WHERE f.fact_id IN ",
+    ""
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
     "pg_catalog.octet_length(bytea)",
     "pg_catalog.texteq(text,text)"
    ],
@@ -9192,6 +11005,53 @@
    ],
    "text": [
     "SELECT fact_id FROM facts WHERE realm_id = ? AND scope_segments IN ",
+    ""
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "ARRAYEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.facts"
+   ],
+   "sites": [
+    "src/cairn/authority/mutations.py::_with_bodies#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT fact_id, body FROM facts WHERE fact_id IN ",
     ""
    ],
    "verb": "select",
@@ -9577,6 +11437,7 @@
     "ALIAS",
     "FROMEXPR",
     "FUNCEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -9585,12 +11446,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.fact_invalidations"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_invalidations#1"
+    "src/cairn/catalogue/verification.py::_invalidation_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -9605,7 +11470,58 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT fact_id, invalidated_at, principal_id, superseded_by, octet_length(reason) FROM fact_invalidations ORDER BY fact_id"
+    "SELECT fact_id, invalidated_at, principal_id, superseded_by, octet_length(reason) FROM fact_invalidations ORDER BY fact_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.octet_length(bytea)",
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.fact_invalidations"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_invalidation_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT fact_id, invalidated_at, principal_id, superseded_by, octet_length(reason) FROM fact_invalidations WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -9619,6 +11535,7 @@
     "ALIAS",
     "FROMEXPR",
     "FUNCEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -9627,12 +11544,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.facts"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_facts#1"
+    "src/cairn/catalogue/verification.py::_fact_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -9647,40 +11568,44 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT fact_id, realm_id, cairn.octets(scope_segments), octet_length(body), trust, classification, assertion_id, derived_from, promoted_by, evidence_id, valid_from, valid_to, recorded_at FROM facts ORDER BY fact_id"
+    "SELECT fact_id, realm_id, cairn.octets(scope_segments), octet_length(body), trust, classification, assertion_id, derived_from, promoted_by, evidence_id, valid_from, valid_to, recorded_at FROM facts ORDER BY fact_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
    "functions": [
-    "pg_catalog.texteq(text,text)"
+    "cairn.octets(text)",
+    "pg_catalog.octet_length(bytea)",
+    "pg_catalog.text_gt(text,text)"
    ],
    "node_kinds": [
     "ALIAS",
-    "ARRAYEXPR",
     "FROMEXPR",
+    "FUNCEXPR",
     "OPEXPR",
     "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
-    "SCALARARRAYOPEXPR",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
    "parameters": [
     {
-     "list": "text"
+     "type": "text"
+    },
+    {
+     "type": "bigint"
     }
    ],
    "reads": [
     "cairn.facts"
    ],
    "sites": [
-    "src/cairn/authority/mutations.py::_load_sources#1",
-    "src/cairn/authority/proposal_codec.py::load_sources#1"
+    "src/cairn/catalogue/verification.py::_fact_page#2"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -9691,11 +11616,11 @@
     "pg_catalog.btvarstrequalimage(oid)",
     "pg_catalog.hashtext(text)",
     "pg_catalog.hashtextextended(text,bigint)",
-    "pg_catalog.textne(text,text)"
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT fact_id, realm_id, scope_segments, body, trust, classification, valid_from, valid_to FROM facts WHERE fact_id IN ",
-    ""
+    "SELECT fact_id, realm_id, cairn.octets(scope_segments), octet_length(body), trust, classification, assertion_id, derived_from, promoted_by, evidence_id, valid_from, valid_to, recorded_at FROM facts WHERE fact_id > ? ORDER BY fact_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -9800,31 +11725,154 @@
    "writes": {}
   },
   {
-   "functions": [],
+   "functions": [
+    "pg_catalog.text_gt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
    "node_kinds": [
     "ALIAS",
+    "ARRAYEXPR",
+    "BOOLEXPR",
     "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "list": "text"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.facts"
    ],
    "sites": [
-    "src/cairn/catalogue/proposal_verification.py::_rows#1"
+    "src/cairn/catalogue/proposal_verification.py::_publication_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)",
+    "pg_catalog.textne(text,text)"
    ],
    "text": [
-    "SELECT fact_id, realm_id, scope_segments, classification, trust, assertion_id, derived_from, evidence_id, promoted_by, valid_from, valid_to FROM facts"
+    "SELECT fact_id, realm_id, scope_segments, classification, trust, assertion_id, derived_from, evidence_id, promoted_by, valid_from, valid_to FROM facts WHERE derived_from IN ",
+    " AND fact_id > ? ORDER BY fact_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "ARRAYEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.facts"
+   ],
+   "sites": [
+    "src/cairn/catalogue/proposal_verification.py::_facts#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT fact_id, realm_id, scope_segments, classification, trust, assertion_id, derived_from, evidence_id, promoted_by, valid_from, valid_to FROM facts WHERE fact_id IN ",
+    ""
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "ARRAYEXPR",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "list": "text"
+    }
+   ],
+   "reads": [
+    "cairn.facts"
+   ],
+   "sites": [
+    "src/cairn/authority/mutations.py::_load_sources#1",
+    "src/cairn/authority/proposal_codec.py::load_sources#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.textne(text,text)"
+   ],
+   "text": [
+    "SELECT fact_id, realm_id, scope_segments, trust, classification, valid_from, valid_to FROM facts WHERE fact_id IN ",
+    ""
    ],
    "verb": "select",
    "writes": {}
@@ -12379,6 +14427,7 @@
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -12387,12 +14436,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.idempotency_records"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_idempotency#1"
+    "src/cairn/catalogue/verification.py::_idempotency_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -12407,7 +14460,56 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT principal_id, operation, idempotency_key, command_digest, result_schema, result_bytes, result_digest, mutation_id, original_event_id, created_at FROM idempotency_records ORDER BY principal_id, operation, idempotency_key"
+    "SELECT principal_id, operation, idempotency_key, command_digest, result_schema, result_bytes, result_digest, mutation_id, original_event_id, created_at FROM idempotency_records ORDER BY mutation_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.idempotency_records"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_idempotency_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT principal_id, operation, idempotency_key, command_digest, result_schema, result_bytes, result_digest, mutation_id, original_event_id, created_at FROM idempotency_records WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -12500,11 +14602,13 @@
   },
   {
    "functions": [
+    "cairn.octets(bytea)",
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "FUNCEXPR",
     "OPEXPR",
     "PARAM",
     "QUERY",
@@ -12539,18 +14643,20 @@
     "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)"
    ],
    "text": [
-    "SELECT proposal_id, source_fact_id, realm_id, scope_segments, target_segments, classification, reason, principal_id, operation, idempotency_key, command_digest, mutation_id, recorded_at FROM memory_proposals WHERE proposal_id=?"
+    "SELECT proposal_id, source_fact_id, realm_id, scope_segments, target_segments, classification, cairn.octets(reason), principal_id, operation, idempotency_key, command_digest, mutation_id, recorded_at FROM memory_proposals WHERE proposal_id=?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
    "functions": [
+    "cairn.octets(bytea)",
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "FUNCEXPR",
     "OPEXPR",
     "PARAM",
     "QUERY",
@@ -12582,7 +14688,7 @@
     "pg_catalog.hashtextextended(text,bigint)"
    ],
    "text": [
-    "SELECT proposal_id, state, principal_id, operation, idempotency_key, command_digest, mutation_id, recorded_at, reason, evidence_id, promoted_fact_id, target_classification FROM memory_proposal_decisions WHERE proposal_id=?"
+    "SELECT proposal_id, state, principal_id, operation, idempotency_key, command_digest, mutation_id, recorded_at, cairn.octets(reason), evidence_id, promoted_fact_id, target_classification FROM memory_proposal_decisions WHERE proposal_id=?"
    ],
    "verb": "select",
    "writes": {}
@@ -12812,6 +14918,7 @@
   },
   {
    "functions": [
+    "cairn.octets(bytea)",
     "pg_catalog.text_le(text,text)",
     "pg_catalog.texteq(text,text)"
    ],
@@ -12820,6 +14927,7 @@
     "ARRAYEXPR",
     "BOOLEXPR",
     "FROMEXPR",
+    "FUNCEXPR",
     "JOINEXPR",
     "OPEXPR",
     "PARAM",
@@ -12879,7 +14987,7 @@
     "pg_catalog.textne(text,text)"
    ],
    "text": [
-    "SELECT r.relationship_id, r.evidence_id, r.selected_fact_id, r.classification, r.principal_id, r.reason, r.recorded_at FROM memory_resolutions r JOIN evidence_records e ON e.evidence_id = r.evidence_id WHERE r.disagreement_id = ? AND r.classification IN ",
+    "SELECT r.relationship_id, r.evidence_id, r.selected_fact_id, r.classification, r.principal_id, cairn.octets(r.reason), r.recorded_at FROM memory_resolutions r JOIN evidence_records e ON e.evidence_id = r.evidence_id WHERE r.disagreement_id = ? AND r.classification IN ",
     " AND r.recorded_at <= ? AND e.realm_id = ? AND e.scope_segments IN ",
     " AND e.classification IN ",
     " AND e.recorded_at <= ? ORDER BY r.relationship_id LIMIT ?"
@@ -13240,7 +15348,7 @@
    ],
    "sites": [
     "src/cairn/authority/memory.py::_evidence#1",
-    "src/cairn/catalogue/verification.py::_verify_memory#4"
+    "src/cairn/catalogue/verification.py::_verify_memory#2"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -13283,7 +15391,7 @@
     "cairn.facts"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_memory#2",
+    "src/cairn/catalogue/verification.py::_verify_memory#1",
     "src/cairn/catalogue/verification.py::_verify_superseding_command#2"
    ],
    "support": [
@@ -13444,33 +15552,96 @@
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_resolutions"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_memory#3"
+    "src/cairn/catalogue/verification.py::_resolution_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT relationship_id, disagreement_id, evidence_id, selected_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_resolutions"
+    "SELECT relationship_id, disagreement_id, evidence_id, selected_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_resolutions ORDER BY relationship_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
   },
   {
    "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.memory_resolutions"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_resolution_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT relationship_id, disagreement_id, evidence_id, selected_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_resolutions WHERE relationship_id > ? ORDER BY relationship_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "cairn.octets(bytea)",
     "pg_catalog.text_le(text,text)",
     "pg_catalog.texteq(text,text)"
    ],
@@ -13479,6 +15650,7 @@
     "ARRAYEXPR",
     "BOOLEXPR",
     "FROMEXPR",
+    "FUNCEXPR",
     "OPEXPR",
     "PARAM",
     "QUERY",
@@ -13493,6 +15665,9 @@
    "parameters": [
     {
      "type": "text"
+    },
+    {
+     "list": "text"
     },
     {
      "list": "text"
@@ -13530,7 +15705,8 @@
     "pg_catalog.textne(text,text)"
    ],
    "text": [
-    "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at FROM memory_disagreements WHERE realm_id = ?  AND left_fact_id IN ",
+    "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, cairn.octets(reason), recorded_at FROM memory_disagreements WHERE realm_id = ? AND scope_segments IN ",
+    " AND left_fact_id IN ",
     " AND right_fact_id IN ",
     " AND classification IN ",
     " AND recorded_at <= ? ORDER BY relationship_id LIMIT ?"
@@ -13543,27 +15719,89 @@
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
     "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.memory_disagreements"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_memory#1"
+    "src/cairn/catalogue/verification.py::_disagreement_page#1"
    ],
    "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
     "pg_catalog.bttextcmp(text,text)",
     "pg_catalog.bttextsortsupport(internal)",
-    "pg_catalog.btvarstrequalimage(oid)"
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_disagreements"
+    "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_disagreements ORDER BY relationship_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.memory_disagreements"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_disagreement_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_disagreements WHERE relationship_id > ? ORDER BY relationship_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}
@@ -13650,7 +15888,7 @@
    ],
    "sites": [
     "src/cairn/catalogue/transactions.py::CatalogueTransactions._verify_inserted_event#2",
-    "src/cairn/catalogue/verification.py::_verify_scope_projection#1"
+    "src/cairn/catalogue/verification.py::_scope_projected#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -14376,6 +16614,51 @@
   },
   {
    "functions": [
+    "cairn.octets(bytea)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "FUNCEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    }
+   ],
+   "reads": [
+    "cairn.fact_invalidations"
+   ],
+   "sites": [
+    "src/cairn/authority/memory.py::CairnMemory.history#1"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)"
+   ],
+   "text": [
+    "SELECT superseded_by, principal_id, cairn.octets(reason), invalidated_at FROM fact_invalidations WHERE fact_id = ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
     "pg_catalog.texteq(text,text)"
    ],
    "node_kinds": [
@@ -14399,7 +16682,6 @@
     "cairn.fact_invalidations"
    ],
    "sites": [
-    "src/cairn/authority/memory.py::CairnMemory.history#1",
     "src/cairn/catalogue/verification.py::_verify_superseding_command#1"
    ],
    "support": [
@@ -14771,6 +17053,7 @@
    "node_kinds": [
     "ALIAS",
     "FROMEXPR",
+    "PARAM",
     "QUERY",
     "RANGETBLENTRY",
     "RANGETBLREF",
@@ -14779,12 +17062,16 @@
     "TARGETENTRY",
     "VAR"
    ],
-   "parameters": [],
+   "parameters": [
+    {
+     "type": "bigint"
+    }
+   ],
    "reads": [
     "cairn.projection_outbox"
    ],
    "sites": [
-    "src/cairn/catalogue/verification.py::_verify_projection_outbox#1"
+    "src/cairn/catalogue/verification.py::_projection_page#1"
    ],
    "support": [
     "pg_catalog.btequalimage(oid)",
@@ -14802,7 +17089,59 @@
     "pg_catalog.texteq(text,text)"
    ],
    "text": [
-    "SELECT work_id, kind, mutation_id, created_at, attempts, last_attempt_at FROM projection_outbox ORDER BY work_id"
+    "SELECT work_id, kind, mutation_id, created_at, attempts, last_attempt_at FROM projection_outbox ORDER BY work_id LIMIT ?"
+   ],
+   "verb": "select",
+   "writes": {}
+  },
+  {
+   "functions": [
+    "pg_catalog.text_gt(text,text)"
+   ],
+   "node_kinds": [
+    "ALIAS",
+    "FROMEXPR",
+    "OPEXPR",
+    "PARAM",
+    "QUERY",
+    "RANGETBLENTRY",
+    "RANGETBLREF",
+    "RTEPERMISSIONINFO",
+    "SORTGROUPCLAUSE",
+    "TARGETENTRY",
+    "VAR"
+   ],
+   "parameters": [
+    {
+     "type": "text"
+    },
+    {
+     "type": "bigint"
+    }
+   ],
+   "reads": [
+    "cairn.projection_outbox"
+   ],
+   "sites": [
+    "src/cairn/catalogue/verification.py::_projection_page#2"
+   ],
+   "support": [
+    "pg_catalog.btequalimage(oid)",
+    "pg_catalog.btint8cmp(bigint,bigint)",
+    "pg_catalog.btint8sortsupport(internal)",
+    "pg_catalog.bttext_pattern_cmp(text,text)",
+    "pg_catalog.bttext_pattern_sortsupport(internal)",
+    "pg_catalog.bttextcmp(text,text)",
+    "pg_catalog.bttextsortsupport(internal)",
+    "pg_catalog.btvarstrequalimage(oid)",
+    "pg_catalog.hashtext(text)",
+    "pg_catalog.hashtextextended(text,bigint)",
+    "pg_catalog.in_range(bigint,bigint,bigint,boolean,boolean)",
+    "pg_catalog.text_lt(text,text)",
+    "pg_catalog.texteq(text,text)"
+   ],
+   "text": [
+    "SELECT work_id, kind, mutation_id, created_at, attempts, last_attempt_at FROM projection_outbox WHERE work_id > ? ORDER BY work_id LIMIT ?"
    ],
    "verb": "select",
    "writes": {}

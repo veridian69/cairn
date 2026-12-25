@@ -85,4 +85,8 @@ be undone. If deletion is interrupted, run `blitz` again to finish it. Both are 
 ## MCP endpoint
 
 The installed instance keeps serving after verification. To connect an MCP
-client, follow the [client guide](clients.md#mcp-clients).
+client, follow the [client guide](clients.md#mcp-clients). The installer has set
+`mcp.instructions_realm: "local"` in Cairn's configuration, so an agent that
+connects to the memory endpoint is told which realm to use. An installation made
+before v3.5.0 lacks it: see
+[Tell agents which realm to use](operations/guided-installation.md#tell-agents-which-realm-to-use).

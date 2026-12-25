@@ -38,6 +38,8 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 from uuid import UUID, uuid4
 
+import anyio
+import anyio.to_thread
 import httpx2
 import pytest
 from support.tamper import connect as pg_connect
@@ -180,7 +182,8 @@ class Stub:
     """A ``BatchEmbedder`` over ``vectors`` (the test embedder's by
     default): it counts calls and their texts, refuses texts holding
     ``fail``, and from call ``hold_from`` on waits for ``release`` after
-    setting ``entered``; ``finished`` is set as each held call returns, and
+    setting ``entered`` (the test or the ``world`` fixture sets it; the
+    minute's limit only ends a broken run); ``finished`` is set as each held call returns, and
     each held call also gets a fresh pair of its own in ``held``. With
     ``late`` set a held call fails once released, quoting its texts."""
 
@@ -217,7 +220,7 @@ class Stub:
             if held:
                 own[0].set()
                 self.entered.set()
-                assert self.release.wait(5)
+                assert self.release.wait(60)
                 if self.late:
                     raise RuntimeError(f"provider echoed {texts}")
             if self.fail is not None and any(self.fail in text for text in texts):
@@ -437,6 +440,9 @@ def world(postgres_database: Any, postgres_leases: Any) -> Iterator[World]:
     finally:
         _WORLDS.remove(built)
         for index in built.indexes:
+            if isinstance(index._embedding, Pair):  # else a failed test's calls
+                index._embedding.query.release.set()  # would hold close()
+                index._embedding.projection.release.set()
             index.close()
         store.close()
         if built.connection is not None:
@@ -597,14 +603,19 @@ def _watch_waits(
 def test_each_query_wait_is_recorded_for_the_request_and_nothing_else(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Slice 7, S5 restated, on a controlled clock: the clock is read just
-    before and just after ``Event.wait()`` for the query vector and nowhere
-    else, so a timed out wait and an answered one each record exactly
-    their two readings apart; the stub answers only once the caller is
-    inside its wait. A busy refusal never reaches the wait, reads no clock
-    and records nothing; outside a request nothing is recorded."""
+    """Slice 7, S5 restated, on a controlled clock: a sample runs from the
+    first reading, before a place is asked for, to the one just after
+    ``Event.wait()`` for the query vector, whether that timed out or was
+    answered; the stub answers only once the caller is inside its wait. The
+    readings between them, before and after the thread's start, give the time
+    left. A query that gets no place
+    records the time it waited for one; outside a request nothing is
+    recorded."""
     order: list[str] = []
-    readings = iter([1.0, 1.25, 2.0, 2.125, 3.0, 3.5])
+    readings = iter(
+        [1.0, 1.0, 1.0, 1.25, 2.0, 2.0, 2.0, 2.125]
+        + [3.0, 33.0, 33.5, 4.0, 4.0, 4.0, 4.5]
+    )
 
     def monotonic() -> float:
         order.append("clock")
@@ -626,16 +637,52 @@ def test_each_query_wait_is_recorded_for_the_request_and_nothing_else(
         for thread in index._query_threads:
             thread.join(5)
         index._query_slots = threading.BoundedSemaphore(1)
-        index._query_slots.acquire()  # no place free: refused before a wait
+        index._query_slots.acquire()  # no place free, and the time used up
         with pytest.raises(PostgresIndexError, match="query_embedding_busy"):
             index.search("busy", 10, (key(),), **_CURRENT)
     finally:
         QUERY_EMBEDDING_WAITS.reset(token)
-    assert waits == [250.0, 125.0]
-    assert order == ["clock", "wait", "woke", "clock"] * 2
+    assert waits == [250.0, 125.0, 30500.0]
+    assert order == ["clock"] * 3 + [
+        *("wait", "woke", "clock", "clock", "clock", "clock"),
+        *("wait", "woke", "clock", "clock", "clock", "clock"),
+    ]
     index._query_slots.release()
     assert index.search("outside a request", 10, (key(),), **_CURRENT) == ()
-    assert waits == [250.0, 125.0]
+    assert waits == [250.0, 125.0, 30500.0]
+
+
+def test_the_start_of_the_thread_counts_against_the_time(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(pg_index, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    created = pg_index._QueryCall
+    left: list[float | None] = []
+
+    def call() -> pg_index._QueryCall:
+        new = created()
+        wait = new.done.wait
+
+        def watched(timeout: float | None = None) -> bool:
+            left.append(timeout)
+            return wait(5)
+
+        monkeypatch.setattr(new.done, "wait", watched)
+        return new
+
+    monkeypatch.setattr(pg_index, "_QueryCall", call)
+    start = threading.Thread.start
+
+    def slow(thread: threading.Thread) -> None:
+        start(thread)
+        if thread.name == "cairn-query-embedding":
+            clock[0] += 2.0
+
+    monkeypatch.setattr(threading.Thread, "start", slow)
+    index = world.index(Pair(), query_wait=3.0)
+    assert index.search("late", 10, (key(),), **_CURRENT) == ()
+    assert left == [1.0]
 
 
 def test_a_vector_ready_before_the_wait_is_still_recorded_as_a_wait(
@@ -643,9 +690,9 @@ def test_a_vector_ready_before_the_wait_is_still_recorded_as_a_wait(
 ) -> None:
     """Ruling A of round 1: a request that reaches ``Event.wait()`` records
     a sample even when the vector was there before it waited, so presence
-    never depends on thread scheduling. Two equal controlled readings give
+    never depends on thread scheduling. Equal controlled readings give
     exactly 0.0, which is recorded and not dropped."""
-    readings = [5.0, 5.0]
+    readings = [5.0, 5.0, 5.0, 5.0]
     monkeypatch.setattr(
         pg_index, "time", SimpleNamespace(monotonic=lambda: readings.pop(0))
     )
@@ -679,46 +726,345 @@ def test_a_vector_ready_before_the_wait_is_still_recorded_as_a_wait(
     assert readings == []
 
 
-def test_with_four_calls_outstanding_a_fifth_query_falls_back_at_once(
-    world: World,
-) -> None:
+class _Asking:
+    """Queries on threads of their own, each with its outcome by text: the
+    hits, or the error's code."""
+
+    def __init__(self, index: PostgresIndex) -> None:
+        self.index = index
+        self.outcomes: dict[str, object] = {}
+        self.threads: list[threading.Thread] = []
+
+    def ask(self, *queries: str) -> None:
+        for query in queries:
+            thread = threading.Thread(target=self._search, args=(query,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    def _search(self, query: str) -> None:
+        try:
+            self.outcomes[query] = self.index.search(query, 10, (key(),), **_CURRENT)
+        except PostgresIndexError as error:
+            self.outcomes[query] = error.code
+
+    def queued(self, count: int) -> None:
+        """Returns once exactly ``count`` queries wait for a place."""
+        until = time.monotonic() + 10
+        while len(self.index._query_queue) != count:
+            assert time.monotonic() < until
+            time.sleep(0.005)
+
+    def finish(self) -> dict[str, object]:
+        for thread in self.threads:
+            thread.join(10)
+            assert not thread.is_alive()
+        return self.outcomes
+
+
+_HELD = ("held 1", "held 2", "held 3", "held 4")
+
+
+def test_a_fifth_query_waits_for_a_place_and_is_answered(world: World) -> None:
     pair = Pair()
     pair.query.hold_from = 1
-    index = world.index(pair, query_wait=0.4)
-    released = threading.Semaphore(0)
-
-    class Slots(threading.BoundedSemaphore):
-        def release(self, n: int = 1) -> None:
-            super().release(n)
-            released.release()
-
-    index._query_slots = Slots(4)  # observes each place given back
-    failures: list[BaseException] = []
-
-    def waiting() -> None:
-        try:
-            index.search_with_evidence("held", 10, (key(),), frozenset())
-        except SemanticEvidenceError as error:
-            failures.append(error)
-
-    threads = [threading.Thread(target=waiting) for _ in range(4)]
-    for thread in threads:
-        thread.start()
+    index = world.index(pair, query_wait=30)
+    asking = _Asking(index)
+    asking.ask(*_HELD)
     pair.query.wait_running(4)
-    for _ in range(2):  # while the four wait, and after they gave up
-        started = time.monotonic()
-        with pytest.raises(PostgresIndexError, match="query_embedding_busy"):
-            index.search("fifth", 10, (key(),), **_CURRENT)
-        assert time.monotonic() - started < 0.1
-        for thread in threads:
-            thread.join(5)
-    assert not any(thread.is_alive() for thread in threads)
-    assert (len(failures), pair.query.calls, pair.query.most) == (4, 4, 4)
-    pair.query.hold_from = None
+    asking.ask("fifth")
+    asking.queued(1)
+    assert pair.query.calls == 4  # it waits, and no fifth call runs beside them
     pair.query.release.set()
-    for _ in range(4):
-        assert released.acquire(timeout=5)
+    assert asking.finish() == dict.fromkeys((*_HELD, "fifth"), ())
+    assert (pair.query.calls, pair.query.most) == (5, 4)
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The index's clock, moved only by the test: its one entry is now."""
+    now = [100.0]
+    monkeypatch.setattr(pg_index, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+def test_a_query_without_a_place_gives_up_when_its_time_is_used_up(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _clock(monkeypatch)
+    pair = Pair()
+    index = world.index(pair, query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    assert index._query_slots.acquire(blocking=False)
+    asking = _Asking(index)
+    asking.ask("no place")
+    asking.queued(1)
+    now[0] += 30
+    with index._query_turn:
+        index._query_turn.notify_all()
+    assert asking.finish() == {"no place": "query_embedding_busy"}
+    assert pair.query.calls == 0
+    index._release_query_place()
     assert index.search("released", 10, (key(),), **_CURRENT) == ()
+
+
+def test_a_place_that_comes_too_late_is_given_on_and_starts_no_call(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first in line is woken for a free place, but its time has run
+    out: the place goes to the next, whose time has not."""
+    now = _clock(monkeypatch)
+    pair = Pair()
+    index = world.index(pair, query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    assert index._query_slots.acquire(blocking=False)
+    asking = _Asking(index)
+    asking.ask("too late")
+    asking.queued(1)
+    now[0] += 10
+    asking.ask("in time")
+    asking.queued(2)
+    now[0] += 20
+    index._release_query_place()
+    assert asking.finish() == {"too late": "query_embedding_busy", "in time": ()}
+    assert pair.query.texts == ["in time"]
+    for thread in index._query_threads:
+        thread.join(10)
+    assert index._query_slots.acquire(blocking=False)
+
+
+def test_waiting_for_a_place_leaves_less_time_for_the_vector(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a controlled clock: of 30 s, 20 pass before a place is free, so
+    the wait for the vector is given the 10 left, not 30 again."""
+    now = _clock(monkeypatch)
+    timeouts: list[float | None] = []
+
+    class Timed(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            timeouts.append(timeout)
+            return super().wait(timeout)
+
+    @dataclass
+    class Call(pg_index._QueryCall):
+        done: threading.Event = field(default_factory=Timed)
+
+    monkeypatch.setattr(pg_index, "_QueryCall", Call)
+    index = world.index(Pair(), query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    assert index._query_slots.acquire(blocking=False)
+    asking = _Asking(index)
+    asking.ask("waited")
+    asking.queued(1)
+    now[0] += 20
+    index._release_query_place()
+    assert asking.finish() == {"waited": ()}
+    assert timeouts == [10.0]
+
+
+def test_places_are_given_in_order_of_arrival(world: World) -> None:
+    """The place is freed without a word to those who wait, so that a query
+    arriving then meets it free: it still goes behind them."""
+    pair = Pair()
+    index = world.index(pair, query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    assert index._query_slots.acquire(blocking=False)
+    asking = _Asking(index)
+    order = ["first", "second", "third"]
+    for count, query in enumerate(order, 1):
+        asking.ask(query)
+        asking.queued(count)
+    index._query_slots.release()
+    asking.ask("newcomer")
+    asking.queued(4)
+    with index._query_turn:
+        index._query_turn.notify_all()
+    assert asking.finish() == dict.fromkeys((*order, "newcomer"), ())
+    assert pair.query.texts == [*order, "newcomer"]
+
+
+def test_only_so_many_queries_wait_for_a_place(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One more is refused at once, long before its time is used up. The
+    limit leaves half the server's shared worker threads to other requests."""
+
+    async def shared() -> float:
+        return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+    assert 2 * (pg_index.QUERY_WORKERS + pg_index.QUERY_WAITERS) <= anyio.run(shared)
+    monkeypatch.setattr(pg_index, "QUERY_WAITERS", 2)
+    pair = Pair()
+    pair.query.hold_from = 1
+    index = world.index(pair, query_wait=30)
+    asking = _Asking(index)
+    asking.ask(*_HELD)
+    pair.query.wait_running(4)
+    asking.ask("waits 1", "waits 2")
+    asking.queued(2)
+    one_more = _Asking(index)
+    one_more.ask("one more")
+    assert one_more.finish() == {"one more": "query_embedding_busy"}
+    pair.query.release.set()
+    assert set(asking.finish().values()) == {()}
+    assert pair.query.calls == 6
+
+
+def test_nobody_waits_behind_a_provider_that_hangs(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call that fails at the query client's connect limit, the shortest
+    of its limits that a silent provider can use up, sends away those who
+    wait, before any of them takes its place; until a call ends otherwise,
+    a query without a free place falls back at once. A free place is still
+    tried."""
+    now = _clock(monkeypatch)
+    pair = Pair()
+    index = world.index(pair, query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    pair.query.hold_from, pair.query.fail = 1, "held"
+    asking = _Asking(index)
+    asking.ask("held 1")
+    pair.query.wait_running(1)
+    asking.ask("waits 1", "waits 2")
+    asking.queued(2)
+    connect = embedding_module._timeout(QUERY_SECONDS).connect
+    assert connect is not None
+    now[0] += connect
+    pair.query.release.set()
+    assert asking.finish() == {
+        "held 1": "embedding_unavailable",
+        "waits 1": "query_embedding_busy",
+        "waits 2": "query_embedding_busy",
+    }
+    assert pair.query.calls == 1
+    pair.query.release.clear()
+    asking = _Asking(index)
+    asking.ask("a try")  # the free place
+    pair.query.wait_running(1)
+    refused = _Asking(index)
+    refused.ask("at once")
+    assert refused.finish() == {"at once": "query_embedding_busy"}
+    pair.query.release.set()
+    assert asking.finish() == {"a try": ()}
+    pair.query.release.clear()
+    asking.ask("served again")
+    pair.query.wait_running(1)
+    asking.ask("waits again")
+    asking.queued(1)
+    pair.query.release.set()
+    assert set(asking.finish().values()) == {()}
+
+
+@pytest.mark.parametrize("fault", [None, "content"], ids=["quick", "slow-content"])
+def test_an_error_that_is_no_hang_costs_only_its_own_query(
+    world: World, monkeypatch: pytest.MonkeyPatch, fault: ProviderFault | None
+) -> None:
+    """A quick one, or one about its text however slow. Those who wait take
+    their turn after it, as does a later arrival."""
+    now = _clock(monkeypatch)
+    pair = Pair()
+    index = world.index(pair, query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    pair.query.hold_from, pair.query.fail = 1, "refused"
+    pair.query.fault = fault
+    asking = _Asking(index)
+    asking.ask("refused")
+    pair.query.wait_running(1)
+    asking.ask("waits 1", "waits 2")
+    asking.queued(2)
+    if fault is not None:
+        now[0] += 2 * pg_index.PROVIDER_HANG_SECONDS
+    pair.query.release.set()
+    assert asking.finish() == {
+        "refused": "embedding_unavailable",
+        "waits 1": (),
+        "waits 2": (),
+    }
+
+
+def test_suggest_never_waits_for_a_place(world: World, recall_actor: Actor) -> None:
+    """With every place taken recall waits for one, and suggest answers at
+    once without semantic search; with a place free it embeds its query."""
+    index = world.index(query_wait=30)
+    index._query_slots = threading.BoundedSemaphore(1)
+    assert index._query_slots.acquire(blocking=False)
+    memory = CairnMemory(
+        world.store,
+        world.transactions(),
+        lambda: NOW,
+        uuid4,
+        SecretScreen(),
+        semantic_evidence=index,
+    )
+    scope, answers = Scope(REALM, ()), dict[str, Any]()
+
+    def suggesting(name: str) -> None:
+        answers[name] = suggest(
+            memory, recall_actor, Suggest(scope, "quartz"), correlation_id=uuid4()
+        )
+
+    def recalling() -> None:
+        answers["recall"] = memory.recall(
+            recall_actor, Recall(scope, "quartz"), correlation_id=uuid4()
+        )
+
+    waiting = threading.Thread(target=recalling, daemon=True)
+    waiting.start()
+    _Asking(index).queued(1)
+    busy = threading.Thread(target=suggesting, args=("busy",), daemon=True)
+    busy.start()
+    busy.join(10)
+    assert not busy.is_alive() and answers["busy"].semantic_degraded is True
+    assert waiting.is_alive()
+    index._release_query_place()
+    waiting.join(10)
+    assert answers["recall"].semantic_degraded is False
+    for thread in index._query_threads:
+        thread.join(10)
+    suggesting("quiet")
+    assert answers["quiet"].semantic_degraded is False
+
+
+def test_close_sends_away_the_queries_that_wait_for_a_place(world: World) -> None:
+    """At once, while close() itself still waits for the calls that run, and
+    none of them starts a call then or later."""
+    pair = Pair()
+    pair.query.hold_from = 1
+    index = world.index(pair, query_wait=30)
+    held, waiting = _Asking(index), _Asking(index)
+    held.ask(*_HELD)
+    pair.query.wait_running(4)
+    waiting.ask("waits 1", "waits 2")
+    waiting.queued(2)
+    closing = threading.Thread(target=index.close)
+    closing.start()
+    assert waiting.finish() == dict.fromkeys(("waits 1", "waits 2"), "index_closed")
+    assert closing.is_alive() and not pair.closed
+    pair.query.release.set()
+    closing.join(5)
+    assert not closing.is_alive() and pair.closed
+    assert set(held.finish().values()) == {()}
+    assert pair.query.calls == 4
+
+
+def test_a_place_given_as_the_index_closes_starts_no_call(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pair = Pair()
+    index = world.index(pair)
+    take = index._take_query_place
+
+    def closed_since(deadline: float, queue: bool) -> bool:
+        taken = take(deadline, queue)
+        index.close()
+        return taken
+
+    monkeypatch.setattr(index, "_take_query_place", closed_since)
+    with pytest.raises(PostgresIndexError, match="index_closed"):
+        index.search("late", 10, (key(),), **_CURRENT)
+    assert pair.query.calls == 0
+    for _ in range(pg_index.QUERY_WORKERS):  # and its place is back
+        assert index._query_slots.acquire(blocking=False)
 
 
 def test_close_closes_the_embedder_only_after_a_held_query_ends(world: World) -> None:
@@ -799,6 +1145,24 @@ def test_a_query_arriving_while_close_joins_is_refused_as_closed(
         pair.query.release.set()
         closing.join(5)
     assert not closing.is_alive() and pair.closed
+
+
+def test_close_refuses_queries_before_its_last_reconciliation(world: World) -> None:
+    """The store can keep that one waiting; no query may start meanwhile."""
+    pair = Pair()
+    index = world.index(pair)
+    index._reconciled = pg_index.Reconciled.RETRY
+    refused: list[str] = []
+
+    def reconcile() -> None:
+        with pytest.raises(PostgresIndexError) as error:
+            index.search("during it", 10, (key(),), **_CURRENT)
+        refused.append(error.value.code)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(index, "_reconcile", reconcile)
+        index.close()
+    assert (refused, pair.query.calls, pair.closed) == (["index_closed"], 0, True)
 
 
 def test_close_returns_only_after_a_late_worker_has_exited(
@@ -3512,7 +3876,7 @@ def test_closed_index_failure_classification(
                 transactions,
                 pair,
                 space=space,
-                query_wait=0 if condition == "timeout" else QUERY_SECONDS,
+                query_wait=0.5 if condition == "timeout" else QUERY_SECONDS,
             )
             cleanup.callback(index.close)
             release = index._query_slots.release

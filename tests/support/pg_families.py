@@ -41,6 +41,7 @@ import cairn.authority.proposals as proposals
 import cairn.authority.retrieval as retrieval
 import cairn.authority.sessions as sessions
 import cairn.authority.source_time as source_time
+import cairn.catalogue.paged_reads as paged_reads
 import cairn.catalogue.proposal_verification as proposal_verification
 import cairn.catalogue.session_verification as session_verification
 from cairn.authority.memory_types import MemoryFact
@@ -188,31 +189,31 @@ def _loop_members(module: Any, start: str, qualname: str | None = None) -> list[
 # --- The families ----------------------------------------------------------------
 
 
-def _proposal_rows() -> list[Member]:
-    """``proposal_verification._rows``: every call's table and columns."""
-    recorder = _Recorder()
-    calls = _literal_arguments(proposal_verification, "_rows", 1)
-    for arguments in calls:
-        proposal_verification._rows(recorder, *arguments)  # type: ignore[arg-type]
-    return recorder.members
-
-
 def _proposal_outboxes() -> list[Member]:
     """``_History._recorded``: the loop over the outboxes."""
     return _loop_members(proposal_verification, "SELECT 1 FROM ", "_History._recorded")
 
 
-def _session_rows() -> list[Member]:
-    """``session_verification._rows``: every ``_TABLE_ACTIONS`` table and
-    every table a call names."""
+def _table_pages() -> list[Member]:
+    """``session_verification._table_page``: every ``_TABLE_ACTIONS`` table and
+    every table a call of ``table_rows`` names."""
     recorder = _Recorder()
     tables = set(session_verification._TABLE_ACTIONS)
     tables |= {
         str(arguments[0])
-        for arguments in _literal_arguments(session_verification, "_rows", 1)
+        for module in (session_verification, proposal_verification)
+        for arguments in _literal_arguments(module, "table_rows", 1)
     }
     for table in sorted(map(str, tables)):
-        session_verification._rows(recorder, table)  # type: ignore[arg-type]
+        session_verification._table_page(recorder, table, None)  # type: ignore[arg-type]
+    return recorder.members
+
+
+def _row_counts() -> list[Member]:
+    """``paged_reads.row_count``: every table it can count."""
+    recorder = _Recorder(rows=((0,),))
+    for table in paged_reads.COUNTED:
+        paged_reads.row_count(recorder, table)  # type: ignore[arg-type]
     return recorder.members
 
 
@@ -287,9 +288,9 @@ def _retrieve_ancestry() -> list[Member]:
 
 # Each family's enumerator and the number of shapes it yields.
 FAMILIES: dict[str, tuple[Callable[[], list[Member]], int]] = {
-    "proposal_verification._rows": (_proposal_rows, 5),
     "proposal_verification._History._recorded": (_proposal_outboxes, 2),
-    "session_verification._rows": (_session_rows, 10),
+    "session_verification._table_page": (_table_pages, 11),
+    "paged_reads.row_count": (_row_counts, 25),
     "proposals.CairnProposals._visible_reference": (_visible_reference, 2),
     "sessions: the turn outcome loop": (_session_turn_tables, 2),
     "memory._flag_context": (_flag_context, 5),
@@ -334,6 +335,8 @@ EXEMPT: dict[str, str] = {
     "src/cairn/authority/memory.py::_search_keys#2": _SLOTS,
     "src/cairn/authority/memory.py::_superseded#1": _SLOTS,
     "src/cairn/authority/mutations.py::_load_sources#1": _SLOTS,
+    "src/cairn/authority/mutations.py::_with_bodies#1": _SLOTS,
+    "src/cairn/authority/mutations.py::_body_digests#1": _SLOTS,
     "src/cairn/authority/mutations.py::_revalidate_promotion#1": _SLOTS,
     "src/cairn/authority/mutations.py::_ingesting_principals#1": _SLOTS,
     "src/cairn/authority/mutations.py::_recorded_at#1": _SLOTS,
@@ -353,19 +356,26 @@ EXEMPT: dict[str, str] = {
     "src/cairn/catalogue/custody_binding.py::_keep_reasons#1": _SLOTS,
     "src/cairn/catalogue/custody_binding.py::kept_text_hashes#1": _SLOTS,
     "src/cairn/catalogue/custody_binding.py::read_results#1": _SLOTS,
+    "src/cairn/catalogue/proposal_verification.py::_evidence#1": _SLOTS,
+    "src/cairn/catalogue/proposal_verification.py::_facts#1": _SLOTS,
+    "src/cairn/catalogue/proposal_verification.py::_publication_page#1": _SLOTS,
+    "src/cairn/catalogue/session_verification.py::_operation_page#1": _SLOTS,
+    "src/cairn/catalogue/session_verification.py::_operation_count#1": _SLOTS,
     "src/cairn/catalogue/verification.py::_bodies_valid#1": _SLOTS,
     "src/cairn/catalogue/verification.py::_reasons_valid#1": _SLOTS,
     site_name(
         "src/cairn/catalogue/proposal_verification.py", "_History._acceptance", 1
     ): _OCTETS,
-    site_name("src/cairn/catalogue/verification.py", "_verify_assertions", 1): _OCTETS,
-    site_name(
-        "src/cairn/catalogue/verification.py", "_verify_evidence_records", 1
-    ): _OCTETS,
-    site_name("src/cairn/catalogue/verification.py", "_verify_facts", 1): _OCTETS,
-    site_name(
-        "src/cairn/catalogue/verification.py", "_verify_invalidations", 1
-    ): _OCTETS,
+    **{
+        site_name("src/cairn/catalogue/verification.py", page, ordinal): _OCTETS
+        for page in (
+            "_assertion_page",
+            "_evidence_page",
+            "_fact_page",
+            "_invalidation_page",
+        )
+        for ordinal in (1, 2)
+    },
     "src/cairn/projection/repair.py::rows_remain.<locals>.work#1": _SLOTS,
 }
 

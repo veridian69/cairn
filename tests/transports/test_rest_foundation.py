@@ -3,7 +3,7 @@ import hashlib
 import inspect
 import json
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Any, cast
@@ -26,12 +26,15 @@ from support.store import catalogue_store
 from support.tamper import connect as pg_connect
 
 import cairn.runtime.composition as composition_module
-from cairn.authority.gate import INTERNAL_ERROR_MESSAGE
-from cairn.catalogue.audit import ActionKind, AuditDraft, ChainKind, Outcome
+from cairn.authority.custody import FactDraft, SourceType
+from cairn.authority.gate import INTERNAL_ERROR_MESSAGE, Actor
+from cairn.authority.mutations import CairnAuthority, IngestAssertion
+from cairn.catalogue.audit import Classification
+from cairn.catalogue.audit import Scope as CatalogueScope
 from cairn.catalogue.pg_migration import initialise_instance
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.store import StoreError
-from cairn.catalogue.transactions import CatalogueTransactions
+from cairn.catalogue.transactions import CatalogueTransactions, Committed
 from cairn.operations.metrics import Metrics, OutboxQueue
 from cairn.runtime.composition import build_application
 from cairn.runtime.config import CairnConfig, HttpConfig, PathConfig
@@ -42,6 +45,7 @@ from cairn.runtime.logging import (
     configure_logging,
     record_query_embedding_wait,
 )
+from cairn.screening import SecretScreen
 from cairn.transports.rest.middleware import FoundationMiddleware
 
 INSTANCE_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -298,6 +302,7 @@ def test_the_registered_routes_are_exactly_the_expected_set(tmp_path: Path) -> N
         "/memory/v2/visit-issue",
         "/memory/v2/visit-acknowledge",
         "/memory/v2/mcp",
+        "/memory/v2/mcp/everyday",
     }
 
 
@@ -383,37 +388,24 @@ def _canonical_ts(value: datetime) -> str:
 
 
 def _seed_evidence_outbox_row(data_path: Path, *, created_at: datetime) -> None:
-    """Inserts one durable evidence_outbox row directly, bypassing ingest.
-
-    This module needs only that a pending row exists, not how it got there —
-    but startup verifies the catalogue before it samples the gauges, so the
-    row must be one ingest could actually have produced. That means the
-    exact-custody evidence form (the queue carries payload bytes, and only
-    exact custody has any), a digest and length agreeing with the payload,
-    the principal and assertion that form names, and one audit event carrying
-    the same ``mutation_id``: P-17 gives the outbox column no foreign key
-    precisely so that catalogue verification can cross-check it against the
-    audit chain, so a fabricated mutation identity is itself detected
-    corruption.
-    """
-    realm_id = "acme"
+    """One pending evidence_outbox row, by an ingest at ``created_at``: startup
+    verifies the catalogue before it samples the gauges, so the row must be one
+    that an ingest wrote, with its assertion and its audit event."""
     principal_id = uuid4()
-    assertion_id = uuid4()
-    evidence_id = uuid4()
-    mutation_id = uuid4()
-    payload = b"payload"
+    credential_id = uuid4()
     recorded_at = _canonical_ts(created_at)
+    expires_at = _canonical_ts(created_at + timedelta(days=1))
     with catalogue_rows.write(data_path) as connection:
         connection.execute(
-            "INSERT INTO realms (realm_id, created_at) VALUES (?, ?) "
+            "INSERT INTO realms (realm_id, created_at) VALUES ('acme', ?) "
             "ON CONFLICT DO NOTHING",
-            (realm_id, recorded_at),
+            (recorded_at,),
         )
         connection.execute(
             "INSERT INTO audit_heads "
             "(chain_kind, chain_identity, last_sequence, last_hash) "
-            "VALUES ('realm', ?, 0, ?) ON CONFLICT DO NOTHING",
-            (realm_id, bytes(32)),
+            "VALUES ('realm', 'acme', 0, ?) ON CONFLICT DO NOTHING",
+            (bytes(32),),
         )
         connection.execute(
             "INSERT INTO principals (principal_id, kind, label, created_at) "
@@ -423,85 +415,57 @@ def _seed_evidence_outbox_row(data_path: Path, *, created_at: datetime) -> None:
             (str(principal_id), f"agent-{principal_id.hex[:8]}", recorded_at),
         )
         connection.execute(
-            "INSERT INTO assertions (assertion_id, realm_id, scope_segments, "
-            "classification, source_type, principal_id, observed_at, metadata, "
-            "recorded_at) VALUES (?, ?, '[]', 'internal', 'agent-claim', ?, "
-            "NULL, NULL, ?)",
-            (str(assertion_id), realm_id, str(principal_id), recorded_at),
-        )
-        connection.execute(
-            "INSERT INTO evidence_records (evidence_id, realm_id, scope_segments, "
-            "classification, payload_digest, assertion_id, payload_length, "
-            "external_uri, recorded_at) "
-            "VALUES (?, ?, '[]', 'internal', ?, ?, ?, NULL, ?)",
+            "INSERT INTO credentials (credential_id, principal_id, verifier, "
+            "created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
             (
-                str(evidence_id),
-                realm_id,
-                hashlib.sha256(payload).digest(),
-                str(assertion_id),
-                len(payload),
+                str(credential_id),
+                str(principal_id),
+                hashlib.sha256(credential_id.bytes).digest(),
                 recorded_at,
+                expires_at,
             ),
         )
         connection.execute(
-            "INSERT INTO evidence_outbox (work_id, kind, evidence_id, mutation_id, "
-            "payload, created_at, attempts) "
-            "VALUES (?, 'store-payload', ?, ?, ?, ?, 0)",
+            "INSERT INTO grants (grant_id, principal_id, realm_id, scope_segments, "
+            "operations, read_clearance, write_classifications, "
+            "delegable_operations, issued_by, expires_at, created_at) "
+            "VALUES (?, ?, 'acme', '[]', '[\"ingest\"]', 'internal', "
+            "'[\"internal\"]', NULL, ?, ?, ?)",
             (
                 str(uuid4()),
-                str(evidence_id),
-                str(mutation_id),
-                payload,
+                str(principal_id),
+                str(principal_id),
+                expires_at,
                 recorded_at,
             ),
         )
-    _append_mutation_event(data_path, mutation_id, created_at)
-
-
-def _append_mutation_event(
-    data_path: Path, mutation_id: UUID, recorded_at: datetime
-) -> None:
-    """The audit counterpart of the outbox row above, on the instance chain.
-
-    A real mutation appends its event and its outbox rows in one transaction;
-    this appends the event separately, which is enough for the cross-check
-    since it asks only that the mutation identity appears in the chain.
-    """
-    CatalogueTransactions(
-        catalogue_store(data_path),
-        writer_gate=threading.Lock(),
-        clock=lambda: recorded_at,
-        uuid_factory=uuid4,
-    ).append_audit(
-        AuditDraft(
-            chain_kind=ChainKind.INSTANCE,
-            chain_identity=str(INSTANCE_ID),
-            principal_id=None,
-            credential_verifier_id=None,
-            grant_id=None,
-            action_kind=ActionKind.SYSTEM,
-            action_code="catalogue-check",
-            source_scope=None,
-            requested_scope=None,
-            target_scope=None,
-            outcome=Outcome.ALLOW,
-            reason_code="seeded_outbox_row",
-            affected_assertion_ids=(),
-            affected_fact_ids=(),
-            affected_evidence_ids=(),
-            affected_grant_ids=(),
-            classification_transition=None,
-            trust_transition=None,
-            evidence_reference=None,
-            evidence_digest=None,
-            correlation_id=CALLER_CORRELATION_ID,
-            idempotency_key=None,
-            mutation_id=mutation_id,
-            command_digest=None,
-            replay_of_mutation_id=None,
-            safe_request_fingerprint=None,
-        )
+    store = catalogue_store(data_path)
+    written = CairnAuthority(
+        store,
+        CatalogueTransactions(
+            store,
+            writer_gate=threading.Lock(),
+            clock=lambda: created_at,
+            uuid_factory=uuid4,
+        ),
+        lambda: created_at,
+        uuid4,
+        True,
+        SecretScreen(),
+        retrieval_index_enabled=False,
+    ).ingest(
+        Actor(principal_id=principal_id, credential_id=credential_id),
+        IngestAssertion(
+            CatalogueScope("acme", ()),
+            Classification.INTERNAL,
+            SourceType.AGENT_CLAIM,
+            (FactDraft("a fact", None, None),),
+            evidence_payload=b"payload",
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=CALLER_CORRELATION_ID,
     )
+    assert isinstance(written, Committed), written
     # The server composed next takes the catalogue: the store used here
     # gives up its lease first.
     hand_over(data_path)
@@ -669,6 +633,55 @@ async def test_unexpected_failure_is_fixed_and_observability_is_safe() -> None:
     assert (
         'operation="health_live",outcome_code="internal_error"'
         in rendered_metrics.decode("utf-8")
+    )
+
+
+@pytest.mark.anyio
+async def test_a_client_that_leaves_during_its_body_is_logged_as_that() -> None:
+    log_stream = StringIO()
+    metrics = Metrics()
+    application = FastAPI()
+    application.add_middleware(
+        FoundationMiddleware, logger=configure_logging(log_stream), metrics=metrics
+    )
+
+    @application.post("/read", name=Operation.MEMORY_RECALL.value)
+    async def read(request: Request) -> None:
+        await request.body()
+
+    messages: list[Message] = [
+        {"type": "http.request", "body": SENTINEL.encode(), "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return messages.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await application(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/read",
+            "query_string": b"",
+            "headers": [],
+        },
+        receive,
+        send,
+    )
+
+    assert sent == []
+    (line,) = map(json.loads, log_stream.getvalue().splitlines())
+    assert line["operation"] == "memory_recall"
+    assert line["outcome_code"] == "client_disconnected"
+    assert "exception_type" not in line and "stack_location" not in line
+    assert SENTINEL not in log_stream.getvalue()
+    assert (
+        'operation="memory_recall",outcome_code="client_disconnected"'
+        in metrics.render()[0].decode("utf-8")
     )
 
 

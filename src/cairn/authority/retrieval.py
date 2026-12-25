@@ -961,12 +961,16 @@ def _ancestry_fact_ids(fetch: _Fetch, scope: Scope) -> tuple[UUID, ...]:
 
 
 def _load_candidates(
-    fetch: _Fetch, fact_ids: tuple[UUID, ...]
+    fetch: _Fetch,
+    fact_ids: tuple[UUID, ...],
+    may_read: Callable[[RetrievedFact], bool],
 ) -> tuple[tuple[RetrievedFact, ...], frozenset[UUID]]:
     """``_load_facts`` for a read that needs every body it asks for: one that
-    is not valid UTF-8 fails the read."""
+    is not valid UTF-8 fails the read if the caller ``may_read`` its fact.
+    Otherwise the fact is not among the loaded, so that the caller is refused
+    as for any fact it may not read and does not learn that this one exists."""
     loaded, present, unreadable = _load_facts(fetch, fact_ids)
-    if unreadable:
+    if any(may_read(fact) for fact in unreadable):
         raise StoreError("store_value_unreadable")
     return loaded, present
 

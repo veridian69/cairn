@@ -113,6 +113,8 @@ def _cost(stdout: Path) -> dict[str, Any]:
 def _stop_server(server: Any, thread: threading.Thread) -> None:
     server.should_exit = True
     thread.join(timeout=5)
+    if thread.is_alive():
+        raise RuntimeError("Cairn's server thread did not stop")
 
 
 def _stop_garden(host: subprocess.Popen[bytes]) -> None:
@@ -198,12 +200,12 @@ def _garden(
         },
         "stream": {},
     }))  # fmt: skip
-    log = (out / "garden-host.log").open("xb")
     env = {"HOME": str(runtime), "PATH": "/usr/bin:/bin"}
-    host = subprocess.Popen([str(GARDEN_BIN), "host", "--config", str(config)], stdout=log,
-                            stderr=subprocess.STDOUT, env=env)  # fmt: skip
+    # Closed whether or not the launch succeeds; the child holds its own descriptor.
+    with (out / "garden-host.log").open("xb") as log:
+        host = subprocess.Popen([str(GARDEN_BIN), "host", "--config", str(config)], stdout=log,
+                                stderr=subprocess.STDOUT, env=env)  # fmt: skip
     teardown.callback(_stop_garden, host)
-    log.close()  # the child holds its own descriptor
     profiles: dict[str, Path] = {}
     for name in GARDEN_ACTORS:
         profiles[name] = runtime / f"{name}.garden.json"

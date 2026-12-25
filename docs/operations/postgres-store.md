@@ -250,6 +250,13 @@ unable to connect; it never changes data.
   all of `search_path` (the store's ends with pgvector's schema),
   `default_transaction_isolation`, `statement_timeout`, `lock_timeout` or
   `idle_in_transaction_session_timeout`: `store_role_defaults`.
+- `jit` needs no setting. Cairn turns it off in its own transactions
+  (`SET LOCAL jit = off`) and for the `pg_dump` and `pg_restore` it runs,
+  because compiling a recall's statement at every execution costs more than
+  it saves. `cairn store migrate` and `cairn serve` neither refuse nor change
+  a default stored for a role or the database, and other sessions keep it.
+  `cairn store bootstrap` refuses any stored default while it creates the
+  database or finishes a pending setup, and accepts this one afterwards.
 - `fsync`, `full_page_writes` and the session's `synchronous_commit` must be
   `on` (`store_durability_invalid`).
 - pgvector: the provisioner installs the `vector` extension, version
@@ -320,14 +327,23 @@ UTF-8 fails with `store_value_unreadable`. From v3.2.0, `cairn verify` and
 `stored_text_unreadable`; `verify` exits 4. The refusal carries
 `unreadable_texts`: how many `bodies` and `reasons`, how many `facts` they
 belong to, and in `fact_ids` the first 100 of those facts by id. It never
-shows a text. The check runs last, so any other finding is reported first,
-and it runs inside PostgreSQL, so no body or reason leaves the database.
-A server's start and the scope-index rebuild do not make this check, so one
-damaged text does not stop the server. There is one exception: from v3.3.0, a
-body or reason that PostgreSQL itself cannot read, for example because a stored
-part of it is lost. The database is then damaged, and a start is refused, as
-`custody_value_invalid` or under the code of an earlier check that reads the
-text, such as `session_integrity_invalid`: restore a backup. The first start
+shows a text. From v3.5.0, the check also covers the reasons that belong to no
+fact: those of proposals, their rejections, disagreements, resolutions and
+abandoned turns. Only when it finds any, `unreadable_texts` also has
+`other_reasons`, how many, and `others`, which names the first 100, each by its
+`table` and its `proposal_id`, its `relationship_id`, or its `session_id` and
+`turn_id`. If the check stops at a timeout after it has found some, the
+counts are of those. The check runs last, so any other finding is reported first,
+and it judges bodies and invalidation reasons inside PostgreSQL, so none of
+those leaves the database. A server's start and the scope-index rebuild do not
+make this check, so a damaged text does not stop the server. Before v3.5.0, a
+damaged reason that belongs to no fact did, as `proposal_integrity_invalid`,
+`memory_value_invalid` or `session_integrity_invalid`, and `cairn verify` did
+not name it. From v3.3.0, a start also refuses a fact body or invalidation reason
+that PostgreSQL itself cannot read, for example because a stored part of it is
+lost. The database is then damaged, and the code is `custody_value_invalid`,
+or that of an earlier check that reads the text, such as
+`session_integrity_invalid`: restore a backup. The first start
 after an upgrade refuses such a text of any age, because it has to read every
 older text.
 
@@ -352,8 +368,47 @@ In v3.2.0 and before, one such body fails every `recall` whose scope covers
 the fact, stops projection delivery at its queued entry and fails the index
 repair.
 
-An invalidation reason that cannot be read fails only a `history` that
-includes its fact.
+From v3.4.0, a fact whose body cannot be read can be invalidated, corrected or
+superseded like any other, alone or in a batch: that reads no body. Before,
+one such fact failed the whole request. `history`, `suggest`, `disagree`,
+`resolve`, `promote` and the proposal operations still fail with
+`store_value_unreadable` when they need the fact, but only for a caller who may
+read it. Any other caller gets the refusal it gets for an intact fact.
+
+An invalidation reason that cannot be read fails `history`, and a `suggest`
+that names the invalidated fact or its replacement in `fact_ids`, whenever
+there is no replacement or the caller may read it; `history` even if the budget would have left the correction out.
+From v3.5.0, a caller who may not read the replacement gets the `history` it
+gets for an intact reason; before, that failed too.
+
+The reason of a disagreement, or of its resolution, that cannot be read fails
+no read. `recall`, `recall-page`, `history` and `suggest` leave out the
+disagreement with its resolutions, or that resolution alone, and
+`disagreement_context_incomplete` is true for its facts. No larger budget
+brings it back. For a caller who may read it, each such read logs the warning
+`relationship_reason_unreadable` with its `relationship_id`. Any other caller
+gets the answer it gets for an intact reason. Before v3.5.0, one such reason
+failed the whole request.
+
+From v3.5.0, a proposal's reason that cannot be read, its own or that of its
+rejection, fails `proposal-read`, `proposal-accept`, `proposal-reject` and a
+repeated `propose` only for a caller who may read the proposal. Before, its
+own reason failed them for any caller, which told that the proposal exists.
+`proposal-list` leaves such a proposal out, counts it in `unreadable` for a
+caller who may read it, and pages past it; before, it failed. A source whose
+body cannot be read no longer fails `proposal-list`, which shows nothing of
+that body; `proposal-read` of such a proposal still fails.
+
+Each page of `proposal-list` that leaves one out logs the warning
+`proposal_reason_unreadable` with its `proposal_id`.
+
+The reason of an abandoned turn that cannot be read fails only a `session-read`
+of that turn, which its session's own principal alone can make.
+
+From v3.5.0, a repeat of a `remember` with several facts returns its receipt
+even when their bodies cannot be read; if the kept hash of such a body in
+`cairn.text_hashes` is missing or wrong too, that fact's entry in
+`fact_indexes` is null.
 
 Earlier releases only measured the length of these values, so an earlier
 release's successful `cairn verify` does not show that they can be read.
@@ -368,7 +423,7 @@ until the first start of v3.3.0 or later. From then on a digest checks them:
 that of each write by v3.3.0 or later, in its audit event, and that of all the
 older writes of a realm, in the realm's
 [checkpoint](#the-first-start-after-the-upgrade). With each digest, the SHA-256
-of the bodies and reasons it covers is kept in `cairn.text_hashes`, and
+of the bodies and invalidation reasons it covers is kept in `cairn.text_hashes`, and
 `cairn verify` and a server's start take that hash in the place of a text that
 is not valid UTF-8. So any other change to those rows, or to a stored result
 that the digest covers, is refused as `custody_binding_mismatch`, as is a
@@ -376,6 +431,25 @@ damaged text whose kept hash is missing or wrong. A text that was already
 damaged when the checkpoint was written is the exception: the digest covers it
 as it was, so without a right kept hash the server still starts, and
 `cairn verify` reports `custody_text_hash_invalid`.
+
+No hash is kept of a reason that belongs to no fact. While one cannot be read,
+`cairn verify` and a server's start still judge the rest of its row, its receipt
+and its audit event, with these limits:
+
+- While the reason of a proposal or of its rejection is damaged, Cairn proves
+  only that the rows, the stored results, the facts and the audit events of that
+  proposal and its decision agree with each other, not that they are what was
+  written: an edit that keeps them in agreement goes unnoticed until the reason is
+  repaired. That includes another source fact, with its classification, or another
+  target scope for the proposal; a rejection moved to another proposal; an
+  acceptance moved to another proposal of the same source and target whose reason
+  is damaged too; and, in a store written before v3.3.0 and not started since, an
+  acceptance turned into an ordinary promotion. The digest of the command would
+  show these, but it covers the reason and cannot be computed without it.
+- The stored result of an abandoned turn repeats the reason, and the digest is
+  checked with that copy, in full.
+- No digest of a disagreement or a resolution is compared with its reason, damaged
+  or not.
 
 Cairn never stores such a text, so the damage came from outside Cairn: find its
 cause. Once a digest covers the text, repair it only with the bytes that the
@@ -387,6 +461,10 @@ damage, or keep the text as it is and accept it with the option above. The
 option does not help after `custody_binding_mismatch`. If only the kept hash
 was lost as well, the original bytes turn that finding into
 `custody_text_hash_invalid`, whose repair is below; otherwise restore a backup.
+A reason that belongs to no fact can be repaired at any time, but only with its
+original bytes. Another text is refused as `proposal_integrity_invalid` or
+`session_integrity_invalid`, also at a start, or, for a disagreement or a
+resolution, goes unnoticed.
 
 To list every affected fact when
 there are more than 100, run this as `cairn_owner` on the database, with
@@ -403,6 +481,31 @@ WHERE encode(value, 'hex') !~ '^([0-7].|(c[2-9a-f]|d.)[89ab].|e0[ab].[89ab].|(e[
 ORDER BY fact_id, text;
 ```
 
+`other_reasons` counts every damaged reason that belongs to no fact, but `others`
+names no more than 100. This lists them all, each by its table and by the
+ids that `others` gives, those of an abandoned turn as
+`<session_id>/<turn_id>`:
+
+```sql
+SELECT name, id FROM (
+  SELECT 'memory_disagreements' AS name, relationship_id AS id, reason AS value
+  FROM cairn.memory_disagreements
+  UNION ALL
+  SELECT 'memory_proposal_decisions', proposal_id, reason
+  FROM cairn.memory_proposal_decisions
+  UNION ALL
+  SELECT 'memory_proposals', proposal_id, reason FROM cairn.memory_proposals
+  UNION ALL
+  SELECT 'memory_resolutions', relationship_id, reason
+  FROM cairn.memory_resolutions
+  UNION ALL
+  SELECT 'memory_session_abandonments', session_id || '/' || turn_id, reason
+  FROM cairn.memory_session_abandonments
+) AS texts
+WHERE encode(value, 'hex') !~ '^([0-7].|(c[2-9a-f]|d.)[89ab].|e0[ab].[89ab].|(e[1-9a-c]|e[ef])[89ab].[89ab].|ed[89].[89ab].|f0[9ab].([89ab].){2}|f[1-3]([89ab].){3}|f48.([89ab].){2})*$'
+ORDER BY name, id;
+```
+
 `cairn verify` and `cairn restore` also check every row of
 `cairn.text_hashes`. `verify` refuses a fault as `custody_text_hash_invalid`,
 exit 4, with or without `--accept-unreadable-texts`; `restore` refuses the
@@ -413,7 +516,8 @@ bundle as `verification_failed`:
 ```
 
 `rows` names the first 100 faults, each by its fact and by `text`, `body` or
-`reason`; the three counts are exact. A `missing` or `wrong` hash is one that a
+`reason`. The three counts are of all faults, or, if the check stops at a
+timeout after it has found some, of those. A `missing` or `wrong` hash is one that a
 custody digest covers. An `uncovered` one belongs to a text that no digest
 covers: an older one before the first start of v3.3.0 or later, or the reason
 of a fact that is still valid.
@@ -669,8 +773,8 @@ earlier checks pass.
 Follow this when the release you are moving to has a later
 [schema version](#schema-versions) than the one that serves now. v3.0.x and
 v3.1.x are at version 1, v3.2.0 is at version 2, and v3.3.0 is the first
-release at version 4; one run applies every step in between. From
-v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
+release at version 4, which v3.4.0 and v3.5.0 keep; one run applies every step in
+between. From v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
 instead. A [guided installation](#a-guided-installation) takes another route,
 below.
 
@@ -992,15 +1096,20 @@ release, remove it, and restore the bundle with the new release's installer,
 which migrates it. Read
 [what a restore brings back](guided-installation.md#restore-from-a-backup)
 first. It gives a new administrator credential; callers' credentials keep
-working. **It does not bring back a managed Garden, its messages or its
-participants' names, so an installation whose Garden you must keep has no
-supported way across a schema step**: stay on the old release. `garden-upgrade`
-changes Garden alone.
+working. A managed Garden is not in Cairn's bundle. When the new release is
+v3.5.0 or later, its `garden-add` brings Garden back from an archive of its own,
+which you must take before the old installation is removed: steps 2 and 5. An
+earlier release cannot, so an installation whose Garden you must keep then stays
+on the old one. `garden-upgrade` changes Garden alone.
 
 1. Leave the old checkout unchanged and put the new release in another
-   directory. Pause callers.
-2. Take the [backup](backup-restore.md#in-a-guided-installation), then stop
-   Cairn with the function that section defines: `installation stop cairn`. Now
+   directory. Pause callers and let Garden's participants finish.
+2. With a managed Garden, first run `garden-backup` from the old checkout, with
+   `--output` outside the installation's directory, as step 1 of
+   [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation)
+   shows. Messages sent after it are lost. Then take the
+   [backup](backup-restore.md#in-a-guided-installation), and stop Cairn with
+   the function that section defines: `installation stop cairn`. Now
    look for damaged texts, which the bundle holds too: run the query under
    [Refusals as the operator sees them](#refusals-as-the-operator-sees-them),
    which works with every v3 release. If it lists any and you have the original
@@ -1008,12 +1117,27 @@ changes Garden alone.
    first bundle: it is the way back if the repair goes wrong. What you cannot
    repair, the new installer restores only with `--accept-unreadable-texts`, as
    it is.
-3. Follow
+3. [Rehearse the restore](#rehearse-the-restore) of that bundle with the new
+   release. Go on only if it is accepted: after the blitz, a refusal would leave
+   you without an installation. Write down what the install in step 4 needs too:
+   `--accept-unreadable-texts`, if you accepted damaged texts, and, if the bundle
+   has several realms, `--restore-realm` with the one to recover the administrator
+   in. With a managed Garden that is `local`.
+4. With a managed Garden, know the way back before you remove anything: an
+   installer before v3.5.0 brings back Cairn alone, and cannot add a Garden with
+   the same participants to it. Going back with Garden takes the newer installer,
+   as shown below. Then follow
    [Replace a damaged installation on the same host](guided-installation.md#replace-a-damaged-installation-on-the-same-host):
    run `status` and `blitz` from the old checkout, and
-   `install --restore-from` from the new one. Between the two, the bundle is
-   the only copy of the data, so check its copy first.
-4. Take a backup, which the same guided command now makes with the new image,
+   `install --restore-from` from the new one, with the options from step 3.
+   Between the two, the bundle is the only copy of the data, so check its copy
+   first.
+5. With a managed Garden, run `garden-add --garden-backup` from the new checkout,
+   as step 4 of
+   [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation)
+   shows. It gives each participant a new credential; the tokens agents already
+   have keep working too, unless you revoked them.
+6. Take a backup, which the same guided command now makes with the new image,
    then resume callers.
 
 To go back before the blitz, run `./cairn-install resume --name NAME` from the
@@ -1034,9 +1158,287 @@ above:
 
 3. Run `status` and `blitz` from the new checkout, then
    `install --restore-from` from the old one, with the bundle taken before the
-   upgrade. The installer starts Cairn itself: keep callers paused.
+   upgrade and the options you wrote down in step 3 above. The installer starts
+   Cairn itself: keep callers paused. With a managed Garden, run
+   `install --restore-from` from the new checkout instead, with
+   the same options and `--source /path/to/old/cairn-checkout`, then its
+   `garden-add --garden-backup` with the Garden archive from before the upgrade, as the end of
+   [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation)
+   describes.
 4. With the new administrator credential, revoke the listed credentials and
    grants again. Re-enter or invalidate the facts you noted, then resume callers.
+
+#### Rehearse the restore
+
+From v3.5.0 a restore refuses a store that has lost rows, such as the record of a
+revocation. Earlier releases give no warning, so find out while the old
+installation still exists. The new release's image restores the bundle into a
+spare database on the old installation's own PostgreSQL server. No Cairn serves
+that database, so no credential works on it. Do not try
+`install --restore-from` beside the old installation instead: it is refused with
+`instance_exists`, because two installations of one instance must never serve.
+
+It proves that the new release accepts this bundle: it loads, migrates and
+verifies it. It does not prove that the new installation will start on this
+host, and it does not check Garden's archive. You can also rehearse days earlier
+with any recent bundle, while Cairn serves; repeat it with the bundle you will
+install from.
+
+The old installation's PostgreSQL container must be running. Its server does the
+work, so expect load on it for as long as a restore of your store takes. Use one
+Bash shell for all the blocks, and set the first four lines of this one, with
+absolute paths:
+
+```sh
+NAME=notes
+state_root="$HOME/.local/state/cairn-install"
+new_release=/srv/cairn/v3.5.0
+bundle="$HOME/cairn-backups/$NAME/cairn-backup-INSTANCE-TIME"
+
+INSTANCE="$state_root/$NAME/instance"
+installation() {
+  docker compose --project-directory "$INSTANCE" \
+    --env-file "$INSTANCE/compose.env" -f "$INSTANCE/compose.yaml" \
+    -p "cairn-install-$NAME" "$@"
+}
+# Runs the SQL of standard input in database $1.
+admin_psql() {
+  same_installation </dev/null && installation exec -T postgres sh -c \
+    'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$1"' \
+    sh "$1"
+}
+new_cairn() {
+  same_installation && docker run --rm --network "cairn-install-${NAME}_default" --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets/ca.crt,target=/var/run/secrets/cairn-store/ca.crt,readonly" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets/cairn_app,target=/var/run/secrets/cairn-store/cairn_app,readonly" \
+    "$@"
+}
+# The running project must be the one this directory's record describes.
+same_installation() {
+  recorded="$(python3 -c 'import json, sys
+state = json.load(open(sys.argv[1]))
+print(state["instance_id"], state["run_id"])' "$state_root/$NAME/state.json")" &&
+    running="$(docker inspect --format \
+      '{{index .Config.Labels "io.cairn.install.instance"}} {{index .Config.Labels "io.cairn.install.run"}}' \
+      "$(installation ps --quiet postgres)")" &&
+    [ "$recorded" = "$running" ] ||
+    { echo "Stop: $INSTANCE is not the running installation" >&2; false; }
+}
+run="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+ready=
+if [ -n "${created:-}" ]; then
+  echo "Stop: first remove $created from $created_in: set its name above, run" \
+    "this block again, then the removal block" >&2; false
+elif [[ $run =~ ^[0-9a-f]{16}$ && $bundle == /* ]] && [ -f "$new_release/Dockerfile" ] &&
+  grep -qx '  database: cairn' "$INSTANCE/config.yaml" && same_installation &&
+  { python3 -c 'import json, sys
+heads = json.load(open(sys.argv[1]))["audit_boundary"]
+print("Realms:", *sorted(h["chain_identity"] for h in heads if h["chain_kind"] == "realm"))' \
+      "$bundle/manifest.json" 2>/dev/null ||
+    { echo "The bundle has no readable manifest: see manifest_invalid below" >&2; false; }; } &&
+  admin_psql cairn <<'SQL' &&
+SELECT pg_catalog.pg_size_pretty(pg_catalog.pg_database_size('cairn')) AS database_size;
+SQL
+  installation exec -T postgres sh -c 'df -h "$PGDATA"' </dev/null
+then
+  ready=yes; database="cairn_rehearsal_$run"; image="cairn-rehearsal:$run"
+  echo "Ready: $NAME, $database"
+else
+  echo "Stop: correct the name and the paths, or start PostgreSQL" >&2; false
+fi
+```
+
+Go on only if you see `Ready`. The rehearsal needs room for a second copy of the
+database and for the log PostgreSQL writes while it loads it: go on only if at
+least three times the size shown is free. A full disk would stop the old
+installation too. The new image needs about 500 MB of Docker's storage.
+
+The next block runs the bundle's SQL as `cairn_owner` on the server that holds
+your real database: use only a bundle you took and kept yourself
+([Never restore a bundle from an unknown source](backup-restore.md#never-restore-a-bundle-from-an-unknown-source)).
+If step 2 left damaged texts that you accept, add `--accept-unreadable-texts` at
+the end:
+
+```sh
+[ "${ready:-}" = yes ] &&
+  docker build --pull=false --tag "$image" "$new_release" &&
+  admin_psql postgres <<SQL &&
+CREATE DATABASE $database TEMPLATE template0 ENCODING 'UTF8'
+    LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C';
+SQL
+  created="$database" created_in="$INSTANCE" &&
+  admin_psql "$database" <<SQL &&
+BEGIN;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE EXTENSION vector WITH SCHEMA public VERSION '0.8.7';
+GRANT USAGE ON SCHEMA public TO cairn_owner, cairn_app, cairn_backup;
+REVOKE ALL ON DATABASE $database FROM PUBLIC;
+GRANT CONNECT, CREATE ON DATABASE $database TO cairn_owner;
+GRANT CONNECT ON DATABASE $database TO cairn_app, cairn_backup;
+COMMIT;
+SQL
+  sed "s/^  database: cairn\$/  database: $database/" \
+    "$INSTANCE/config.yaml" > "$HOME/$database.yaml" &&
+  grep -qx "  database: $database" "$HOME/$database.yaml" &&
+  chmod 0644 "$HOME/$database.yaml" &&
+  new_cairn \
+    --mount "type=bind,source=$HOME/$database.yaml,target=/etc/cairn/config.yaml,readonly" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets/cairn_owner,target=/run/cairn-owner-password,readonly" \
+    --mount "type=bind,source=$bundle,target=/backup/bundle,readonly" \
+    "$image" restore --config /etc/cairn/config.yaml --bundle /backup/bundle \
+    --owner-password-file /run/cairn-owner-password --attest-trusted-source
+```
+
+The bundle is accepted only if the last line has `"status": "ok"`.
+
+Remove the spare database **every time, also after a refusal**. The block removes
+only what this shell created:
+
+```sh
+if [[ ! ${created:-} =~ ^cairn_rehearsal_[0-9a-f]{16}$ ]]; then
+  echo "Nothing to remove: this shell knows of no spare database"
+elif [ "$created_in" != "$INSTANCE" ]; then
+  echo "Stop: $created is in $created_in: set its name in the first block" >&2; false
+else
+  admin_psql postgres <<SQL &&
+DROP DATABASE IF EXISTS $created;
+SQL
+    rm -f "$HOME/$created.yaml" && echo "Removed: $created" && created=
+fi
+```
+
+If it says that the database is being accessed by other users, a restore is still
+running: wait for it, then repeat the block. Once none is running, remove the
+spare database whatever the refusal's `recovery` says: the advice in
+[When restore refuses](backup-restore.md#when-restore-refuses) to drop nothing is
+for a database that is to serve.
+
+If you interrupted the restore block, list what is left. If you lost the shell,
+run the first block again in a new one before that:
+
+```sh
+admin_psql postgres <<'SQL'
+SELECT d.datname, s.modification AS created, count(a.pid) AS sessions
+  FROM pg_catalog.pg_database d
+  CROSS JOIN LATERAL pg_catalog.pg_stat_file('base/' || d.oid || '/PG_VERSION') s
+  LEFT JOIN pg_catalog.pg_stat_activity a ON a.datid = d.oid
+ WHERE d.datname ~ '^cairn_rehearsal_[0-9a-f]{16}$' GROUP BY 1, 2;
+SQL
+ls "$HOME"/cairn_rehearsal_*.yaml
+docker image ls cairn-rehearsal
+```
+
+Compare the time and the file with your own rehearsal. Only if they are yours, and
+nobody else is rehearsing, set `created=` to that one name and
+`created_in="$INSTANCE"`, and run the removal block. Remove the image when you no
+longer need it: `docker image rm "$image"`, or the name the list shows.
+
+**If the bundle is refused**, do not blitz. The code says where to look:
+
+- `digest_mismatch`, `bundle_unreadable`, `archive_invalid`, `manifest_invalid`:
+  the bundle itself is damaged or incomplete, and no release restores it. Take a
+  new backup and rehearse with that one.
+- `stored_text_unreadable`: damaged texts; see step 2.
+- `verification_failed`: the store has lost or changed something, and the bundle
+  has it too. Go on below. The old release still serves the store. If only rows
+  are lost, it can also still restore this bundle.
+- Any other: [When restore refuses](backup-restore.md#when-restore-refuses).
+
+After `verification_failed`, find the reason. If both releases have the same
+[schema version](#schema-versions), the new release's `verify` names it, on the
+old installation's own database and with Cairn stopped; it changes nothing there
+but Cairn's note of who last held the store. With an older schema it only answers
+`catalogue_schema_behind`. If the image is missing, because you ran the first block
+again, repeat the `docker build` line above first:
+
+```sh
+[ "${ready:-}" = yes ] && docker image inspect "$image" >/dev/null &&
+  same_installation && installation stop cairn &&
+  new_cairn \
+    --mount "type=bind,source=$INSTANCE/config.yaml,target=/etc/cairn/config.yaml,readonly" \
+    "$image" verify --config /etc/cairn/config.yaml
+```
+
+`authority_row_missing` means that a principal, credential, grant or revocation
+which the audit chain names is gone. **A lost revocation is urgent**: what it
+revoked works again, on the old installation too. This lists the audited
+revocations that have no record, with any schema version. In a Compose project of
+your own, made with the [Compose guide](compose-deployment.md), first set `release=`
+in `~/cairn/helpers.sh` back to the release you run, load the file, and choose the
+instance that serves with `use_instance NAME`. Then run these lines, which read the
+database its configuration names:
+
+```sh
+ready=
+live_database="$(sed -n 's/^  database: "\{0,1\}\([a-z0-9_]*\)"\{0,1\}$/\1/p' "$instance/config.yaml")"
+admin_psql() {
+  compose exec -T postgres sh -c \
+    'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$1"' \
+    sh "$live_database"
+}
+if [ -n "$live_database" ]; then
+  ready=yes; echo "Ready: $instance, $live_database"
+else
+  echo "Stop: no plain database line in $instance/config.yaml" >&2; false
+fi
+```
+
+The query, for both:
+
+```sh
+[ "${ready:-}" = yes ] && admin_psql cairn <<'SQL'
+SET default_transaction_read_only = on;
+WITH events AS (
+  SELECT event_id, action_code, chain_identity AS realm, recorded_at AS revoked_at,
+         convert_from(canonical_event, 'UTF8')::jsonb AS event
+    FROM cairn.audit_events
+   WHERE action_code IN ('revoke-credential', 'revoke-grant') AND outcome = 'allow'
+), revoked AS (
+  SELECT 'credential' AS kind, realm, revoked_at,
+         convert_from(result_bytes, 'UTF8')::jsonb #>> '{result,credential_id}' AS id
+    FROM events LEFT JOIN cairn.idempotency_records ON original_event_id = event_id
+   WHERE action_code = 'revoke-credential' AND event ->> 'replay_of_mutation_id' IS NULL
+  UNION ALL
+  SELECT 'grant', realm, revoked_at, grant_id
+    FROM events, jsonb_array_elements_text(event -> 'affected_grant_ids') AS g(grant_id)
+   WHERE action_code = 'revoke-grant' AND event ->> 'replay_of_mutation_id' IS NULL
+)
+SELECT r.kind, coalesce(r.id, 'not known') AS id, r.realm, p.label, r.revoked_at
+  FROM revoked r
+  LEFT JOIN cairn.credentials c ON r.kind = 'credential' AND c.credential_id = r.id
+  LEFT JOIN cairn.grants g ON r.kind = 'grant' AND g.grant_id = r.id
+  LEFT JOIN cairn.principals p ON p.principal_id = coalesce(c.principal_id, g.principal_id)
+ WHERE NOT EXISTS (SELECT FROM cairn.credential_revocations v
+                    WHERE r.kind = 'credential' AND v.credential_id = r.id)
+   AND NOT EXISTS (SELECT FROM cairn.grant_revocations v
+                    WHERE r.kind = 'grant' AND v.grant_id = r.id)
+ ORDER BY r.revoked_at;
+SQL
+```
+
+`not known` is a credential whose stored answer, which alone names it, is gone. Its
+revocation may be lost or still in force: compare your own notes with
+`cairn.credential_revocations`. A revocation whose audit event is gone is not
+listed. An error instead of a list means a damaged event, and proves nothing. Then:
+
+1. Prepare a request for everything listed, as
+   [Remove Garden only](managed-garden.md#remove-garden-only) shows for a
+   credential and a grant, with the realm from the list. In your own Compose
+   project, send the same path and data with the helper:
+   `call PATH 'DATA' --header "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)"`.
+   Close every outside
+   route to Cairn's port and to Garden's, such as a reverse proxy: until step 2 is
+   done, what was revoked has access.
+2. Stay on the old release. If it is stopped, start it again: with
+   `./cairn-install resume --name NAME` from the old checkout, or in your own
+   Compose project, with `release=` set back as above, with
+   `compose up -d --wait --wait-timeout 300`. The new release would refuse the store.
+   Send the requests at once, and only then open the routes.
+3. Take a new backup and rehearse again. The new release then accepts the store if
+   only the record of a grant's revocation was lost. If a credential's was, or a
+   stored answer too, `verify` reports `idempotency_invalid`: what you revoked
+   again stays revoked, but stay on the old release, as for every finding you
+   cannot explain.
 
 ## Semantic search: reaching the provider
 

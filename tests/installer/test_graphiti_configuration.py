@@ -41,7 +41,7 @@ def test_an_absent_or_current_configuration_is_not_refused(
 ) -> None:
     config = tmp_path / "root" / "config.yaml"
     if present:
-        _write(config, render_config("11111111-1111-4111-8111-111111111111"))
+        _write(config, render_config("11111111-1111-4111-8111-111111111111", "local"))
     refuse_graphiti_configuration(config)
 
 
@@ -54,4 +54,6 @@ def test_a_nested_graphiti_word_is_not_a_block(tmp_path: Path) -> None:
 
 
 def test_the_rendered_configurations_carry_no_graphiti_block() -> None:
-    assert "graphiti" not in render_config("11111111-1111-4111-8111-111111111111")
+    assert "graphiti" not in render_config(
+        "11111111-1111-4111-8111-111111111111", "local"
+    )

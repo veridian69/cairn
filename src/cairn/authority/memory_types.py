@@ -51,7 +51,8 @@ MAX_HIT_BYTES = 65536
 # The most body bytes one recall with max_hit_bytes searches for excerpts: 64
 # bodies of the largest size. Work, not time, so equal requests get equal
 # answers. It must hold the first 51 records of a recall at their largest (three
-# hits and 16 predecessors of each), so that no predecessor is left out here.
+# hits and 16 predecessors of each), so that a requested history leaves no
+# predecessor out here. An inferred one searches them after every hit and may.
 MAX_EXCERPT_SEARCH_BYTES = 4 * 1024 * 1024
 # The custody limit on a fact body, which bounds an excerpt's offsets.
 BODY_MAX_BYTES = _BODY_MAX_BYTES

@@ -52,7 +52,8 @@ _RETIRED_NETWORK_OPTIONS = {
     "kubernetes_service_type": "Docker never enforced it.",
     "allowed_cidrs": f"Docker never enforced it. No restriction was applied. {RESTRICT_ACCESS}",
 }
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# garden-NAME must be a label Cairn accepts, which has at most 63 characters.
+NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,54}[a-z0-9])?")
 KIND = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~:/@+%-]{0,254}")
 # Units h, m and s only; fractions are deliberately refused, which is narrower
@@ -246,13 +247,16 @@ def load_options(
         participants = value["participants"]
         if not isinstance(participants, dict) or not 1 <= len(participants) <= 1000:
             raise ValueError("participants must contain 1..1000 entries")
-        for name, adapter in participants.items():
-            if not NAME.fullmatch(name) or adapter not in (
-                "claude",
-                "codex",
-                "opencode",
-            ):
-                raise ValueError("invalid participant or adapter")
+        for number, (name, adapter) in enumerate(participants.items(), 1):
+            if not NAME.fullmatch(name):
+                # Not quoted: a credential may have been pasted there.
+                raise ValueError(
+                    f"the name of participant {number} cannot be used; a name has 1 to "
+                    "56 lower-case letters, digits and hyphens, and starts and ends "
+                    "with a letter or digit"
+                )
+            if adapter not in ("claude", "codex", "opencode"):
+                raise ValueError("invalid adapter")
         expiry = _timestamp(value["expires_at"])
         if expiry <= datetime.now(UTC):
             raise ValueError("expires_at must be in the future")
@@ -476,7 +480,8 @@ def with_add_defaults(
     """Options recorded by garden-add; never applied by load_options.
 
     Garden refuses to open a kept stream under other settings, so its own are
-    the default and a different request is refused before anything changes.
+    the default and a different request is refused before Garden or its
+    options change. resume may have rebuilt the Cairn image to read the settings.
     """
     use_kept = (
         "Remove stream from the Garden configuration"
@@ -490,8 +495,9 @@ def with_add_defaults(
         raise InstallError(
             f"Garden's kept data uses stream max_age {kept['max_age']} and max_bytes "
             f"{kept['max_bytes']}; {operation} cannot change that to max_age "
-            f"{requested['max_age']} and max_bytes {requested['max_bytes']}. Nothing "
-            f"was changed. {use_kept} to use the kept settings",
+            f"{requested['max_age']} and max_bytes {requested['max_bytes']}. Garden's "
+            f"data and stream settings are unchanged. {use_kept} to use the kept "
+            "settings",
             "invalid_arguments",
         )
     return result
@@ -796,7 +802,10 @@ def require_unexpired(options: dict[str, Any]) -> None:
 
 
 def enrol(ctx: Context, admin_token: str) -> None:
-    """Create one workload principal, fixed credential and exact grant per agent."""
+    """Give each agent a workload principal, fixed credential and exact grant.
+
+    The principal is created, unless a Garden backup names the one Cairn holds.
+    """
     garden = _state(ctx)
     options = garden["options"]
     require_unexpired(options)
@@ -805,26 +814,30 @@ def enrol(ctx: Context, admin_token: str) -> None:
     agents = garden.setdefault("agents", {})
     for name in sorted(options["participants"]):
         agent = agents.setdefault(name, {})
-        principal = _receipt(
-            _mutation(
-                ctx,
-                agent,
-                "create-principal",
-                {
-                    "realm_id": garden_realm(ctx),
-                    "kind": "workload",
-                    "label": "garden-" + name,
-                },
-                admin_token,
-            )
-        )
         try:
-            principal_id = _uuid(principal["principal_id"])
-            if (
-                principal["kind"] != "workload"
-                or principal["label"] != "garden-" + name
-            ):
-                raise ValueError("principal mismatch")
+            if "adopted" in agent:
+                # From a Garden backup, checked against Cairn before it was recorded.
+                principal_id = _uuid(agent["adopted"])
+            else:
+                principal = _receipt(
+                    _mutation(
+                        ctx,
+                        agent,
+                        "create-principal",
+                        {
+                            "realm_id": garden_realm(ctx),
+                            "kind": "workload",
+                            "label": "garden-" + name,
+                        },
+                        admin_token,
+                    )
+                )
+                principal_id = _uuid(principal["principal_id"])
+                if (
+                    principal["kind"] != "workload"
+                    or principal["label"] != "garden-" + name
+                ):
+                    raise ValueError("principal mismatch")
         except (KeyError, TypeError, ValueError):
             raise InstallError(
                 "Garden principal response differs from enrolment"
@@ -894,53 +907,80 @@ def enrol(ctx: Context, admin_token: str) -> None:
     ctx.save()
 
 
-def revoke(ctx: Context, admin_token: str) -> None:
-    """Revoke each recorded participant's credential, then its grant, once.
+def revoke(ctx: Context, admin_token: str, held: Callable[[], list[list[str]]]) -> None:
+    """Revoke what a removed Garden, or one being removed, was issued.
 
-    Each mutation reuses the same capture-once discipline as enrolment: its key
-    is saved before the request, and a committed receipt is never re-sent.
+    The record only holds the requests. Cairn's catalogue decides: held lists what
+    Garden's principals hold and nobody revoked, as the issuing request's key, the
+    kind, the principal and the ID. So this needs no answer from an interrupted run,
+    and can itself be interrupted. Expiry plays no part, as it would trust a clock;
+    revoking an expired item is harmless.
+
+    What is live at the end, because Cairn refuses, stays in garden_unrevoked.
     """
-    garden = _state(ctx)
-    ctx.add_secret(admin_token)
-    validate_instance(request(ctx, "/v1/instance", admin_token), ctx.instance_id)
-    revocations = garden.setdefault("revocations", {})
-    for name in sorted(garden.get("agents", {})):
-        agent = garden["agents"][name]
-        steps: list[tuple[str, str, str]] = []
-        if "credential_id" in agent:
-            steps.append(("revoke-credential", "credential_id", agent["credential_id"]))
-        if "grant_id" in agent:
-            steps.append(("revoke-grant", "grant_id", agent["grant_id"]))
-        if not steps:
-            continue
-        record = revocations.setdefault(name, {})
-        for operation, field, identifier in steps:
-            body = {
-                "realm_id": garden_realm(ctx),
-                field: identifier,
-                "reason_code": REVOKE_REASON,
-            }
-            try:
-                response = _mutation(ctx, record, operation, body, admin_token)
-            except InstallError as error:
-                # Cairn's coarse refusal cannot distinguish an out-of-band
-                # revocation from any other invalid request (I-26).
-                raise InstallError(
-                    f"Revoking {name}'s {field.removesuffix('_id')} {identifier} "
-                    f"failed: {error}. If it was already revoked outside the "
-                    "installer, recover it manually before retrying.",
-                    error.code,
-                ) from None
-            result = _receipt(response)
-            try:
-                if _uuid(result[field]) != identifier:
-                    raise ValueError("identifier mismatch")
-                _timestamp(result["revoked_at"])
-            except (KeyError, TypeError, ValueError):
-                raise InstallError(
-                    "Garden revocation response differs from removal"
-                ) from None
+    garden = ctx.state.get("garden", {})
+    issued = {entry["key"]: entry for entry in ctx.state.get("garden_unrevoked", [])}
+    # A Garden that is not being removed keeps what it was issued.
+    for name, agent in garden.get("agents", {}).items() if "remove" in garden else ():
+        for operation in ("issue-credential", "create-grant"):
+            if saved := agent.get("operations", {}).get(operation):
+                asked = saved["body"].get("grant", saved["body"])
+                issued[saved["key"]] = {
+                    "participant": name,
+                    "principal_id": asked["principal_id"],
+                    "kind": operation.split("-")[1],
+                    "valid_until": asked["expires_at"],
+                    "key": saved["key"],
+                }
+    if not issued:
+        return
+
+    def live() -> list[dict[str, Any]]:
+        return [
+            entry | {"id": identifier}
+            for key, kind, principal, identifier in held()
+            if (entry := issued.get(key))
+            and (kind, principal) == (entry["kind"], entry["principal_id"])
+        ]
+
+    for entry in live():
+        body = {
+            "realm_id": garden_realm(ctx),
+            entry["kind"] + "_id": entry["id"],
+            "reason_code": REVOKE_REASON,
+        }
+        try:
+            request(
+                ctx,
+                "/v1/revoke-" + entry["kind"],
+                admin_token,
+                data=_json(body).encode(),
+                key=str(uuid4()),
+            )
+        except InstallError as error:
+            # Whether a refusal matters, the catalogue says below.
+            if not re.search(r" returned HTTP 40[034]\b", str(error)):
+                raise
+    ctx.state["garden_unrevoked"] = live()
+    if not ctx.state["garden_unrevoked"]:
+        del ctx.state["garden_unrevoked"]
     ctx.save()
+
+
+def require_revoked(state: Mapping[str, Any]) -> None:
+    """Refuse to call an operation complete while a removed Garden's access is live."""
+    if left := state.get("garden_unrevoked"):
+        named = "; ".join(
+            f"{entry['kind']} {entry['id']} for {entry['participant']} (principal "
+            f"{entry['principal_id']}, valid until {entry['valid_until']})"
+            for entry in left
+        )
+        raise InstallError(
+            f"Cairn refused to revoke what it issued to a removed Garden: {named}. "
+            'Revoke it as managed-garden.md describes under "Remove Garden only", '
+            f"then run resume --name {state['name']}",
+            "garden_revocation_incomplete",
+        )
 
 
 def write_json_config(

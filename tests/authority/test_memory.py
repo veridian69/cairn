@@ -1,12 +1,14 @@
 """Real catalogue acceptance of the separately versioned shared memory authority."""
 
+import json
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -27,7 +29,10 @@ from test_retrieval import (
     _authority,
     _ingest_facts,
     _ingest_with_evidence,
+    _insert_grant,
     _invalidate_fact,
+    _outsider_actor,
+    _revoke_row,
     _rows,
     _seed_agent,
     _seed_catalogue,
@@ -35,9 +40,25 @@ from test_retrieval import (
 )
 
 from cairn.authority import memory, memory_types, recall_pipeline
-from cairn.authority.custody import IngestedProvenance, PromotedProvenance, SourceType
+from cairn.authority.credentials import GrantOperation
+from cairn.authority.custody import (
+    FactDraft,
+    IngestedProvenance,
+    PromotedProvenance,
+    SourceType,
+)
+from cairn.authority.housekeeping_types import Suggest
 from cairn.authority.memory_codec import memory_value
-from cairn.authority.mutations import InvalidateFacts, PromoteFacts
+from cairn.authority.memory_page_types import RecallPage
+from cairn.authority.memory_pages import CairnMemoryPages
+from cairn.authority.mutations import (
+    IngestAssertion,
+    InvalidateFacts,
+    PromoteFacts,
+    Supersede,
+    SupersedingIngested,
+)
+from cairn.authority.recall_snapshots import SnapshotStore
 from cairn.catalogue.audit import Classification, Scope, TrustClass
 from cairn.catalogue.store import StoreError
 from cairn.catalogue.transactions import (
@@ -1391,3 +1412,520 @@ def test_a_damaged_origin_leaves_its_promoted_fact_readable_and_attributed(
     )
     assert isinstance(shown, memory_types.MemoryHistory)
     assert promoted in {fact.fact.fact_id for fact in shown.facts}
+
+
+def _naming(
+    path: Path, kind: str, other: UUID, named: UUID, link: UUID, evidence: UUID
+) -> Callable[[], object]:
+    """One operation by the outsider that names ``named``."""
+    actor, reader = _outsider_actor(), _memory(path)
+    key: dict[str, Any] = {"correlation_id": _CORRELATION_ID}
+    if kind == "history":
+        return lambda: reader.history(actor, memory_types.History(_SCOPE, named), **key)
+    if kind == "suggest":
+        return lambda: reader.suggest(
+            actor, Suggest(_SCOPE, fact_ids=(other, named)), **key
+        )
+    key["idempotency_key"] = uuid4()
+    if kind == "disagree":
+        return lambda: reader.disagree(
+            actor,
+            memory.Disagree(_SCOPE, other, named, Classification.INTERNAL, "differs"),
+            **key,
+        )
+    if kind == "resolve":
+        return lambda: reader.resolve(
+            actor, memory.Resolve(_SCOPE, link, evidence, other, "settled"), **key
+        )
+    authority = _authority(path)
+    if kind == "promote":
+        return lambda: authority.promote(
+            actor,
+            PromoteFacts((other, named), evidence, _SCOPE, None, "checked"),
+            **key,
+        )
+    return lambda: authority.invalidate(
+        actor, InvalidateFacts((other, named), "withdrawn", None), **key
+    )
+
+
+def _damageable(path: Path) -> tuple[UUID, UUID, UUID, UUID]:
+    """Two facts, their disagreement and their evidence, by the agent, and
+    an outsider with every operation at the scope, cleared for internal."""
+    _seed(path)
+    (other, named), evidence = _ingest_with_evidence(path, bodies=("one", "two"))
+    link = _disagree(path, other, named)
+    assert isinstance(link, Committed)
+    _seed_outsider(path)
+    _insert_grant(
+        path,
+        grant_id=uuid4(),
+        principal_id=_OUTSIDER_ID,
+        read_clearance=Classification.INTERNAL,
+    )
+    return other, named, link.value.relationship_id, evidence
+
+
+def _hide(catalogue: Catalogue, path: Path, fact: UUID, how: str) -> None:
+    name = catalogue.name_of(path)
+    assert name is not None
+    column, value = (
+        ("classification", "restricted")
+        if how == "restricted"
+        else ("scope_segments", canonical_segments_json((_SIBLING_JOB,)))
+    )
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            f"UPDATE facts SET {column} = ? WHERE fact_id = ?", (value, str(fact))
+        )
+
+
+def _answer(path: Path, operation: Callable[[], object]) -> tuple[object, ...]:
+    """What an operation answers, records and asks the database. Of its audit
+    events only what every event has of its own is left out."""
+    select = "SELECT event_id, canonical_event FROM audit_events"
+    before = {row[0] for row in _rows(path, select)}
+    with catalogue_scan.recording(path) as sent:
+        outcome = operation()
+    events = [
+        json.loads(cast(bytes, event))
+        for identity, event in _rows(path, select)
+        if identity not in before
+    ]
+    assert events
+    events.sort(key=lambda event: event["sequence"])
+    for event in events:
+        for own in ("event_id", "sequence", "previous_hash"):
+            del event[own]
+    return (
+        outcome,
+        events,
+        [text for text, _ in sent.statements],
+        [values for text, values in sent.statements if "FROM facts" in text],
+    )
+
+
+def _refusal(path: Path, operation: Callable[[], object]) -> tuple[object, ...]:
+    """``_answer`` of a refused operation, without its receipt."""
+    outcome, *rest = _answer(path, operation)
+    assert isinstance(outcome, Rejected)
+    return (outcome.failure, *rest)
+
+
+@pytest.mark.parametrize(
+    ("kind", "how"),
+    [
+        *(
+            (kind, how)
+            for kind in ("history", "suggest", "disagree", "resolve", "promote")
+            for how in ("sibling", "restricted")
+        ),
+        # An invalidate grant has no clearance, so only the scope hides here.
+        ("invalidate", "sibling"),
+    ],
+)
+def test_damage_to_a_fact_the_caller_may_not_read_is_not_told(
+    catalogue: Catalogue, tmp_path: Path, kind: str, how: str
+) -> None:
+    """The answer, the audit event and the statements are those for the same
+    fact with its body intact."""
+    other, named, link, evidence = _damageable(tmp_path)
+    _hide(catalogue, tmp_path, named, how)
+    operation = _naming(tmp_path, kind, other, named, link, evidence)
+    intact = _refusal(tmp_path, operation)
+    _damage_body(catalogue, tmp_path, named)
+    assert _refusal(tmp_path, operation) == intact
+
+
+@pytest.mark.parametrize(
+    "kind", ["history", "suggest", "disagree", "resolve", "promote"]
+)
+def test_a_damaged_fact_the_caller_may_read_still_fails_the_read(
+    catalogue: Catalogue, tmp_path: Path, kind: str
+) -> None:
+    other, named, link, evidence = _damageable(tmp_path)
+    _damage_body(catalogue, tmp_path, named)
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        _naming(tmp_path, kind, other, named, link, evidence)()
+
+
+def test_a_damaged_fact_is_invalidated_with_its_batch(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    other, named, link, evidence = _damageable(tmp_path)
+    _damage_body(catalogue, tmp_path, named)
+    outcome = _naming(tmp_path, "invalidate", other, named, link, evidence)()
+    assert isinstance(outcome, Committed)
+    assert {
+        row[0] for row in _rows(tmp_path, "SELECT fact_id FROM fact_invalidations")
+    } == {str(other), str(named)}
+
+
+def test_an_author_corrects_its_own_damaged_fact(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Without an invalidate grant, and even where the replacement is damaged
+    too: neither rule judges a body."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path, segments=())
+    old, new = _ingest_facts(
+        tmp_path, bodies=("old", "new"), requested_trust=TrustClass.CANDIDATE
+    )
+    _revoke_row(tmp_path, _DATA_GRANT_ID)
+    _insert_grant(
+        tmp_path,
+        grant_id=uuid4(),
+        operations=frozenset({GrantOperation.RETRIEVE, GrantOperation.INGEST}),
+    )
+    _damage_body(catalogue, tmp_path, old, new)
+    outcome = _authority(tmp_path).invalidate(
+        _agent_actor(),
+        InvalidateFacts((old,), "replaced", new),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+        expected_scope=_SCOPE,
+        allow_own_supersession=True,
+    )
+    assert isinstance(outcome, Committed)
+
+
+def test_a_damaged_replacement_does_not_block_an_ordinary_invalidation(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    other, named, _, _ = _damageable(tmp_path)
+    _damage_body(catalogue, tmp_path, named)
+    outcome = _authority(tmp_path).invalidate(
+        _outsider_actor(),
+        InvalidateFacts((other,), "replaced", named),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+
+
+def test_a_new_fact_supersedes_a_damaged_one(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    other, named, _, _ = _damageable(tmp_path)
+    _damage_body(catalogue, tmp_path, named)
+    outcome = _authority(tmp_path).ingest(
+        _agent_actor(),
+        IngestAssertion(
+            _SCOPE,
+            Classification.INTERNAL,
+            SourceType.AGENT_CLAIM,
+            (FactDraft("three", None, None),),
+        ),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+        supersedes=(Supersede((other, named), "replaced"),),
+    )
+    assert isinstance(outcome, Committed)
+
+
+def _corrected(
+    catalogue: Catalogue, path: Path
+) -> tuple[Callable[[], object], Callable[[], None], UUID]:
+    """A history of a fact that another replaced, what damages the reason of
+    that correction, and the replacement."""
+    other, named, _, _ = _damageable(path)
+    outcome = _authority(path).invalidate(
+        _agent_actor(),
+        InvalidateFacts((other,), "replaced", named),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(outcome, Committed)
+
+    def damage() -> None:
+        name = catalogue.name_of(path)
+        assert name is not None
+        with catalogue.tamper(name, "data") as connection:
+            connection.execute(
+                "UPDATE fact_invalidations SET reason = ? WHERE fact_id = ?",
+                (b"\xff", str(other)),
+            )
+
+    def history() -> object:
+        return _memory(path).history(
+            _outsider_actor(),
+            memory_types.History(_SCOPE, other, 16384),
+            correlation_id=_CORRELATION_ID,
+        )
+
+    return history, damage, named
+
+
+@pytest.mark.parametrize("how", ["sibling", "restricted"])
+def test_a_damaged_reason_of_a_hidden_correction_is_withheld_with_it(
+    catalogue: Catalogue, tmp_path: Path, how: str
+) -> None:
+    history, damage, replacement = _corrected(catalogue, tmp_path)
+    _hide(catalogue, tmp_path, replacement, how)
+    intact = _answer(tmp_path, history)
+    shown = intact[0]
+    assert isinstance(shown, memory_types.MemoryHistory)
+    assert len(shown.facts) == 1 and shown.corrections == ()
+    damage()
+    assert _answer(tmp_path, history) == intact
+
+
+def test_a_damaged_reason_the_caller_may_read_still_fails_history(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    history, damage, _ = _corrected(catalogue, tmp_path)
+    shown = history()
+    assert isinstance(shown, memory_types.MemoryHistory)
+    assert [correction.reason for correction in shown.corrections] == ["replaced"]
+    damage()
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        history()
+
+
+@pytest.mark.parametrize("may_read", [True, False])
+@pytest.mark.parametrize("damaged", [1, 3])
+def test_a_repeated_remember_answers_the_same_once_its_facts_are_damaged(
+    catalogue: Catalogue, tmp_path: Path, may_read: bool, damaged: int
+) -> None:
+    """Its answer holds no body, so there is no damage to tell, and an author
+    who may no longer read its facts learns of none."""
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path, segments=())
+    key = uuid4()
+
+    def remember() -> object:
+        outcome = _authority(tmp_path).ingest(
+            _agent_actor(),
+            IngestAssertion(
+                _SCOPE,
+                Classification.INTERNAL,
+                SourceType.AGENT_CLAIM,
+                tuple(FactDraft(body, None, None) for body in ("a", "b", "c")),
+            ),
+            idempotency_key=key,
+            correlation_id=_CORRELATION_ID,
+            reauthorise_at_commit=True,
+            index_facts=True,
+        )
+        assert isinstance(outcome, Committed | Replayed)
+        assert isinstance(outcome.value, SupersedingIngested)
+        assert sorted(cast(tuple[int, ...], outcome.value.fact_indexes)) == [0, 1, 2]
+        return outcome.value
+
+    first = remember()
+    assert isinstance(first, SupersedingIngested)
+    if not may_read:
+        _revoke_row(tmp_path, _DATA_GRANT_ID)
+        _insert_grant(
+            tmp_path, grant_id=uuid4(), operations=frozenset({GrantOperation.INGEST})
+        )
+    intact = _answer(tmp_path, remember)
+    assert intact[0] == first
+    _damage_body(catalogue, tmp_path, *first.fact_ids[:damaged])
+    assert _answer(tmp_path, remember) == intact
+
+
+@pytest.mark.parametrize("may_read", [False, True])
+def test_the_damaged_reason_of_a_disagreement_is_told_only_to_its_readers(
+    catalogue: Catalogue, tmp_path: Path, may_read: bool
+) -> None:
+    """Both facts are in the history through a correction; the disagreement
+    between them was recorded in a scope the caller may not read, or not."""
+    history, _, _ = _corrected(catalogue, tmp_path)
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+
+    def change(column: str, value: object) -> None:
+        with catalogue.tamper(name, "data") as connection:
+            changed = connection.execute(
+                f"UPDATE memory_disagreements SET {column} = ?", (value,)
+            )
+            assert changed.rowcount == 1
+
+    if not may_read:
+        change("scope_segments", canonical_segments_json((_SIBLING_JOB,)))
+    intact = _answer(tmp_path, history)
+    shown = intact[0]
+    assert isinstance(shown, memory_types.MemoryHistory)
+    assert (len(shown.facts), len(shown.disagreements)) == (2, int(may_read))
+    change("reason", b"\xff")
+    if may_read:
+        left_out = history()
+        assert isinstance(left_out, memory_types.MemoryHistory)
+        assert left_out.corrections == shown.corrections
+        assert left_out.disagreements == () and not left_out.budget_exhausted
+        assert [f.disagreement_context_incomplete for f in left_out.facts] == [True] * 2
+    else:
+        assert _answer(tmp_path, history) == intact
+
+
+_LINK_READS = ("recall", "recall-page", "suggest-observation", "suggest-fact")
+
+
+def _link_read(path: Path, read: str, fact: UUID, logger: Mock) -> Any:
+    """What ``read`` answers the outsider about the two facts of
+    ``_damageable``."""
+    reader = _memory(path)
+    reader._logger = logger
+    kwargs: dict[str, Any] = {"correlation_id": _CORRELATION_ID}
+    if read == "recall":
+        command = memory.Recall(_SCOPE, "one two", 16384)
+        return reader.recall(_outsider_actor(), command, **kwargs)
+    if read == "recall-page":
+        pages = CairnMemoryPages(reader, SnapshotStore())
+        return pages.recall_page(
+            _outsider_actor(), RecallPage(_SCOPE, "one two"), **kwargs
+        )
+    asked = (
+        Suggest(_SCOPE, observation="one two")
+        if read == "suggest-observation"
+        else Suggest(_SCOPE, fact_ids=(fact,))
+    )
+    return reader.suggest(_outsider_actor(), asked, **kwargs)
+
+
+@pytest.mark.parametrize("read", _LINK_READS)
+@pytest.mark.parametrize("text", ["disagreement", "resolution"])
+@pytest.mark.parametrize("may_read", [True, False])
+def test_one_damaged_link_fails_no_read_and_is_told_only_to_its_readers(
+    catalogue: Catalogue, tmp_path: Path, read: str, text: str, may_read: bool
+) -> None:
+    other, _, link, evidence = _damageable(tmp_path)
+    settled = _memory(tmp_path).resolve(
+        _outsider_actor(),
+        memory.Resolve(_SCOPE, link, evidence, other, "settled"),
+        idempotency_key=uuid4(),
+        correlation_id=_CORRELATION_ID,
+    )
+    assert isinstance(settled, Committed)
+    damaged = link if text == "disagreement" else settled.value.relationship_id
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+
+    def change(column: str, value: object) -> None:
+        with catalogue.tamper(name, "data") as connection:
+            changed = connection.execute(
+                f"UPDATE memory_{text}s SET {column} = ? WHERE relationship_id = ?",
+                (value, str(damaged)),
+            )
+            assert changed.rowcount == 1
+
+    logger = Mock()
+
+    def answer() -> Any:
+        return _link_read(tmp_path, read, other, logger)
+
+    if not may_read:
+        change("classification", "restricted")
+    answer()  # The first use of a store sends the store's own checks too.
+    intact = _answer(tmp_path, answer)
+    change("reason", b"\xff")
+    if not may_read:
+        assert _answer(tmp_path, answer) == intact
+        assert logger.mock_calls == []
+        return
+    shown: Any = intact[0]
+    result = answer()
+    # The operator is told which, with no text of it.
+    assert logger.emit.call_args_list
+    for logged in logger.emit.call_args_list:
+        assert logged == (
+            (LogEvent.RELATIONSHIP_REASON_UNREADABLE,),
+            {
+                "level": logging.WARNING,
+                "transport": None,
+                "correlation_id": _CORRELATION_ID,
+                "relationship_id": damaged,
+            },
+        )
+    if read.startswith("suggest"):
+        kept = [s for s in shown.items if s.kind != "related_disagreement"]
+        assert len(kept) < len(shown.items)
+        if text == "disagreement":
+            assert [s.kind for s in result.items] == [s.kind for s in kept]
+        flags = [f for s in result.items for f in s.facts]
+    else:
+        assert len(result.hits) == len(shown.hits) == 2
+        assert len(shown.disagreements) == len(shown.resolutions) == 1
+        assert len(result.disagreements) == int(text == "resolution")
+        assert result.resolutions == () and not result.budget_exhausted
+        flags = [getattr(hit, "memory", hit) for hit in result.hits]
+        if read == "recall-page":
+            assert result.context_incomplete and not shown.context_incomplete
+    # A suggestion for one fact can have been the disagreement alone.
+    assert flags or (read, text) == ("suggest-fact", "disagreement")
+    assert all(f.disagreement_context_incomplete for f in flags)
+
+
+def test_a_damaged_link_takes_its_place_within_the_record_limit(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Else a history cut at the limit would not say so."""
+    other, named, _, _ = _damageable(tmp_path)
+    for _ in range(2):
+        assert isinstance(_disagree(tmp_path, other, named), Committed)
+
+    def history() -> memory_types.MemoryHistory:
+        result = _memory(tmp_path).history(
+            _outsider_actor(),
+            memory_types.History(_SCOPE, other, 16384),
+            correlation_id=_CORRELATION_ID,
+            _record_limit=4,
+        )
+        assert isinstance(result, memory_types.MemoryHistory)
+        return result
+
+    whole = history()
+    assert (len(whole.facts), len(whole.disagreements)) == (2, 2)
+    assert whole.budget_exhausted
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        connection.execute(
+            "UPDATE memory_disagreements SET reason = ? WHERE relationship_id = ?",
+            (b"\xff", str(whole.disagreements[0].relationship_id)),
+        )
+    cut = history()
+    assert cut.disagreements == whole.disagreements[1:]
+    assert cut.budget_exhausted
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_repeated_remember_without_a_kept_hash_leaves_only_a_damaged_fact_unproved(
+    catalogue: Catalogue, tmp_path: Path, damaged: bool
+) -> None:
+    _seed_catalogue(tmp_path)
+    _seed_agent(tmp_path, segments=())
+    key = uuid4()
+
+    def remember() -> SupersedingIngested:
+        outcome = _authority(tmp_path).ingest(
+            _agent_actor(),
+            IngestAssertion(
+                _SCOPE,
+                Classification.INTERNAL,
+                SourceType.AGENT_CLAIM,
+                tuple(FactDraft(body, None, None) for body in ("a", "b", "c")),
+            ),
+            idempotency_key=key,
+            correlation_id=_CORRELATION_ID,
+            reauthorise_at_commit=True,
+            index_facts=True,
+        )
+        assert isinstance(outcome, Committed | Replayed)
+        assert isinstance(outcome.value, SupersedingIngested)
+        return outcome.value
+
+    first = remember()
+    assert first.fact_indexes is not None and None not in first.fact_indexes
+    name = catalogue.name_of(tmp_path)
+    assert name is not None
+    with catalogue.tamper(name, "data") as connection:
+        lost = connection.execute(
+            "DELETE FROM text_hashes WHERE fact_id = ?", (str(first.fact_ids[0]),)
+        )
+        assert lost.rowcount == 1
+    if damaged:
+        _damage_body(catalogue, tmp_path, first.fact_ids[0])
+    expected = (None, *first.fact_indexes[1:]) if damaged else first.fact_indexes
+    assert remember() == replace(first, fact_indexes=expected)

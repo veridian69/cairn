@@ -24,13 +24,17 @@ request. No refusal body carries detail about the credential, identity or key.
 | 5 | The Access key set is available. This is decided while verifying, before any claim is read | `503` `unavailable` (log decision `keys_unavailable`) |
 | 6 | Assertion is valid: structure, algorithm, key id, signature, expiry, issuer, audience | `401` `unauthorised` |
 | 7 | Identity is the configured email and the token is a user login, not a service token | `403` `forbidden` |
-| 8 | Request body can be read and is at most 4 MiB | `400` `bad_request` on a read error, `413` `payload_too_large` over the cap |
+| 8 | Request body can be read and is at most 4 MiB | `400` `bad_request` on a read error or once the body has been silent for 30 seconds, `413` `payload_too_large` over the cap |
 | 9 | Forward to the upstream mount with the route's bearer; Cloudflare headers are stripped | `502` on an upstream redirect or failure, `504` on upstream timeout |
 
 `GET /healthz` answers without an assertion (`503` `not_ready` until the edge
 has started; any other method on it is `404`). A successful forward streams the
 upstream response back unchanged. Every write to the client has a fixed
-30-second stall bound, so a client that stops reading is cut off.
+30-second stall bound, so a client that stops reading is cut off. A request body
+has the same limit as in Cairn: each received chunk starts the 30 seconds again,
+so a slow upload is not cut off, and the connection is closed after the refusal.
+A request refused at an earlier step is answered within 30 seconds even if its
+body never arrives.
 
 The edge does no payload inspection, tool filtering or argument filling, and
 holds no sessions or response cache.

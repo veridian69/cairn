@@ -266,6 +266,12 @@ def _parser() -> ArgumentParser:
         type=Path,
         help="Enable managed Garden using an explicit HTTPS/TLS configuration JSON file",
     )
+    parser.add_argument(
+        "--garden-backup",
+        type=Path,
+        metavar="ARCHIVE",
+        help="with garden-add, bring back the Garden a garden-backup archive holds",
+    )
     parser.add_argument("--state-root", type=Path, default=_DEFAULT_STATE_ROOT)
     parser.add_argument("--source", type=Path)
     parser.add_argument("--non-interactive", action="store_true")
@@ -304,8 +310,8 @@ def _parser() -> ArgumentParser:
     parser.add_argument(
         "--accept-unreadable-texts",
         action="store_true",
-        help="with --restore-from, restore a bundle in which some fact bodies or "
-        "invalidation reasons cannot be read, and report how many",
+        help="with --restore-from, restore a bundle in which some stored texts (fact "
+        "bodies and reasons) cannot be read, and report how many",
     )
     parser.add_argument(
         "--verbose",
@@ -541,6 +547,12 @@ def _render_result(result: object, *, operation: str, verbose: bool) -> None:
         return
     import json
 
+    from .garden import require_revoked
+
+    if isinstance(result, Mapping) and operation in {
+        *("install", "resume", "garden-add", "garden-remove"),
+    }:
+        require_revoked(result)
     if operation == "status" or verbose or not isinstance(result, Mapping):
         print(json.dumps(result, indent=2, sort_keys=True))
         return
@@ -576,11 +588,18 @@ def _render_result(result: object, *, operation: str, verbose: bool) -> None:
     if isinstance(restored, dict) and restored.get("realm"):
         print(f"  Recovery realm: {restored['realm']}")
     if isinstance(restored, dict) and restored.get("unreadable_texts"):
+        from .docker import other_unreadable
+
         texts = restored["unreadable_texts"]
-        print(
-            f"  Texts that cannot be read: {texts['bodies']} fact bodies, "
-            f"{texts['reasons']} invalidation reasons"
-        )
+        others = other_unreadable(texts)
+        shown = [others] if others else []
+        if texts["bodies"] or texts["reasons"] or not others:
+            shown.insert(
+                0,
+                f"{texts['bodies']} fact bodies, "
+                f"{texts['reasons']} invalidation reasons",
+            )
+        print(f"  Texts that cannot be read: {', '.join(shown)}")
 
 
 def _render_listing(rows: list[dict[str, object]], *, verbose: bool) -> None:
@@ -678,6 +697,7 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
         warn_recorded_cidrs,
         with_add_defaults,
     )
+    from .garden_backup import read_restore, unrecorded_copy
 
     if args.garden_config is None:
         raise InstallError(
@@ -697,10 +717,17 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
         _assert_garden_add_allowed(recorded)
         _assert_cairn_source(recorded, validate_source(args.source or recorded.source))
         options = load_options(args.garden_config, recorded.mode)
+        archive = None
+        if args.garden_backup is not None:
+            archive = _absolute_safe_path(args.garden_backup, purpose="Garden backup")
         identity = {key: recorded.state[key] for key in ("run_id", "instance_id")}
-    with open_context(
-        state_root, name, check_record=_assert_garden_add_allowed, purpose="change"
-    ) as ctx:
+    with (
+        # Saves the record it read again, which leaves its content as it was.
+        open_context(
+            state_root, name, check_record=_assert_garden_add_allowed, purpose="change"
+        ) as ctx,
+        unrecorded_copy(ctx),
+    ):
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         _assert_immutable(ctx.state, identity)
@@ -709,7 +736,21 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
         if options["port"] == ctx.port:
             raise InstallError("Garden and Cairn need different listening ports")
         require_unexpired(options)
-        options = with_add_defaults(options, workflow.kept_retention(ctx))
+        restore = None
+        if archive is None:
+            kept = workflow.kept_retention(ctx)
+        else:
+            if workflow.holds_garden_data(ctx):
+                raise InstallError(
+                    "This installation still has the data of a removed Garden, which "
+                    "a Garden backup does not replace. Leave out --garden-backup to "
+                    "use that data. Nothing was changed.",
+                    "invalid_arguments",
+                )
+            restore = read_restore(ctx, archive, options)
+            workflow.check_restore_principals(ctx, restore)
+            kept = restore["stream"]
+        options = with_add_defaults(options, kept)
         _show_configuration(
             operation="garden-add",
             name=ctx.name,
@@ -721,17 +762,28 @@ def _run_garden_add(args: argparse.Namespace, state_root: Path) -> None:
             state_root=state_root,
         )
         print(f"  Garden HTTPS endpoint: {options['endpoint']}")
+        announcements = [
+            "Cairn will be recreated to join Garden's network and is "
+            "briefly unavailable while Garden is attached."
+        ]
+        if restore is not None:
+            announcements.append(
+                "Garden's messages, participants and read positions come from "
+                f"{restore['archive']}, of which the installer has made its own copy. "
+                "Credentials the participants already hold in Cairn keep working "
+                "until they expire or are revoked."
+            )
         _confirm_garden_change(
             operation="garden-add",
-            announcements=[
-                "Cairn will be recreated to join Garden's network and is "
-                "briefly unavailable while Garden is attached."
-            ],
+            announcements=announcements,
             non_interactive=args.non_interactive,
             yes=args.yes,
         )
+        if restore is None:
+            # Last, as a name can be taken while the operator reads the prompt.
+            workflow.check_new_participants(ctx, options)
         _render_result(
-            workflow.add_garden(ctx, options),
+            workflow.add_garden(ctx, options, restore),
             operation="garden-add",
             verbose=args.verbose,
         )
@@ -777,13 +829,14 @@ def _run_garden_remove(args: argparse.Namespace, state_root: Path) -> None:
         ctx.verbose = args.verbose
         args.transcript_path = ctx.directory / "commands.log"
         workflow.check_garden_remove(ctx, delete_data=args.delete_data)
+        present = "garden" in ctx.state
         _show_configuration(
             operation="garden-remove",
             name=ctx.name,
             mode=ctx.mode,
             port=ctx.port,
             semantic=ctx.semantic,
-            garden=True,
+            garden=present,
             source=None,
             state_root=state_root,
         )
@@ -796,6 +849,11 @@ def _run_garden_remove(args: argparse.Namespace, state_root: Path) -> None:
             ),
             "Cairn will be recreated to detach Garden and is briefly unavailable.",
         ]
+        if not present:
+            announcements = [
+                "Garden is removed already. Cairn is started if it is stopped, and the "
+                "credentials and grants that the removal left live are revoked.",
+            ]
         _confirm_garden_change(
             operation="garden-remove",
             announcements=announcements,
@@ -803,7 +861,9 @@ def _run_garden_remove(args: argparse.Namespace, state_root: Path) -> None:
             yes=args.yes,
         )
         _render_result(
-            workflow.remove_garden(ctx, delete_data=args.delete_data),
+            workflow.remove_garden(ctx, delete_data=args.delete_data)
+            if present
+            else workflow.finish_revocation(ctx),
             operation="garden-remove",
             verbose=args.verbose,
         )
@@ -833,8 +893,9 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
     if args.restore_from is not None and args.garden_config is not None:
         raise InstallError(
             "--restore-from cannot be combined with --garden-config: a restore "
-            "brings back no Garden. Read what garden-add can do afterwards in "
-            '"Restore from a backup" in docs/operations/guided-installation.md',
+            "brings back no Garden. Add it afterwards with garden-add "
+            '--garden-backup, as "Move Garden to a new installation" in '
+            "docs/operations/managed-garden.md describes",
             "invalid_arguments",
         )
     # install --restore-from also asks for confirmation.
@@ -854,6 +915,10 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             "--yes is only valid with blitz, garden-add and garden-remove, "
             "garden-upgrade and garden-backup, and install --restore-from",
             "invalid_arguments",
+        )
+    if args.garden_backup is not None and operation != "garden-add":
+        raise InstallError(
+            "--garden-backup is only valid with garden-add", "invalid_arguments"
         )
     if args.delete_data and operation != "garden-remove":
         raise InstallError(
@@ -970,6 +1035,9 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
 
                 status["warning"] = f"{warning} {RESTRICT_ACCESS}"
             _render_result(result, operation=operation, verbose=args.verbose)
+            from .garden import require_revoked
+
+            require_revoked(ctx.state)
         return None
     if operation == "rollback":
         name = _required(
@@ -1026,6 +1094,11 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             args.transcript_path = ctx.directory / "commands.log"
             if pending := workflow._garden_pending(ctx):
                 raise InstallError(pending)
+            # run_install refuses this too, but the probe below may build first.
+            if ctx.state["status"] == "blitzing":
+                raise InstallError(
+                    "This instance is being deleted; run blitz again to finish"
+                )
             recorded_garden = ctx.state.get("garden")
             if isinstance(recorded_garden, dict) and "remove" in recorded_garden:
                 raise InstallError(
@@ -1034,6 +1107,22 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
             source = validate_source(args.source or ctx.source)
             _assert_cairn_source(ctx, source)
             _assert_resume_core_options(ctx.state, args)
+            requested: dict[str, Any] | None = None
+            saved: Any = None
+            if args.garden_config is not None:
+                from .garden import (
+                    load_options,
+                    options_match,
+                    require_unexpired,
+                    with_add_defaults,
+                )
+
+                saved = ctx.state.get("garden", {}).get("options")
+                # Expired retained authority needs recovery; reporting the
+                # unchanged file's stale expires_at would misdirect the operator.
+                if isinstance(saved, dict) and "expires_at" in saved:
+                    require_unexpired(saved)
+                requested = load_options(args.garden_config, ctx.mode, retained=saved)
             repair = None
             too_short = False
             adding = False
@@ -1045,7 +1134,28 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
                     and max_age_too_short(recorded_stream(recorded_garden["options"]))
                 )
             ):
-                kept = workflow.kept_retention(ctx)
+                # Reading the kept settings may first rebuild the Cairn image, so
+                # refuse here whatever can be refused without them.
+                stream = recorded_stream(recorded_garden["options"])
+                candidate = None if requested is None else dict(requested)
+                if candidate is not None and adding:
+                    candidate["stream"] = stream
+                elif candidate is not None and "stream" in candidate:
+                    age = {"max_age": stream["max_age"]}
+                    candidate["stream"] = candidate["stream"] | age
+                if candidate is not None and not options_match(
+                    recorded_garden["options"], candidate
+                ):
+                    raise InstallError(
+                        "Recorded Garden options differ; "
+                        + (
+                            f"change only {'stream' if adding else 'stream max_age'} "
+                            "in the original configuration"
+                            if max_age_too_short(stream)
+                            else "resume with the original configuration"
+                        )
+                    )
+                kept = workflow.kept_retention(ctx, restore_image=True)
                 # NATS never makes a stream with a too short age, so one kept by a
                 # first install already has the correction: only the record lags.
                 if add_needs_kept_retention(recorded_garden["options"], kept):
@@ -1063,20 +1173,7 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
                             f"configuration, then run resume --name {name} "
                             "--garden-config with that file"
                         )
-            if args.garden_config is not None:
-                from .garden import (
-                    load_options,
-                    options_match,
-                    require_unexpired,
-                    with_add_defaults,
-                )
-
-                saved = ctx.state.get("garden", {}).get("options")
-                # Expired retained authority needs recovery; reporting the
-                # unchanged file's stale expires_at would misdirect the operator.
-                if isinstance(saved, dict) and "expires_at" in saved:
-                    require_unexpired(saved)
-                requested = load_options(args.garden_config, ctx.mode, retained=saved)
+            if requested is not None:
                 if repair is not None:
                     if adding or "stream" in requested:
                         requested = with_add_defaults(requested, repair, "resume")

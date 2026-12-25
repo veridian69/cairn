@@ -1,19 +1,30 @@
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import anyio
+import anyio.abc
 import pytest
+import uvicorn
+from asgi_lifespan import LifespanManager
 from mcp.types import JSONRPCMessage
 from memory_support import SCOPE, Api, Instance, serve
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from support.served import driving
 
 from cairn.authority.memory import CairnMemory
 from cairn.catalogue.transactions import CatalogueContention
+from cairn.operations.metrics import Metrics
+from cairn.runtime.logging import SafeLogger
 from cairn.transports.mcp.server import MAX_FRAME_DEPTH, _nests_beyond, screen_frame
 from cairn.transports.memory.operations import BY_TOOL
-from cairn.transports.memory.server import build_memory_tool
+from cairn.transports.memory.server import EVERYDAY_MOUNT_PATH, build_memory_tool
+from cairn.transports.rest.middleware import FoundationMiddleware
 from cairn.transports.v1.parsing import MAX_REQUEST_BYTES, WireRejection
 
 
@@ -24,24 +35,26 @@ def anyio_backend() -> str:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/memory/v2/remember", "/memory/v2/mcp"])
-async def test_authentication_precedes_body_consumption(
-    tmp_path: Path, path: str
+async def test_authentication_does_not_wait_for_the_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
+    """The body, which never arrives, is read only to be discarded, once the
+    denial is sent."""
+    monkeypatch.setattr("cairn.transports.rest.middleware.UNREAD_BODY_SECONDS", 0.1)
     instance = Instance(tmp_path)
-    consumed = False
 
     async def hostile_body() -> AsyncIterator[bytes]:
-        nonlocal consumed
-        consumed = True
-        raise AssertionError("Body was read before authentication")
+        await anyio.sleep_forever()
         yield b""
 
     async with serve(instance) as http:
-        response = await http.post(
-            path, content=hostile_body(), headers={"Content-Type": "application/json"}
-        )
+        with anyio.fail_after(10):
+            response = await http.post(
+                path,
+                content=hostile_body(),
+                headers={"Content-Type": "application/json"},
+            )
         assert response.status_code == 401
-        assert not consumed
         assert response.json()["failure"]["code"] == "authentication_failed"
 
 
@@ -146,6 +159,342 @@ async def test_strict_json_admission(tmp_path: Path, transport: str) -> None:
             )
             assert failure["detail"]["rule"] == rule
             assert "do not echo" not in response.text
+
+
+@asynccontextmanager
+async def _listening(instance: Instance) -> AsyncIterator[int]:
+    """The application behind a real uvicorn socket: its port."""
+    application = instance.application()
+    async with LifespanManager(application):
+        with driving(instance.handle):
+            async with _uvicorn(application) as port:
+                yield port
+
+
+@asynccontextmanager
+async def _uvicorn(application: ASGIApp) -> AsyncIterator[int]:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        server = uvicorn.Server(
+            uvicorn.Config(application, lifespan="off", log_config=None)
+        )
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(server.serve, [listener])
+            try:
+                yield listener.getsockname()[1]
+            finally:
+                server.should_exit = True
+
+
+async def _stalled(port: int, path: str, token: str) -> anyio.abc.SocketStream:
+    """A kept-alive request whose body stops after its first bytes."""
+    client = await anyio.connect_tcp("127.0.0.1", port)
+    await client.send(
+        f"POST {path} HTTP/1.1\r\nHost: cairn\r\nConnection: keep-alive\r\n"
+        f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+        'Accept: application/json\r\nContent-Length: 100\r\n\r\n{"private": '.encode()
+    )
+    return client
+
+
+_BODY_PATHS = ["/v1/retrieve", "/memory/v2/recall", "/v1/mcp", "/memory/v2/mcp"]
+_MOUNTS = [*_BODY_PATHS, EVERYDAY_MOUNT_PATH]
+
+
+@pytest.mark.anyio
+async def test_a_silent_body_is_answered_and_its_connection_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over a real socket: without the close, uvicorn keeps the connection
+    for its keep-alive time, 5 s, or for as long as the client sends."""
+    monkeypatch.setattr("cairn.transports.v1.parsing.BODY_SILENCE_SECONDS", 0.2)
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with _listening(instance) as port:
+        for path in _BODY_PATHS:
+            answer = b""
+            async with await _stalled(port, path, token) as client:
+                with anyio.fail_after(4):
+                    async for part in client:
+                        answer += part
+            head, _, body = answer.partition(b"\r\n\r\n")
+            document = json.loads(body)
+            if path.endswith("/mcp"):
+                assert head.startswith(b"HTTP/1.1 400 ")
+                assert document["id"] is None
+                document = document["error"]["data"]
+            else:
+                assert head.startswith(b"HTTP/1.1 408 ")
+            assert b"connection: close" in head.lower().split(b"\r\n")
+            failure = document["failure"]
+            assert (failure["code"], failure["retry"]) == ("invalid_request", "never")
+            assert failure["detail"] == {"field_path": "body", "rule": "body_timeout"}
+
+
+async def _answer(client: anyio.abc.SocketStream) -> tuple[bytes, dict[str, str]]:
+    """The next answer's status line and its headers, its body read too."""
+    received = b""
+    while b"\r\n\r\n" not in received:
+        received += await client.receive()
+    head, _, body = received.partition(b"\r\n\r\n")
+    status, *lines = head.split(b"\r\n")
+    headers = dict(line.decode().lower().split(": ", 1) for line in lines)
+    length = int(headers["content-length"])
+    while len(body) < length:
+        body += await client.receive()
+    assert len(body) == length, body[length:]
+    json.loads(body)
+    return status, headers
+
+
+def _head(method: str, path: str, *headers: str) -> bytes:
+    lines = (f"{method} {path} HTTP/1.1", "Host: cairn", *headers)
+    return "\r\n".join((*lines, "", "")).encode()
+
+
+_JSON = ("Accept: application/json", "Content-Type: application/json")
+_BEARER = "Authorization: Bearer {token}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("framing", ["length", "chunked"])
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        *[("POST", path, _JSON, 401) for path in _MOUNTS],
+        *[
+            ("POST", path, (_BEARER,), 400 if "/mcp" in path else 415)
+            for path in _MOUNTS
+        ],
+        ("POST", "/v1/missing", _JSON, 404),
+        ("PUT", "/v1/retrieve", _JSON, 405),
+        ("PUT", "/v1/mcp", _JSON, 405),
+        ("GET", "/health/live", (), 200),
+    ],
+)
+async def test_an_answer_before_the_body_is_complete_closes_the_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    framing: str,
+    method: str,
+    path: str,
+    headers: tuple[str, ...],
+    status: int,
+) -> None:
+    """Though the client goes on sending, which stops uvicorn's keep-alive
+    timer."""
+    monkeypatch.setattr("cairn.transports.rest.middleware.UNREAD_BODY_SECONDS", 0.3)
+    chunked = framing == "chunked"
+    body = "Transfer-Encoding: chunked" if chunked else "Content-Length: 100000"
+    piece = b"1\r\n{\r\n" if chunked else b"{"
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    sent = _head(method, path, *(h.format(token=token) for h in headers), body)
+    async with _listening(instance) as port:
+        async with await anyio.connect_tcp("127.0.0.1", port) as client:
+            await client.send(sent + piece)
+            answered, answer = await _answer(client)
+            assert answered.startswith(f"HTTP/1.1 {status} ".encode())
+            closed, surplus = False, b""
+            with anyio.move_on_after(3):
+                while not closed:
+                    # A failed send does not end this: bytes that arrived
+                    # before it are still queued, and only a read shows them.
+                    with suppress(anyio.BrokenResourceError):
+                        await client.send(piece)
+                    try:
+                        with anyio.move_on_after(0.05):
+                            surplus += await client.receive()
+                    except (anyio.EndOfStream, anyio.BrokenResourceError):
+                        closed = True
+            assert closed
+            assert surplus == b""
+            assert answer["connection"] == "close"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("framing", ["length", "chunked"])
+@pytest.mark.parametrize("path", _MOUNTS)
+async def test_a_body_over_the_limit_is_answered_to_a_client_that_sends_it_all(
+    tmp_path: Path, framing: str, path: str
+) -> None:
+    """The client reads only once it has sent everything. A connection closed
+    with data still arriving is reset, and the answer is lost."""
+    size = MAX_REQUEST_BYTES + 1024 * 1024
+    chunked = framing == "chunked"
+    body = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {size}"
+    piece = b" " * 65536
+    if chunked:
+        piece = b"10000\r\n" + piece + b"\r\n"
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    async with _listening(instance) as port:
+        async with await anyio.connect_tcp("127.0.0.1", port) as client:
+            with anyio.fail_after(10):
+                await client.send(
+                    _head("POST", path, *_JSON, _BEARER.format(token=token), body)
+                )
+                for _ in range(size // 65536):
+                    await client.send(piece)
+                if chunked:
+                    await client.send(b"0\r\n\r\n")
+                status, headers = await _answer(client)
+                assert status.split()[1] == (b"400" if "/mcp" in path else b"413")
+                assert headers["connection"] == "close"
+                with pytest.raises(anyio.EndOfStream):
+                    await client.receive()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("framing", ["length", "chunked"])
+@pytest.mark.parametrize("path", _MOUNTS)
+async def test_a_refusal_of_a_body_read_whole_keeps_the_connection(
+    tmp_path: Path, framing: str, path: str
+) -> None:
+    chunked = framing == "chunked"
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    bearer = _BEARER.format(token=token)
+    refused = _head(
+        "POST",
+        path,
+        *_JSON,
+        bearer,
+        "Transfer-Encoding: chunked" if chunked else "Content-Length: 2",
+    ) + (b"2\r\n[]\r\n0\r\n\r\n" if chunked else b"[]")
+    async with _listening(instance) as port:
+        async with await anyio.connect_tcp("127.0.0.1", port) as client:
+            with anyio.fail_after(10):
+                # A request without a body is complete, answered unread or not.
+                for request, status in (
+                    (refused, b"400"),
+                    (refused, b"400"),
+                    (_head("GET", "/health/live"), b"200"),
+                    (_head("POST", path, "Content-Length: 0"), b"401"),
+                    (_head("POST", path, "Content-Length: 00"), b"401"),
+                    (refused, b"400"),
+                ):
+                    await client.send(request)
+                    answered, headers = await _answer(client)
+                    assert answered.split()[1] == status
+                    assert "connection" not in headers
+
+
+_LARGE = b"x" * (8 * 1024 * 1024)
+
+
+def _large_answer(*headers: tuple[bytes, bytes]) -> ASGIApp:
+    """An answer beyond every socket buffer, sent in two parts without reading
+    the body."""
+
+    async def application(scope: Scope, receive: Receive, send: Send) -> None:
+        await send(
+            {"type": "http.response.start", "status": 200, "headers": [*headers]}
+        )
+        half = len(_LARGE) // 2
+        await send(
+            {"type": "http.response.body", "body": _LARGE[:half], "more_body": True}
+        )
+        await send({"type": "http.response.body", "body": _LARGE[half:]})
+
+    return FoundationMiddleware(
+        application, logger=SafeLogger(logging.getLogger("answer")), metrics=Metrics()
+    )
+
+
+_LARGE_REQUEST = _head("GET", "/", "Content-Length: 10") + b"{"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("declared", [True, False])
+async def test_a_client_that_never_reads_a_large_answer_does_not_hold_the_request(
+    monkeypatch: pytest.MonkeyPatch, declared: bool
+) -> None:
+    """The abandoned end still closes the connection, once the client has
+    taken what uvicorn buffered; nothing of that is lost. The answer is
+    complete without the end, as its length is stated even where the
+    application did not."""
+    monkeypatch.setattr("cairn.transports.rest.middleware.UNREAD_BODY_SECONDS", 0.3)
+    length = (b"content-length", str(len(_LARGE)).encode())
+    served = _large_answer(*[length] * declared)
+    ended = anyio.Event()
+
+    async def application(scope: Scope, receive: Receive, send: Send) -> None:
+        await served(scope, receive, send)
+        ended.set()
+
+    async with _uvicorn(application) as port:
+        async with await anyio.connect_tcp("127.0.0.1", port) as client:
+            await client.send(_LARGE_REQUEST)
+            with anyio.fail_after(5):
+                await ended.wait()
+            with anyio.fail_after(10):
+                answer = b"".join([part async for part in client])
+            head, _, body = answer.partition(b"\r\n\r\n")
+            lines = head.lower().split(b"\r\n")
+            assert b"connection: close" in lines
+            assert lines.count(b": ".join(length)) == 1
+            assert body == _LARGE
+
+
+@pytest.mark.anyio
+async def test_a_client_that_reads_slowly_within_the_limit_gets_the_whole_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with _uvicorn(_large_answer()) as port:
+        async with await anyio.connect_tcp("127.0.0.1", port) as client:
+            await client.send(_LARGE_REQUEST[:-1] + b'{"a": 123}')
+            answer = b""
+            with anyio.fail_after(10):
+                await anyio.sleep(1)
+                async for part in client:
+                    answer += part
+            _, _, body = answer.partition(b"\r\n\r\n")
+            assert body == _LARGE
+    assert "without completing response" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("length", [b"abc", b"\xb2", b"-1", b"9" * 5000])
+async def test_a_length_that_is_no_usable_number_counts_as_an_unread_body(
+    monkeypatch: pytest.MonkeyPatch, length: bytes
+) -> None:
+    """uvicorn refuses these itself; the middleware must not fail on one. The
+    end is sent although the time for the body is used up."""
+    monkeypatch.setattr("cairn.transports.rest.middleware.UNREAD_BODY_SECONDS", 0.05)
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise AssertionError
+
+    scope: Scope = {"type": "http", "headers": [(b"content-length", length)]}
+    with anyio.fail_after(5):
+        await _large_answer()(scope, receive, send)
+    assert (b"connection", b"close") in sent[0]["headers"]
+    assert [m.get("more_body", False) for m in sent[1:]] == [True, False]
+
+
+@pytest.mark.anyio
+async def test_a_client_that_leaves_during_its_body_is_not_an_internal_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    instance = Instance(tmp_path)
+    _, token = instance.add_actor()
+    logs = ""
+    async with _listening(instance) as port:
+        for path in _BODY_PATHS:
+            await (await _stalled(port, path, token)).aclose()
+        with anyio.fail_after(10):
+            while logs.count('"request_completed"') < len(_BODY_PATHS):
+                await anyio.sleep(0.01)
+                logs += capsys.readouterr().err
+    records = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
+    requests = [r for r in records if r["event"] == "request_completed"]
+    assert [r["outcome_code"] for r in requests] == ["client_disconnected"] * 4
+    assert not any("exception_type" in r for r in requests)
 
 
 @pytest.mark.anyio

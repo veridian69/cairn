@@ -70,3 +70,16 @@ class ProposalSnapshotBody(WireModel):
 class ProposalPageBody(WireModel):
     items: list[ProposalSnapshotBody]
     next_cursor: str | None
+    unreadable: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description=(
+            "Present only when above 0; absent means none. How many proposals of "
+            "this page that you may read were left out because their stored "
+            "reason, or that of their rejection, is damaged. Each takes one of "
+            "the page's limit places, so a page can hold fewer items, or none, "
+            "and still have a next_cursor. No request brings them back: tell "
+            "the operator."
+        ),
+    )

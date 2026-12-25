@@ -283,6 +283,7 @@ def _read_snapshot(
     control.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
     control.execute("SET LOCAL transaction_timeout = 0")
     control.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+    control.execute("SET LOCAL jit = off")
     settings = control.execute(_SNAPSHOT_SETTINGS).fetchone()
     if settings is None:
         raise PgBackupError("snapshot_invalid")

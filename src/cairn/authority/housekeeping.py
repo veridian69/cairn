@@ -97,7 +97,11 @@ def suggest(
                     ACTION,
                     scope=command.scope,
                 )
-            roots, _ = _load_candidates(fetch, command.fact_ids)
+            roots, _ = _load_candidates(
+                fetch,
+                command.fact_ids,
+                lambda fact: _can_read(fact, command.scope, initial_ceiling, now),
+            )
             if len(roots) != len(command.fact_ids) or any(
                 not _can_read(fact, command.scope, initial_ceiling, now)
                 for fact in roots
@@ -187,6 +191,9 @@ def suggest(
                 # Current facts only: no history-intent predecessors.
                 _predecessors=False,
                 _on_semantic_invalid=on_invalid,
+                # Up to eight queries in turn: were each to wait for a place
+                # to embed it, a busy server could outlast the client.
+                _queue=False,
             )
             if isinstance(recalled, Rejected):
                 return recalled
@@ -277,7 +284,9 @@ def suggest(
             if ceiling != initial_ceiling:
                 raise memory._refuse(fetch, actor, correlation_id, ACTION)
             loaded, _ = _load_candidates(
-                fetch, tuple(dict.fromkeys((*command.fact_ids, *observed)))
+                fetch,
+                tuple(dict.fromkeys((*command.fact_ids, *observed))),
+                lambda fact: _can_read(fact, command.scope, ceiling, now),
             )
             current = {fact.fact_id: fact for fact in loaded}
             if len(current) != len(set(command.fact_ids) | set(observed)):

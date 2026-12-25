@@ -691,7 +691,7 @@ _REFUSED_SCHEMA = {
     "replacement": "idempotency_invalid",
     "promoted": "custody_binding_mismatch",
     "proposal-publication": "proposal_integrity_invalid",
-    "withdrawn": "custody_binding_mismatch",
+    "withdrawn": "idempotency_invalid",
     "superseded": "idempotency_invalid",
 }
 _REFUSED_WITHOUT = {

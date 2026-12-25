@@ -33,7 +33,12 @@ from support.postgres import PostgresDatabase
 from support.served import lease_free
 from support.tamper import connect as pg_connect
 
-from cairn.catalogue import pg_migration, pg_provisioning, pg_startup
+from cairn.catalogue import (
+    pg_migration,
+    pg_provisioning,
+    pg_startup,
+    postgres_verifier,
+)
 from cairn.catalogue.migration_common import Current, Migrated
 from cairn.catalogue.pg_lease import PostgresLease
 from cairn.catalogue.pg_migration import (
@@ -148,7 +153,7 @@ def test_a_provisioned_catalogue_passes_as_cairn_app(
 def test_the_preflight_opens_one_read_only_session_and_leaves_none(
     database: PostgresDatabase, admin: Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One connection, READ ONLY, closed when the preflight returns; its
+    """One connection, READ ONLY, jit off, closed when the preflight returns; its
     search path pg_catalog alone until the proof, the last step, sets the
     store's own (design note 1, decision 7)."""
     seen: list[tuple[Any, ...]] = []
@@ -158,7 +163,7 @@ def test_the_preflight_opens_one_read_only_session_and_leaves_none(
         verdict = real(raw, roles, pinned)
         row = raw.execute(
             "SELECT current_setting('transaction_read_only'), "
-            "current_schemas(true)::text, pg_backend_pid()"
+            "current_schemas(true)::text, pg_backend_pid(), current_setting('jit')"
         ).fetchone()
         assert row is not None
         seen.append(tuple(row))
@@ -166,8 +171,9 @@ def test_the_preflight_opens_one_read_only_session_and_leaves_none(
 
     monkeypatch.setattr(pg_startup, "_judge", observe)
     preflight(database.app.login(), ROLES)
-    ((read_only, schemas, pid),) = seen
+    ((read_only, schemas, pid, jit),) = seen
     assert (read_only, schemas) == ("on", "{pg_catalog,cairn,cairn_index,public}")
+    assert jit == "off"
     deadline = time.monotonic() + 5
     while admin.execute(
         "SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (pid,)
@@ -261,6 +267,36 @@ def test_an_empty_database_is_catalogue_not_migrated(
     postgres_empty_database: PostgresDatabase,
 ) -> None:
     assert _refused(postgres_empty_database) == "catalogue_not_migrated"
+
+
+def test_a_definition_read_that_times_out_is_no_drift(
+    database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The database cannot be asked, as for any other read of the preflight."""
+
+    def slow(raw: Connection) -> str:
+        raw.execute("SET LOCAL statement_timeout = 1")
+        raw.execute("SELECT pg_sleep(5)")
+        raise AssertionError("the read did not time out")
+
+    monkeypatch.setattr(postgres_verifier, "definition_digest", slow)
+    with pytest.raises(LeaseError, match="data_unavailable"):
+        preflight(database.app.login(), ROLES)
+
+
+def test_a_connection_lost_after_the_definition_was_read_is_data_unavailable(
+    database: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The definition differs, and the history that would tell a newer
+    catalogue from drift can no longer be read."""
+
+    def lost(raw: Connection) -> str:
+        raw.close()
+        return "another"
+
+    monkeypatch.setattr(postgres_verifier, "definition_digest", lost)
+    with pytest.raises(LeaseError, match="data_unavailable"):
+        preflight(database.app.login(), ROLES)
 
 
 @pytest.mark.parametrize(

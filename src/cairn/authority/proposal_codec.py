@@ -33,6 +33,7 @@ from cairn.authority.proposal_types import (
 )
 from cairn.catalogue.audit import AuditValueError, Classification, Scope, TrustClass
 from cairn.catalogue.errors import CatalogueStorageError
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 from cairn.catalogue.transactions import MutationReceipt
 
@@ -99,6 +100,18 @@ def reason(value: object) -> str:
     return result
 
 
+def _reason_octets(value: object) -> str:
+    """Empty, which no stored reason is, for octets that are not valid UTF-8:
+    ``unreadable`` tells it, once the caller may read the proposal."""
+    if type(value) is not bytes:
+        raise invalid()
+    try:
+        raw = value.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    return reason(raw)
+
+
 def _json(raw: str) -> object:
     try:
         document = json.loads(raw)
@@ -128,13 +141,13 @@ def load_sources(fetch: Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, _Source
     """Decode proposal sources strictly without changing legacy promotion."""
     slots = ",".join("?" for _ in fact_ids)
     rows = fetch(
-        "SELECT fact_id, realm_id, scope_segments, body, trust, classification, "
+        "SELECT fact_id, realm_id, scope_segments, trust, classification, "
         f"valid_from, valid_to FROM facts WHERE fact_id IN ({slots})",
         tuple(str(fact_id) for fact_id in fact_ids),
     )
     sources: dict[UUID, _SourceFact] = {}
     for row in rows:
-        fact, realm, segments, body, trust, level, start, end = row
+        fact, realm, segments, trust, level, start, end = row
         fact_id = identity(fact)
         try:
             trust_class = TrustClass(text(trust))
@@ -143,7 +156,6 @@ def load_sources(fetch: Fetch, fact_ids: tuple[UUID, ...]) -> dict[UUID, _Source
         sources[fact_id] = _SourceFact(
             fact_id,
             scope(realm, segments),
-            text(body),
             trust_class,
             classification(level),
             None if start is None else timestamp(start),
@@ -216,12 +228,12 @@ class StoredDecision:
 
 PROPOSAL_COLUMNS = (
     "proposal_id, source_fact_id, realm_id, scope_segments, target_segments, "
-    "classification, reason, principal_id, operation, idempotency_key, "
+    "classification, cairn.octets(reason), principal_id, operation, idempotency_key, "
     "command_digest, mutation_id, recorded_at"
 )
 DECISION_COLUMNS = (
     "proposal_id, state, principal_id, operation, idempotency_key, command_digest, "
-    "mutation_id, recorded_at, reason, evidence_id, promoted_fact_id, target_classification"
+    "mutation_id, recorded_at, cairn.octets(reason), evidence_id, promoted_fact_id, target_classification"
 )
 
 
@@ -256,7 +268,7 @@ def decode_proposal(row: tuple[object, ...]) -> StoredProposal:
         source_scope,
         target_scope,
         level_value,
-        reason(why),
+        _reason_octets(why),
         _binding(row[7:], "memory-propose"),
     )
 
@@ -285,7 +297,7 @@ def decode_decision(row: tuple[object, ...]) -> StoredDecision:
             identity(proposal),
             "rejected",
             _binding(row[2:8], "memory-proposal-reject"),
-            reason(why),
+            _reason_octets(why),
             None,
             None,
             None,
@@ -381,6 +393,11 @@ def _recorded_history(
         raise invalid()
 
 
+def unreadable(proposal: StoredProposal, decision: StoredDecision | None) -> bool:
+    """Whether the proposal's own or its rejection's reason is not valid UTF-8."""
+    return not proposal.reason or (decision is not None and decision.reason == "")
+
+
 def validate_history(
     fetch: Fetch, proposal: StoredProposal, decision: StoredDecision | None
 ) -> None:
@@ -388,8 +405,11 @@ def validate_history(
 
     This is integrity, not authorisation or visibility. Historical principals
     need no current grant, and source invalidation does not rewrite history.
-    The service applies the current reader's scope/clearance separately.
+    The service applies the current reader's scope/clearance separately, and
+    first: a reason that is not valid UTF-8 fails the read here.
     """
+    if unreadable(proposal, decision):
+        raise StoreError("store_value_unreadable")
     _recorded_history(
         fetch,
         proposal.binding,

@@ -7,6 +7,7 @@ PostgreSQL daemon with `cairn restore`, its offline verify probe and
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -14,19 +15,32 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from cairn.authority.gate import _REALM_ID_PATTERN
-from cairn_install import bootstrap, cli, core, docker, verification, workflow
+from cairn_install import (
+    bootstrap,
+    cli,
+    core,
+    docker,
+    garden,
+    verification,
+    workflow,
+)
 from cairn_install.core import Context, InstallError, open_context
 from cairn_install.docker import Backend
 from cairn_install.restore import read_bundle, select_realm
 
+from .record_support import GARDEN_DATABASE, garden_archive
 from .test_cli import install_workflow, source_tree
 from .test_docker_garden import Interrupted
 from .test_docker_postgres_lifecycle import (
@@ -36,6 +50,8 @@ from .test_docker_postgres_lifecycle import (
     _service_arguments,
     _summary,
 )
+from .test_garden import Authority
+from .tls_support import self_signed
 
 INSTANCE = "0b7c3f6e-5a1d-4c2b-9e8f-7a6b5c4d3e2f"
 RUN_ID = "4f3e2d1c-0b9a-4876-8543-210fedcba987"
@@ -109,12 +125,76 @@ class RestoreSim(PgSim):
         # as the catalogue's uq_principals_label index makes them.
         self.principals = 3
         self.labels = {"local-administrator", "reader", "writer"}
+        # The principals of the Garden the bundle's installation managed.
+        self.garden_principals: dict[str, str] = {}
+        self.garden_kind = "workload"
+        self.garden_held: Callable[[], list[list[str]]] = list
+        # Holds the garden-data volume's files, once that volume exists.
+        self.volume: Path | None = None
+        # Counts the commands that may change something, not the many that look.
+        self.commands = 0
+        self.cut: int | None = None
 
     @property
     def activated(self) -> bool:
         return self.state == "activated"
 
+    def command(self, argv: Any, **kwargs: Any) -> str:
+        looks = {"inspect", "ls", "ps", "version", "info", "config", "exec"}
+        index = None
+        if looks.isdisjoint(argv):
+            index, self.commands = self.commands, self.commands + 1
+        if "python" in argv and "-c" in argv and "--entrypoint" in argv:
+            output = self._volume_script(list(argv), kwargs.get("stdin_path"))
+        else:
+            output = super().command(argv, **kwargs)
+        if index is not None and self.cut == index:
+            raise Interrupted(f"after {list(argv)[:4]}")
+        return output
+
+    def _volume_script(self, command: list[str], stdin: Path | None) -> str:
+        """Run the installer's own Python on the directory behind the volume."""
+        assert self.volume is not None and self.volume.is_dir()
+        self._resolve_image(command[command.index("python") + 1])
+        code = command[command.index("-c") + 1].replace("/src", str(self.volume))
+        code = code.replace("os.sync()", "pass")  # would flush the whole host
+        done = subprocess.run(
+            [sys.executable, "-c", code, *command[command.index("-c") + 2 :]],
+            input=stdin.read_bytes() if stdin else None,
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode:
+            raise InstallError(done.stderr.decode())
+        return done.stdout.decode()
+
+    def _ensure_volume(
+        self, document: dict[str, Any], project: str, short: str
+    ) -> None:
+        super()._ensure_volume(document, project, short)
+        if short == "garden-data" and self.volume is not None:
+            self.volume.mkdir(exist_ok=True)  # new, so without a data directory
+
     def _run(self, command: list[str]) -> str:
+        if command[:2] == ["docker", "exec"]:
+            assert self._container(command[2])["service"] == "postgres"
+            assert self._running("postgres")
+            if "credentials" in command[-1]:
+                return "".join("|".join(row) + "\n" for row in self.garden_held())
+            return "".join(
+                f"{identifier}|{label}|{self.garden_kind}\n"
+                for identifier, label in self.garden_principals.items()
+                if f"'{label}'" in command[-1]
+            )
+        if command[:3] == ["docker", "volume", "rm"]:
+            output = super()._run(command)
+            if command[-1].endswith("garden-data") and self.volume is not None:
+                shutil.rmtree(self.volume)
+            return output
+        if command[:3] == ["docker", "container", "inspect"] and any(
+            "RestartCount" in argument for argument in command
+        ):
+            return "running 0"
         if command[:2] == ["docker", "run"] and "restore" in command:
             return self._restore(command)
         if command[:2] == ["docker", "run"] and "verify" in command:
@@ -772,6 +852,82 @@ def test_unreadable_texts_are_named_and_restored_only_when_accepted(
         assert shown["unreadable_texts"] == sim.unreadable
 
 
+_DAMAGED_FACT = {"bodies": 1, "reasons": 0, "facts": 1, "fact_ids": [RUN_ID]}
+_NO_DAMAGED_FACT = {"bodies": 0, "reasons": 0, "facts": 0, "fact_ids": []}
+_OTHERS = {
+    "other_reasons": 2,
+    "others": [
+        {"table": "memory_proposals", "proposal_id": RUN_ID},
+        {
+            "table": "memory_session_abandonments",
+            "session_id": INSTANCE,
+            "turn_id": RUN_ID,
+        },
+    ],
+}
+_OTHERS_SHOWN = (
+    f"2 other reasons, among them: memory_proposals proposal_id {RUN_ID}; "
+    f"memory_session_abandonments session_id {INSTANCE} turn_id {RUN_ID}"
+)
+_FACT_REFUSED = (
+    f"1 fact bodies and 0 invalidation reasons, in 1 facts, among them: {RUN_ID}"
+)
+_FACT_SHOWN = "1 fact bodies, 0 invalidation reasons"
+_BAD_LIST = "other reasons, whose list could not be read"
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "refusal", "summary"),
+    [
+        # As an image from before the other reasons were reported answers.
+        (_DAMAGED_FACT, _FACT_REFUSED, _FACT_SHOWN),
+        (_NO_DAMAGED_FACT | _OTHERS, _OTHERS_SHOWN, _OTHERS_SHOWN),
+        (
+            _DAMAGED_FACT | _OTHERS,
+            f"{_FACT_REFUSED}; and {_OTHERS_SHOWN}",
+            f"{_FACT_SHOWN}, {_OTHERS_SHOWN}",
+        ),
+        *(
+            (_NO_DAMAGED_FACT | {"other_reasons": 1, "others": bad}, *[_BAD_LIST] * 2)
+            for bad in (
+                None,
+                [],
+                ["a secret"],
+                [{"table": "a secret", "proposal_id": RUN_ID}],
+                [{"table": "memory_proposals", "proposal_id": "a secret"}],
+                [{"table": "memory_proposals", "a secret": RUN_ID}],
+            )
+        ),
+    ],
+)
+def test_every_kind_of_unreadable_text_is_named_in_the_refusal_and_the_summary(
+    tmp_path: Path,
+    sim: RestoreSim,
+    server: FakeServer,
+    capsys: pytest.CaptureFixture[str],
+    unreadable: dict[str, object],
+    refusal: str,
+    summary: str,
+) -> None:
+    sim.unreadable = unreadable
+    with pytest.raises(InstallError) as refused:
+        _provision(tmp_path, sim)
+    assert f"cannot be read ({refusal}). Restore loaded" in str(refused.value)
+    sim.state = "empty"
+    with _open(tmp_path) as ctx:
+        ctx.state["restored_from"]["accept_unreadable_texts"] = True
+        ctx.save()
+    _install(tmp_path, sim)
+    # The record keeps the report as it came, and opens with it.
+    with _open(tmp_path) as ctx:
+        assert ctx.state["restored_from"]["unreadable_texts"] == unreadable
+        result = workflow.status_install(ctx)
+    capsys.readouterr()
+    cli._render_result(result, operation="install", verbose=False)
+    lines = capsys.readouterr().out.splitlines()
+    assert f"  Texts that cannot be read: {summary}" in lines
+
+
 def test_a_load_committed_before_its_grants_stays_unknown_and_never_reruns(
     tmp_path: Path, sim: RestoreSim
 ) -> None:
@@ -1190,6 +1346,9 @@ def test_restore_uses_selected_realm(
     state = json.loads(state_path.read_text())
     assert state["status"] == "verified"
     assert state["restored_from"]["realm"] == "cairn"
+    # Agents are told the recovered realm, not the one a new installation makes.
+    config = (state_path.parent / "instance" / "config.yaml").read_text()
+    assert config.endswith('mcp:\n  instructions_realm: "cairn"\n')
     assert sim.restores == sim.recovers == 1
     recover = next(command for command in sim.log if _label(command) == "run recover")
     assert recover[-4:-1] == ["--realm", "cairn", "--label"]
@@ -1753,3 +1912,875 @@ def test_one_name_under_two_state_roots_is_told_apart(
         out = capsys.readouterr().out
         assert f"for 'beta' under {root} (instance {instance})" in out, out
     assert _tree(healthy_root) == healthy_before and journal.exists()
+
+
+GARDEN_IDS = {
+    "11111111-1111-4111-8111-111111111111": "spike",
+    "22222222-2222-4222-8222-222222222222": "val",
+}
+
+
+class RestoredGarden:
+    """An installation from a bundle whose Garden left a garden-backup archive."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root = root
+        _make_source(root)
+        contracts = root / "source" / "src" / "cairn" / "contracts"
+        contracts.mkdir(parents=True)
+        for name in (
+            "cairn-openapi-v1.json",
+            "cairn-mcp-tools-v1.json",
+            "cairn-memory-openapi-v2.json",
+            "cairn-memory-mcp-tools-v2.json",
+        ):
+            (contracts / name).write_text("{}\n")
+        _write_manifest(root / "bundle", MANIFEST)
+        self.sim = RestoreSim()
+        self.sim.volume = root / "volume"
+        self.sim.garden_principals = {
+            identifier: f"garden-{name}" for identifier, name in GARDEN_IDS.items()
+        }
+        self.server = FakeServer(root / "source")
+        self.started: list[bytes] = []
+        self.saves = 0
+        self.cut_save: int | None = None
+        # Counts Garden's requests to Cairn; cut before or after one's effect.
+        self.requests = 0
+        self.cut_request: tuple[int, str] | None = None
+        # Issued to the same participants by the installation of the bundle.
+        self.inherited: set[str] = set()
+
+        # These interruptions end the process, not the host; syncing only costs time.
+        monkeypatch.setattr(os, "fsync", lambda descriptor: None)
+        monkeypatch.setattr(Backend, "_bridge_preflight", lambda _: None)
+        monkeypatch.setattr(docker, "_check_loopback_port", lambda port: None)
+        monkeypatch.setattr(platform, "system", lambda: "Linux")
+        monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(verification, "request", self.server.request)
+        monkeypatch.setattr(bootstrap, "request", self.server.request)
+        monkeypatch.setattr(workflow, "verify_reads", lambda *a: None)
+        monkeypatch.setattr(cli, "_assert_cairn_source", lambda ctx, source: None)
+        monkeypatch.setattr(
+            Context, "command", lambda _, argv, **kw: self.sim.command(argv, **kw)
+        )
+        monkeypatch.setattr(
+            garden, "require_listener_available", lambda port, **kw: None
+        )
+        monkeypatch.setattr(garden, "_request", self._request)
+        monkeypatch.setattr(garden, "verify", self._verify)
+        real_save = Context.save
+
+        def save(ctx: Context) -> None:
+            index, self.saves = self.saves, self.saves + 1
+            real_save(ctx)
+            if self.cut_save == index:
+                raise Interrupted(f"after save {index}")
+
+        self.sim.instance_id = INSTANCE
+        with _open(root) as ctx:
+            workflow.run_install(ctx)
+            self.authority = Authority(ctx)
+        self.sim.garden_held = self.authority.held
+        self.authority.admin = MINTED
+        monkeypatch.setattr(Context, "save", save)
+
+        certificate, key = root / "server.crt", root / "server.key"
+        self_signed(certificate, key, "garden.example.test", days=2)
+        self.options: dict[str, Any] = {
+            "endpoint": "https://garden.example.test:8443/mcp",
+            "tls_cert_file": str(certificate),
+            "tls_key_file": str(key),
+            "tls_ca_file": str(certificate),
+            "scope": {"realm": "local", "segments": []},
+            "participants": {"spike": "claude", "val": "codex"},
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        self.archive = garden_archive(
+            root / "safe", instance_id=INSTANCE, principals=GARDEN_IDS
+        )
+        self.compose = root / "state" / "alpha" / "instance" / "compose.yaml"
+        self.plain = self.compose.read_bytes()
+        self.copy = root / "state" / "alpha" / "garden-restore"
+        self.record = root / "state" / "alpha" / "state.json"
+
+    def _request(
+        self, ctx: Context, endpoint: str, token: str = "", **kwargs: Any
+    ) -> dict[str, Any]:
+        body = json.loads(kwargs.get("data") or b"{}")
+        index, self.requests = self.requests, self.requests + 1
+        if self.cut_request == (index, "before"):
+            raise Interrupted(f"before {endpoint}")
+        if (
+            endpoint == "/v1/create-principal"
+            and kwargs["key"] not in self.authority.results
+            and body["label"] in self.sim.garden_principals.values()
+        ):
+            raise InstallError(f"{endpoint} returned HTTP 400; label_exists")
+        status, answer = self.authority.result(
+            endpoint, body, token, kwargs.get("key", "")
+        )
+        if self.cut_request == (index, "after"):
+            raise Interrupted(f"after {endpoint}")
+        if status != 200:
+            raise InstallError(f"{endpoint} returned HTTP {status}")
+        if endpoint == "/v1/create-principal":
+            created = answer["result"]
+            self.sim.garden_principals[created["principal_id"]] = created["label"]
+        if "product_version" in answer:
+            answer["product_version"] = "7.8.9"
+        return answer
+
+    def _verify(self, ctx: Context, *args: Any) -> None:
+        """Garden runs on whatever is in the volume, and writes there itself."""
+        assert "garden" in self.sim.running_services()
+        assert self.sim.volume is not None
+        data = self.sim.volume / "data"
+        data.mkdir(exist_ok=True)
+        state = data / "state.db"
+        if not state.exists():
+            state.write_bytes(b"empty")
+        self.started.append(state.read_bytes())
+        (data / "written-by-garden").touch()
+
+    def run(self, verb: str, *extra: str) -> int:
+        return cli.main(
+            [verb, "--name", "alpha", "--state-root", str(self.root / "state")]
+            + ["--non-interactive", *extra]
+        )
+
+    def add(self, *extra: str, backup: bool = True) -> int:
+        config = self.root / "garden.json"
+        config.write_text(json.dumps(self.options))
+        config.chmod(0o600)
+        archive = ["--garden-backup", str(self.archive)] if backup else []
+        return self.run(
+            "garden-add", "--yes", "--garden-config", str(config), *archive, *extra
+        )
+
+    def inherit(self) -> None:
+        """Let Cairn hold what the lost installation issued, with equal expiry."""
+        for principal in GARDEN_IDS:
+            asked = {
+                "principal_id": principal,
+                "expires_at": self.options["expires_at"],
+            }
+            for path, body in (
+                ("/v1/issue-credential", asked),
+                ("/v1/create-grant", {"grant": asked}),
+            ):
+                self.authority.result(path, body, MINTED, str(uuid4()))
+        self.inherited = self.authority.live()
+
+    def state(self) -> dict[str, Any]:
+        value = json.loads(self.record.read_text())
+        assert isinstance(value, dict)
+        return value
+
+    def created(self) -> list[str]:
+        """The principals the installer asked Cairn to create."""
+        return [
+            body["label"]
+            for path, body, _ in self.authority.calls
+            if path == "/v1/create-principal"
+        ]
+
+    def assert_restored(self) -> None:
+        state = self.state()
+        assert state["status"] == "verified"
+        assert state["garden"]["add"]["phase"] == "complete"
+        assert state["garden"]["restore"]["phase"] == "complete"
+        assert state["garden"]["options"]["stream"] == {"max_age": "0", "max_bytes": 0}
+        assert {
+            agent["principal_id"]: name
+            for name, agent in state["garden"]["agents"].items()
+        } == GARDEN_IDS
+        assert set(self.started) == {GARDEN_DATABASE}
+        assert self.created() == []
+        assert set(state["steps"].values()) == {"complete"}
+        assert not self.copy.exists()
+        assert self.sim.volume is not None
+        assert not list(self.sim.volume.glob("data.restore-*"))
+        host = json.loads(
+            (self.root / "state/alpha/instance/garden/host.json").read_text()
+        )
+        assert host["gateway"]["principals"] == GARDEN_IDS
+        assert host["stream"] == {"max_age": "0", "max_bytes": 0}
+
+    def renew_key(self) -> None:
+        directory = self.root / "renewed"
+        directory.mkdir()
+        certificate, key = directory / "server.crt", directory / "server.key"
+        self_signed(certificate, key, "garden.example.test", days=2)
+        certificate.replace(self.root / certificate.name)
+        key.replace(self.root / key.name)
+        shutil.rmtree(directory)
+
+    def assert_given_up(self) -> None:
+        """Cairn is as it was before the add, and nothing the add issued is live."""
+        state = self.state()
+        assert state["status"] == "verified" and "garden" not in state
+        assert self.compose.read_bytes() == self.plain
+        assert self.sim.running_services() == {"cairn", "postgres"}
+        assert self.authority.live() == self.inherited
+        assert not self.copy.exists()
+        instance = self.compose.parent
+        assert not list((instance / "garden").glob("**/*.*"))
+        assert not list((instance / "credentials").glob("garden/*/*"))
+
+
+def test_garden_add_brings_a_backed_up_garden_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+    world.assert_restored()
+    assert "of which the installer has made its own copy" in capsys.readouterr().out
+    # Later changes keep the adopted principals: Cairn refuses their labels again.
+    assert world.run("garden-remove", "--yes") == 0
+    assert world.add() == 2
+    assert "still has the data of a removed Garden" in capsys.readouterr().err
+    assert world.add(backup=False) == 0, capsys.readouterr().err
+    assert world.created() == []
+    assert set(world.started) == {GARDEN_DATABASE}
+    # The restore's own credentials were revoked, one per participant.
+    assert len(world.authority.revoked_targets) == 4
+
+
+def test_a_plain_add_refuses_participants_cairn_holds_from_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    before, commands = world.record.read_bytes(), world.sim.commands
+
+    def refused(*expected: str) -> str:
+        capsys.readouterr()
+        assert world.add(backup=False) == 2
+        error = capsys.readouterr().err
+        assert all(text in error for text in expected), error
+        assert world.record.read_bytes() == before
+        assert world.sim.commands == commands and world.requests == 0
+        return error
+
+    refused("participants spike, val,", "--garden-backup", "other participant names")
+    world.options["participants"] = {"new": "claude", "val": "codex"}
+    assert "new" not in refused("participants val,")
+    # Unknown is not free: an unread catalogue stops the add as well.
+    held = world.sim.garden_principals
+
+    class Unreadable(dict[str, str]):
+        def items(self) -> Any:
+            raise InstallError("Command failed with exit 1")
+
+    world.sim.garden_principals = Unreadable()
+    refused("Cannot read Cairn's principals", "Nothing was changed", "Run resume")
+    world.sim.garden_principals = held
+
+    # Taken while the installer waits for the answer, by a principal of any kind.
+    world.options["participants"] = {"new": "claude", "other": "codex"}
+    world.sim.garden_kind = "human"
+
+    def take(prompt: str) -> str:
+        held["33333333-3333-4333-8333-333333333333"] = "garden-new"
+        return "y"
+
+    monkeypatch.setattr("builtins.input", take)
+    asked = ["garden-add", "--name", "alpha", "--garden-config"]
+    asked += [str(world.root / "garden.json"), "--state-root"]
+    (world.root / "garden.json").write_text(json.dumps(world.options))
+    assert cli.main([*asked, str(world.root / "state")]) == 2
+    assert "participants new," in capsys.readouterr().err
+    assert world.record.read_bytes() == before and world.requests == 0
+    del held["33333333-3333-4333-8333-333333333333"]
+    world.sim.garden_kind = "workload"
+
+    assert world.add(backup=False) == 0, capsys.readouterr().err
+    # Now Cairn holds these too, but this installation created them.
+    assert world.run("garden-remove", "--yes") == 0
+    assert set(held.values()) >= {"garden-new", "garden-other"}
+    assert world.add(backup=False) == 0, capsys.readouterr().err
+    assert sorted(world.created()) == ["garden-new", "garden-other"]
+
+
+def test_an_unusable_garden_backup_leaves_the_record_and_cairn_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    before, calls = world.record.read_bytes(), len(world.sim.log)
+
+    def refused(*expected: str) -> None:
+        assert world.add() == 2
+        error = capsys.readouterr().err
+        assert all(text in error for text in expected), error
+        assert world.record.read_bytes() == before
+        assert "garden" not in world.state()
+        assert world.sim.running_services() == {"cairn", "postgres"}
+        assert not world.copy.exists()
+
+    # Both files are missing from a wrong path; the archive is what to look for.
+    away = world.archive.rename(world.root / "away.tar")
+    refused(str(world.archive), "it cannot be opened: No such file")
+    away.rename(world.archive)
+    sound = world.archive.read_bytes()
+    world.archive.write_bytes(sound[:-1] + b"x")
+    refused("garden_backup_refused", "digest mismatch")
+    world.archive.write_bytes(sound)
+    world.options["participants"] = {"val": "codex", "new": "claude"}
+    refused("its 2 participants are not exactly those", "new, val")
+    world.options["participants"] = {"spike": "claude", "val": "codex"}
+    # A run that was killed while it checked leaves its copy to the next one.
+    world.copy.mkdir(mode=0o700)
+    (world.copy / "partial").write_bytes(b"x")
+    assert not any("up" in command for command in world.sim.log[calls:])
+    # The stream belongs to the archived data.
+    world.options["stream"] = {"max_age": "168h", "max_bytes": 1024}
+    refused("max_age 0", "Remove stream from the Garden configuration")
+    del world.options["stream"]
+    # Another Cairn, or the bundle of a time before this Garden.
+    held = world.sim.garden_principals
+    world.sim.garden_principals = {list(held)[0]: held[list(held)[0]]}
+    refused("does not hold the principals", "participants val")
+    world.sim.garden_principals = {key: "garden-other" for key in held}
+    refused("participants spike, val")
+    world.sim.garden_principals = held
+    world.sim.garden_kind = "human"
+    refused("does not hold the principals", "participants spike, val")
+    world.sim.garden_kind = "workload"
+    assert world.add() == 0, capsys.readouterr().err
+    world.assert_restored()
+
+
+def test_garden_add_refuses_a_backup_over_kept_data_without_a_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+    assert world.run("garden-remove", "--yes") == 0
+    assert world.sim.volume is not None
+    shutil.rmtree(world.sim.volume / "data" / "jetstream")
+    assert world.add() == 2
+    assert "still has the data of a removed Garden" in capsys.readouterr().err
+    assert (world.sim.volume / "data" / "written-by-garden").exists()
+
+
+def test_a_damaged_copy_of_a_garden_backup_can_be_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    real = workflow._import_garden
+
+    def damage(ctx: Context, adapter: Any) -> None:
+        (world.copy / world.archive.name).write_bytes(b"other")
+        real(ctx, adapter)
+
+    monkeypatch.setattr(workflow, "_import_garden", damage)
+    assert world.add() == 2
+    assert world.run("resume") == 2
+    assert "missing or changed" in capsys.readouterr().err and world.started == []
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+    monkeypatch.setattr(workflow, "_import_garden", real)
+    # Without the archive an empty Garden, although Cairn holds its principals.
+    assert world.add(backup=False) == 0, capsys.readouterr().err
+    assert set(world.started) == {b"empty"} and world.created() == []
+
+
+def test_a_garden_restore_can_be_given_up_after_its_tls_key_was_renewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    before = {cid for cid, c in world.sim.containers.items() if c["running"]}
+    world.cut_save = world.saves + 1  # the first save that records the add
+    with pytest.raises(Interrupted):
+        world.add()
+    world.cut_save = None
+    assert "garden" in world.state()
+    world.renew_key()
+    assert world.run("resume") == 2
+    assert "TLS material changed" in capsys.readouterr().err
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+    # The add had not reached Cairn, so its container was not replaced either.
+    assert {cid for cid, c in world.sim.containers.items() if c["running"]} == before
+    assert world.add() == 0, capsys.readouterr().err
+    world.assert_restored()
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_every_interruption_of_giving_up_a_garden_restore_can_be_finished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    earlier: bool,
+) -> None:
+    """The add is cut before it reaches Cairn, the one case detaching differs in."""
+    for index in range(100):
+        with monkeypatch.context() as patch:
+            (tmp_path / f"cut-{index}").mkdir()
+            world = RestoredGarden(tmp_path / f"cut-{index}", patch)
+            world.cut_save = world.saves + 1
+            with pytest.raises(Interrupted):
+                world.add()
+            if earlier:
+                # An add given up before leaves its own finished detachment.
+                world.cut_save = None
+                assert world.run("garden-remove", "--yes") == 0
+                world.cut_save = world.saves + 1
+                with pytest.raises(Interrupted):
+                    world.add()
+                world.renew_key()
+            world.cut_save = world.saves + index
+            with suppress(Interrupted):
+                assert world.run("garden-remove", "--yes") == 0
+                break
+            world.cut_save = None
+            if "garden" in world.state():
+                assert world.run("garden-remove", "--yes") == 0, index
+            world.assert_given_up()
+        shutil.rmtree(tmp_path / f"cut-{index}")
+    assert index > 30
+
+
+@pytest.mark.parametrize("before", ["deleted", "kept", "given-up"])
+def test_a_second_garden_restore_can_be_given_up_at_every_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before: str,
+) -> None:
+    """What an earlier Garden left in the record must not pass for the second's."""
+    base = tmp_path / "base"
+    base.mkdir()
+    # One world, put back for each cut: its record holds absolute paths.
+    world = RestoredGarden(base, monkeypatch)
+    if before == "given-up":
+        world.cut_save = world.saves + 1
+        with pytest.raises(Interrupted):
+            world.add()
+        world.cut_save = None
+        assert world.run("garden-remove", "--yes") == 0
+    else:
+        assert world.add() == 0, capsys.readouterr().err
+        extra = ["--delete-data"] if before == "deleted" else []
+        assert world.run("garden-remove", "--yes", *extra) == 0
+        if before == "kept":
+            # Kept, but without data: the volume stays recorded as retained.
+            assert world.sim.volume is not None
+            shutil.rmtree(world.sim.volume / "data")
+    world.assert_given_up()
+    history = len(world.state()["garden_history"])
+    shutil.copytree(base, tmp_path / "saved")
+    daemon = copy.deepcopy((world.sim.containers, world.sim.images, world.sim.volumes))
+    answers = copy.deepcopy(world.authority.results)
+    revoked = set(world.authority.revoked_targets)
+
+    index = 0
+    while True:
+        world.cut_save = world.saves + index
+        try:
+            assert world.add() == 0, (index, capsys.readouterr().err)
+        except Interrupted:
+            world.cut_save = None
+        else:
+            break
+        if "garden" in world.state():
+            early = "attach" not in world.state()["garden"]
+            steps = world.state()["steps"]
+            assert not early or "garden_verify" not in steps
+            world.renew_key()
+            capsys.readouterr()
+            removed = world.run("garden-remove", "--yes")
+            assert removed == 0, (index, capsys.readouterr().err)
+            world.assert_given_up()
+            assert len(world.state()["garden_history"]) == history + 1
+            if early:
+                assert world.add() == 0, (index, capsys.readouterr().err)
+                world.assert_restored()
+        shutil.rmtree(base)
+        shutil.copytree(tmp_path / "saved", base)
+        world.sim.containers, world.sim.images, world.sim.volumes = copy.deepcopy(
+            daemon
+        )
+        world.authority.results = copy.deepcopy(answers)
+        world.authority.revoked_targets = set(revoked)
+        world.started.clear()
+        index += 1
+    world.cut_save = None
+    assert index > 100
+
+
+@pytest.mark.parametrize("extra", [(), ("--delete-data",)])
+@pytest.mark.parametrize("then", ["garden-remove", "resume"])
+def test_removal_reports_what_cairn_refuses_to_revoke_until_it_is_revoked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    then: str,
+    extra: tuple[str, ...],
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    world.inherit()
+    assert world.add() == 0, capsys.readouterr().err
+    world.authority.refuse = "/v1/revoke-grant"
+
+    def incomplete(verb: str, *arguments: str) -> None:
+        capsys.readouterr()
+        assert world.run(verb, *arguments) == 2
+        error = capsys.readouterr().err
+        assert "garden_revocation_incomplete" in error
+        left = world.authority.live() - world.inherited
+        assert len(left) == 2 and all(f"grant {i} for " in error for i in left)
+        assert not any(identifier in error for identifier in world.inherited)
+        assert "run resume --name alpha" in error
+
+    # Killed after its last save, before it could say so.
+    done = world.record.with_name("last.json")
+    real = Context.save
+
+    def killed(ctx: Context) -> None:
+        real(ctx)
+        if "garden" not in ctx.state and not done.exists():
+            done.touch()
+            raise Interrupted("after the last save")
+
+    monkeypatch.setattr(Context, "save", killed)
+    with pytest.raises(Interrupted):
+        world.run("garden-remove", "--yes", *extra)
+    assert "garden" not in world.state()
+    incomplete("status")
+    # Nothing starts or is asked before the operator has agreed.
+    before = world.requests, world.sim.commands
+    capsys.readouterr()
+    assert world.run("garden-remove", *extra) == 2
+    output = capsys.readouterr()
+    assert "confirmation_required" in output.err
+    assert "Garden is removed already" in output.out
+    assert before == (world.requests, world.sim.commands)
+    incomplete("garden-remove", "--yes", *extra)
+    incomplete("resume")
+    if not extra:
+        assert world.run("garden-remove", "--yes", "--delete-data") == 2
+        assert "already removed keeping its data" in capsys.readouterr().err
+    saved = world.state()
+    world.record.write_text(json.dumps(saved | {"status": "failed"}))
+    assert world.run("garden-remove", "--yes") == 2
+    assert "run resume --name alpha first" in capsys.readouterr().err
+    world.record.write_text(json.dumps(saved))
+
+    world.authority.refuse = None
+    arguments = ("--yes", *extra) if then == "garden-remove" else ()
+    assert world.run(then, *arguments) == 0, capsys.readouterr().err
+    world.assert_given_up()
+    assert "garden_unrevoked" not in world.state()
+    assert world.run("status") == 0
+    assert world.run("garden-remove", "--yes") == 2
+    assert "not managed by this installation" in capsys.readouterr().err
+
+
+def test_the_first_resume_after_a_rollback_settles_leftovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+    world.authority.refuse = "/v1/revoke-grant"
+    assert world.run("garden-remove", "--yes") == 2
+    assert world.run("rollback") == 0, capsys.readouterr().err
+    assert len(world.authority.live()) == 2
+    world.authority.refuse = None
+    assert world.run("resume") == 0, capsys.readouterr().err
+    world.assert_given_up()
+    assert "garden_unrevoked" not in world.state()
+
+
+def test_a_leftover_is_settled_beside_a_new_garden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+    world.authority.refuse = "/v1/revoke-grant"
+    assert world.run("garden-remove", "--yes") == 2
+    left = world.authority.live()
+    capsys.readouterr()
+    # The new Garden runs, but the command does not pass for a clean one.
+    assert world.add(backup=False) == 2
+    error = capsys.readouterr().err
+    assert "garden_revocation_incomplete" in error and all(i in error for i in left)
+    assert world.state()["garden"]["add"]["phase"] == "complete"
+    assert world.state()["status"] == "verified"
+    world.authority.refuse = None
+    present = world.authority.live() - left
+    assert world.run("resume") == 0, capsys.readouterr().err
+    assert world.authority.live() == present and len(present) == 4
+
+
+@pytest.mark.parametrize("years", [-50, 100])
+def test_removal_does_not_trust_the_clock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    years: int,
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+
+    class Shifted(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            now = datetime.now(tz)
+            return now.replace(year=now.year + years, day=1)
+
+    monkeypatch.setattr(garden, "datetime", Shifted)
+    monkeypatch.setattr(workflow, "datetime", Shifted)
+    world.authority.refuse = "/v1/revoke-grant"
+    assert world.run("garden-remove", "--yes") == 2
+    assert world.run("status") == 2
+    world.authority.refuse = None
+    assert world.run("resume") == 0, capsys.readouterr().err
+    world.assert_given_up()
+
+
+def test_removal_can_be_repeated_when_cairn_did_not_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+    answer = world.authority.result
+
+    def unavailable(path: str, *args: Any) -> Any:
+        return (503, {}) if path == "/v1/revoke-grant" else answer(path, *args)
+
+    monkeypatch.setattr(world.authority, "result", unavailable)
+    assert world.run("garden-remove", "--yes") == 2
+    assert "garden" in world.state()
+    monkeypatch.setattr(world.authority, "result", answer)
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+
+
+def test_removal_revokes_what_cairn_issues_after_the_first_look(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The add was killed; Cairn finishes its last request during the removal."""
+    world = RestoredGarden(tmp_path, monkeypatch)
+    # After identity, and spike's credential, grant and check: val's credential.
+    world.cut_request = (world.requests + 5, "before")
+    with pytest.raises(Interrupted, match="create-grant"):
+        world.add()
+    world.cut_request = None
+    [saved] = [
+        (operation, request)
+        for agent in world.state()["garden"]["agents"].values()
+        for operation, request in agent["operations"].items()
+        if "receipt" not in request
+    ]
+    held = world.sim.garden_held
+    looked: list[bool] = []
+
+    def late() -> list[list[str]]:
+        found = held()
+        if not looked:
+            looked.append(True)
+            operation, request = saved
+            world.authority.result(
+                "/v1/" + operation, request["body"], MINTED, request["key"]
+            )
+        return found
+
+    world.sim.garden_held = late
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+
+
+@pytest.mark.parametrize("phase", ["revoked", "detaching", "detached"])
+def test_a_removal_continued_in_any_phase_asks_the_catalogue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+) -> None:
+    """v3.4.0 did not look for what it did not record, and may have left it live."""
+    world = RestoredGarden(tmp_path, monkeypatch)
+    world.inherit()
+    assert world.add() == 0, capsys.readouterr().err
+    real = Context.save
+
+    def cut(ctx: Context) -> None:
+        real(ctx)
+        if ctx.state.get("garden", {}).get("remove", {}).get("phase") == phase:
+            raise Interrupted(phase)
+
+    with monkeypatch.context() as released:
+        released.setattr(garden, "revoke", lambda ctx, token, held: None)
+        released.setattr(Context, "save", cut)
+        with pytest.raises(Interrupted):
+            world.run("garden-remove", "--yes")
+    assert len(world.authority.live() - world.inherited) == 4
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+
+
+def _v3_4_0_revoke(ctx: Context, token: str, held: Any) -> None:
+    """Revocation as released: each request saved first, then its answer."""
+    record = ctx.state["garden"].setdefault("revocations", {})
+    for name, agent in sorted(ctx.state["garden"]["agents"].items()):
+        for kind in ("credential", "grant"):
+            body = {
+                "realm_id": "local",
+                kind + "_id": agent[kind + "_id"],
+                "reason_code": "garden_remove",
+            }
+            garden._mutation(
+                ctx, record.setdefault(name, {}), "revoke-" + kind, body, token
+            )
+
+
+@pytest.mark.parametrize("cut", ["save", "before", "after"])
+@pytest.mark.parametrize(
+    "case", ["finished", "unanswered", "unsent", "repeat", "v3.4.0"]
+)
+def test_a_removal_cut_anywhere_revokes_all_of_its_own_when_repeated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    cut: str,
+) -> None:
+    """Cut at each save and around each request to Cairn, then run it again.
+
+    unanswered, unsent: the add was killed after or before a request for a grant.
+    repeat: Garden is gone, and Cairn no longer refuses what it refused then.
+    v3.4.0: that release was cut in the same places.
+    """
+    issuing = ("/v1/create-principal", "/v1/issue-credential", "/v1/create-grant")
+    for index in range(200):
+        with monkeypatch.context() as patch:
+            root = tmp_path / f"cut-{index}"
+            root.mkdir()
+            world = RestoredGarden(root, patch)
+            world.inherit()
+            if case in ("unanswered", "unsent"):
+                # Asked before it: identity, then the first credential.
+                moment = "after" if case == "unanswered" else "before"
+                world.cut_request = (world.requests + 2, moment)
+                with pytest.raises(Interrupted, match="create-grant"):
+                    world.add()
+            else:
+                assert world.add() == 0, capsys.readouterr().err
+            if case == "repeat":
+                world.authority.refuse = "/v1/revoke-grant"
+                assert world.run("garden-remove", "--yes") == 2
+                assert "garden" not in world.state()
+                world.authority.refuse = None
+            asked = len(world.authority.calls)
+            with patch.context() as released:
+                if case == "v3.4.0":
+                    released.setattr(garden, "revoke", _v3_4_0_revoke)
+                world.cut_request = None
+                if cut == "save":
+                    world.cut_save = world.saves + index
+                else:
+                    world.cut_request = (world.requests + index, cut)
+                interrupted = True
+                with suppress(Interrupted):
+                    assert world.run("garden-remove", "--yes") == 0
+                    interrupted = False
+            world.cut_save = world.cut_request = None
+            state = world.state()
+            capsys.readouterr()
+            if "garden" in state or "garden_unrevoked" in state:
+                code = world.run("garden-remove", "--yes")
+                assert code == 0, (index, capsys.readouterr().err)
+            world.assert_given_up()
+            assert "garden_unrevoked" not in world.state()
+            # A removal never makes Cairn issue anything, not even for a moment.
+            assert not [c for c in world.authority.calls[asked:] if c[0] in issuing]
+        shutil.rmtree(root)
+        if not interrupted:
+            break
+    assert index >= (30 if cut == "save" and case != "repeat" else 1)
+
+
+def test_a_catalogue_that_cannot_be_asked_stops_the_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = RestoredGarden(tmp_path, monkeypatch)
+    assert world.add() == 0, capsys.readouterr().err
+
+    def unavailable() -> Any:
+        raise InstallError("Command failed with exit 2")
+
+    held, world.sim.garden_held = world.sim.garden_held, unavailable
+    assert world.run("garden-remove", "--yes") == 2
+    assert "Command failed" in capsys.readouterr().err
+    assert world.state()["garden"]["remove"]["phase"] == "stopping"
+    assert len(world.authority.live()) == 4
+    world.sim.garden_held = held
+    assert world.run("garden-remove", "--yes") == 0, capsys.readouterr().err
+    world.assert_given_up()
+
+
+@pytest.mark.parametrize("then", ["resume", "garden-remove"])
+@pytest.mark.parametrize("cut", ["command", "save"])
+def test_every_interruption_of_a_garden_restore_can_be_finished_or_given_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cut: str,
+    then: str,
+) -> None:
+    """Cut after each changing Docker command and each save of the record, from
+    the first that names the archive on. The archive is not needed again."""
+
+    def world_at(name: str, patch: pytest.MonkeyPatch) -> RestoredGarden:
+        (tmp_path / name).mkdir()
+        return RestoredGarden(tmp_path / name, patch)
+
+    with monkeypatch.context() as patch:
+        clean = world_at("clean", patch)
+        first = {"commands": 0, "saves": 0}
+        real_add = workflow.add_garden
+
+        def add(*args: Any) -> Any:
+            first.update(commands=clean.sim.commands, saves=clean.saves)
+            return real_add(*args)
+
+        patch.setattr(workflow, "add_garden", add)
+        assert clean.add() == 0, capsys.readouterr().err
+    kind = "saves" if cut == "save" else "commands"
+    last = clean.saves if cut == "save" else clean.sim.commands
+    assert last - first[kind] > (100 if cut == "save" else 8)
+
+    recovered = 0
+    for index in range(first[kind], last):
+        with monkeypatch.context() as patch:
+            world = world_at(f"cut-{index}", patch)
+            if cut == "save":
+                world.cut_save = index
+            else:
+                world.sim.cut = index
+            with pytest.raises(Interrupted):
+                world.add()
+            world.cut_save = world.sim.cut = None
+            capsys.readouterr()
+            assert world.state()["garden"]["restore"]["archive"] == str(world.archive)
+            away = world.archive.rename(tmp_path / "away.tar")
+            if then == "garden-remove":
+                # The last cut comes after the end of the add.
+                assert world.run(then, "--yes") == 0, (index, capsys.readouterr().err)
+                world.assert_given_up()
+                shutil.rmtree(tmp_path / f"cut-{index}")
+                continue
+            if world.run("resume") != 0:
+                # Only a token lost between Cairn's answer and its file needs
+                # more: no second one is issued behind the operator's back.
+                error = capsys.readouterr().err
+                assert "needs_credential_recovery" in error, (index, error)
+                recovered += 1
+                assert world.run("garden-remove", "--yes") == 0
+                world.assert_given_up()
+                away.rename(world.archive)
+                assert world.add() == 0, (index, capsys.readouterr().err)
+            world.assert_restored()
+        shutil.rmtree(tmp_path / f"cut-{index}")
+    # One such moment for each of the two participants.
+    assert recovered == (2 if (cut, then) == ("save", "resume") else 0)

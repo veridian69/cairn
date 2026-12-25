@@ -1385,6 +1385,7 @@
           "rule": {
             "enum": [
               "body_not_object",
+              "body_timeout",
               "body_too_large",
               "duplicate_json_key",
               "idempotency_key_duplicated",
@@ -2435,6 +2436,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -2696,6 +2716,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -2947,6 +2986,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -3422,6 +3480,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -3673,6 +3750,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -3944,6 +4040,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4186,6 +4301,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -4448,6 +4582,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4690,6 +4843,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -4961,6 +5133,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5212,6 +5403,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",

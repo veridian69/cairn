@@ -6,7 +6,8 @@ truth. A disagreement records a conflict; it does not decide who is right. A
 correction ends a belief's current validity while preserving its history.
 
 The interface is versioned separately at `/memory/v2`, with MCP at
-`/memory/v2/mcp`. Existing `/v1` clients retain their original behaviour. Both
+`/memory/v2/mcp`, and a [short tool list](clients.md#mcp-clients) at
+`/memory/v2/mcp/everyday`. Existing `/v1` clients retain their original behaviour. Both
 interfaces use the same authoritative catalogue and authenticated principals.
 
 ## Conversation entry points
@@ -124,7 +125,9 @@ decide what a caller sees. In `history` intent, given or read from the query, `r
 also add predecessors of its first three ranked hits, counted before the
 budget is applied, each marked `superseded_by` whether or not it matches the
 query. A predecessor appears only if the hit that replaced it is returned and
-it fits the budget; a skipped hit does not pass its place to the fourth. Set
+it fits the budget; a skipped hit does not pass its place to the fourth. When
+the intent was read from the query, predecessors get only the budget that the
+other hits leave, so they never cost a hit that `current` returns. Set
 `relevant_only: false` only when the task needs facts that match on none of
 these;
 nothing in a hit says whether it matched. This does not give a lexical-only

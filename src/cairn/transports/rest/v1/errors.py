@@ -4,7 +4,7 @@ The table never varies by operation and never reinterprets an outcome
 (I-26): the adapter renders the ``StableFailure`` it was handed, adds the
 transport headers I-73 names, and nothing else. Transport-level admission
 refusals arrive as ``WireRejection`` carrying their own refined status
-(413/415/405) and keep the ``invalid_request`` body vocabulary.
+(408/413/415/405) and keep the ``invalid_request`` body vocabulary.
 """
 
 from uuid import UUID
@@ -176,7 +176,7 @@ def _is_v1_path(request: Request) -> bool:
     the two transports would disagree about what they had refused.
     """
     path = request.url.path
-    if path in (MCP_MOUNT_PATH, "/memory/v2/mcp"):
+    if path in (MCP_MOUNT_PATH, "/memory/v2/mcp", "/memory/v2/mcp/everyday"):
         return False
     return any(
         path == prefix or path.startswith(prefix + "/")
@@ -227,7 +227,7 @@ def wire_rejection_response(
     correlation_id: UUID,
 ) -> JSONResponse:
     """Renders an admission refusal: the ``invalid_request`` body under the
-    rejection's own refined status (I-73's 413/415/405 clause).
+    rejection's own refined status (I-73's 408/413/415/405 clause).
 
     The body itself comes from the shared ``/v1`` constructor rather than
     being built here, so that the MCP adapter's I-88 rendering of the same

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import anyio
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
@@ -53,6 +54,7 @@ from cairn.transports.mcp.server import JSONRPC_CODE_BY_RULE
 from cairn.transports.v1.parsing import MAX_REQUEST_BYTES
 from cairn.transports.v1.wire import (
     RULE_BODY_NOT_OBJECT,
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_INVALID_CONTENT_TYPE,
@@ -450,6 +452,33 @@ async def test_a_streamed_frame_over_the_cap_is_refused_despite_its_declaration(
 
 
 @pytest.mark.anyio
+async def test_a_frame_that_stops_arriving_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REST answers 408; here the rule crosses over and the status does not."""
+    monkeypatch.setattr("cairn.transports.v1.parsing.BODY_SILENCE_SECONDS", 0.05)
+    downstream, wire = Downstream(), Wire()
+    started = False
+
+    async def receive() -> Message:
+        nonlocal started
+        if started:
+            await anyio.sleep_forever()
+        started = True
+        return {"type": "http.request", "body": b"{", "more_body": True}
+
+    scope = make_scope(_JSON_CONTENT_TYPE, body_length=100)
+    with anyio.fail_after(5):
+        await FrameAdmission(downstream, authenticate=authenticated)(
+            scope, receive, wire
+        )
+
+    assert_refuses(
+        wire, downstream, rule=RULE_BODY_TIMEOUT, code=JSONRPC_INVALID_REQUEST
+    )
+
+
+@pytest.mark.anyio
 async def test_the_cap_counts_the_whole_frame_not_the_arguments() -> None:
     """I-86: "the cap is the whole frame, not the arguments object", so
     the JSON-RPC envelope's own bytes count towards it. A frame whose
@@ -770,6 +799,7 @@ def test_every_admission_rule_has_a_pinned_json_rpc_code() -> None:
     assert JSONRPC_CODE_BY_RULE == {
         RULE_INVALID_CONTENT_TYPE: JSONRPC_INVALID_REQUEST,
         RULE_BODY_TOO_LARGE: JSONRPC_INVALID_REQUEST,
+        RULE_BODY_TIMEOUT: JSONRPC_INVALID_REQUEST,
         RULE_BODY_NOT_OBJECT: JSONRPC_INVALID_REQUEST,
         RULE_INVALID_ENCODING: JSONRPC_PARSE_ERROR,
         RULE_MALFORMED_JSON: JSONRPC_PARSE_ERROR,

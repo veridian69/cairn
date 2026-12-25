@@ -25,6 +25,7 @@ from cairn.transports.rest.v1.errors import (
 )
 from cairn.transports.v1.parsing import WireRejection, validation_rejection
 from cairn.transports.v1.wire import (
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_INVALID_CONTENT_TYPE,
@@ -190,6 +191,7 @@ def test_a_detail_on_an_unlicensed_code_is_not_rendered() -> None:
 @pytest.mark.parametrize(
     ("status", "rule", "field_path"),
     [
+        pytest.param(408, RULE_BODY_TIMEOUT, "body", id="silence"),
         pytest.param(413, RULE_BODY_TOO_LARGE, "body", id="cap"),
         pytest.param(415, RULE_INVALID_CONTENT_TYPE, "Content-Type", id="media-type"),
         pytest.param(405, RULE_METHOD_NOT_ALLOWED, "method", id="method"),

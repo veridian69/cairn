@@ -4,12 +4,13 @@ import asyncio
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
-from time import time
+from time import monotonic, sleep, time
 from typing import Any
 from uuid import uuid4
 
@@ -74,6 +75,46 @@ def test_cli_evaluates_and_removes_its_disposable_postgres(tmp_path: Path) -> No
         "baseline",
         "relevant_only",
     }
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_cli_removes_its_postgres_and_data_when_signalled(
+    tmp_path: Path, signum: signal.Signals
+) -> None:
+    docker = postgres.find_docker()
+    if isinstance(docker, postgres.Unavailable):
+        postgres.refuse(docker)
+    run_id = uuid4().hex
+    label = f"{postgres.RUN_LABEL}={run_id}"
+    process = subprocess.Popen(
+        [sys.executable, "-B", str(SCRIPT)],
+        cwd=SCRIPT.parent.parent,
+        env={**os.environ, "TMPDIR": str(tmp_path), postgres.RUN_ID_ENV: run_id},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        # The CLI leaves an ignored SIGHUP ignored, as under nohup.
+        preexec_fn=lambda: signal.signal(signum, signal.SIG_DFL),
+    )
+    try:
+        deadline = monotonic() + 60
+        # Signalled once its handlers are in (the data directory exists) and
+        # its container is up.
+        while not (list(tmp_path.glob("cairn-demo-*")) and docker.labelled(label)):
+            assert process.poll() is None, "the CLI ended before it was signalled"
+            assert monotonic() < deadline, "the CLI did not start its PostgreSQL"
+            sleep(0.05)
+        postgres.own_server()
+        process.send_signal(signum)
+        process.wait(timeout=60)
+        assert process.returncode != 0
+        assert not docker.labelled(label), "the CLI left a PostgreSQL container"
+        assert not list(tmp_path.glob("cairn-demo-*")), "demo data survived teardown"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        docker.remove([identifier for identifier, _, _ in docker.labelled(label)])
 
 
 def evaluator() -> Any:

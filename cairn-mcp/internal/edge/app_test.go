@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rsa"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +72,9 @@ func newFixture(t *testing.T, upstreamHandler http.HandlerFunc) *fixture {
 	f.expect = accessjwt.Expectation{Issuer: cfg.Issuer(), Audience: cfg.Audience, Email: cfg.AllowedEmail}
 	f.app = NewApp(cfg, verifier, tokens, nil, log.New(io.Discard, "", 0))
 	f.app.SetStarted(true)
-	f.server = httptest.NewServer(f.app)
+	f.server = httptest.NewUnstartedServer(f.app)
+	f.server.Listener = WatchBodies(f.server.Config, f.server.Listener)
+	f.server.Start()
 	t.Cleanup(f.server.Close)
 	return f
 }
@@ -262,6 +266,196 @@ func TestEdgeCutsOffAClientThatStopsReading(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("handler still blocked writing to a client that stopped reading")
+	}
+}
+
+// dialBody sends a request head and the first bytes of its body.
+func (f *fixture) dialBody(t *testing.T, framing, assertion, first string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(f.server.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	head := "POST /mcp HTTP/1.1\r\nHost: edge\r\n" + framing + "\r\n"
+	if assertion != "" {
+		head += "Cf-Access-Jwt-Assertion: " + assertion + "\r\n"
+	}
+	if _, err := io.WriteString(conn, head+"\r\n"+first); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return conn, bufio.NewReader(conn)
+}
+
+func TestEdgeCutsOffABodyThatStopsArriving(t *testing.T) {
+	f := newFixture(t, nil)
+	f.app.bodySilence = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name, framing, assertion, first string
+		want                            int
+	}{
+		{"declared length", "Content-Length: 100", f.assertion(t, nil), "{", http.StatusBadRequest},
+		{"chunked", "Transfer-Encoding: chunked", f.assertion(t, nil), "1\r\n{\r\n", http.StatusBadRequest},
+		{"chunk header", "Transfer-Encoding: chunked", f.assertion(t, nil), "1\r\n{\r\n8", http.StatusBadRequest},
+		{"chunk data", "Transfer-Encoding: chunked", f.assertion(t, nil), "8\r\n{", http.StatusBadRequest},
+		{"chunk end", "Transfer-Encoding: chunked", f.assertion(t, nil), "1\r\n{", http.StatusBadRequest},
+		{"trailer", "Transfer-Encoding: chunked", f.assertion(t, nil), "1\r\n{\r\n0\r\nX-Slow: ", http.StatusBadRequest},
+		{"no first byte", "Content-Length: 100", f.assertion(t, nil), "", http.StatusBadRequest},
+		{"refused before the body is read", "Content-Length: 100", "", "{", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, reader := f.dialBody(t, tc.framing, tc.assertion, tc.first)
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if response.StatusCode != tc.want || !response.Close {
+				t.Fatalf("status = %d, close = %v", response.StatusCode, response.Close)
+			}
+			body, err := io.ReadAll(response.Body)
+			if err != nil || !strings.HasPrefix(string(body), `{"correlation_id":"`) || !strings.HasSuffix(string(body), `"}`) {
+				t.Fatalf("body = %q, err = %v", body, err)
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				t.Fatalf("connection still open: %v", err)
+			}
+		})
+	}
+	select {
+	case got := <-f.upstream:
+		t.Fatalf("an incomplete body reached upstream: %+v", got)
+	default:
+	}
+}
+
+func TestEdgeKeepsASlowChunkedBody(t *testing.T) {
+	const pause = 60 * time.Millisecond
+	f := newFixture(t, nil)
+	f.app.bodySilence = 5 * pause
+	for _, tc := range []struct{ name, before, slow, after string }{
+		{"chunk header", "", "8;note=slow\r\n", "xxxxxxxx\r\n0\r\n\r\n"},
+		{"chunk data", "8\r\n", "xxxxxxxx", "\r\n0\r\n\r\n"},
+		{"trailer", "8\r\nxxxxxxxx\r\n0\r\n", "X-Slow: yes\r\n", "\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, reader := f.dialBody(t, "Transfer-Encoding: chunked", f.assertion(t, nil), tc.before)
+			for _, piece := range append(strings.Split(tc.slow, ""), tc.after) {
+				time.Sleep(pause)
+				if _, err := io.WriteString(conn, piece); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+			}
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if body, err := io.ReadAll(response.Body); response.StatusCode != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, body = %q, err = %v", response.StatusCode, body, err)
+			}
+			if got := <-f.upstream; string(got.body) != "xxxxxxxx" {
+				t.Fatalf("upstream got %q", got.body)
+			}
+			// The connection still serves: nothing of the limit is left on it.
+			time.Sleep(2 * f.app.bodySilence)
+			request := "POST /mcp HTTP/1.1\r\nHost: edge\r\nContent-Length: 2\r\nCf-Access-Jwt-Assertion: " + f.assertion(t, nil) + "\r\n\r\n{}"
+			if _, err := io.WriteString(conn, request); err != nil {
+				t.Fatalf("second write: %v", err)
+			}
+			if response, err = http.ReadResponse(reader, nil); err != nil || response.StatusCode != http.StatusOK {
+				t.Fatalf("second response: %v, err = %v", response, err)
+			}
+			<-f.upstream
+		})
+	}
+}
+
+func TestEdgeWaitsForASlowKeyRefresh(t *testing.T) {
+	f := newFixture(t, nil)
+	f.app.bodySilence = 200 * time.Millisecond
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(3 * f.app.bodySilence)
+		_, _ = w.Write(accessjwttest.JWKS(t, "k1", &f.key.PublicKey))
+	}))
+	t.Cleanup(jwks.Close)
+	expired := f.assertion(t, func(c map[string]any) { c["exp"] = time.Now().Add(-time.Minute).Unix() })
+	large := strings.Repeat("x", 3<<20) // more than net/http has read before the refresh
+	for _, tc := range []struct {
+		name, assertion, body string
+		late                  bool
+		want                  int
+	}{
+		{"no body", f.assertion(t, nil), "", false, http.StatusOK},
+		{"body sent whole", f.assertion(t, nil), "{}", false, http.StatusOK},
+		{"large body sent whole", f.assertion(t, nil), large, false, http.StatusOK},
+		{"body sent after the refresh", f.assertion(t, nil), "{}", true, http.StatusOK},
+		{"refused, no body", expired, "", false, http.StatusUnauthorized},
+		{"refused, body sent whole", expired, "{}", false, http.StatusUnauthorized},
+		{"refused, large body sent whole", expired, large, false, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Without a key set the first assertion fetches one.
+			f.app.verifier = accessjwt.NewVerifier(jwks.URL, jwks.Client(), accessjwt.VerifierOptions{})
+			first := tc.body
+			if tc.late {
+				first = ""
+			}
+			conn, reader := f.dialBody(t, "Content-Length: "+strconv.Itoa(len(tc.body)), tc.assertion, "")
+			sent := make(chan struct{})
+			go func() {
+				defer close(sent)
+				if tc.late {
+					time.Sleep(3*f.app.bodySilence + f.app.bodySilence/2)
+					first = tc.body
+				}
+				_, _ = io.WriteString(conn, first)
+			}()
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if _, err := io.ReadAll(response.Body); response.StatusCode != tc.want || err != nil {
+				t.Fatalf("status = %d, want %d, err = %v", response.StatusCode, tc.want, err)
+			}
+			<-sent
+			if tc.want == http.StatusOK {
+				if got := <-f.upstream; string(got.body) != tc.body {
+					t.Fatalf("upstream got %d bytes, want %d", len(got.body), len(tc.body))
+				}
+			}
+		})
+	}
+}
+
+func TestEdgeKeepsASlowBodyAndALongResponse(t *testing.T) {
+	const pieces, pause = 8, 100 * time.Millisecond
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for range pieces {
+			_, _ = w.Write(append(body, '.'))
+			w.(http.Flusher).Flush()
+			time.Sleep(pause)
+		}
+	})
+	// Both the upload and the stream outlast this several times over.
+	f.app.bodySilence = 300 * time.Millisecond
+	for _, sent := range []string{strings.Repeat("x", pieces), ""} {
+		conn, reader := f.dialBody(t, "Content-Length: "+strconv.Itoa(len(sent)), f.assertion(t, nil), "")
+		for _, piece := range strings.Split(sent, "") {
+			time.Sleep(pause)
+			if _, err := io.WriteString(conn, piece); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+		response, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		body, err := io.ReadAll(response.Body)
+		if response.StatusCode != http.StatusOK || err != nil || string(body) != strings.Repeat(sent+".", pieces) {
+			t.Fatalf("status = %d, body = %q, err = %v", response.StatusCode, body, err)
+		}
 	}
 }
 

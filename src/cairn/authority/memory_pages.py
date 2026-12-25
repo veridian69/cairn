@@ -140,6 +140,8 @@ class _Page:
     next_position: int | None
     # The page passed over a fact of the snapshot: its body cannot be read.
     unreadable: bool
+    # The disagreements and resolutions left out for a damaged reason.
+    damaged_links: list[UUID]
 
 
 class CairnMemoryPages:
@@ -295,7 +297,7 @@ class CairnMemoryPages:
             hits.append(paged)
             selected[identity] = fact
             consumed += size
-        links, resolutions, context_limited = memory._links(
+        links, resolutions, context_limited, damaged = memory._links(
             fetch, selected, scope, ceiling, now, limit=MAX_HISTORY_RECORDS
         )
         omitted = context_limited
@@ -343,6 +345,7 @@ class CairnMemoryPages:
                 next_position is None or position < next_position
                 for position in unreadable
             ),
+            damaged,
         )
 
     def recall_page(
@@ -511,6 +514,7 @@ class CairnMemoryPages:
             assert not isinstance(page, PageBudgetTooSmall)  # raised above
             if damaged:
                 memory._report_unreadable(cid)
+            memory._report_damaged_links(page.damaged_links, cid)
             # R4: a snapshot exists only when there is somewhere to continue to.
             snapshot: Snapshot | None = None
             token: str | None = None
@@ -618,6 +622,7 @@ class CairnMemoryPages:
             )
             if page.unreadable:
                 memory._report_unreadable(cid)
+            memory._report_damaged_links(page.damaged_links, cid)
             memory._audit_read(
                 actor,
                 command.scope,

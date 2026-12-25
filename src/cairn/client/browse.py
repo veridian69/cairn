@@ -554,6 +554,7 @@ class BrowseController:
         # Read-only proposal view; its own selection leaves the fact list intact.
         self.proposal_rows: list[ProposalSnapshot] = []
         self.proposal_cursor: UUID | None = None
+        self.proposal_unreadable = 0
         self.proposal_error: str | None = None
         self.proposal_incomplete = False
         self.proposal_selected = 0
@@ -706,6 +707,7 @@ class BrowseController:
 
     async def reload_proposals(self) -> None:
         self.proposal_rows, self.proposal_cursor = [], None
+        self.proposal_unreadable = 0
         self.proposal_selected, self.proposal_top = 0, 0
         self.proposal_error, self.proposal_incomplete = None, False
         self._busy("Loading proposals...")
@@ -722,6 +724,7 @@ class BrowseController:
     def _accept_proposals(self, page: ProposalPage) -> None:
         self.proposal_rows.extend(page.items)
         self.proposal_cursor = page.next_cursor
+        self.proposal_unreadable += page.unreadable
 
     async def _ensure_proposals(self, index: int, pages: int = MAX_AUTO_PAGES) -> None:
         fetched = 0
@@ -1875,10 +1878,15 @@ class BrowseController:
                 return f"{label}  unavailable"
             more = "+" if self.proposal_cursor is not None else ""
             incomplete = "  listing incomplete" if self.proposal_incomplete else ""
+            damaged = (
+                f"  {self.proposal_unreadable} damaged, not shown"
+                if self.proposal_unreadable
+                else ""
+            )
             # proposal-list pages by proposal ID and is not a snapshot.
             return (
                 f"{label}  {len(self.pending)}/{len(self.proposal_rows)}{more} "
-                f"loaded{incomplete}  by id, not a snapshot"
+                f"loaded{damaged}{incomplete}  by id, not a snapshot"
             )
         listing = f"search: {self.query}" if self.query else "newest first"
         more = "+" if self.cursor is not None else ""

@@ -4,6 +4,7 @@ No owner/name policy: current retrieve, ingest and promote grants govern the
 respective operations. One decision slot per proposal fences every reviewer and key.
 """
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -37,6 +38,7 @@ from cairn.authority.mutations import (
     _SourceFact,
     _target_authorisation,
     _target_shape_failure,
+    _with_bodies,
 )
 from cairn.authority.proposal_codec import StoredProposal as _Proposal
 from cairn.authority.proposal_codec import decode, digest, encode
@@ -76,6 +78,7 @@ from cairn.catalogue.transactions import (
     _GuardedTransaction,
     _MutationTransaction,
 )
+from cairn.runtime.logging import LogEvent, SafeLogger
 from cairn.screening import SecretScreen, audit_reason_code, first_finding
 
 __all__ = [
@@ -136,12 +139,15 @@ class CairnProposals:
         clock: Callable[[], datetime],
         screen: SecretScreen,
         authority: CairnAuthority,
+        *,
+        logger: SafeLogger | None = None,
     ) -> None:
         self._store = store
         self._transactions = transactions
         self._clock = clock
         self._screen = screen
         self._authority = authority
+        self._logger = logger
 
     def _refuse(
         self,
@@ -215,6 +221,8 @@ class CairnProposals:
         command: ProposeMemory | ReadProposal | AcceptProposal | RejectProposal,
         now: datetime,
         correlation_id: UUID,
+        *,
+        cursor: bool = False,
     ) -> tuple[_SourceFact, _Proposal | None, GrantRecord]:
         with self._stored_values(fetch, actor, command, correlation_id):
             if type(command.proposal_id) is not UUID or (
@@ -248,6 +256,10 @@ class CairnProposals:
                 or CLEARANCE_ORDER[source.classification] > ceiling
             ):
                 raise self._refuse(fetch, actor, command, correlation_id)
+            # Only now: a body that cannot be read tells that the fact exists.
+            # A cursor shows neither text, so damage to one does not end a list.
+            if not cursor:
+                source = _with_bodies(fetch, sources)[source.fact_id]
             if p is not None and (
                 p.scope != command.scope
                 or p.source_fact_id != source_id
@@ -255,7 +267,9 @@ class CairnProposals:
             ):
                 raise self._refuse(fetch, actor, command, correlation_id)
             if p is not None:
-                stored.validate_history(fetch, p, _load_decision(fetch, p.proposal_id))
+                decision = _load_decision(fetch, p.proposal_id)
+                if not (cursor and stored.unreadable(p, decision)):
+                    stored.validate_history(fetch, p, decision)
             grant = next(
                 g
                 for g in _covering_retrieve_grants(grants, command.scope, now)
@@ -768,10 +782,10 @@ class CairnProposals:
         fetch: Fetch,
         actor: Actor,
         p: _Proposal,
+        record: stored.StoredDecision | None,
         source: _SourceFact,
         now: datetime,
     ) -> ProposalSnapshot:
-        record = _load_decision(fetch, p.proposal_id)
         stored.validate_history(fetch, p, record)
         decision = None
         state: Literal["pending", "accepted", "rejected"] = "pending"
@@ -831,7 +845,8 @@ class CairnProposals:
             )
             assert p is not None
             with self._stored_values(tx.query, actor, command, correlation_id):
-                result = self._snapshot(tx.query, actor, p, source, now)
+                record = _load_decision(tx.query, p.proposal_id)
+                result = self._snapshot(tx.query, actor, p, record, source, now)
             tx.append(
                 realm_draft(
                     realm_id=command.scope.realm,
@@ -855,7 +870,10 @@ class CairnProposals:
     def list(
         self, actor: Actor, command: ListProposals, *, correlation_id: UUID
     ) -> ProposalPage | Rejected:
+        damaged: tuple[UUID, ...] = ()
+
         def work(tx: CompoundTransaction) -> ProposalPage:
+            nonlocal damaged
             now = self._clock()
             with self._stored_values(tx.query, actor, command, correlation_id):
                 grants, ceiling = self._scope_access(
@@ -883,6 +901,7 @@ class CairnProposals:
                         ReadProposal(command.scope, command.after),
                         now,
                         correlation_id,
+                        cursor=True,
                     )
                 except MutationRejection:
                     raise self._refuse(
@@ -905,7 +924,8 @@ class CairnProposals:
                     command.limit + 1,
                 ),
             )
-            items: list[ProposalSnapshot] = []
+            # In the rows' order; None for a proposal that cannot be shown.
+            found: list[tuple[UUID, ProposalSnapshot | None]] = []
             with self._stored_values(tx.query, actor, command, correlation_id):
                 # The extra eligible row affects the cursor too, so it must
                 # cross the same boundary before influencing the response.
@@ -913,12 +933,24 @@ class CairnProposals:
                     p = _load(tx.query, stored.identity(identity))
                     if p is None:
                         raise stored.invalid()
+                    # Without its body, which no item shows: a damaged one
+                    # must not fail the other proposals.
                     source = stored.load_sources(tx.query, (p.source_fact_id,)).get(
                         p.source_fact_id
                     )
                     if source is None:
                         raise stored.invalid()
-                    items.append(self._snapshot(tx.query, actor, p, source, now))
+                    record = _load_decision(tx.query, p.proposal_id)
+                    found.append(
+                        (
+                            p.proposal_id,
+                            None
+                            if stored.unreadable(p, record)
+                            else self._snapshot(
+                                tx.query, actor, p, record, source, now
+                            ),
+                        )
+                    )
             tx.append(
                 realm_draft(
                     realm_id=command.scope.realm,
@@ -934,14 +966,26 @@ class CairnProposals:
                     correlation_id=correlation_id,
                 )
             )
+            page = found[: command.limit]
+            items = tuple(item for _, item in page if item is not None)
+            damaged = tuple(identity for identity, item in page if item is None)
             return ProposalPage(
-                tuple(items[: command.limit]),
-                items[command.limit - 1].proposal_id
-                if len(rows) > command.limit
-                else None,
+                items,
+                page[-1][0] if len(found) > command.limit else None,
+                len(damaged),
             )
 
         try:
-            return self._transactions.execute_compound(work)
+            result = self._transactions.execute_compound(work)
+            if self._logger is not None:
+                for identity in damaged:
+                    self._logger.emit(
+                        LogEvent.PROPOSAL_REASON_UNREADABLE,
+                        level=logging.WARNING,
+                        transport=None,
+                        correlation_id=correlation_id,
+                        proposal_id=identity,
+                    )
+            return result
         except MutationRejection as error:
             return self._transactions.reject(error.denial_draft, error.failure)

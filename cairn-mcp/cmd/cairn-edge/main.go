@@ -111,7 +111,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 	}()
 	app.SetStarted(true)
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.Serve(listener) }()
+	go func() { serveErr <- server.Serve(edge.WatchBodies(server, listener)) }()
 	select {
 	case <-ctx.Done():
 	case err := <-serveErr:

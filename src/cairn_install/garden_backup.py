@@ -7,10 +7,14 @@ import hashlib
 import importlib
 import os
 import re
+import shutil
+import sqlite3
 import stat
 import sys
 import tarfile
 import tempfile
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -31,6 +35,10 @@ from .core import (
 
 if TYPE_CHECKING:
     from .workflow import GardenAdapter
+
+# Where every managed Garden keeps its data; the snapshot is bound to the path.
+_DATA_DIR = "/var/lib/garden/data"
+_FIRST_VERSION = (0, 8, 0)
 
 
 def _archive_tools() -> ModuleType:
@@ -222,15 +230,217 @@ def _archive(
     return _verify_archive(archive, backup, tools)
 
 
-def _require_host_config(version: object) -> None:
+def _release(version: object) -> tuple[int, ...]:
+    """The version as numbers; () for one that is not a release."""
     match = re.fullmatch(
         r"v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?",
         version if isinstance(version, str) else "",
     )
-    if not match or tuple(map(int, match.groups())) < (0, 8, 0):
+    return tuple(map(int, match.groups())) if match else ()
+
+
+def _dotted(release: tuple[int, ...]) -> str:
+    return ".".join(map(str, release))
+
+
+def _require_host_config(version: object) -> None:
+    if _release(version) < _FIRST_VERSION:
         raise InstallError(
             "Garden backup requires --host-config support (0.8.0); run garden-upgrade first"
         )
+
+
+class _Unusable(ValueError):
+    """Why an archive is refused; never holds text taken from the archive."""
+
+
+def _restore_directory(ctx: Context) -> Path:
+    return ctx.directory / "garden-restore"
+
+
+def discard_restore(ctx: Context) -> None:
+    """Delete the installer's copy of a Garden backup, if there is one."""
+    path = _restore_directory(ctx)
+    if os.path.lexists(path):
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            raise InstallError(
+                f"Cannot delete the installer's copy of the Garden backup, {path}: "
+                f"{error.strerror}. Delete it, then repeat this command"
+            ) from error
+
+
+@contextmanager
+def unrecorded_copy(ctx: Context) -> Iterator[None]:
+    """Keep the copy read_restore makes only if the record comes to name it."""
+    discard_restore(ctx)  # left by a run that was killed before its record
+    try:
+        yield
+    except BaseException:
+        if "garden" not in ctx.state:
+            discard_restore(ctx)
+        raise
+
+
+def _copy_archive(archive: Path, directory: Path) -> str:
+    """Copy archive and its sidecar into directory; the digest of the bytes copied."""
+    try:
+        source = os.fdopen(
+            os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        )
+    except OSError as error:
+        raise _Unusable(f"it cannot be opened: {error.strerror}") from None
+    with source:
+        try:
+            sidecar = read_owned(archive.with_name(archive.name + ".sha256"), 1024)
+        except InstallError:
+            raise _Unusable(
+                "it needs its .sha256 file beside it, owned by you as well"
+            ) from None
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise _Unusable("it must be your own regular file with mode 0600")
+        # The copy and its unpacked files, with room left for the installer.
+        need, free = 2 * info.st_size + 64 * 1024**2, shutil.disk_usage(directory).free
+        if free < need:
+            raise _Unusable(
+                f"checking it needs {need // 1024**2 + 1} MiB free in "
+                f"{directory.parent}, which has {free // 1024**2} MiB"
+            )
+        digest = hashlib.sha256()
+        with open(directory / archive.name, "xb") as output:
+            os.fchmod(output.fileno(), 0o600)
+            left = info.st_size
+            while left and (block := source.read(min(left, 1024 * 1024))):
+                left -= len(block)
+                digest.update(block)
+                output.write(block)
+            if left or source.read(1):
+                raise _Unusable("it changed while it was copied")
+            output.flush()
+            sync_regular_file(output.fileno())
+    atomic_write(directory / (archive.name + ".sha256"), sidecar)
+    return digest.hexdigest()
+
+
+def _check_database(path: Path) -> None:
+    """Refuse a state.db Garden could not open; path is a disposable copy."""
+    if not path.is_file():
+        raise _Unusable("it has no data/state.db")
+    with path.open("rb") as stream:
+        sound = stream.read(16) == b"SQLite format 3\x00"
+    if sound:
+        try:
+            with closing(sqlite3.connect(path)) as database:
+                sound = database.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        except sqlite3.Error:
+            sound = False
+    if not sound:
+        raise _Unusable("its data/state.db is not a sound SQLite database")
+
+
+def read_restore(
+    ctx: Context, archive: Path, options: dict[str, Any]
+) -> dict[str, Any]:
+    """Copy an archive into the installation's directory and check that copy whole.
+
+    Returns what garden-add records, with the archive's principals and stream. The
+    import reads the same copy, so the archive itself is not needed again.
+    """
+    from . import garden
+
+    tools = _archive_tools()
+    directory = _restore_directory(ctx)
+    try:
+        if archive.suffix != ".tar" or not tools.GARDEN.fullmatch(archive.stem):
+            raise _Unusable("its name is not garden-backup-STAMP.tar")
+        secure_directory(directory, private=True)
+        digest = _copy_archive(archive, directory)
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            unpacked = Path(temporary)
+            doc = tools.extract_garden(directory, archive.stem, unpacked)
+            if doc.get("config_file") != "host.json":
+                raise _Unusable("it does not come from a managed Garden")
+            host = garden._document((unpacked / "host.json").read_bytes())
+            _check_database(unpacked / doc["id"] / "data" / "state.db")
+        gateway = host["gateway"]
+        bound = gateway["auth"]
+        if garden._uuid(bound["instance_id"]) != ctx.instance_id:
+            raise _Unusable(
+                f"its Garden belongs to Cairn instance {bound['instance_id']}, "
+                f"not {ctx.instance_id}"
+            )
+        for field in ("scope", "classification"):
+            if bound[field] != options[field]:
+                raise _Unusable(
+                    f"its Garden has another {field} than the Garden configuration, "
+                    f"{garden._json(options[field])}"
+                )
+        if {doc["canonical_data_dir"], gateway["data_dir"]} != {_DATA_DIR}:
+            raise _Unusable(f"its Garden did not keep its data in {_DATA_DIR}")
+        taken = _release(doc["binary_version"])
+        supported = _release(garden.source_version(ctx.source))
+        if not _FIRST_VERSION <= taken <= supported:
+            raise _Unusable(
+                f"{'Garden ' + _dotted(taken) if taken else 'an unreleased Garden'} "
+                f"took it; this installation's Garden is {_dotted(supported)} and "
+                "accepts archives from 0.8.0 up to its own version"
+            )
+        principals = {
+            name: garden._uuid(identifier)
+            for identifier, name in gateway["principals"].items()
+        }
+        wanted = set(options["participants"])
+        if len(principals) != len(gateway["principals"]) or set(principals) != wanted:
+            raise _Unusable(
+                f"its {len(gateway['principals'])} participants are not exactly those "
+                f"of the Garden configuration, {', '.join(sorted(wanted))}"
+            )
+        # A Garden without the setting has no limits.
+        stream = garden.recorded_stream(
+            {"stream": host.get("stream", garden.INSTALL_RETENTION)}
+        )
+    except Exception as error:
+        # Other errors may quote the archive, which may hold a secret.
+        reason = (
+            str(error)
+            if isinstance(error, (_Unusable, tools.Damaged, tools.Unaccepted))
+            else "it is not a valid garden-backup archive, or this installer cannot "
+            f"read it ({type(error).__name__})"
+        )
+        raise InstallError(
+            f"Garden backup {archive} cannot be used: {reason}. Nothing was changed.",
+            "garden_backup_refused",
+        ) from None
+    return {
+        "phase": "recorded",
+        "archive": str(archive),
+        "sha256": digest,
+        "snapshot_id": doc["id"],
+        "principals": principals,
+        "stream": stream,
+    }
+
+
+def restore_copy(ctx: Context) -> Path:
+    """The installer's copy of the recorded archive, as it was checked."""
+    restore = ctx.state["garden"]["restore"]
+    path = _restore_directory(ctx) / Path(restore["archive"]).name
+    try:
+        if _digest(path) == restore["sha256"]:
+            return path
+    except (InstallError, OSError):
+        pass
+    raise InstallError(
+        f"The installer's copy of the Garden backup, {path}, is missing or changed. "
+        f"Run garden-remove --name {ctx.name}: Cairn stays, and garden-add can then "
+        "start again"
+    )
 
 
 def _backup(ctx: Context, output: Path) -> dict[str, Any]:

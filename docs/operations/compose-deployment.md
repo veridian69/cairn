@@ -62,7 +62,7 @@ install -d -m 0700 "$HOME/cairn"
 cat > "$HOME/cairn/helpers.sh" <<'END_OF_HELPERS'
 # Load in every new Bash shell: . ~/cairn/helpers.sh && use_instance NAME
 cairn_home="$HOME/cairn"
-release=v3.3.0
+release=v3.5.0
 checkout="$cairn_home/release-$release"
 
 # Choose the instance that the other functions act on. One name is one Compose
@@ -144,7 +144,7 @@ Whenever you open a new shell, load that file and choose the instance again:
   git -C "$checkout" log -1 --format='%H %D'
 ```
 
-You should see a commit and `tag: v3.3.0`. Cairn publishes no image of its own,
+You should see a commit and `tag: v3.5.0`. Cairn publishes no image of its own,
 so build it from this release. PostgreSQL's image is published, and its exact
 version is fixed in `deploy/images.lock`.
 
@@ -153,7 +153,7 @@ docker build --pull=false --tag "$(cairn_image)" "$checkout" &&
   docker image inspect --format '{{.RepoTags}}' "$(cairn_image)"
 ```
 
-You should see the image's name, `[cairn:v3.3.0]`. If the build fails while
+You should see the image's name, `[cairn:v3.5.0]`. If the build fails while
 fetching packages, run it again; finished parts are kept.
 
 ## Step 3: Create the instance
@@ -183,11 +183,14 @@ elif [ -e "$instance" ] || docker volume ls --quiet |
   docker ps --all --quiet --filter "label=com.docker.compose.project=$project" |
   grep -q .; then
   echo "Stop: $project exists already, or its volumes or containers do" >&2
+elif [ ! -r "$checkout/deploy/compose/config.example.yaml" ]; then
+  echo "Stop: there is no deploy/compose/config.example.yaml in $checkout" >&2
 else
   install -d -m 0700 "$instance" "$instance/secrets" "$instance/backups"
   install -d -m 0755 "$instance/credentials"
-  sed "s/REPLACE_WITH_PROVISIONED_INSTANCE_UUID/$instance_id/" \
-    "$checkout/deploy/compose/config.example.yaml" > "$instance/config.yaml"
+  { sed "s/REPLACE_WITH_PROVISIONED_INSTANCE_UUID/$instance_id/" \
+      "$checkout/deploy/compose/config.example.yaml" &&
+      printf 'mcp:\n  instructions_realm: "local"\n'; } > "$instance/config.yaml"
   chmod 0644 "$instance/config.yaml"
   cat > "$instance/instance.env" <<END_OF_ENV
 CAIRN_HOST_PORT=$http_port
@@ -206,8 +209,10 @@ END_OF_ENV
 fi
 ```
 
-You should see one line with `"status": "ok"` and the names of the files. The
-certificate is valid for 397 days:
+You should see one line with `"status": "ok"` and the names of the files.
+
+The configuration sets `mcp.instructions_realm`, so that Cairn tells agents to use
+the realm `local`, which step 5 creates. The certificate is valid for 397 days:
 [renew it in time](postgres-store.md#the-stores-tls-certificates). The certificate
 authority itself is valid for 825 days:
 [replace it in time](#replace-the-certificate-authority).
@@ -622,6 +627,31 @@ hold it for longer. After 60 seconds, the `stop_grace_period` of the `cairn`
 service here and in the guided installer's project, Docker kills the container (exit code 137).
 Nothing stored is lost: a fact not yet indexed stays queued and is indexed after
 the next start.
+
+### Tell agents which realm to use
+
+An instance made with an earlier version of this guide has no `mcp:` block in its
+configuration, so its agents do not know which realm to use. This adds
+`mcp.instructions_realm`, also to the copy from which step 7 builds the
+configuration, and restarts Cairn. Run it while Cairn is running; otherwise it
+stops and changes nothing:
+
+```bash
+if [ ! -f "${instance:?first run: use_instance NAME}/config.yaml" ] ||
+  [ -z "$(compose ps --status running --quiet cairn)" ]; then
+  echo "Stop: Cairn is not running from $instance; nothing was changed" >&2; false
+else
+  (for file in "$instance/config.yaml" "$instance/config-words.yaml"; do
+    [ ! -e "$file" ] || grep -q '^mcp:' "$file" ||
+      printf 'mcp:\n  instructions_realm: "local"\n' >> "$file" || exit 1
+  done) && compose restart cairn
+fi
+```
+
+If a file could not be written, Cairn was not restarted: correct the cause and run
+the block again. If the restart failed, the setting is already there, but Cairn may
+be stopped: correct the cause and run `compose up -d --wait --wait-timeout 300`. Then
+reconnect the agents: they read it when they connect.
 
 ### Upgrade
 

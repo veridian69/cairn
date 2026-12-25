@@ -32,7 +32,7 @@ from cairn.catalogue.session_verification import (
     SessionVerificationError,
     verify_sessions,
 )
-from cairn.catalogue.store import CatalogueStore, StoreConnection
+from cairn.catalogue.store import CatalogueStore, StoreConnection, StoreError
 from cairn.catalogue.transactions import (
     CatalogueTransactions,
     Committed,
@@ -231,7 +231,7 @@ def test_an_unparsable_session_scope_is_the_session_phases_own(
     with ValueError. The value is put in the row as it is read: no one
     tamper mode defeats both the column's CHECK and its trigger."""
     _seed(catalogue)
-    real = session_verification._rows
+    real = session_verification.table_rows
 
     def rows(connection: StoreConnection, table: str) -> list[dict[str, Any]]:
         found = real(connection, table)
@@ -240,7 +240,7 @@ def test_an_unparsable_session_scope_is_the_session_phases_own(
                 row["scope_segments"] = document
         return found
 
-    monkeypatch.setattr(session_verification, "_rows", rows)
+    monkeypatch.setattr(session_verification, "table_rows", rows)
     _refused(catalogue)
 
 
@@ -974,3 +974,43 @@ def test_duplicate_custody_after_bypassed_verification_stays_invalid(
         assert c.execute("SELECT count(*) FROM facts").fetchone() == (4,)
     with pytest.raises(VerificationError, match=code):
         catalogue.verify("c", f.INSTANCE_ID)
+
+
+def test_a_damaged_abandonment_is_judged_by_the_reason_in_its_result(
+    catalogue: Catalogue,
+) -> None:
+    """And it is told to the session's owner alone."""
+    service, sid, _ = _seed(catalogue)
+    turn = uuid4()
+    _call(service, "begin", api.BeginTurn(SCOPE, sid, turn, uuid4()))
+    _call(service, "abandon", api.AbandonTurn(SCOPE, sid, turn, "Interrupted"))
+    read = api.ReadSession(SCOPE, sid, turn)
+    other, correlation = Actor(uuid4(), ACTOR.credential_id), uuid4()
+
+    def refused() -> object:
+        result = service.read(other, read, correlation_id=correlation)
+        assert isinstance(result, Rejected)
+        return result.failure
+
+    intact = refused()
+    with catalogue.tamper("c", "data") as c:
+        c.execute("UPDATE memory_session_abandonments SET reason=?", (b"\xff",))
+    assert refused() == intact
+    with pytest.raises(StoreError, match="^store_value_unreadable$"):
+        service.read(ACTOR, read, correlation_id=uuid4())
+    with pytest.raises(VerificationError, match="stored_text_unreadable"):
+        catalogue.verify("c", f.INSTANCE_ID)
+    with catalogue.tamper("c", "data") as c:
+        mid, raw = c.execute(
+            "SELECT mutation_id, result_bytes FROM idempotency_records "
+            "WHERE operation='session-abandon'"
+        ).fetchone()
+        document = json.loads(raw)
+        document["snapshot"]["abandonment_reason"] = "Another reason"
+        changed = _canonical(document)
+        c.execute(
+            "UPDATE idempotency_records SET result_bytes=?, result_digest=? "
+            "WHERE mutation_id=?",
+            (changed, hashlib.sha256(changed).digest(), mid),
+        )
+    _refused(catalogue)

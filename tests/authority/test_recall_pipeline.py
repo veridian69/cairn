@@ -5,6 +5,7 @@ Every example text is invented for these tests."""
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -125,6 +126,8 @@ def test_a_long_query_with_an_identifier_reads_as_current() -> None:
         "the kettle we used to own",
         "what the colour changed from",
         "the originally planned route",
+        "the speed gate was previously a different figure",
+        "Formerly, the kettle was red",
     ],
 )
 def test_history_words_make_a_history_query(query: str) -> None:
@@ -2040,6 +2043,16 @@ def test_the_same_input_gives_the_same_bytes_under_any_hash_seed() -> None:
         )
     assert len(outputs) == 1
     assert b"fused/v2" in outputs.pop()
+
+
+def test_an_answer_names_the_family_and_the_lists_alone() -> None:
+    lists = "|".join(("identifiers", "body words", "descriptor words", "body vectors"))
+    shape = re.compile(rf"fused/v[12]: (no lists|({lists})(, ({lists}))*)")
+    for relevant_only in (False, True):
+        for full in rp.fused_policies(relevant_only=relevant_only):
+            assert shape.fullmatch(rp.named_lists(full)), full
+    # A policy of another form, such as recall-page's own order, is kept.
+    assert rp.named_lists("memory-order/v1") == "memory-order/v1"
 
 
 # One body that holds the words of five queries, written last, against five

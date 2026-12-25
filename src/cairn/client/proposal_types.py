@@ -61,6 +61,8 @@ class ProposalSnapshot:
 class ProposalPage:
     items: tuple[ProposalSnapshot, ...]
     next_cursor: UUID | None
+    # Proposals of this page left out because a stored reason is damaged.
+    unreadable: int = 0
 
 
 @dataclass(frozen=True, slots=True)

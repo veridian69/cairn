@@ -34,6 +34,7 @@ from cairn.transports.memory.instructions import SCOPE_DESCRIPTION
 from cairn.transports.memory.operations import (
     AUDITED_READ_TOOL_NAMES,
     BY_TOOL,
+    EVERYDAY_TOOL_NAMES,
     MCP_DESCRIPTIONS,
     OPERATIONS,
     PROPOSAL_TOOL_NAMES,
@@ -52,6 +53,9 @@ from cairn.transports.v1.parsing import WireRejection
 from cairn.transports.v1.wire import failure_envelope
 
 MOUNT_PATH = "/memory/v2/mcp"
+# The short tool list, for a client that pays for every listed tool. It
+# saves context and grants nothing: the caller's grants decide on both paths.
+EVERYDAY_MOUNT_PATH = MOUNT_PATH + "/everyday"
 
 KEY_RETRY_DESCRIPTION = (
     "Fresh UUIDv4 per new write. On uncertainty, retry with the "
@@ -100,10 +104,20 @@ def build_memory_tool(entry: OperationEntry) -> Tool:
 
 
 TOOLS = tuple(build_memory_tool(entry) for entry in OPERATIONS)
+# Without output schemas, which are optional in MCP and most of the bytes.
+EVERYDAY_TOOLS = tuple(
+    tool.model_copy(update={"outputSchema": None})
+    for tool in TOOLS
+    if tool.name in EVERYDAY_TOOL_NAMES
+)
 
 
 def build_server(
-    dispatch: MemoryDispatch, instructions: str | None = None, *, version: str
+    dispatch: MemoryDispatch,
+    instructions: str | None = None,
+    *,
+    version: str,
+    tools: tuple[Tool, ...] = TOOLS,
 ) -> Server:
     # Without a version the SDK reports its own package version as
     # serverInfo.version, which reads as Cairn's.
@@ -111,7 +125,7 @@ def build_server(
 
     @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
     async def list_tools() -> list[Tool]:
-        return list(TOOLS)
+        return list(tools)
 
     @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(name: str, arguments: dict[str, object]) -> CallToolResult:
