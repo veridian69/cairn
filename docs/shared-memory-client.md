@@ -214,10 +214,13 @@ one: report that mapping as unverified. A server from before `fact_indexes`
 returns `fact_ids` unordered; there, use `history` to match each ID to its
 body.
 
-Preserve all still-valid details before choosing how to replace a fact.
-Use `supersedes` on a new fact to replace live facts at the same scope in
-one transaction. A refusal leaves the batch unsaved. With `full_receipts`
-the result's `supersessions` gives the new-to-old ID mapping directly. For a separate
+To replace a fact, keep all its still-valid details and add only what the user
+stated. An old end date does not carry over by itself: set `valid_to` only to an
+end that the user stated. Put `supersedes` and `supersede_reason` inside the new
+fact, not beside `facts`, to replace live facts at the same scope in one
+transaction.
+A refusal leaves the batch unsaved. With `full_receipts` the result's
+`supersessions` gives the new-to-old ID mapping directly. For a separate
 `correct`, read the old fact and verify the replacement ID and body in
 `history` before naming it in `superseded_by`. Reserve omitting the field or
 sending null for a deliberate withdrawal. Verify the replacement link at
@@ -237,7 +240,9 @@ you did not want, retry with `current`.
 `history` intent may follow each of the first three ranked hits with up
 to 16 facts it directly superseded, subject to trust filters and the byte
 budget. Each predecessor is marked `superseded_by` and appears only when
-its replacement is disclosed. These predecessors are outside the omission
+its replacement is disclosed. When the server inferred `history`, live hits
+have the budget first; with an explicit `history`, a predecessor can take the
+place of a lower-ranked hit. These predecessors are outside the omission
 count. `omitted.not_returned` counts eligible facts left out, including
 folded near duplicates and facts skipped to fit the budget.
 `omitted.skipped_higher_ranked` means the positions of returned hits do
@@ -350,7 +355,9 @@ Besides the `recall` fields, a page carries:
   still returned with `facts_remaining: true` and `next_cursor: null`; it never
   claims completion. Repeat the first page's request without the cursor.
 - `context_incomplete`: permitted disagreement or resolution context was omitted
-  by its bounds. Use `history` for the rest.
+  by its bounds. Use `history` for the rest. From v3.5.0 it is also true when a
+  record was left out because its stored reason is damaged, which `history`
+  leaves out too.
 - `selection_complete`: false when a memory was left out because its stored
   text is damaged (from v3.3.0; `recall` counts these in `omitted.unreadable`,
   and the operator's `cairn verify` names them), or when more eligible matches

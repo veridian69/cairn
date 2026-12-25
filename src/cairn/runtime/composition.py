@@ -113,8 +113,10 @@ from cairn.transports.memory.contracts import (
 )
 from cairn.transports.memory.dispatch import MemoryDispatch
 from cairn.transports.memory.instructions import connector_instructions
+from cairn.transports.memory.operations import EVERYDAY_TOOL_NAMES
 from cairn.transports.memory.operations import TOOL_NAMES as MEMORY_TOOL_NAMES
 from cairn.transports.memory.routes import register_routes as register_memory_routes
+from cairn.transports.memory.server import EVERYDAY_MOUNT_PATH, EVERYDAY_TOOLS
 from cairn.transports.memory.server import MOUNT_PATH as MEMORY_MOUNT_PATH
 from cairn.transports.memory.server import build_server as build_memory_server
 from cairn.transports.rest.app import register_foundation_routes
@@ -562,7 +564,9 @@ def build_application(
     snapshots = SnapshotStore()
     memory_dispatch = MemoryDispatch(
         authority=authority,
-        proposals=CairnProposals(store, transactions, clock, screen, authority),
+        proposals=CairnProposals(
+            store, transactions, clock, screen, authority, logger=logger
+        ),
         sessions=CairnSessions(
             store, transactions, clock, uuid_factory, screen, authority
         ),
@@ -589,6 +593,14 @@ def build_application(
             memory_dispatch,
             connector_instructions(config.mcp.instructions_realm),
             version=__version__,
+        )
+    )
+    everyday_manager = build_session_manager(
+        build_memory_server(
+            memory_dispatch,
+            connector_instructions(config.mcp.instructions_realm),
+            version=__version__,
+            tools=EVERYDAY_TOOLS,
         )
     )
 
@@ -1052,6 +1064,7 @@ def build_application(
                     async with (
                         running_session_manager(mcp_manager),
                         running_session_manager(memory_manager),
+                        running_session_manager(everyday_manager),
                     ):
                         try:
                             await _settled(
@@ -1226,22 +1239,31 @@ def build_application(
     register_memory_routes(
         application, dispatch=memory_dispatch, authenticator=authenticator
     )
-    application.router.routes.append(
-        Route(
-            MEMORY_MOUNT_PATH,
-            McpTransport(
-                memory_manager,
-                tool_names=MEMORY_TOOL_NAMES,
-                authenticate=bearer_authentication(
-                    authenticator=authenticator,
-                    transactions=transactions,
-                    store=store,
+    for path, manager, tool_names, name in (
+        (MEMORY_MOUNT_PATH, memory_manager, MEMORY_TOOL_NAMES, "memory_mcp"),
+        (
+            EVERYDAY_MOUNT_PATH,
+            everyday_manager,
+            EVERYDAY_TOOL_NAMES,
+            "memory_mcp_everyday",
+        ),
+    ):
+        application.router.routes.append(
+            Route(
+                path,
+                McpTransport(
+                    manager,
+                    tool_names=tool_names,
+                    authenticate=bearer_authentication(
+                        authenticator=authenticator,
+                        transactions=transactions,
+                        store=store,
+                    ),
                 ),
-            ),
-            name="memory_mcp",
-            methods=None,
+                name=name,
+                methods=None,
+            )
         )
-    )
     return application
 
 

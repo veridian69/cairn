@@ -2,7 +2,8 @@ import hashlib
 import json
 import threading
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -47,14 +48,23 @@ from cairn.catalogue.custody_binding import (
 )
 from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.migration_common import _CATALOGUE_FORMAT, MigrationError
+from cairn.catalogue.paged_reads import (
+    RowsUnread,
+    keyed_pages,
+    row_count,
+    uncounted_pages,
+)
 from cairn.catalogue.pg_statements import StatementRefused
 from cairn.catalogue.postgres_store import PostgresStore
 from cairn.catalogue.proposal_verification import (
+    PROPOSAL_ACTIONS,
     ProposalVerificationError,
     verify_proposals,
 )
 from cairn.catalogue.session_verification import (
+    SESSION_ACTIONS,
     SessionVerificationError,
+    table_pages,
     verify_sessions,
 )
 from cairn.catalogue.store import (
@@ -115,15 +125,35 @@ _REBUILD_WRITE_IDLE_MS = 600_000
 # 4): a metadata page of keys and octet lengths, and payload ranges of the
 # page's contiguous eligible rows, whose payloads together stay within the
 # selected budget. A payload larger than the record bound is never fetched,
-# so every range holds at least one row.
+# so every range holds at least one row. Every other read of a table that
+# grows with a memory's reads or writes has pages of as many rows.
 _PAGE_ROWS = 256
 _RANGE_BYTES = 16 * 1024 * 1024
 _PAYLOAD_MAX = 1_048_576
 _DIGEST_LENGTH = 32
-# A statement timeout (57014) and a lock timeout (55P03), as a read raises
-# them (StoreError with that sqlstate): the catalogue was not read, so they
-# are catalogue_unavailable, never a finding (decision 7).
-_UNREAD_STATES = frozenset({"57014", "55P03"})
+# The schema of the result that a committed mutation of each of these actions
+# stores, in every release that had the action. The label is not hash-chained,
+# and no later check compares it for a write that no custody digest covers.
+_RESULT_SCHEMAS = {
+    "invalidate": "cairn.authority.invalidation/v1",
+    "memory-disagree": "cairn.memory.relationship/v1",
+    "memory-resolve": "cairn.memory.relationship/v1",
+}
+# The identity in the stored result of each of these administration commands,
+# in every release: that of the row it inserted. The event does not name it.
+_ADMINISTERED = {
+    "create-principal": "principal_id",
+    "issue-credential": "credential_id",
+    "revoke-credential": "credential_id",
+}
+# The actions whose events name the grants they inserted, or revoked.
+_GRANTING = frozenset({"create-grant", "realm-bootstrap", "realm-recover"})
+_GRANT_ACTIONS = _GRANTING | {"revoke-grant"}
+# The actions whose events a later check judges even where they name no
+# mutation (``_judged_later``).
+_JUDGED_ACTIONS = frozenset(
+    {descriptor_rules.DERIVE_ACTION, *PROPOSAL_ACTIONS, *SESSION_ACTIONS}
+)
 
 
 class VerificationError(Exception):
@@ -144,7 +174,8 @@ class VerificationError(Exception):
         super().__init__(f"catalogue verification error: {code}")
 
 
-# How many affected facts an ``UnreadableTexts`` names.
+# How many affected facts, and how many other reasons, an ``UnreadableTexts``
+# names.
 UNREADABLE_NAMED = 100
 
 
@@ -153,20 +184,30 @@ class UnreadableTexts:
     """The stored texts that are not valid UTF-8, each of which fails its
     read as ``store_value_unreadable``: how many fact ``bodies`` and how
     many invalidation ``reasons``, the ``facts`` they belong to, and the
-    first ``UNREADABLE_NAMED`` of those by id, never by content."""
+    first ``UNREADABLE_NAMED`` of those by id, never by content. The reasons
+    that belong to no fact are ``other_reasons``, and ``others`` names as many
+    of them by table and key; the payload has the two only when there are any."""
 
     bodies: int
     reasons: int
     facts: int
     fact_ids: tuple[str, ...]
+    other_reasons: int = 0
+    others: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
 
     def payload(self) -> dict[str, object]:
-        return {
+        found: dict[str, object] = {
             "bodies": self.bodies,
             "reasons": self.reasons,
             "facts": self.facts,
             "fact_ids": list(self.fact_ids),
         }
+        if self.other_reasons:
+            found["other_reasons"] = self.other_reasons
+            found["others"] = [
+                {"table": table, **dict(key)} for table, key in self.others
+            ]
+        return found
 
 
 class UnreadableTextError(VerificationError):
@@ -178,7 +219,7 @@ class UnreadableTextError(VerificationError):
 # How a row of ``cairn.text_hashes`` differs from what the custody digests
 # prove: a hash they cover is not there or is another, or they do not cover it.
 type TextHashFault = Literal["missing", "wrong", "uncovered"]
-# How many faults a ``TextHashError`` names; its counts are exact.
+# How many faults a ``TextHashError`` names; its counts are of all it holds.
 TEXT_HASHES_NAMED = 100
 
 
@@ -205,7 +246,8 @@ class TextHashError(VerificationError):
 
 # What a verification does about stored text that is not valid UTF-8: refuse
 # the catalogue (``UnreadableTextError``), give the count in the report, or
-# not look. A server's start does not look, because one damaged text must not
+# not look: every other check passes over such a text and still judges the rest
+# of its row. A server's start does not look, because one damaged text must not
 # stop it, nor does the scope-index rebuild, the repair of another finding.
 # Those two do not check the kept hashes either (``TextHashError``): a wrong
 # one harms no read, and the digests still find what it would hide.
@@ -345,6 +387,8 @@ class VerificationReport:
 class _CustodyInventory:
     assertion_count: int
     fact_count: int
+    # Whether the rows that committed writes name are all there.
+    kept: bool
     invalidation_count: int
     supersession: SupersessionCheck
     evidence_count: int
@@ -373,8 +417,14 @@ class _StoredEvidence:
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedAudit:
+    """``events``: those ``_judged_later``, by identity, each chain in its
+    sequence. ``credentials``: those that any event names as its actor's.
+    ``event_count`` counts every event."""
+
     events: dict[str, AuditEvent]
+    credentials: set[UUID]
     heads: dict[tuple[str, str], tuple[int, bytes]]
+    event_count: int
 
 
 class CustodyCoverage:
@@ -564,7 +614,9 @@ def _verify_store(
         raise VerificationError(error.code) from error
     except (CatalogueStorageError, postgres_verifier.PostgresUnavailable) as error:
         raise VerificationError("catalogue_unavailable") from error
-    except (StoreError, TypeError, ValueError) as error:
+    except StoreError as error:
+        raise _custody_failure(error, "catalogue_invalid") from error
+    except (TypeError, ValueError) as error:
         raise VerificationError("catalogue_invalid") from error
 
 
@@ -587,32 +639,50 @@ def _verify_connection(
     descriptor_evidence: dict[str, str] = {}
     receipted: set[tuple[str, str, str, str]] = set()
     results: dict[str, StoredResult] = {}
+    administered: set[tuple[str, str]] = set()
     idempotency_count = _verify_idempotency(
-        connection, audit.events, descriptor_evidence, receipted, results
+        connection, audit.events, descriptor_evidence, receipted, results, administered
     )
-    principal_count, credential_count, grant_count = _verify_authority(connection)
+    principal_count, credential_count, grant_count = _verify_authority(
+        connection, audit.events, administered, audit.credentials
+    )
     custody = _verify_custody(connection, audit.events, descriptor_evidence, receipted)
-    _verify_memory(connection, audit.events)
-    try:
-        verify_sessions(connection, instance_id, audit.events)
-    except SessionVerificationError as error:
-        raise VerificationError("session_integrity_invalid") from error
-    try:
-        verify_proposals(connection, instance_id, audit.events)
-    except ProposalVerificationError as error:
-        raise VerificationError("proposal_integrity_invalid") from error
-    # After every check that names a more particular fault.
-    coverage = _verify_custody_present(audit.events)
-    proven: dict[TextKey, bytes] | None = None if stored_text == "skip" else {}
-    _verify_custody_digests(connection, audit.events, results, proven)
-    for event, covered in coverage.checkpoints:
-        _verify_checkpoint(connection, event, covered, lambda _: results, proven)
+    # A row that a digest covers is judged by the digest, so a row that is gone
+    # waits for the digests.
+    lost = None if custody.kept else "custody_reference_invalid"
+    with _found_first(lambda: lost):
+        _verify_memory(connection, audit.events)
+        try:
+            verify_sessions(connection, instance_id, audit.events)
+        except SessionVerificationError as error:
+            raise VerificationError("session_integrity_invalid") from error
+        except StoreError as error:
+            raise _custody_failure(error, "session_integrity_invalid") from error
+        try:
+            verify_proposals(connection, instance_id, audit.events)
+        except ProposalVerificationError as error:
+            raise VerificationError("proposal_integrity_invalid") from error
+        except StoreError as error:
+            raise _custody_failure(error, "proposal_integrity_invalid") from error
+        # After every check that names a more particular fault.
+        coverage = _verify_custody_present(audit.events)
+        proven: dict[TextKey, bytes] | None = None if stored_text == "skip" else {}
+        _verify_custody_digests(connection, audit.events, results, proven)
+        for event, covered in coverage.checkpoints:
+            _verify_checkpoint(connection, event, covered, lambda _: results, proven)
+    if lost is not None:
+        raise VerificationError(lost)
+    _verify_results_kept(audit.events, results)
     if proven is not None:
         _verify_text_hashes(connection, proven)
     # Last, so an undecodable text hides no other finding.
-    unreadable = None if stored_text == "skip" else _unreadable_texts(connection)
+    unreadable = (
+        None
+        if stored_text == "skip"
+        else _unreadable_texts(connection, stored_text == "refuse")
+    )
     if stored_text == "refuse" and unreadable is not None:
-        if unreadable.facts:
+        if unreadable.facts or unreadable.other_reasons:
             raise UnreadableTextError(unreadable)
         unreadable = None
     if on_custody is not None:
@@ -622,7 +692,7 @@ def _verify_connection(
         schema_version=postgres_verifier.current_schema_version(),
         instance_id=instance_id,
         realm_count=realm_count,
-        event_count=len(audit.events),
+        event_count=audit.event_count,
         idempotency_count=idempotency_count,
         principal_count=principal_count,
         credential_count=credential_count,
@@ -666,7 +736,7 @@ def _verify_migrations(connection: StoreConnection) -> None:
         ).fetchall()
         schema = postgres_verifier.read_schema(connection)
     except StoreError as error:
-        raise VerificationError("migration_history_invalid") from error
+        raise _custody_failure(error, "migration_history_invalid") from error
     identity_failure = postgres_verifier.schema_identity_failure(identity)
     if identity_failure is not None:
         raise VerificationError(identity_failure)
@@ -685,7 +755,7 @@ def _verify_identity(connection: StoreConnection, instance_id: UUID) -> int:
             "SELECT realm_id, created_at FROM realms ORDER BY realm_id"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("catalogue_identity_invalid") from error
+        raise _custody_failure(error, "catalogue_identity_invalid") from error
     expected_id = str(instance_id)
     if len(metadata) != 1 or metadata[0][0] != _CATALOGUE_FORMAT:
         raise VerificationError("catalogue_identity_invalid")
@@ -699,86 +769,190 @@ def _verify_identity(connection: StoreConnection, instance_id: UUID) -> int:
     return len(realms)
 
 
+def _audit_key(row: Any) -> tuple[str, str, int]:
+    return cast(tuple[str, str, int], row[:3])
+
+
+def _audit_page(
+    connection: StoreConnection, after: tuple[str, str, int] | None
+) -> list[Any]:
+    """The next rows by (chain_kind, chain_identity, sequence): the rest of
+    the chain, and once that has none, those of the chains after it."""
+    if after is None:
+        return connection.execute(
+            "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, "
+            "previous_hash, event_hash, action_kind, action_code, outcome, "
+            "reason_code, canonical_event FROM audit_events "
+            "ORDER BY chain_kind, chain_identity, sequence LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    kind, identity, sequence = after
+    page = connection.execute(
+        "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, "
+        "previous_hash, event_hash, action_kind, action_code, outcome, "
+        "reason_code, canonical_event FROM audit_events "
+        "WHERE chain_kind = ? AND chain_identity = ? AND sequence > ? "
+        "ORDER BY sequence LIMIT ?",
+        (kind, identity, sequence, _PAGE_ROWS),
+    ).fetchall()
+    if page:
+        return page
+    return connection.execute(
+        "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, "
+        "previous_hash, event_hash, action_kind, action_code, outcome, "
+        "reason_code, canonical_event FROM audit_events "
+        "WHERE chain_kind > ? OR (chain_kind = ? AND chain_identity > ?) "
+        "ORDER BY chain_kind, chain_identity, sequence LIMIT ?",
+        (kind, kind, identity, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _judged_later(draft: AuditDraft) -> bool:
+    """Whether a check after ``_verify_audit`` can use the event. Each finds
+    its events by one of these: a mutation, a replayed mutation, a custody
+    digest, an action, or the event identity that a stored result names. The
+    last needs nothing here: a stored result has to agree with its event's
+    mutation, so one that names an event without a mutation is refused,
+    whether the event is there or not. A check that finds events by anything
+    else has to be added here: the event is not there for it otherwise."""
+    return (
+        draft.mutation_id is not None
+        or draft.replay_of_mutation_id is not None
+        or draft.custody_digest is not None
+        or draft.action_code in _JUDGED_ACTIONS
+        or (draft.action_code in _GRANT_ACTIONS and draft.outcome == Outcome.ALLOW)
+    )
+
+
+def _held_once(event: AuditEvent, held: dict[Any, Any]) -> AuditEvent:
+    """``event`` with the values that most events repeat taken from ``held``,
+    which gains those it does not have."""
+    draft = event.draft
+    repeated = {
+        name: held.setdefault(value, value)
+        for name in (
+            "chain_identity",
+            "principal_id",
+            "credential_verifier_id",
+            "grant_id",
+            "action_code",
+            "source_scope",
+            "requested_scope",
+            "target_scope",
+            "reason_code",
+        )
+        if (value := getattr(draft, name)) is not None
+    }
+    return replace(event, draft=replace(draft, **repeated))
+
+
+def _parsed_audit(row: Any, event_ids: set[int]) -> _ParsedAudit:
+    """A row's event, once its bytes are canonical and its identity, which
+    ``event_ids`` gains, is no other's."""
+    if len(row) != 12 or type(row[11]) is not bytes:
+        raise VerificationError("audit_event_invalid")
+    try:
+        event = parse_canonical_audit_bytes(row[11])
+        canonical = canonical_audit_bytes(event)
+        event_hash = hash_audit_event(event)
+    except AuditValueError as error:
+        raise VerificationError("audit_event_invalid") from error
+    if event.event_id.int in event_ids:
+        raise VerificationError("audit_event_invalid")
+    event_ids.add(event.event_id.int)
+    return _ParsedAudit(
+        row=row, event=event, canonical=canonical, event_hash=event_hash
+    )
+
+
+def _projected(item: _ParsedAudit) -> bool:
+    event = item.event
+    draft = event.draft
+    return item.row == (
+        draft.chain_kind.value,
+        draft.chain_identity,
+        event.sequence,
+        str(event.event_id),
+        canonical_timestamp(event.recorded_at),
+        event.previous_hash,
+        item.event_hash,
+        draft.action_kind.value,
+        draft.action_code,
+        draft.outcome.value,
+        draft.reason_code,
+        item.canonical,
+    )
+
+
 def _verify_audit(
     connection: StoreConnection,
     *,
     verify_scope_index: bool,
 ) -> _VerifiedAudit:
-    try:
-        rows = connection.execute(
-            "SELECT chain_kind, chain_identity, sequence, event_id, recorded_at, "
-            "previous_hash, event_hash, action_kind, action_code, outcome, "
-            "reason_code, canonical_event FROM audit_events "
-            "ORDER BY chain_kind, chain_identity, sequence"
-        ).fetchall()
-    except StoreError as error:
-        raise VerificationError("audit_event_invalid") from error
-    parsed: list[_ParsedAudit] = []
-    event_ids: set[str] = set()
-    for row in rows:
-        if len(row) != 12 or type(row[11]) is not bytes:
-            raise VerificationError("audit_event_invalid")
-        try:
-            event = parse_canonical_audit_bytes(row[11])
-            canonical = canonical_audit_bytes(event)
-            event_hash = hash_audit_event(event)
-        except AuditValueError as error:
-            raise VerificationError("audit_event_invalid") from error
-        event_id = str(event.event_id)
-        if event_id in event_ids:
-            raise VerificationError("audit_event_invalid")
-        event_ids.add(event_id)
-        parsed.append(
-            _ParsedAudit(
-                row=row,
-                event=event,
-                canonical=canonical,
-                event_hash=event_hash,
-            )
-        )
+    """Every event, a page at a time: its bytes and identity, its row, its
+    scope rows, then its place in the chain. Of each event only its identity
+    is kept, to find a second one, its actor's credential, once for all events,
+    and the event itself if ``_judged_later``.
 
-    for item in parsed:
-        event = item.event
-        draft = event.draft
-        projection = (
-            draft.chain_kind.value,
-            draft.chain_identity,
-            event.sequence,
-            str(event.event_id),
-            canonical_timestamp(event.recorded_at),
-            event.previous_hash,
-            item.event_hash,
-            draft.action_kind.value,
-            draft.action_code,
-            draft.outcome.value,
-            draft.reason_code,
-            item.canonical,
-        )
-        if item.row != projection:
-            raise VerificationError("audit_projection_invalid")
-
-    if verify_scope_index:
-        for item in parsed:
-            _verify_scope_projection(connection, item.event)
-
+    Each check goes before the next one for the whole history, not only for a
+    page. So a finding of any but the first waits until every event has been
+    read, or a read did not finish, and meanwhile only the checks before it go
+    on."""
+    event_ids: set[int] = set()
     events: dict[str, AuditEvent] = {}
+    credentials: set[UUID] = set()
     heads: dict[tuple[str, str], tuple[int, bytes]] = {}
-    for item in parsed:
-        event = item.event
-        draft = event.draft
-        chain = (draft.chain_kind.value, draft.chain_identity)
-        prior_sequence, prior_hash = heads.get(chain, (0, ZERO_HASH))
-        if event.sequence != prior_sequence + 1 or event.previous_hash != prior_hash:
-            raise VerificationError("audit_chain_invalid")
-        events[str(event.event_id)] = event
-        heads[chain] = (event.sequence, item.event_hash)
-    return _VerifiedAudit(events=events, heads=heads)
+    held: dict[Any, Any] = {}
+    waiting: str | None = None
+    with _found_first(lambda: waiting):
+        for page in _pages(
+            connection, "audit_events", _audit_page, _audit_key, "audit_event_invalid"
+        ):
+            parsed = [_parsed_audit(row, event_ids) for row in page]
+            if waiting == "audit_projection_invalid":
+                continue
+            if not all(map(_projected, parsed)):
+                waiting = "audit_projection_invalid"
+                continue
+            if waiting == "scope_index_invalid":
+                continue
+            if verify_scope_index and not all(
+                _scope_projected(connection, item.event) for item in parsed
+            ):
+                waiting = "scope_index_invalid"
+                continue
+            if waiting is not None:
+                continue
+            for item in parsed:
+                event = item.event
+                draft = event.draft
+                chain = (draft.chain_kind.value, draft.chain_identity)
+                prior_sequence, prior_hash = heads.get(chain, (0, ZERO_HASH))
+                if (
+                    event.sequence != prior_sequence + 1
+                    or event.previous_hash != prior_hash
+                ):
+                    waiting = "audit_chain_invalid"
+                    break
+                heads[chain] = (event.sequence, item.event_hash)
+                if draft.credential_verifier_id is not None:
+                    credentials.add(draft.credential_verifier_id)
+                if _judged_later(draft):
+                    events[str(event.event_id)] = _held_once(event, held)
+    if waiting is not None:
+        raise VerificationError(waiting)
+    return _VerifiedAudit(
+        events=events,
+        credentials=credentials,
+        heads=heads,
+        event_count=len(event_ids),
+    )
 
 
-def _verify_scope_projection(
+def _scope_projected(
     connection: StoreConnection,
     event: AuditEvent,
-) -> None:
+) -> bool:
     draft = event.draft
     try:
         actual = connection.execute(
@@ -788,9 +962,8 @@ def _verify_scope_projection(
             (draft.chain_kind.value, draft.chain_identity, event.sequence),
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("scope_index_invalid") from error
-    if actual != _scope_rows(event):
-        raise VerificationError("scope_index_invalid")
+        raise _custody_failure(error, "scope_index_invalid") from error
+    return actual == _scope_rows(event)
 
 
 def _scope_rows(event: AuditEvent) -> list[tuple[str, int, str | None, str | None]]:
@@ -831,7 +1004,7 @@ def _verify_heads(
             "FROM audit_heads ORDER BY chain_kind, chain_identity"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("audit_head_invalid") from error
+        raise _custody_failure(error, "audit_head_invalid") from error
     expected_chains = {("instance", str(instance_id))}
     expected_chains.update(("realm", realm) for realm in realms)
     if {(row[0], row[1]) for row in rows} != expected_chains:
@@ -845,26 +1018,98 @@ def _verify_heads(
     return rows
 
 
+def _pages(
+    connection: StoreConnection,
+    table: str,
+    read_page: Callable[[StoreConnection, Any], list[Any]],
+    key: Callable[[Any], object],
+    code: str | None,
+    *,
+    unread: str | None = None,
+) -> Iterator[list[Any]]:
+    """The pages of ``table`` that ``read_page`` gives, one held at a time. A
+    read that fails is ``_custody_failure`` with ``code``, or without one goes
+    on to the caller as it is. Pages that miss a row are ``unread``, or without
+    that the same."""
+    try:
+        yield from keyed_pages(
+            partial(read_page, connection),
+            key,
+            partial(row_count, connection, table),
+        )
+    except StoreError as error:
+        found = unread if isinstance(error, RowsUnread) and unread else code
+        if found is None:
+            raise
+        raise _custody_failure(error, found) from error
+
+
+def _paged(
+    connection: StoreConnection,
+    table: str,
+    read_page: Callable[[StoreConnection, Any], list[Any]],
+    code: str | None,
+    key: int = 0,
+    *,
+    unread: str | None = None,
+) -> Iterator[Any]:
+    """The rows of ``_pages``, in the order of their key, which is column
+    ``key``."""
+    for page in _pages(
+        connection, table, read_page, lambda row: row[key], code, unread=unread
+    ):
+        yield from page
+
+
+def _idempotency_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT principal_id, operation, idempotency_key, command_digest, "
+            "result_schema, result_bytes, result_digest, mutation_id, "
+            "original_event_id, created_at "
+            "FROM idempotency_records ORDER BY mutation_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT principal_id, operation, idempotency_key, command_digest, "
+        "result_schema, result_bytes, result_digest, mutation_id, "
+        "original_event_id, created_at "
+        "FROM idempotency_records WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _verify_committed_once(events: dict[str, AuditEvent]) -> None:
+    """The mutation that an event commits for an action of ``_RESULT_SCHEMAS``
+    is named as its own by no other event, whatever that one's action: every
+    writer gives each mutation a new identity and one event. A replay names it
+    in ``replay_of_mutation_id``."""
+    named = Counter(event.draft.mutation_id for event in events.values())
+    if any(
+        named[event.draft.mutation_id] > 1
+        for event in events.values()
+        if event.draft.action_code in _RESULT_SCHEMAS
+        and _commits(event.draft, event.draft.action_code)
+    ):
+        raise VerificationError("idempotency_invalid")
+
+
 def _verify_idempotency(
     connection: StoreConnection,
     events: dict[str, AuditEvent],
     descriptor_evidence: dict[str, str],
     receipted: set[tuple[str, str, str, str]],
     results: dict[str, StoredResult],
+    administered: set[tuple[str, str]],
 ) -> int:
     """Fills ``descriptor_evidence``, ``receipted`` with what each
     committed ``invalidate`` and its stored result say of a row: the fact,
-    the realm, the principal and the time, and ``results`` with what a
-    custody digest covers of each stored result, by its mutation."""
-    try:
-        rows = connection.execute(
-            "SELECT principal_id, operation, idempotency_key, command_digest, "
-            "result_schema, result_bytes, result_digest, mutation_id, "
-            "original_event_id, created_at FROM idempotency_records "
-            "ORDER BY principal_id, operation, idempotency_key"
-        ).fetchall()
-    except StoreError as error:
-        raise VerificationError("idempotency_invalid") from error
+    the realm, the principal and the time, ``results`` with what a
+    custody digest covers of each stored result, by its mutation, and
+    ``administered`` with the action and the identity of each row that a
+    command of ``_ADMINISTERED`` inserted."""
+    _verify_committed_once(events)
+    count = 0
     parents: list[tuple[dict[str, Any], AuditEvent]] = []
     children: dict[tuple[str, str], tuple[bytes, bytes, AuditEvent]] = {}
     # Every correction a superseding ingest recorded names that ingest in its
@@ -872,11 +1117,24 @@ def _verify_idempotency(
     # stored receipt answer for all of them: a receipt edited to drop one, or
     # to drop the list, leaves a linked event that nothing claims.
     linked: dict[str, int] = {}
-    for candidate in events.values():
+    # Every ingest commits its event and its stored result together, and no
+    # release removes one, so an event without its record is a deletion:
+    # descriptor evidence that went with the record would leave no trace.
+    unrecorded: set[str] = set()
+    for event_id, candidate in events.items():
         parent_id = candidate.draft.parent_mutation_id
         if parent_id is not None:
             linked[str(parent_id)] = linked.get(str(parent_id), 0) + 1
-    for row in rows:
+        if _commits(candidate.draft, "ingest"):
+            unrecorded.add(event_id)
+    for row in _paged(
+        connection,
+        "idempotency_records",
+        _idempotency_page,
+        "idempotency_invalid",
+        key=7,
+    ):
+        count += 1
         if len(row) != 10:
             raise VerificationError("idempotency_invalid")
         (
@@ -917,6 +1175,12 @@ def _verify_idempotency(
             or created_at != canonical_timestamp(event.recorded_at)
         ):
             raise VerificationError("idempotency_invalid")
+        if (
+            draft.action_code in _RESULT_SCHEMAS
+            and result_schema != _RESULT_SCHEMAS[draft.action_code]
+        ):
+            raise VerificationError("idempotency_invalid")
+        unrecorded.discard(cast(str, original_event_id))
         results[mutation_id] = StoredResult(operation, result_schema, result_digest)
         # Proposal recorded results use a flat receipt. Their independent
         # verifier checks the complete canonical result and actual command.
@@ -939,6 +1203,17 @@ def _verify_idempotency(
                     descriptor_evidence,
                 )
             # By the event, for the same reason.
+            named = _ADMINISTERED.get(draft.action_code)
+            if named is not None:
+                if not isinstance(result, dict) or not _canonical_uuid(
+                    result.get(named)
+                ):
+                    raise VerificationError("idempotency_invalid")
+                entry = (draft.action_code, result[named])
+                # Each inserted a row of its own, so no two name one.
+                if entry in administered:
+                    raise VerificationError("idempotency_invalid")
+                administered.add(entry)
             if _commits(draft, "invalidate"):
                 if not isinstance(result, dict) or not _canonical_timestamp(
                     result.get("invalidated_at")
@@ -961,26 +1236,53 @@ def _verify_idempotency(
             elif (
                 operation == "invalidate"
                 and result_schema == "cairn.authority.invalidation/v1"
+                # A superseding ingest accepts no child that does not name it.
+                and draft.parent_mutation_id is not None
             ):
                 children[principal_id, idempotency_key] = (
                     command_digest,
                     result_bytes,
                     event,
                 )
-    # Every ingest commits its event and its stored result together, and no
-    # release removes one, so an event without its record is a deletion:
-    # descriptor evidence that went with the record would leave no trace.
-    recorded = {cast(str, row[8]) for row in rows}
-    for event_id, event in events.items():
-        if _commits(event.draft, "ingest") and event_id not in recorded:
-            raise VerificationError("idempotency_invalid")
+    if unrecorded:
+        raise VerificationError("idempotency_invalid")
     for result, parent in parents:
         _verify_superseding_result(connection, result, parent, children)
         if linked.pop(str(parent.draft.mutation_id), 0) != len(result["supersessions"]):
             raise VerificationError("idempotency_invalid")
     if linked:
         raise VerificationError("idempotency_invalid")
-    return len(rows)
+    return count
+
+
+def _verify_results_kept(
+    events: dict[str, AuditEvent], results: dict[str, StoredResult]
+) -> None:
+    """Every mutation that an event names, as its own or as the one it
+    replays, has its stored result, under the event's action, and one event of
+    its own. No event names both: a replay commits nothing. One function writes
+    the event and the result of every mutation, in one transaction, and no
+    release removes either. An accepted proposal alone has a result under
+    another name than its event's action."""
+    mutations = 0
+    for event in events.values():
+        draft = event.draft
+        mutation_id = draft.mutation_id or draft.replay_of_mutation_id
+        if mutation_id is None:
+            continue
+        if None not in (draft.mutation_id, draft.replay_of_mutation_id):
+            raise VerificationError("idempotency_invalid")
+        mutations += draft.mutation_id is not None
+        result = results.get(str(mutation_id))
+        if result is None or (
+            result.operation != draft.action_code
+            and (draft.action_code, result.operation)
+            != ("promote", "memory-proposal-accept")
+        ):
+            raise VerificationError("idempotency_invalid")
+    # Every stored result agrees with an event, so a surplus is a second one.
+    if mutations != len(results):
+        raise VerificationError("idempotency_invalid")
 
 
 def _verify_superseding_result(
@@ -1094,7 +1396,7 @@ def _verify_superseding_command(
                 (target,),
             ).fetchone()
         except StoreError as error:
-            raise VerificationError("idempotency_invalid") from error
+            raise _custody_failure(error, "idempotency_invalid") from error
         if row is None or (row[0], row[1], row[3]) != (
             replacement,
             principal_id,
@@ -1117,7 +1419,7 @@ def _verify_superseding_command(
             (replacement,),
         ).fetchone()
     except StoreError as error:
-        raise VerificationError("idempotency_invalid") from error
+        raise _custody_failure(error, "idempotency_invalid") from error
     if fact is None or fact[3] != invalidated_at:
         raise VerificationError("idempotency_invalid")
     if (
@@ -1154,12 +1456,43 @@ def _verify_result_bytes(
     return document
 
 
-def _verify_authority(connection: StoreConnection) -> tuple[int, int, int]:
+def _verify_authority(
+    connection: StoreConnection,
+    events: dict[str, AuditEvent],
+    administered: set[tuple[str, str]],
+    used: Collection[UUID],
+) -> tuple[int, int, int]:
     principals = _verify_principals(connection)
     credentials = _verify_credentials(connection)
     grants = _verify_grants(connection, principals)
-    _verify_credential_revocations(connection, credentials)
-    _verify_grant_revocations(connection, grants)
+    revoked_credentials = _verify_credential_revocations(connection, credentials)
+    revoked_grants = _verify_grant_revocations(connection, grants)
+    # Last, so a row's own fault is reported before a row that is gone. Every
+    # command inserts its row with its event, and no release deletes one: a
+    # revocation that is gone would restore what it revoked. An event names the
+    # credential of its actor, who had authenticated with it: that of a
+    # bootstrap or a recovery is named nowhere before it is used.
+    held: dict[str, Collection[str]] = {
+        "create-principal": principals,
+        "issue-credential": credentials,
+        "revoke-credential": revoked_credentials,
+    }
+    if any(identity not in held[action] for action, identity in administered):
+        raise VerificationError("authority_row_missing")
+    if any(str(credential_id) not in credentials for credential_id in used):
+        raise VerificationError("authority_row_missing")
+    for event in events.values():
+        draft = event.draft
+        if draft.outcome != Outcome.ALLOW or draft.replay_of_mutation_id is not None:
+            continue
+        if draft.action_code in _GRANTING:
+            kept: Collection[str] = grants
+        elif draft.action_code == "revoke-grant":
+            kept = revoked_grants
+        else:
+            continue
+        if any(str(grant_id) not in kept for grant_id in draft.affected_grant_ids):
+            raise VerificationError("authority_row_missing")
     return len(principals), len(credentials), len(grants)
 
 
@@ -1170,7 +1503,7 @@ def _verify_principals(connection: StoreConnection) -> dict[str, str]:
             "ORDER BY principal_id"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("authority_value_invalid") from error
+        raise _custody_failure(error, "authority_value_invalid") from error
     principals: dict[str, str] = {}
     for principal_id, kind, label, created_at in rows:
         if (
@@ -1211,7 +1544,7 @@ def _verify_credentials(connection: StoreConnection) -> dict[str, str]:
             "FROM credentials ORDER BY credential_id"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("authority_value_invalid") from error
+        raise _custody_failure(error, "authority_value_invalid") from error
     credentials: dict[str, str] = {}
     for credential_id, principal_id, verifier, created_at, expires_at in rows:
         if type(verifier) is not bytes or len(verifier) != 32:
@@ -1251,7 +1584,7 @@ def _verify_grants(
             "issued_by, expires_at, created_at FROM grants ORDER BY grant_id"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("authority_value_invalid") from error
+        raise _custody_failure(error, "authority_value_invalid") from error
     grants: dict[str, str] = {}
     for (
         grant_id,
@@ -1325,36 +1658,38 @@ def _outside_set(values: list[str], allowed: tuple[str, ...]) -> bool:
 
 def _verify_credential_revocations(
     connection: StoreConnection, credentials: dict[str, str]
-) -> None:
+) -> set[str]:
     try:
         rows = connection.execute(
             "SELECT credential_id, revoked_at FROM credential_revocations"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("authority_value_invalid") from error
+        raise _custody_failure(error, "authority_value_invalid") from error
     for credential_id, revoked_at in rows:
         if not _canonical_timestamp(revoked_at):
             raise VerificationError("authority_value_invalid")
         created_at = credentials.get(cast(str, credential_id))
         if created_at is not None and cast(str, revoked_at) < created_at:
             raise VerificationError("authority_revocation_inconsistent")
+    return {cast(str, row[0]) for row in rows}
 
 
 def _verify_grant_revocations(
     connection: StoreConnection, grants: dict[str, str]
-) -> None:
+) -> set[str]:
     try:
         rows = connection.execute(
             "SELECT grant_id, revoked_at FROM grant_revocations"
         ).fetchall()
     except StoreError as error:
-        raise VerificationError("authority_value_invalid") from error
+        raise _custody_failure(error, "authority_value_invalid") from error
     for grant_id, revoked_at in rows:
         if not _canonical_timestamp(revoked_at):
             raise VerificationError("authority_value_invalid")
         created_at = grants.get(cast(str, grant_id))
         if created_at is not None and cast(str, revoked_at) < created_at:
             raise VerificationError("authority_revocation_inconsistent")
+    return {cast(str, row[0]) for row in rows}
 
 
 def _verify_custody(
@@ -1388,9 +1723,7 @@ def _verify_custody(
     assertions, authors = _verify_assertions(connection)
     evidence = _verify_evidence_records(connection, assertions)
     facts = _verify_facts(connection, assertions, authors, evidence)
-    invalidations, supersession = _verify_invalidations(
-        connection, facts, events, receipted
-    )
+    replaced_by = _verify_invalidations(connection, facts, events, receipted)
     _verify_descriptors(connection, facts, descriptor_evidence)
     _verify_derived_descriptors(connection, facts, events)
     mutations = _audit_mutation_ids(events)
@@ -1402,11 +1735,13 @@ def _verify_custody(
     projection_outbox_depth = _verify_projection_outbox(connection, mutations)
     # Last, so a row's own fault is reported before its accounting.
     _verify_facts_accounted(facts, events)
+    _verify_assertions_accounted(assertions, facts)
     return _CustodyInventory(
         assertion_count=len(assertions),
         fact_count=len(facts),
-        invalidation_count=invalidations,
-        supersession=supersession,
+        kept=_custody_kept(events, assertions, facts, evidence, replaced_by),
+        invalidation_count=len(replaced_by),
+        supersession=supersession_check(replaced_by),
         evidence_count=len(evidence),
         evidence_outbox_depth=outbox_depth,
         projection_outbox_depth=projection_outbox_depth,
@@ -1429,19 +1764,28 @@ def _audit_mutation_ids(events: dict[str, AuditEvent]) -> set[str]:
     }
 
 
+def _assertion_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            f"SELECT assertion_id, realm_id, {connection.octets('scope_segments')}, "
+            "classification, source_type, principal_id, observed_at, "
+            f"{connection.octets('metadata')}, recorded_at "
+            "FROM assertions ORDER BY assertion_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        f"SELECT assertion_id, realm_id, {connection.octets('scope_segments')}, "
+        "classification, source_type, principal_id, observed_at, "
+        f"{connection.octets('metadata')}, recorded_at "
+        "FROM assertions WHERE assertion_id > ? ORDER BY assertion_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
 def _verify_assertions(
     connection: StoreConnection,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Each assertion's realm, and its principal."""
-    try:
-        rows = connection.execute(
-            f"SELECT assertion_id, realm_id, {connection.octets('scope_segments')}, "
-            "classification, source_type, principal_id, observed_at, "
-            f"{connection.octets('metadata')}, recorded_at FROM assertions "
-            "ORDER BY assertion_id"
-        ).fetchall()
-    except StoreError as error:
-        raise VerificationError("custody_value_invalid") from error
     assertions: dict[str, str] = {}
     authors: dict[str, str] = {}
     for (
@@ -1454,7 +1798,7 @@ def _verify_assertions(
         observed_at,
         metadata,
         recorded_at,
-    ) in rows:
+    ) in _paged(connection, "assertions", _assertion_page, "custody_value_invalid"):
         _verify_scope_segments(scope_segments)
         if metadata is not None and not _canonical_json_column(metadata):
             raise VerificationError("custody_json_not_canonical")
@@ -1475,18 +1819,27 @@ def _verify_assertions(
     return assertions, authors
 
 
-def _verify_evidence_records(
-    connection: StoreConnection, assertions: dict[str, str]
-) -> dict[str, _StoredEvidence]:
-    try:
-        rows = connection.execute(
+def _evidence_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
             f"SELECT evidence_id, realm_id, {connection.octets('scope_segments')}, "
             "classification, payload_digest, assertion_id, payload_length, "
             f"{connection.octet_length('external_uri')}, recorded_at "
-            "FROM evidence_records ORDER BY evidence_id"
+            "FROM evidence_records ORDER BY evidence_id LIMIT ?",
+            (_PAGE_ROWS,),
         ).fetchall()
-    except StoreError as error:
-        raise VerificationError("custody_value_invalid") from error
+    return connection.execute(
+        f"SELECT evidence_id, realm_id, {connection.octets('scope_segments')}, "
+        "classification, payload_digest, assertion_id, payload_length, "
+        f"{connection.octet_length('external_uri')}, recorded_at "
+        "FROM evidence_records WHERE evidence_id > ? ORDER BY evidence_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _verify_evidence_records(
+    connection: StoreConnection, assertions: dict[str, str]
+) -> dict[str, _StoredEvidence]:
     evidence: dict[str, _StoredEvidence] = {}
     for (
         evidence_id,
@@ -1498,7 +1851,9 @@ def _verify_evidence_records(
         payload_length,
         uri_length,
         recorded_at,
-    ) in rows:
+    ) in _paged(
+        connection, "evidence_records", _evidence_page, "custody_value_invalid"
+    ):
         _verify_scope_segments(scope_segments)
         # The URI itself is never read, only its octet length: it is not the
         # verifier's to disclose, and length() answers the only question this
@@ -1534,21 +1889,30 @@ def _verify_evidence_records(
     return evidence
 
 
+def _fact_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            f"SELECT fact_id, realm_id, {connection.octets('scope_segments')}, "
+            f"{connection.octet_length('body')}, trust, classification, assertion_id, "
+            "derived_from, promoted_by, evidence_id, valid_from, valid_to, "
+            "recorded_at FROM facts ORDER BY fact_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        f"SELECT fact_id, realm_id, {connection.octets('scope_segments')}, "
+        f"{connection.octet_length('body')}, trust, classification, assertion_id, "
+        "derived_from, promoted_by, evidence_id, valid_from, valid_to, "
+        "recorded_at FROM facts WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
 def _verify_facts(
     connection: StoreConnection,
     assertions: dict[str, str],
     authors: dict[str, str],
     evidence: dict[str, _StoredEvidence],
 ) -> dict[str, _StoredFact]:
-    try:
-        rows = connection.execute(
-            f"SELECT fact_id, realm_id, {connection.octets('scope_segments')}, "
-            f"{connection.octet_length('body')}, trust, classification, assertion_id, "
-            "derived_from, promoted_by, evidence_id, valid_from, valid_to, "
-            "recorded_at FROM facts ORDER BY fact_id"
-        ).fetchall()
-    except StoreError as error:
-        raise VerificationError("custody_value_invalid") from error
     facts: dict[str, _StoredFact] = {}
     lineage: list[tuple[str, str]] = []
     for (
@@ -1565,7 +1929,7 @@ def _verify_facts(
         valid_from,
         valid_to,
         recorded_at,
-    ) in rows:
+    ) in _paged(connection, "facts", _fact_page, "custody_value_invalid"):
         _verify_scope_segments(scope_segments)
         # The body is never selected, only measured: verification must not
         # handle fact bodies. ``_unreadable_texts`` judges its encoding.
@@ -1638,32 +2002,86 @@ def _verify_facts_accounted(
     event of that action on the fact's realm chain, in the same transaction,
     naming the fact and its principal. The provenance says which action to
     expect, because the first promotions named their source facts too. An
-    ingest's event also names the one assertion it wrote, which every fact of
-    it points at. What the row says beyond that is the custody digest's
+    ingest's event also names the assertion it wrote, that one alone, which
+    every fact of it points at. What the row says beyond that is the custody digest's
     (``_verify_custody_digests``), which only a version-three event carries.
     """
-    accounted = {
-        action_code: _audited_facts(events, action_code)
-        for action_code in ("ingest", "promote")
-    }
-    asserted = {
-        (str(fact_id), str(assertion_id), draft.chain_identity, str(draft.principal_id))
+    accounted: set[str] = set()
+    for event in events.values():
+        draft = event.draft
+        for fact_id in map(str, draft.affected_fact_ids):
+            fact = facts.get(fact_id)
+            if (
+                fact is not None
+                and _commits(draft, fact.action_code)
+                and draft.principal_id is not None
+                and (draft.chain_identity, str(draft.principal_id))
+                == (fact.realm_id, fact.principal_id)
+                # One event must say all of it: two that each say a part do
+                # not add up.
+                and (
+                    fact.assertion_id is None
+                    or [fact.assertion_id]
+                    == [str(id_) for id_ in draft.affected_assertion_ids]
+                )
+            ):
+                accounted.add(fact_id)
+    if len(accounted) != len(facts):
+        raise VerificationError("custody_fact_unaccounted")
+
+
+def _verify_assertions_accounted(
+    assertions: dict[str, str], facts: dict[str, _StoredFact]
+) -> None:
+    """Every assertion has a fact that points at it. An ingest writes one
+    assertion and at least one fact of it, and ``_verify_facts_accounted`` has
+    tied each fact, with its assertion, to a committed ingest that names no
+    other assertion. An assertion without a fact is one that no ingest wrote,
+    whatever an event says of it."""
+    if not assertions.keys() <= {fact.assertion_id for fact in facts.values()}:
+        raise VerificationError("custody_assertion_unaccounted")
+
+
+def _custody_kept(
+    events: dict[str, AuditEvent],
+    assertions: Collection[str],
+    facts: Collection[str],
+    evidence: Collection[str],
+    invalidated: Collection[str],
+) -> bool:
+    """Whether every row that a committed write's event names is there: it was
+    written with the event, and no release deletes one. A fact whose
+    invalidation is gone would be served again."""
+    return all(
+        str(identity) in rows
         for event in events.values()
-        if _commits(draft := event.draft, "ingest")
-        for assertion_id in draft.affected_assertion_ids
-        for fact_id in draft.affected_fact_ids
-    }
-    for fact_id, fact in facts.items():
-        if (fact.realm_id, fact.principal_id) not in accounted[fact.action_code].get(
-            fact_id, ()
-        ):
-            raise VerificationError("custody_fact_unaccounted")
-        # One event must say all of it: two that each say a part do not add up.
-        if fact.assertion_id is not None and (
-            (fact_id, fact.assertion_id, fact.realm_id, fact.principal_id)
-            not in asserted
-        ):
-            raise VerificationError("custody_fact_unaccounted")
+        if commits_custody(event.draft)
+        for identities, rows in (
+            (event.draft.affected_assertion_ids, assertions),
+            (event.draft.affected_evidence_ids, evidence),
+            (
+                event.draft.affected_fact_ids,
+                invalidated if event.draft.action_code == "invalidate" else facts,
+            ),
+        )
+        for identity in identities
+    )
+
+
+def _invalidation_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT fact_id, invalidated_at, principal_id, superseded_by, "
+            f"{connection.octet_length('reason')} "
+            "FROM fact_invalidations ORDER BY fact_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT fact_id, invalidated_at, principal_id, superseded_by, "
+        f"{connection.octet_length('reason')} "
+        "FROM fact_invalidations WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
 
 
 def _verify_invalidations(
@@ -1671,26 +2089,24 @@ def _verify_invalidations(
     facts: dict[str, _StoredFact],
     events: dict[str, AuditEvent],
     receipted: set[tuple[str, str, str, str]],
-) -> tuple[int, SupersessionCheck]:
-    try:
-        rows = connection.execute(
-            "SELECT fact_id, invalidated_at, principal_id, superseded_by, "
-            f"{connection.octet_length('reason')} FROM fact_invalidations ORDER BY fact_id"
-        ).fetchall()
-    except StoreError as error:
-        raise VerificationError("custody_value_invalid") from error
+) -> dict[str, str | None]:
+    """Each invalidated fact, and the fact that replaced it."""
     # Retrieval suppresses a fact for its row here alone, so every row has to
     # be one an audited correction wrote: a standalone invalidate, a
     # ``correct``, or a superseding ``remember``'s child, all of which record
     # an ``invalidate`` naming the fact and the row's principal.
     accounted = _audited_facts(events, "invalidate")
-    for fact_id, invalidated_at, principal_id, superseded_by, reason_length in rows:
+    replaced_by: dict[str, str | None] = {}
+    for fact_id, invalidated_at, principal_id, superseded_by, reason_length in _paged(
+        connection, "fact_invalidations", _invalidation_page, "custody_value_invalid"
+    ):
         if (
             not _canonical_uuid(principal_id)
             or not _canonical_timestamp(invalidated_at)
             or not 1 <= cast(int, reason_length) <= 4096
         ):
             raise VerificationError("custody_value_invalid")
+        replaced_by[cast(str, fact_id)] = cast("str | None", superseded_by)
         fact = facts.get(cast(str, fact_id))
         if fact is None:
             continue
@@ -1712,9 +2128,7 @@ def _verify_invalidations(
         # version-three event covers both.
         if (fact_id, fact.realm_id, principal_id, invalidated_at) not in receipted:
             raise VerificationError("custody_invalidation_unaccounted")
-    return len(rows), supersession_check(
-        {cast(str, row[0]): cast("str | None", row[3]) for row in rows}
-    )
+    return replaced_by
 
 
 def _verify_custody_present(events: dict[str, AuditEvent]) -> CustodyCoverage:
@@ -1928,11 +2342,12 @@ def _reasons_valid(connection: StoreConnection, keys: Sequence[str]) -> list[Any
     ).fetchall()
 
 
-def _hash_page(connection: StoreConnection, text: str, after: str) -> list[Any]:
+def _hash_page(connection: StoreConnection, text: str, after: str | None) -> list[Any]:
     return connection.execute(
         "SELECT fact_id, sha256 FROM text_hashes "
         "WHERE text = ? AND fact_id > ? ORDER BY fact_id LIMIT ?",
-        (text, after, _PAGE_ROWS),
+        # "" sorts before every fact_id.
+        (text, after or "", _PAGE_ROWS),
     ).fetchall()
 
 
@@ -1941,70 +2356,128 @@ def _verify_text_hashes(
 ) -> None:
     """``cairn.text_hashes`` holds the hash of each text in ``proven``, which
     this consumes, and no other row: one that no custody digest covers proves
-    nothing, and stops the write that would add the row for its text."""
+    nothing, and stops the write that would add the row for its text. The
+    faults, which name their rows, go before a read that failed after them, and
+    are then those found until it, and before a row that the pages miss, which
+    is ``custody_value_invalid``."""
     faults: list[tuple[str, str, TextHashFault]] = []
-    for text in ("body", "reason"):
-        # Sorts before every fact_id.
-        after = ""
-        while True:
-            try:
-                page = _hash_page(connection, text, after)
-            except StoreError as error:
-                raise _custody_failure(error, "custody_value_invalid") from error
-            if not page:
-                break
-            for fact_id, sha256 in page:
-                expected = proven.pop((fact_id, text), None)
-                if expected is None:
-                    faults.append((fact_id, text, "uncovered"))
-                elif sha256 != expected:
-                    faults.append((fact_id, text, "wrong"))
-            after = cast(str, page[-1][0])
-    faults.extend((fact_id, text, "missing") for fact_id, text in proven)
+    read = 0
+    try:
+        for text in ("body", "reason"):
+            for page in uncounted_pages(
+                partial(_hash_page, connection, text), lambda row: cast(str, row[0])
+            ):
+                read += len(page)
+                for fact_id, sha256 in page:
+                    expected = proven.pop((fact_id, text), None)
+                    if expected is None:
+                        faults.append((fact_id, text, "uncovered"))
+                    elif sha256 != expected:
+                        faults.append((fact_id, text, "wrong"))
+        faults.extend((fact_id, text, "missing") for fact_id, text in proven)
+        held = read if faults else row_count(connection, "text_hashes")
+    except StoreError as error:
+        if not faults:
+            raise _custody_failure(error, "custody_value_invalid") from error
     if faults:
         raise TextHashError(tuple(sorted(faults)))
+    if read != held:
+        raise VerificationError("custody_value_invalid")
 
 
-def _body_page(connection: StoreConnection, after: str) -> list[Any]:
+def _body_page(connection: StoreConnection, after: str | None) -> list[Any]:
     return connection.execute(
         "SELECT fact_id, encode(body, 'hex') ~ ? FROM facts "
         "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
-        (UTF8_HEX, after, _PAGE_ROWS),
+        # "" sorts before every fact_id, which custody has found canonical.
+        (UTF8_HEX, after or "", _PAGE_ROWS),
     ).fetchall()
 
 
-def _reason_page(connection: StoreConnection, after: str) -> list[Any]:
+def _reason_page(connection: StoreConnection, after: str | None) -> list[Any]:
     return connection.execute(
         "SELECT fact_id, encode(reason, 'hex') ~ ? FROM fact_invalidations "
         "WHERE fact_id > ? ORDER BY fact_id LIMIT ?",
-        (UTF8_HEX, after, _PAGE_ROWS),
+        # "" sorts before every fact_id, which custody has found canonical.
+        (UTF8_HEX, after or "", _PAGE_ROWS),
     ).fetchall()
 
 
-def _unreadable_texts(connection: StoreConnection) -> UnreadableTexts:
-    """The fact bodies and invalidation reasons that are not valid UTF-8.
-    The server judges each value and only keys and verdicts cross, so no
-    text leaves the database."""
-    found: list[list[str]] = []
-    for read_page in (_body_page, _reason_page):
-        keys: list[str] = []
-        found.append(keys)
-        # Sorts before every fact_id, which custody has found canonical.
-        after = ""
-        while True:
-            try:
-                page = read_page(connection, after)
-            except StoreError as error:
-                raise _custody_failure(error, "custody_value_invalid") from error
-            if not page:
-                break
-            # The store gives a boolean as 1 or 0.
-            keys.extend(cast(str, key) for key, valid in page if valid != 1)
-            after = cast(str, page[-1][0])
-    bodies, reasons = found
+# A row whose reason belongs to no fact: its table, and the columns that name it.
+type _OtherReason = tuple[str, tuple[tuple[str, str], ...]]
+
+
+def _other_reasons(connection: StoreConnection) -> Iterator[_OtherReason]:
+    """The reasons that belong to no fact and are not valid UTF-8, each by its
+    table and what names its row. The checks of these tables have read the
+    same rows, reasons and all."""
+    try:
+        for table, read_page in (
+            ("memory_disagreements", _disagreement_page),
+            ("memory_resolutions", _resolution_page),
+        ):
+            for row in _paged(connection, table, read_page, "custody_value_invalid"):
+                if UNDECODABLE_TEXT in row:
+                    yield table, (("relationship_id", cast(str, row[0])),)
+        for table, names in (
+            ("memory_proposals", ("proposal_id",)),
+            ("memory_proposal_decisions", ("proposal_id",)),
+            ("memory_session_abandonments", ("session_id", "turn_id")),
+        ):
+            for page in table_pages(connection, table):
+                for named in page:
+                    if named["reason"] is UNDECODABLE_TEXT:
+                        yield table, tuple((name, named[name]) for name in names)
+    except StoreError as error:
+        raise _custody_failure(error, "custody_value_invalid") from error
+
+
+def _unreadable_texts(connection: StoreConnection, refuse: bool) -> UnreadableTexts:
+    """The stored texts that are not valid UTF-8. The server judges each fact
+    body and invalidation reason and only keys and verdicts cross, so none of
+    those leaves the database. With ``refuse``, those found go before a later
+    read that did not finish, and are then the ones found until it; without it
+    the caller accepts such texts, so the check has to be whole."""
+    bodies: list[str] = []
+    reasons: list[str] = []
+    others: list[_OtherReason] = []
+    try:
+        for table, read_page, keys in (
+            ("facts", _body_page, bodies),
+            ("fact_invalidations", _reason_page, reasons),
+        ):
+            for key, valid in _paged(
+                connection, table, read_page, "custody_value_invalid"
+            ):
+                # The store gives a boolean as 1 or 0.
+                if valid != 1:
+                    keys.append(cast(str, key))
+        for other in _other_reasons(connection):
+            others.append(other)
+    except VerificationError as error:
+        if not (
+            refuse
+            and (bodies or reasons or others)
+            and error.code == "catalogue_unavailable"
+        ):
+            raise
+        raise UnreadableTextError(_named_texts(bodies, reasons, others)) from error
+    return _named_texts(bodies, reasons, others)
+
+
+def _named_texts(
+    bodies: list[str],
+    reasons: list[str],
+    others: list[_OtherReason],
+) -> UnreadableTexts:
     facts = sorted({*bodies, *reasons})
     return UnreadableTexts(
-        len(bodies), len(reasons), len(facts), tuple(facts[:UNREADABLE_NAMED])
+        len(bodies),
+        len(reasons),
+        len(facts),
+        tuple(facts[:UNREADABLE_NAMED]),
+        len(others),
+        tuple(sorted(others)[:UNREADABLE_NAMED]),
     )
 
 
@@ -2157,13 +2630,13 @@ def _verify_descriptors(
     finds that (``_verify_custody_digests``)."""
     pending = dict(evidence)
     after: object = None
-    while True:
-        try:
-            page = _descriptor_page(connection, after)
-        except StoreError as error:
-            raise _custody_failure(error, "custody_value_invalid") from error
-        if not page:
-            break
+    for page in _pages(
+        connection,
+        "fact_descriptors",
+        _descriptor_page,
+        lambda row: row[0],
+        "custody_value_invalid",
+    ):
         # Only bounded values cross: the key (the fact's, 36 characters by
         # its CHECK), a length, and two flags computed in SQL, so neither
         # the row's own timestamp text nor any descriptor byte is fetched
@@ -2288,14 +2761,13 @@ def _verify_derived_descriptors(
     principal and the bytes; an event that binds no row fails too
     (``custody_reference_invalid``)."""
     pending = _derived_bindings(events)
-    after: tuple[str, str] | None = None
-    while True:
-        try:
-            page = _derived_page(connection, after)
-        except StoreError as error:
-            raise _custody_failure(error, "custody_value_invalid") from error
-        if not page:
-            break
+    for page in _pages(
+        connection,
+        "fact_derived_descriptors",
+        _derived_page,
+        lambda row: (row[0], row[1]),
+        "custody_value_invalid",
+    ):
         for fact_id, recipe, principal_id, recorded_at, length in page:
             if (
                 type(length) is not int
@@ -2338,7 +2810,6 @@ def _verify_derived_descriptors(
             if pending[key] != 1:
                 raise VerificationError("custody_reference_invalid")
             del pending[key]
-        after = (cast(str, page[-1][0]), cast(str, page[-1][1]))
     if pending:
         raise VerificationError("custody_reference_invalid")
 
@@ -2359,15 +2830,48 @@ def _verify_derived_descriptors(
 
 
 def _custody_failure(error: StoreError, code: str) -> VerificationError:
-    """The finding ``code`` for a custody read that failed, except a
+    """The finding ``code`` for a read that failed, except a
     statement or lock timeout or a lost connection, mapped first: the
     catalogue was not read, which is ``catalogue_unavailable`` (decision 7)."""
     if (
         isinstance(error, StoreUnavailable)
-        or getattr(error, "sqlstate", None) in _UNREAD_STATES
+        or getattr(error, "sqlstate", None) in postgres_verifier.UNREAD_STATES
     ):
         return VerificationError("catalogue_unavailable")
     return VerificationError(code)
+
+
+class _RangeDiffers(VerificationError):
+    """A payload range gave other rows than its metadata page (``_matched``)."""
+
+    def __init__(self) -> None:
+        super().__init__("custody_value_invalid")
+
+
+@contextmanager
+def _found_first(found: Callable[[], str | None]) -> Iterator[None]:
+    """For a check that goes on reading after it has found damage: the code
+    ``found`` gives, if any, goes before a later read that did not finish, or
+    whose range differs."""
+    try:
+        yield
+    except (VerificationError, StoreError, StoreContention) as error:
+        code = found()
+        unread = (
+            isinstance(error, StoreContention)
+            or isinstance(error, _RangeDiffers)
+            or (
+                isinstance(error, VerificationError)
+                and error.code == "catalogue_unavailable"
+            )
+            or (
+                isinstance(error, StoreError)
+                and _custody_failure(error, "").code == "catalogue_unavailable"
+            )
+        )
+        if code is None or not unread:
+            raise
+        raise VerificationError(code) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -2409,14 +2913,19 @@ def _spans(after: object, rows: list[tuple[object, int, bool]]) -> list[_Span]:
 
 
 def _matched(rows: list[Any], span: _Span) -> dict[object, Any]:
-    """A range's rows by key, each key's columns after the first. Within the
-    snapshot a range holds exactly its listed keys; rows that do not are
-    two states of the catalogue, which proves no damage, so they are
-    ``catalogue_unavailable`` (the scope-index rebuild reads committed
-    state, under the gate, and so would see only a change made outside
-    Cairn)."""
-    if tuple(row[0] for row in rows) != span.keys:
-        raise VerificationError("catalogue_unavailable")
+    """A range's rows by key, each key's columns after the first. Within one
+    snapshot a range holds exactly its listed keys, so rows that do not are
+    damage: the page or the range was read from an index that misses a row or
+    holds one twice (``_RangeDiffers``). Two callers have no such snapshot, and
+    make it ``catalogue_unavailable``, because the rows can have changed between
+    the two reads: the scope-index rebuild, which reads committed state, and
+    ``_verify_attic_search``, which opens a read for each. A key that one range
+    holds twice is ``custody_value_invalid`` there too: one read gave both."""
+    keys = tuple(row[0] for row in rows)
+    if len(set(keys)) != len(keys):
+        raise VerificationError("custody_value_invalid")
+    if keys != span.keys:
+        raise _RangeDiffers
     return {row[0]: row[1:] for row in rows}
 
 
@@ -2462,15 +2971,21 @@ def _paged_evidence_outbox(
     its metadata before its bytes are read, so an entry longer than the
     record bound is ``custody_outbox_invalid`` unfetched; an entry's range
     is fetched when the walk reaches it, the previous range released
-    first. The metadata page, which carries no payload, is held with the
-    current range until the page advances, and is released before the next
-    page's statement. ``_outbox_range`` fetches a range's payloads;
+    first. The metadata page, which carries no payload, is held until the next
+    one has been read; the last range is released before that.
+    ``_outbox_range`` fetches a range's payloads;
     ``_outbox_copy_intact`` alone unpacks and hashes one, so that no payload
     outlives its range into the next statement."""
     depth = 0
     after: object = None
     try:
-        while page := _outbox_page(connection, after):
+        for page in _pages(
+            connection,
+            "evidence_outbox",
+            _outbox_page,
+            lambda row: row[0],
+            "custody_value_invalid",
+        ):
             spans = _spans(
                 after,
                 [
@@ -2567,50 +3082,64 @@ def _verify_attic_payloads(
     not 32 bytes is ``custody_payload_invalid`` unfetched; so is a row
     whose bytes' SHA-256 differs from the record's or from the row's own
     ``digest``. The pass completes before it raises, so that an unexpected
-    row anywhere wins over damage found before it. The foreign key holds
+    row anywhere wins over damage found before it; pages that miss a row are
+    ``custody_value_invalid`` before either. If a read does not finish or a
+    range differs from its page, what was found until then is raised. The
+    foreign key holds
     every row to a record (the engine phase), and a row with none would be
     judged damaged."""
     unexpected = False
     invalid = False
     after: object = None
-    try:
-        while page := _attic_page(connection, after):
-            records: dict[object, _StoredEvidence] = {}
-            judged: list[tuple[object, int, bool]] = []
-            for key, evidence_id, length, digest_length in page:
-                record = evidence.get(cast(str, evidence_id))
-                if record is not None and record.payload_length is None:
-                    unexpected = True
-                    judged.append((key, length, False))
-                    continue
-                # A record's length is 1 to 1 MiB (_verify_evidence_records),
-                # so a row of its length is within the payload bound.
-                if (
-                    record is not None
-                    and length == record.payload_length
-                    and digest_length == _DIGEST_LENGTH
-                ):
-                    records[key] = record
-                    judged.append((key, length, True))
-                else:
-                    invalid = True
-                    judged.append((key, length, False))
-            spans = _spans(after, judged)
-            after = page[-1][0]
-            del page, judged
-            for span in spans:
-                fetched: dict[object, Any] = {}
-                fetched = _attic_range(connection, span)
-                for key in span.keys:
-                    if not _attic_copy_intact(fetched, key, records[key]):
+
+    def found() -> str | None:
+        if unexpected:
+            return "custody_payload_unexpected"
+        return "custody_payload_invalid" if invalid else None
+
+    with _found_first(found):
+        try:
+            for page in _pages(
+                connection,
+                "attic_payloads",
+                _attic_page,
+                lambda row: row[0],
+                "custody_value_invalid",
+            ):
+                records: dict[object, _StoredEvidence] = {}
+                judged: list[tuple[object, int, bool]] = []
+                for key, evidence_id, length, digest_length in page:
+                    record = evidence.get(cast(str, evidence_id))
+                    if record is not None and record.payload_length is None:
+                        unexpected = True
+                        judged.append((key, length, False))
+                        continue
+                    # A record's length is 1 to 1 MiB (_verify_evidence_records),
+                    # so a row of its length is within the payload bound.
+                    if (
+                        record is not None
+                        and length == record.payload_length
+                        and digest_length == _DIGEST_LENGTH
+                    ):
+                        records[key] = record
+                        judged.append((key, length, True))
+                    else:
                         invalid = True
-                del fetched
-    except StoreError as error:
-        raise _custody_failure(error, "custody_value_invalid") from error
-    if unexpected:
-        raise VerificationError("custody_payload_unexpected")
-    if invalid:
-        raise VerificationError("custody_payload_invalid")
+                        judged.append((key, length, False))
+                spans = _spans(after, judged)
+                after = page[-1][0]
+                del page, judged
+                for span in spans:
+                    fetched: dict[object, Any] = {}
+                    fetched = _attic_range(connection, span)
+                    for key in span.keys:
+                        if not _attic_copy_intact(fetched, key, records[key]):
+                            invalid = True
+                    del fetched
+        except StoreError as error:
+            raise _custody_failure(error, "custody_value_invalid") from error
+    if (code := found()) is not None:
+        raise VerificationError(code)
 
 
 def _attic_copy_intact(
@@ -2689,8 +3218,9 @@ def _verify_attic_search(target: CatalogueStore) -> AtticSearchCheck:
     statement the store refuses before sending, a defect that goes on as
     ``_verify_store`` maps any. A read refused because another owner has
     taken the catalogue since custody verified (``StoreFenced``) is
-    ``catalogue_unavailable``, and so is a range that returns other keys, as
-    custody's."""
+    ``catalogue_unavailable``, and so is a range that returns other keys: each
+    page and each range is a read of its own, so the rows can have changed
+    between them."""
     # Imported here: the builder is the evidence package's, which imports
     # this one.
     from cairn.evidence.pg_attic import search_row_verdict
@@ -2718,6 +3248,8 @@ def _verify_attic_search(target: CatalogueStore) -> AtticSearchCheck:
                     )
                     counts[verdict] += 1
                 del fetched
+    except _RangeDiffers as error:
+        raise VerificationError("catalogue_unavailable") from error
     except StoreFenced as error:
         raise VerificationError("catalogue_unavailable") from error
     except StoreError as error:
@@ -2799,15 +3331,26 @@ def _search_rows(
     return {row[0]: row[1] == 1 for row in rows}
 
 
-def _verify_projection_outbox(connection: StoreConnection, mutations: set[str]) -> int:
-    try:
-        rows = connection.execute(
+def _projection_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
             "SELECT work_id, kind, mutation_id, created_at, attempts, "
-            "last_attempt_at FROM projection_outbox ORDER BY work_id"
+            "last_attempt_at FROM projection_outbox ORDER BY work_id LIMIT ?",
+            (_PAGE_ROWS,),
         ).fetchall()
-    except StoreError as error:
-        raise VerificationError("custody_value_invalid") from error
-    for work_id, kind, mutation_id, created_at, attempts, last_attempt_at in rows:
+    return connection.execute(
+        "SELECT work_id, kind, mutation_id, created_at, attempts, "
+        "last_attempt_at FROM projection_outbox WHERE work_id > ? ORDER BY work_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _verify_projection_outbox(connection: StoreConnection, mutations: set[str]) -> int:
+    depth = 0
+    for work_id, kind, mutation_id, created_at, attempts, last_attempt_at in _paged(
+        connection, "projection_outbox", _projection_page, "custody_value_invalid"
+    ):
+        depth += 1
         if kind not in (
             "fact-ingested",
             "fact-promoted",
@@ -2829,7 +3372,7 @@ def _verify_projection_outbox(connection: StoreConnection, mutations: set[str]) 
             # phase exists to disbelieve the schema.
             expect_mutation=kind != "fact-rebuild",
         )
-    return len(rows)
+    return depth
 
 
 def _verify_outbox_row(
@@ -3095,32 +3638,39 @@ def _rebuild_scope_index_locked(
     existing catalogue; the engine's closing check, before the commit,
     refuses a catalogue whose definition or identity a session outside
     Cairn changed meanwhile; and the lease is resampled last, so a run
-    that is no longer the owner commits nothing."""
-    report = _verify_connection(
-        connection,
-        instance_id,
-        verify_scope_index=False,
-        stored_text="skip",
-    )
-    events = connection.execute(
-        "SELECT canonical_event FROM audit_events "
-        "ORDER BY chain_kind, chain_identity, sequence"
-    ).fetchall()
+    that is no longer the owner commits nothing.
+
+    Each statement sees what is committed when it starts, and the gate is what
+    keeps that the same. One snapshot for the transaction would be taken
+    before it has the gate, so it would miss what the writer before it
+    committed, or fail to serialise."""
+    try:
+        report = _verify_connection(
+            connection,
+            instance_id,
+            verify_scope_index=False,
+            stored_text="skip",
+        )
+    except _RangeDiffers as error:
+        # Without one snapshot a session outside Cairn, which the gate does not
+        # hold back, can have changed the rows between a page and its range.
+        raise VerificationError("catalogue_unavailable") from error
     try:
         connection.execute("DELETE FROM audit_scope_index")
-        for (canonical_event,) in events:
-            event = parse_canonical_audit_bytes(canonical_event)
-            coordinates = (
-                event.draft.chain_kind.value,
-                event.draft.chain_identity,
-                event.sequence,
-            )
-            connection.executemany(
-                "INSERT INTO audit_scope_index (chain_kind, "
-                "chain_identity, sequence, role, ordinal, segment_kind, "
-                "segment_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [(*coordinates, *row) for row in _scope_rows(event)],
-            )
+        for page in _pages(connection, "audit_events", _audit_page, _audit_key, None):
+            for row in page:
+                event = parse_canonical_audit_bytes(row[11])
+                coordinates = (
+                    event.draft.chain_kind.value,
+                    event.draft.chain_identity,
+                    event.sequence,
+                )
+                connection.executemany(
+                    "INSERT INTO audit_scope_index (chain_kind, "
+                    "chain_identity, sequence, role, ordinal, segment_kind, "
+                    "segment_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [(*coordinates, *entry) for entry in _scope_rows(event)],
+                )
         _confirm_unchanged(connection)
         # Resample lease ownership immediately before the commit.
         postgres_verifier.confirm_owned_write(connection)
@@ -3131,17 +3681,70 @@ def _rebuild_scope_index_locked(
     return report
 
 
+def _disagreement_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT relationship_id, realm_id, scope_segments, left_fact_id, "
+            "right_fact_id, classification, principal_id, reason, recorded_at, "
+            "mutation_id FROM memory_disagreements ORDER BY relationship_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT relationship_id, realm_id, scope_segments, left_fact_id, "
+        "right_fact_id, classification, principal_id, reason, recorded_at, "
+        "mutation_id FROM memory_disagreements WHERE relationship_id > ? "
+        "ORDER BY relationship_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
+def _resolution_page(connection: StoreConnection, after: object) -> list[Any]:
+    if after is None:
+        return connection.execute(
+            "SELECT relationship_id, disagreement_id, evidence_id, "
+            "selected_fact_id, classification, principal_id, reason, "
+            "recorded_at, mutation_id FROM memory_resolutions "
+            "ORDER BY relationship_id LIMIT ?",
+            (_PAGE_ROWS,),
+        ).fetchall()
+    return connection.execute(
+        "SELECT relationship_id, disagreement_id, evidence_id, "
+        "selected_fact_id, classification, principal_id, reason, "
+        "recorded_at, mutation_id FROM memory_resolutions "
+        "WHERE relationship_id > ? ORDER BY relationship_id LIMIT ?",
+        (after, _PAGE_ROWS),
+    ).fetchall()
+
+
 def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -> None:
-    """Reconcile immutable opinions against facts, evidence and their audited receipt."""
-    mutations = {
-        str(event.draft.mutation_id): event
+    """Reconcile immutable opinions against facts, evidence and their audited
+    receipt, and every audited opinion against its row. No check but its length
+    reads a reason, so one that is not valid UTF-8 excuses nothing else and is
+    left to ``_unreadable_texts``."""
+    allowed = [
+        event
         for event in events.values()
         if event.draft.outcome.value == "allow" and event.draft.mutation_id is not None
+    ]
+    opinions = {
+        event.draft.mutation_id
+        for event in allowed
+        if event.draft.action_code in ("memory-disagree", "memory-resolve")
+    }
+    # The last event that names each of these mutations, whatever its action:
+    # one of another action is a claim that the receipt contradicts.
+    mutations = {
+        str(event.draft.mutation_id): event
+        for event in allowed
+        if event.draft.mutation_id in opinions
     }
     links: dict[str, tuple[str, str, str, str, str, str]] = {}
-    invalid_reason = False
-    for row in connection.execute(
-        "SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_disagreements"
+    for row in _paged(
+        connection,
+        "memory_disagreements",
+        _disagreement_page,
+        None,
+        unread="memory_audit_invalid",
     ):
         (
             identity,
@@ -3158,7 +3761,6 @@ def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -
         _verify_memory_value(
             identity, segments, classification, principal, reason, recorded, mutation
         )
-        invalid_reason |= not isinstance(reason, str)
         if left == right:
             raise VerificationError("memory_reference_invalid")
         for endpoint in (left, right):
@@ -3188,8 +3790,12 @@ def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -
             (left, right),
         )
         links[identity] = (realm, segments, left, right, classification, recorded)
-    for row in connection.execute(
-        "SELECT relationship_id, disagreement_id, evidence_id, selected_fact_id, classification, principal_id, reason, recorded_at, mutation_id FROM memory_resolutions"
+    for row in _paged(
+        connection,
+        "memory_resolutions",
+        _resolution_page,
+        None,
+        unread="memory_audit_invalid",
     ):
         (
             identity,
@@ -3209,7 +3815,6 @@ def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -
         _verify_memory_value(
             identity, segments, classification, principal, reason, recorded, mutation
         )
-        invalid_reason |= not isinstance(reason, str)
         if (
             selected not in (None, left, right)
             or _CLASSIFICATIONS.index(classification)
@@ -3244,10 +3849,8 @@ def _verify_memory(connection: StoreConnection, events: dict[str, AuditEvent]) -
             "memory-resolve",
             (left, right),
         )
-    # Reasons do not participate in the reference or receipt checks. Report
-    # unreadable octets after those checks have had a chance to find damage.
-    if invalid_reason:
-        raise VerificationError("memory_value_invalid")
+    if mutations:
+        raise VerificationError("memory_audit_invalid")
 
 
 def _verify_memory_value(
@@ -3284,7 +3887,9 @@ def _verify_memory_receipt(
     operation: str,
     endpoints: tuple[str, str],
 ) -> None:
-    event = mutations.get(mutation)
+    # Taken out, since a mutation records one opinion: what is left at the end
+    # has no row.
+    event = mutations.pop(mutation, None)
     if event is None:
         raise VerificationError("memory_audit_invalid")
     draft = event.draft

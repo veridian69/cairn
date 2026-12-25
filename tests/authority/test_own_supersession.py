@@ -209,7 +209,7 @@ def _no_replay(_stored: bytes) -> tuple[None, MutationReceipt]:
 
 def _audit_seeded_ingests(path: Path) -> None:
     """The audited ingest the verifier expects of each fact ``seed`` planted:
-    this test's own invalidate event, renamed to an ingest of both."""
+    this test's own invalidate event, renamed to an ingest of each."""
     # The first: a replay's event follows the original's.
     (raw,), *_ = h._rows(
         path,
@@ -218,28 +218,32 @@ def _audit_seeded_ingests(path: Path) -> None:
     )
     draft = parse_canonical_audit_bytes(cast(bytes, raw)).draft
     assert draft.principal_id is not None
-    CatalogueTransactions(
-        catalogue_store(path),
-        writer_gate=threading.Lock(),
-        clock=lambda: h._NOW,
-        uuid_factory=uuid4,
-    ).mutate_idempotent(
-        replace(
-            draft,
-            action_code="ingest",
-            reason_code="assertion_ingested",
-            affected_assertion_ids=(_REPLACEMENT_ASSERTION_ID, h._SOURCE_ASSERTION_ID),
-            affected_fact_ids=(h._SOURCE_FACT_ID, _REPLACEMENT_ID),
-        ),
-        principal_id=draft.principal_id,
-        operation="ingest",
-        idempotency_key=uuid4(),
-        command_digest=bytes(32),
-        result_schema="cairn.authority.assertion/v1",
-        mutation=lambda _tx: None,
-        encode=_receipt_bytes,
-        decode=_no_replay,
-    )
+    for assertion_id, fact_id in (
+        (h._SOURCE_ASSERTION_ID, h._SOURCE_FACT_ID),
+        (_REPLACEMENT_ASSERTION_ID, _REPLACEMENT_ID),
+    ):
+        CatalogueTransactions(
+            catalogue_store(path),
+            writer_gate=threading.Lock(),
+            clock=lambda: h._NOW,
+            uuid_factory=uuid4,
+        ).mutate_idempotent(
+            replace(
+                draft,
+                action_code="ingest",
+                reason_code="assertion_ingested",
+                affected_assertion_ids=(assertion_id,),
+                affected_fact_ids=(fact_id,),
+            ),
+            principal_id=draft.principal_id,
+            operation="ingest",
+            idempotency_key=uuid4(),
+            command_digest=bytes(32),
+            result_schema="cairn.authority.assertion/v1",
+            mutation=lambda _tx: None,
+            encode=_receipt_bytes,
+            decode=_no_replay,
+        )
 
 
 @pytest.mark.parametrize("scope", [h._SOURCE_SCOPE, None])

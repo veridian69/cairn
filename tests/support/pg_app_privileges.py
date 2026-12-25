@@ -64,22 +64,49 @@ DYNAMIC_TABLES: dict[tuple[str, str], tuple[str, ...]] = {
         "authority/sessions.py",
         "SELECT 1 FROM {table} WHERE session_id = ? AND turn_id = ?",
     ): ("memory_session_preparations", "memory_session_abandonments"),
-    # _rows, called with these five tables.
-    ("catalogue/proposal_verification.py", "SELECT {columns} FROM {table}"): (
-        "idempotency_records",
-        "memory_proposals",
-        "memory_proposal_decisions",
-        "facts",
+    # row_count, called with a key of COUNTED.
+    (
+        "catalogue/paged_reads.py",
+        "SELECT count(*) FROM {table} WHERE {every}",
+    ): (
+        "assertions",
+        "attic_payloads",
+        "audit_events",
+        "evidence_outbox",
         "evidence_records",
+        "fact_derived_descriptors",
+        "fact_descriptors",
+        "fact_invalidations",
+        "facts",
+        "idempotency_records",
+        "memory_disagreements",
+        "memory_proposal_decisions",
+        "memory_proposals",
+        "memory_resolutions",
+        "memory_session_abandonments",
+        "memory_session_acknowledgements",
+        "memory_session_commit_claims",
+        "memory_session_operations",
+        "memory_session_preparations",
+        "memory_session_terminals",
+        "memory_session_turns",
+        "memory_session_visits",
+        "memory_sessions",
+        "projection_outbox",
+        "text_hashes",
     ),
     # The loop over the two outboxes just above the statement.
     (
         "catalogue/proposal_verification.py",
         "SELECT 1 FROM {table} WHERE mutation_id=?",
     ): ("projection_outbox", "evidence_outbox"),
-    # _rows, called with the two tables named and every _TABLE_ACTIONS key.
-    ("catalogue/session_verification.py", "SELECT * FROM {table}"): (
-        "idempotency_records",
+    # table_rows, called with the tables named and every _TABLE_ACTIONS key.
+    (
+        "catalogue/session_verification.py",
+        "SELECT * FROM {table} WHERE mutation_id > ? ORDER BY mutation_id LIMIT ?",
+    ): (
+        "memory_proposals",
+        "memory_proposal_decisions",
         "memory_session_operations",
         "memory_sessions",
         "memory_session_turns",

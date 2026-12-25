@@ -993,11 +993,11 @@ def test_a_hash_that_was_there_first_stops_no_checkpoint(
     assert _start(catalogue) == []
 
 
-def test_a_row_that_was_gone_before_it_is_bound_as_gone(
-    catalogue: Catalogue, older: dict[str, str]
+def test_a_row_that_was_gone_before_it_is_refused_with_and_without_it(
+    catalogue: Catalogue, older: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No check of an older catalogue finds such a loss, so it must not stop
-    the start; its return is a change like any other."""
+    """An earlier release did not miss the row, and bound it as gone. Its
+    return is then a change like any other."""
     fact = str(_ingest_older(catalogue))
     with _raw(catalogue) as connection:
         # As once the fact has been delivered.
@@ -1005,9 +1005,11 @@ def test_a_row_that_was_gone_before_it_is_bound_as_gone(
         (row,) = connection.execute(
             "DELETE FROM facts WHERE fact_id = %s RETURNING *", (fact,)
         ).fetchall()
-    _verified(catalogue)
-    assert len(_start(catalogue)) == 1
-    _verified(catalogue)
+    assert _code(catalogue, "skip") == "custody_reference_invalid"
+    with monkeypatch.context() as earlier:
+        earlier.setattr(verification, "_custody_kept", lambda *_: True)
+        assert len(_start(catalogue)) == 1
+    assert _code(catalogue, "skip") == "custody_reference_invalid"
     marks = ", ".join("?" for _ in row)
     _change(catalogue, f"INSERT INTO facts VALUES ({marks})", *row)
     assert _code(catalogue, "skip") == "custody_binding_mismatch"

@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +27,8 @@ const (
 	maxBodyBytes    = 4 << 20
 	// defaultWriteStall matches the relay's default --write-stall-timeout.
 	defaultWriteStall = 30 * time.Second
+	// defaultBodySilence matches Cairn's own limit on a silent request body.
+	defaultBodySilence = 30 * time.Second
 )
 
 type App struct {
@@ -37,6 +41,8 @@ type App struct {
 	started  atomic.Bool
 	// writeStall bounds each write to the client, not the life of a response.
 	writeStall time.Duration
+	// bodySilence bounds each pause in a request body, not the whole body.
+	bodySilence time.Duration
 }
 
 func NewApp(cfg Config, verifier *accessjwt.Verifier, tokens *RouteTokens, client *http.Client, logger *log.Logger) *App {
@@ -53,7 +59,7 @@ func NewApp(cfg Config, verifier *accessjwt.Verifier, tokens *RouteTokens, clien
 	return &App{
 		cfg: cfg, verifier: verifier, tokens: tokens, client: client, logger: logger,
 		expect:     accessjwt.Expectation{Issuer: cfg.Issuer(), Audience: cfg.Audience, Email: cfg.AllowedEmail},
-		writeStall: defaultWriteStall,
+		writeStall: defaultWriteStall, bodySilence: defaultBodySilence,
 	}
 }
 
@@ -64,7 +70,15 @@ func (a *App) Reload() error { return a.tokens.Reload() }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	start := time.Now()
-	w = &stallBoundedWriter{ResponseWriter: w, controller: http.NewResponseController(w), budget: a.writeStall}
+	controller := http.NewResponseController(w)
+	// net/http reads on for the rest of a body that a refusal left unread
+	// before it sends the refusal, so the limit must hold from the start. For
+	// a request without a body it is already reading for the next one, and the
+	// limit expiring there would cancel this one.
+	if request.ContentLength != 0 {
+		_ = controller.SetReadDeadline(time.Now().Add(a.bodySilence))
+	}
+	w = &stallBoundedWriter{ResponseWriter: w, controller: controller, budget: a.writeStall}
 	status, route, decision := a.handle(w, request)
 	a.logger.Printf("method=%s route=%s status_class=%d decision=%s duration_ms=%.0f",
 		request.Method, route, status/100, decision, float64(time.Since(start))/float64(time.Millisecond))
@@ -110,7 +124,14 @@ func (a *App) handle(w http.ResponseWriter, request *http.Request) (int, string,
 }
 
 func (a *App) forward(w http.ResponseWriter, request *http.Request, token []byte) int {
+	conn, watched := request.Context().Value(bodyConnKey{}).(*bodyConn)
+	if watched {
+		conn.limitSilence(a.bodySilence)
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, request.Body, maxBodyBytes))
+	if watched {
+		conn.limitSilence(0)
+	}
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -118,6 +139,10 @@ func (a *App) forward(w http.ResponseWriter, request *http.Request, token []byte
 		}
 		return a.writeError(w, http.StatusBadRequest, "bad_request")
 	}
+	// net/http reads on while the response streams, to notice a client that
+	// leaves. That began as the body ended, perhaps while the limit still held,
+	// and the limit expiring there would cancel the request.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithTimeout(request.Context(), a.cfg.ReadTimeout)
 	defer cancel()
 	upstreamRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.UpstreamURL, strings.NewReader(string(body)))
@@ -149,6 +174,55 @@ func (a *App) forward(w http.ResponseWriter, request *http.Request, token []byte
 		_, _ = io.Copy(w, response.Body)
 	}
 	return response.StatusCode
+}
+
+// bodyConn gives every read of the socket its own deadline while a request
+// body is read, so a body that stops arriving is refused while a slow one that
+// keeps arriving is read to its end. It sits on the connection because one read
+// of a chunked body may take many of the socket: for its data, for a chunk
+// header, for the trailer. It embeds the TCP connection itself, whose
+// CloseWrite net/http needs to deliver a refusal.
+type bodyConn struct {
+	*net.TCPConn
+	mu      sync.Mutex
+	silence time.Duration // zero outside a body, where net/http sets deadlines
+}
+
+type bodyConnKey struct{}
+
+func (c *bodyConn) limitSilence(silence time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.silence = silence
+}
+
+func (c *bodyConn) Read(chunk []byte) (int, error) {
+	c.mu.Lock()
+	if c.silence > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(c.silence))
+	}
+	c.mu.Unlock()
+	return c.TCPConn.Read(chunk)
+}
+
+type bodyListener struct{ net.Listener }
+
+func (l bodyListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		return &bodyConn{TCPConn: tcp}, err
+	}
+	return conn, err
+}
+
+// WatchBodies lets an App served by server see when bytes of a request body
+// arrive. The server must serve the returned listener. Without it, the limit
+// on a pause bounds the whole body.
+func WatchBodies(server *http.Server, listener net.Listener) net.Listener {
+	server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		return context.WithValue(ctx, bodyConnKey{}, conn)
+	}
+	return bodyListener{listener}
 }
 
 // stallBoundedWriter gives every write, header write and flush its own

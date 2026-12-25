@@ -22,7 +22,7 @@ configure REST or MCP callers.
 
 ## Image and contract boundary
 
-`deploy/images.lock` currently sets `CAIRN_IMAGE=cairn:v3.3.0`. This is a
+`deploy/images.lock` currently sets `CAIRN_IMAGE=cairn:v3.5.0`. This is a
 local build tag, not evidence of a published or registry-verified image. Build
 from a trusted checkout or supply an operator-controlled immutable image
 reference. Record the image digest with the instance. Do

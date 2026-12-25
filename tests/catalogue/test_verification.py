@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from support import served, tamper
@@ -25,7 +25,7 @@ from cairn.authority.mutations import (
     InvalidateFacts,
     PromoteFacts,
 )
-from cairn.catalogue import transactions
+from cairn.catalogue import transactions, verification
 from cairn.catalogue.audit import (
     ActionKind,
     AuditDraft,
@@ -45,6 +45,8 @@ from cairn.catalogue.custody_binding import (
     keep_text_hashes,
     read_rows,
 )
+from cairn.catalogue.proposal_verification import PROPOSAL_ACTIONS
+from cairn.catalogue.session_verification import SESSION_ACTIONS
 from cairn.catalogue.store import CatalogueStore, StoreWriteConnection
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import (
@@ -2016,14 +2018,18 @@ def test_every_custody_count_reports_its_own_table(
         "ordinary",
         (
             _row("assertions", _INTACT_ASSERTION),
-            _row("facts", _INTACT_FACT),
+            _row("facts", _INTACT_FACT, assertion_id=str(_TAMPER_ID)),
             *extra_evidence,
             *extra_exact_evidence,
             *extra_evidence_outbox,
             *extra_projection_outbox,
         ),
     )
-    _append_naming_event(catalogue, config)
+    _append_naming_event(
+        catalogue,
+        config,
+        affected_assertion_ids=(_TAMPER_ID,),
+    )
 
     report = _verify(catalogue, config)
 
@@ -2082,6 +2088,8 @@ _INTACT_ASSERTION: dict[str, object] = {
     "metadata": None,
     "recorded_at": _LATER,
 }
+
+_BOTH_ASSERTIONS = tuple(sorted((_ASSERTION_ID, _TAMPER_ID)))
 
 _INTACT_FACT: dict[str, object] = {
     "fact_id": str(_TAMPER_ID),
@@ -2335,7 +2343,6 @@ def test_a_checkpoint_in_a_realm_whose_writes_are_all_bound_is_refused(
 @pytest.mark.parametrize(
     ("name", "statements"),
     [
-        ("assertion", (_row("assertions", _INTACT_ASSERTION),)),
         ("evidence", (_row("evidence_records", _INTACT_EVIDENCE),)),
         # An exact record keeps a copy of its payload (on PostgreSQL its
         # custody is verified, slice 5): here its one outbox entry.
@@ -2366,8 +2373,9 @@ def test_a_checkpoint_in_a_realm_whose_writes_are_all_bound_is_refused(
             "projection-outbox",
             (_row("projection_outbox", _INTACT_PROJECTION_OUTBOX),),
         ),
-        # The fact and invalidation baselines are not here: no audited event
-        # names them, so each is refused for that alone, and
+        # The assertion, fact and invalidation baselines are not here: no
+        # audited event names them, so each is refused for that alone, and
+        # test_an_assertion_row_is_verified_only_with_a_fact_and_its_own_event,
         # test_a_fact_row_without_its_event_is_refused and
         # test_an_invalidation_row_without_its_event_is_refused prove that
         # is their only fault.
@@ -3209,6 +3217,43 @@ def test_a_fact_row_without_its_event_is_refused(
     _assert_code(catalogue, config, "custody_fact_unaccounted")
 
 
+@pytest.mark.parametrize(
+    ("fact", "assertions", "code"),
+    [
+        (True, (_TAMPER_ID,), None),
+        # The fact is then the fixture's, of the fixture's assertion.
+        (False, (_TAMPER_ID,), "custody_assertion_unaccounted"),
+        (False, _BOTH_ASSERTIONS, "custody_assertion_unaccounted"),
+        (True, _BOTH_ASSERTIONS, "custody_fact_unaccounted"),
+    ],
+    ids=["its-own", "no-fact", "no-fact-beside-another", "beside-another"],
+)
+def test_an_assertion_row_is_verified_only_with_a_fact_and_its_own_event(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    fact: bool,
+    assertions: tuple[UUID, ...],
+    code: str | None,
+) -> None:
+    """An ingest writes one assertion and a fact of it at least."""
+    config = copied_custody_catalogue("custody-assertion")
+    _tamper(catalogue, config, "ordinary", (_row("assertions", _INTACT_ASSERTION),))
+    _assert_code(catalogue, config, "custody_assertion_unaccounted")
+    if fact:
+        row = _row("facts", _INTACT_FACT, assertion_id=str(_TAMPER_ID))
+        _tamper(catalogue, config, "ordinary", (row,))
+    _append_naming_event(
+        catalogue,
+        config,
+        affected_fact_ids=(_TAMPER_ID if fact else _SOURCE_FACT_ID,),
+        affected_assertion_ids=assertions,
+    )
+    if code is None:
+        assert _verify(catalogue, config).assertion_count == 2
+    else:
+        _assert_code(catalogue, config, code)
+
+
 def test_a_fact_row_its_ingest_event_names_verifies(
     catalogue: Catalogue,
     copied_custody_catalogue: Callable[[str], CairnConfig],
@@ -3658,3 +3703,147 @@ def test_a_stored_self_supersession_is_reported_and_still_verifies(
     assert report.supersession == SupersessionCheck(
         "supersession_loops", 1, 0, (str(_SOURCE_FACT_ID),)
     )
+
+
+# --- A page at a time -----------------------------------------------------------
+
+
+def _note(
+    action_code: str = "note", action_kind: ActionKind = ActionKind.DATA
+) -> AuditDraft:
+    """An allowed realm event that names no mutation, as a read's is."""
+    return replace(
+        _draft("noted"),
+        chain_kind=ChainKind.REALM,
+        chain_identity="local",
+        action_kind=action_kind,
+        action_code=action_code,
+        requested_scope=_CUSTODY_SCOPE,
+    )
+
+
+def _append(catalogue: Catalogue, config: CairnConfig, *drafts: AuditDraft) -> None:
+    writer = CatalogueTransactions(
+        catalogue.store(config.paths.data.name),
+        writer_gate=threading.Lock(),
+        # After every row that a test writes.
+        clock=lambda: NOW + timedelta(seconds=30),
+        uuid_factory=uuid4,
+    )
+    for draft in drafts:
+        writer.append_audit(draft)
+
+
+_LOCAL_EVENT = "chain_kind = 'realm' AND chain_identity = 'local' AND sequence = "
+# The checks of the audit events in their order, and a damage each one finds.
+_AUDIT_DAMAGE: dict[str, tuple[tamper.Mode, tuple[str, ...]]] = {
+    "audit_event_invalid": (
+        "data",
+        (
+            "UPDATE audit_events SET canonical_event = "
+            "canonical_event || convert_to(' ', 'UTF8') WHERE ",
+        ),
+    ),
+    "audit_projection_invalid": (
+        "data",
+        ("UPDATE audit_events SET action_code = 'altered' WHERE ",),
+    ),
+    "scope_index_invalid": ("ordinary", ("DELETE FROM audit_scope_index WHERE ",)),
+    # Found at the event after the one that is gone.
+    "audit_chain_invalid": (
+        "data",
+        ("DELETE FROM audit_scope_index WHERE ", "DELETE FROM audit_events WHERE "),
+    ),
+}
+
+
+def _damage_audit(
+    catalogue: Catalogue, config: CairnConfig, code: str, sequence: int
+) -> None:
+    mode, statements = _AUDIT_DAMAGE[code]
+    steps = tuple((f"{sql}{_LOCAL_EVENT}{sequence}", ()) for sql in statements)
+    _tamper(catalogue, config, mode, steps)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 256])
+@pytest.mark.parametrize(
+    ("later", "earlier"), list(itertools.combinations(_AUDIT_DAMAGE, 2))
+)
+def test_an_audit_check_goes_before_the_next_one_across_pages(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    rows: int,
+    later: str,
+    earlier: str,
+) -> None:
+    """Of two damaged events, the one of the check that goes first is the
+    finding, though the other stands earlier in the chain."""
+    monkeypatch.setattr(verification, "_PAGE_ROWS", rows)
+    config = copied_custody_catalogue("audit-order")
+    _append(catalogue, config, *(_note() for _ in range(6)))
+    _verify(catalogue, config)
+    _damage_audit(catalogue, config, earlier, 5)
+    _assert_code(catalogue, config, earlier)
+    _damage_audit(catalogue, config, later, 8)
+    _assert_code(catalogue, config, later)
+
+
+def test_an_event_identity_seen_on_an_earlier_page_is_refused(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first event's bytes, copied over the last one's."""
+    monkeypatch.setattr(verification, "_PAGE_ROWS", 1)
+    config = copied_custody_catalogue("audit-identity")
+    _append(catalogue, config, *(_note() for _ in range(3)))
+    first = _Read(f"SELECT canonical_event FROM audit_events WHERE {_LOCAL_EVENT}4")
+    update = f"UPDATE audit_events SET canonical_event = ? WHERE {_LOCAL_EVENT}6"
+    _tamper(catalogue, config, "data", ((update, (first,)),))
+    _assert_code(catalogue, config, "audit_event_invalid")
+
+
+def test_the_audit_keeps_no_event_that_no_later_check_uses(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+) -> None:
+    config = copied_custody_catalogue("audit-kept")
+    _append(catalogue, config, *(_note("memory-recall") for _ in range(5)))
+    with catalogue.store(config.paths.data.name).read() as reading:
+        audit = verification._verify_audit(reading, verify_scope_index=True)
+    assert audit.event_count == 8
+    assert [event.draft.action_code for event in audit.events.values()] == [
+        "ingest",
+        "promote",
+        "invalidate",
+    ]
+    assert audit.heads["realm", "local"][0] == 8
+
+
+@pytest.mark.parametrize(
+    ("action_code", "code"),
+    [
+        ("derive-descriptors", "custody_reference_invalid"),
+        # An ingest is judged only at the key of a session's turn:
+        # test_an_ingest_event_that_names_no_mutation_is_judged_at_a_turns_key.
+        *(
+            (action, "session_integrity_invalid")
+            for action in sorted(SESSION_ACTIONS - {"ingest"})
+        ),
+        *(
+            (action, "proposal_integrity_invalid")
+            for action in sorted(PROPOSAL_ACTIONS)
+        ),
+    ],
+)
+def test_an_event_of_a_judged_action_that_names_no_mutation_still_reaches_its_check(
+    catalogue: Catalogue,
+    copied_custody_catalogue: Callable[[str], CairnConfig],
+    action_code: str,
+    code: str,
+) -> None:
+    config = copied_custody_catalogue("audit-no-mutation")
+    # Not data: an allowed data promotion has to name evidence.
+    _append(catalogue, config, _note(action_code, ActionKind.ADMINISTRATION))
+    _assert_code(catalogue, config, code)

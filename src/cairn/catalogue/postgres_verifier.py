@@ -15,7 +15,8 @@ store's own login (``PostgresStore.login``), autocommit, in one
 ``SET LOCAL``: the search path to ``pg_catalog, pg_temp``, so that no name
 this module sends resolves through a schema a role can create in, and the
 lock and idle bounds to the store's defaults (``DEFAULT_TIMEOUT_MS``),
-whatever the target store was built with. Its statement timeout is off: an
+whatever the target store was built with. ``jit`` is off, as in the
+store's own transactions. Its statement timeout is off: an
 anti-join over a large table is legitimately slow, and the verifier is an
 offline tool. ``ENGINE_STATEMENTS`` lists every fixed text it sends; besides
 those it sends the generated anti-joins and the definition digest's own
@@ -115,12 +116,16 @@ exported or a store transaction that cannot be opened
 (``migration_history_invalid``), then the engine checks
 (``postgres_integrity_failed``, and ``foreign_key_failed`` for a dangling
 reference), then the logical checks, then the closing check
-(``catalogue_changed``). Of the logical checks, a custody read that the
-store's statement or lock timeout ends (``57014``, ``55P03``) is
-``catalogue_unavailable``, not a finding: the catalogue was not read. A disabled trigger, user or foreign-key, moves the
-digest, so the run reports ``catalogue_schema_invalid``; the engine check's
-own trigger clause is what holds if the digest ever stopped covering the
-enabled state, and its tests call the engine checks directly.
+(``catalogue_changed``). At any of these places a read or a count that a
+statement or lock timeout ends (``57014``, ``55P03``), or a lost connection,
+is ``catalogue_unavailable``, not the finding of that place: the catalogue was
+not read. A finding of an earlier place, or one that the same check has
+already read, goes before it, and so does an engine check's finding if the
+store marker and version could not be read, or the snapshot not exported. A
+disabled trigger, user or foreign-key, moves the digest, so the run reports
+``catalogue_schema_invalid``; the engine check's own trigger clause is what
+holds if the digest ever stopped covering the enabled state, and its tests
+call the engine checks directly.
 
 The anti-joins' identifiers come from ``pg_catalog`` rows, never from table
 data, and are quoted with ``psycopg.sql.Identifier``; the equality operator
@@ -132,7 +137,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
@@ -149,6 +154,7 @@ from cairn.catalogue.pg_migration import (
     load_pg_migration_set,
 )
 from cairn.catalogue.postgres_store import (
+    _UNAVAILABLE_STATES,
     CLIENT_ENCODING,
     DEFAULT_TIMEOUT_MS,
     PostgresStore,
@@ -171,6 +177,7 @@ _SET_STATEMENT_TIMEOUT: Final = "SET LOCAL statement_timeout = 0"
 # Templates: the store's bound, a validated integer, fills the braces.
 _SET_LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = {}"
 _SET_IDLE_TIMEOUT: Final = "SET LOCAL idle_in_transaction_session_timeout = {}"
+_SET_JIT: Final = "SET LOCAL jit = off"
 _IDENTITY: Final = (
     "SELECT (SELECT pg_catalog.array_agg(marker) FROM cairn.store_marker), "
     "(SELECT pg_catalog.max(version) FROM cairn.schema_migrations)"
@@ -231,6 +238,7 @@ ENGINE_STATEMENTS: Final = (
     _SET_STATEMENT_TIMEOUT,
     _SET_LOCK_TIMEOUT,
     _SET_IDLE_TIMEOUT,
+    _SET_JIT,
     _IDENTITY,
     _EXPORT_SNAPSHOT,
     _TRIGGERS,
@@ -252,19 +260,30 @@ class EngineCheckFailed(Exception):
 
 class PostgresUnavailable(Exception):
     """The engine connection or the store's transaction could not be
-    opened: ``catalogue_unavailable``. It carries the SQLSTATE at most,
-    never the server's message, which can hold the login's keywords."""
+    opened, or a reading of the engine phase did not finish:
+    ``catalogue_unavailable``. It carries the SQLSTATE at most, never the
+    server's message, which can hold the login's keywords."""
+
+
+# A statement timeout and a lock timeout: the catalogue was not read, so they
+# are ``catalogue_unavailable``, never a finding (decision 7).
+UNREAD_STATES: Final = frozenset({"57014", "55P03"})
 
 
 @dataclass(frozen=True, slots=True)
 class _Outcome[T]:
     """One reading of the engine phase: its value, or the failure to read
-    it, which is raised where the shared order asks for it."""
+    it, which is raised where the shared order asks for it. ``unread`` says
+    that a timeout or a lost connection ended the reading, which is no
+    finding about the catalogue."""
 
     value: T | None = None
     failure: str | None = None
+    unread: bool = False
 
     def get(self) -> T:
+        if self.unread:
+            raise PostgresUnavailable(self.failure)
         if self.failure is not None:
             raise StoreError(self.failure)
         assert self.value is not None
@@ -327,15 +346,40 @@ def _admitted(
         # Refused here, before any store transaction: the store sends
         # nothing to a catalogue whose definition was not shown to be the
         # pinned one.
+        if facts.digest.unread:
+            raise PostgresUnavailable(facts.digest.failure)
         if facts.digest.failure is not None:
             raise EngineCheckFailed("migration_history_invalid")
         if facts.digest.value != packaged.digest:
             raise EngineCheckFailed("catalogue_schema_invalid")
+        # What the phase has found goes before what it could not read.
+        found = _first_finding(facts)
+        if facts.identity.unread and found:
+            raise EngineCheckFailed(found)
         if not write:
-            block = target.read(snapshot=_exported_snapshot(raw))
+            try:
+                snapshot = _exported_snapshot(raw)
+            except PostgresUnavailable:
+                if found:
+                    raise EngineCheckFailed(found) from None
+                raise
+            block = target.read(snapshot=snapshot)
             return block, _entered(block), facts
     block = target.write()
     return block, _entered(block), facts
+
+
+def _first_finding(facts: EngineFacts) -> str:
+    """The code of the first finding that the phase recorded after the
+    definition, "" for none. An unread outcome is none."""
+    identity, engine = facts.identity, facts.engine
+    if identity.failure is None:
+        code = schema_identity_failure(identity.get())
+    else:
+        code = None if identity.unread else "migration_history_invalid"
+    if code is None and not engine.unread:
+        code = INTEGRITY_FAILED if engine.failure is not None else engine.get()
+    return code or ""
 
 
 def _exported_snapshot(raw: psycopg.Connection[Any]) -> str:
@@ -413,6 +457,7 @@ def _engine_transaction(target: PostgresStore) -> Iterator[psycopg.Connection[An
                 _SET_STATEMENT_TIMEOUT,
                 _SET_LOCK_TIMEOUT.format(DEFAULT_TIMEOUT_MS),
                 _SET_IDLE_TIMEOUT.format(DEFAULT_TIMEOUT_MS),
+                _SET_JIT,
             ):
                 raw.execute(text)
         except psycopg.Error as error:
@@ -433,7 +478,9 @@ def pinned_definition(
     phase's first reading, and the store's pre-publication preflight's
     (``pg_startup``): one function, so that the two cannot judge a
     definition differently."""
-    digest: _Outcome[str] = _reading(raw, definition_digest)
+    digest: _Outcome[str] = _reading(
+        raw, definition_digest, lambda value: value != pinned
+    )
     return digest, digest.failure is None and digest.value == pinned
 
 
@@ -444,25 +491,42 @@ def _engine_phase(raw: psycopg.Connection[Any], packaged: _Packaged) -> EngineFa
     if not pinned:
         unread: _Outcome[Any] = _Outcome(failure="definition_not_the_pinned_one")
         return EngineFacts(digest, unread, unread)
-    identity: _Outcome[SchemaIdentity] = _reading(raw, _identity)
+    identity: _Outcome[SchemaIdentity] = _reading(
+        raw, _identity, lambda value: schema_identity_failure(value) is not None
+    )
     triggers = packaged.triggers
     engine: _Outcome[str] = _reading(
-        raw, lambda connection: _engine_code(connection, triggers)
+        raw, lambda connection: _engine_code(connection, triggers), bool
     )
     return EngineFacts(digest, identity, engine)
 
 
-def _reading[T](raw: psycopg.Connection[Any], read: Any) -> _Outcome[T]:
+def _reading[T](
+    raw: psycopg.Connection[Any],
+    read: Callable[[psycopg.Connection[Any]], T],
+    finding: Callable[[T], bool],
+) -> _Outcome[T]:
     """One reading inside a savepoint, so that a failed one leaves the
-    transaction usable for the next."""
-    failure: str | None = None
+    transaction usable for the next. A value that is a ``finding`` stands
+    although the savepoint could not be released after it; any other value
+    is then unread, so that no broken transaction passes a check."""
+    state: str | None = None
+    found: _Outcome[T] | None = None
     try:
         with raw.transaction():
-            return _Outcome(value=read(raw))
+            value = read(raw)
+            if finding(value):
+                found = _Outcome(value=value)
+        return _Outcome(value=value)
     except psycopg.Error as error:
-        failure = f"engine_read_failed: {error.sqlstate or 'unknown'}"
+        state = error.sqlstate
         discard_driver_traceback(error)
-    return _Outcome(failure=failure)
+    if found is not None:
+        return found
+    return _Outcome(
+        failure=f"engine_read_failed: {state or 'unknown'}",
+        unread=raw.closed or state in UNREAD_STATES or state in _UNAVAILABLE_STATES,
+    )
 
 
 def _identity(raw: psycopg.Connection[Any]) -> SchemaIdentity:
@@ -662,10 +726,16 @@ def confirm_unchanged(connection: StoreConnection) -> None:
     verifying = _verifying(connection)
     first, triggers = verifying.facts, verifying.packaged.triggers
     with _engine_transaction(verifying.target) as raw:
-        _same(_reading(raw, definition_digest), first.digest)
-        _same(_reading(raw, _identity), first.identity)
         _same(
-            _reading(raw, lambda connection: _state_code(connection, triggers)),
+            _reading(raw, definition_digest, lambda now: now != first.digest.value),
+            first.digest,
+        )
+        _same(
+            _reading(raw, _identity, lambda now: now != first.identity.value),
+            first.identity,
+        )
+        _same(
+            _reading(raw, lambda connection: _state_code(connection, triggers), bool),
             _Outcome(value=""),
         )
 

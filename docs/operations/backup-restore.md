@@ -85,7 +85,9 @@ names. To recover a damaged installation, replace it
 ([Replace a damaged installation on the same host](guided-installation.md#replace-a-damaged-installation-on-the-same-host)).
 What the commands here add is restoring into a new, empty database on the
 installation's own server, for inspection and for checking the bundle,
-while the original keeps serving:
+while the original keeps serving. To try a bundle with a newer release before an
+upgrade, use
+[Rehearse the restore](postgres-store.md#rehearse-the-restore) instead:
 
 1. Create the target as the PostgreSQL superuser, with the SQL under "The
    target: a dedicated empty database" below in the variant for the
@@ -687,14 +689,18 @@ before starting the original again.
 ### A bundle with texts that cannot be read
 
 From v3.2.0, restore refuses a bundle in which a fact body or an
-invalidation reason is not valid UTF-8, as `stored_text_unreadable`:
+invalidation reason, or from v3.5.0 any other stored reason, is not valid
+UTF-8, as `stored_text_unreadable`:
 
 ```json
 {"code": "stored_text_unreadable", "recovery": "restore_target_dirty", "status": "error", "unreadable_texts": {"bodies": 1, "fact_ids": ["<fact_id>"], "facts": 1, "reasons": 0}}
 ```
 
 `bodies` and `reasons` count the texts, `facts` the facts they belong to,
-and `fact_ids` names the first 100 of those. The texts themselves are never
+and `fact_ids` names the first 100 of those. The other reasons are those of
+proposals, rejections, disagreements, resolutions and abandoned turns:
+`other_reasons` counts them and `others` names the first 100. Before v3.5.0, one
+of them was `verification_failed`. The texts themselves are never
 shown. PostgreSQL can only judge them once the bundle is loaded, so the
 target then holds the data without an activation receipt and restore cannot
 continue on it: drop the database you created empty for this restore and
@@ -720,8 +726,8 @@ While a fact body cannot be read, `recall` leaves the fact out and counts it in
 `history` of the fact fails: see
 [Refusals as the operator sees them](postgres-store.md#refusals-as-the-operator-sees-them).
 In v3.2.0 and before, one such body fails every `recall` whose scope covers it.
-An invalidation reason that cannot be read fails only a `history` that
-includes its fact.
+An invalidation reason that cannot be read fails a `history` that includes its
+fact. No other damaged reason stops the server or fails a read of anything else.
 
 An earlier release is not a way round the refusal: a release that does not
 package the bundle's schema version refuses it as `bundle_incompatible`.

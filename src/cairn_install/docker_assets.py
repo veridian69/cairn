@@ -78,7 +78,10 @@ store:
 """
 
 
-def render_config(instance_id: str) -> str:
+def render_config(instance_id: str, realm: str | None) -> str:
+    """Cairn's configuration; without a realm, as installers before v3.5.0
+    wrote it. Quoted, because a realm may be called `null` or `on`."""
+    instructions = f'mcp:\n  instructions_realm: "{realm}"\n' if realm else ""
     return f"""\
 schema_version: cairn.config/v1
 instance_id: {instance_id}
@@ -93,7 +96,7 @@ attic:
   enabled: true
 {_STORE_CONFIG}delivery:
   interval_seconds: 5
-"""
+{instructions}"""
 
 
 def render_pg_hba() -> str:

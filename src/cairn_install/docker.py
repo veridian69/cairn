@@ -110,7 +110,10 @@ _GARDEN_RESTORE_CODE = """\
 import hashlib, os, shutil, stat, sys, tarfile
 from pathlib import Path, PurePosixPath
 root = Path('/src')
-data, aside, stage = (root / p for p in sys.argv[1:])
+data, aside, stage = (root / p for p in sys.argv[1:4])
+new = bool(sys.argv[4:])
+# A garden-backup archive keeps its data under the snapshot ID, among other files.
+top = (*sys.argv[4:], 'data')
 for path in (data, aside, stage):
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise ValueError('Unexpected Garden restore path')
@@ -118,13 +121,15 @@ def members(archive):
     seen = set()
     for member in archive:
         path = PurePosixPath(member.name)
-        if (path.is_absolute() or '..' in path.parts or path.parts[:1] != ('data',)
+        inside = path.parts[:len(top)] == top
+        if (path.is_absolute() or '..' in path.parts or not (inside or sys.argv[4:])
                 or str(path) != member.name or member.name in seen
                 or not (member.isdir() or member.isfile())):
             raise ValueError('Unsafe Garden restore member')
         seen.add(member.name)
-        yield member, path.parts[1:]
-    if 'data/state.db' not in seen:
+        if inside:
+            yield member, path.parts[len(top):]
+    if '/'.join((*top, 'state.db')) not in seen:
         raise ValueError('Garden restore lacks data/state.db')
 def digest(stream):
     hashed = hashlib.sha256()
@@ -174,10 +179,52 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as archive:
                 output.flush()
                 os.fsync(output.fileno())
 if not aside.exists():
-    data.rename(aside)
+    if data.exists():
+        if new:
+            raise ValueError('Garden data exists already')
+        data.rename(aside)
+    else:
+        # A new volume has no data. The empty directory tells a retry so.
+        aside.mkdir(mode=0o700)
 stage.rename(data)
 os.sync()
 """
+
+
+def _garden_principals_sql(names: Sequence[str]) -> str:
+    """Which of these participants have a principal in Cairn's catalogue.
+
+    No HTTP operation lists principals, and one has no inactive state: it exists or
+    it does not. All of Garden's could exceed what a command may print.
+    """
+    labels = ("garden-" + name.replace("'", "''") for name in names)
+    return (
+        "SELECT principal_id, label, kind FROM cairn.principals WHERE label IN "
+        f"('{"', '".join(labels)}')"
+    )
+
+
+# The request that issued each credential and grant those principals hold and
+# nobody revoked. Cairn keeps every request's key with its answer, for good. A key
+# is its issuer's own: another administrator's request may have the same one.
+_GARDEN_HELD_SQL = " UNION ALL ".join(
+    f"SELECT idempotency_key, '{kind}', p.principal_id, {kind}_id FROM cairn.{kind}s "
+    "JOIN cairn.principals p USING (principal_id) "
+    f"JOIN cairn.idempotency_records r ON r.operation = '{operation}' AND {kind}_id = "
+    f"convert_from(result_bytes, 'UTF8')::jsonb #>> '{{result,{kind}_id}}' "
+    f"WHERE label LIKE 'garden-%' AND {kind}_id NOT IN "
+    f"(SELECT {kind}_id FROM cairn.{kind}_revocations)"
+    for kind, operation in (
+        ("credential", "issue-credential"),
+        ("grant", "create-grant"),
+    )
+)
+_CATALOGUE_SHELL = (
+    'PGPASSWORD="$(cat /run/secrets/postgres_password)" '
+    'PGOPTIONS="-c default_transaction_read_only=on" '
+    "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -U postgres "
+    f'-d {_STORE_DATABASE} -c "$1"'
+)
 
 # Where the pinned NATS server keeps a stream's own settings, as JSON. Only a
 # path that is not there means no stream: Path.exists() is also false, from
@@ -195,6 +242,18 @@ else:
     saved = {key: config[key] for key in ('max_age', 'max_bytes')}
 print(json.dumps(saved))
 """
+# lexists: whatever holds the name, an import must not replace it.
+_GARDEN_DATA_CODE = """\
+import json, os
+os.stat('/src')
+print(json.dumps(os.path.lexists('/src/data')))
+"""
+_GARDEN_UNREADABLE = (
+    "Cannot read the stream settings of Garden's kept data; "
+    "that data and its stream settings are unchanged"
+)
+# How long Docker may take to end the container of an interrupted data load.
+_LOAD_REMOVAL_SECONDS = 60
 _TERMINAL_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]"
 )
@@ -279,9 +338,33 @@ def _closed_refusal(stderr: str) -> dict[str, str]:
     return {}
 
 
+def other_unreadable(found: dict[str, Any]) -> str:
+    """The damaged reasons that belong to no fact, by table and ids, each checked
+    for its form. Empty without any, and for an image that does not report them."""
+    count = found.get("other_reasons", 0)
+    if count == 0:
+        return ""
+    try:
+        rows = []
+        for row in found["others"]:
+            table = row["table"]
+            ids = [(key, value) for key, value in row.items() if key != "table"]
+            if not _CLOSED_CODE.fullmatch(table) or not all(
+                _CLOSED_CODE.fullmatch(key) and _FACT_ID.fullmatch(value)
+                for key, value in ids
+            ):
+                raise ValueError
+            rows.append(" ".join([table, *(f"{key} {value}" for key, value in ids)]))
+        if type(count) is int and rows:
+            return f"{count} other reasons, among them: {'; '.join(rows)}"
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return "other reasons, whose list could not be read"
+
+
 def _unreadable_facts(stderr: str) -> str:
     """What restore's last refusal says of its unreadable texts: counts and
-    fact ids, each checked for its form."""
+    ids, each checked for its form."""
     try:
         found = json.loads(stderr.splitlines()[-1])["unreadable_texts"]
         counts = [found[key] for key in ("bodies", "reasons", "facts")]
@@ -289,10 +372,14 @@ def _unreadable_facts(stderr: str) -> str:
         if all(type(count) is int for count in counts) and all(
             _FACT_ID.fullmatch(fact) for fact in ids
         ):
-            return (
+            facts = (
                 f"{counts[0]} fact bodies and {counts[1]} invalidation reasons, in "
                 f"{counts[2]} facts, among them: {', '.join(ids)}"
             )
+            others = other_unreadable(found)
+            if not others:
+                return facts
+            return f"{facts}; and {others}" if counts[2] else others
     except (IndexError, KeyError, TypeError, ValueError):
         pass
     return "restore's list could not be read"
@@ -718,7 +805,7 @@ class Backend:
         self._prepare_store_directory()
         self.ctx.write_file(
             self.config_path,
-            render_config(self.ctx.instance_id),
+            self._config_text(),
             mode=0o644,
         )
         self.ctx.write_file(self.env_path, "\n", mode=0o600)
@@ -727,9 +814,7 @@ class Backend:
             self._compose_text(garden_enabled=self.garden_enabled),
             mode=0o644,
         )
-        self._build_image()
-        if self.garden_enabled:
-            self._build_image(garden=True)
+        self.restore_images()
         # Compose create binds these files, so they exist before it runs.
         self._store_secrets()
         # Read by the server's postgres user through a read-only bind.
@@ -743,6 +828,39 @@ class Backend:
         self._docker["project_state"] = "created"
         self._docker["prepared"] = True
         self.ctx.save()
+
+    def _earlier_config_text(self) -> str | None:
+        """The recorded configuration, if an installer before v3.5.0 wrote it:
+        without `mcp.instructions_realm`."""
+        key = str(self.config_path.absolute())
+        recorded = self.ctx.state["owned_files"].get(key) or self.ctx.state.get(
+            "file_intents", {}
+        ).get(key)
+        earlier = render_config(self.ctx.instance_id, None)
+        if recorded == hashlib.sha256(earlier.encode()).hexdigest():
+            return earlier
+        return None
+
+    def _config_text(self) -> str:
+        """The configuration to write or, for an earlier installation, to keep."""
+        return self._earlier_config_text() or render_config(
+            self.ctx.instance_id, installation_realm(self.ctx.state)
+        )
+
+    def _adopt_instructions_realm(self) -> None:
+        """Record the one edit the guide describes: the operator gave an earlier
+        configuration exactly the block that a new installation gets."""
+        earlier = self._earlier_config_text()
+        if earlier is None or not self.config_path.is_file():
+            return
+        raw = read_owned(self.config_path)
+        if raw == earlier.encode():
+            return
+        added = render_config(self.ctx.instance_id, installation_realm(self.ctx.state))
+        if raw == added.encode():
+            key = str(self.config_path.absolute())
+            self.ctx.state["owned_files"][key] = hashlib.sha256(raw).hexdigest()
+            self.ctx.save()
 
     def _compose_text(
         self, *, garden_enabled: bool, garden_image: str | None = None
@@ -1250,14 +1368,24 @@ class Backend:
                 raise InstallError(
                     f"Garden image source fingerprint changed: {reference}"
                 )
-            if receipts.get(key, {}).get("id", image_id) != image_id:
+            recorded = receipts.get(key, {})
+            if recorded.get("id", image_id) != image_id:
                 raise InstallError(
                     f"Recorded Docker image reference was replaced: {reference}"
                 )
+            if not staging:
+                self._require_source(labels, recorded, reference)
             receipts[key] = {"reference": reference, "id": image_id}
+            if garden and not staging:
+                self._sync_bundled_garden()
             self.ctx.save()
             return dict(receipts[key])
         receipts[key] = {"reference": reference, "intent": "build"}
+        if garden and not staging:
+            # After an upgrade and its rollback these name the lost image too.
+            # Without them the record is that of a Garden never upgraded.
+            self._docker.get("garden_images", {}).pop("current", None)
+            self._docker.get("garden_builds", {}).pop(reference, None)
         self.ctx.save()
         label_arguments: list[str] = []
         for label, value in self._owner_labels.items():
@@ -1285,8 +1413,69 @@ class Backend:
         observed, image_id = self._image_details(reference)
         self._require_owned(observed, "Docker image", reference)
         receipts[key] = {"reference": reference, "id": image_id}
+        if garden and not staging:
+            self._sync_bundled_garden()
         self.ctx.save()
         return dict(receipts[key])
+
+    def _require_source(
+        self, labels: dict[str, str], receipt: dict[str, Any], reference: str
+    ) -> None:
+        """An image adopted without a recorded ID must name the recorded source."""
+        fingerprint = self.ctx.state.get("source_fingerprint", "unknown")
+        if (
+            receipt.get("id") is None
+            and labels.get(_SOURCE_DIGEST_LABEL) != f"sha256:{fingerprint}"
+        ):
+            raise InstallError(
+                f"Docker image was not built from the recorded source: {reference}"
+            )
+
+    def _sync_bundled_garden(self) -> None:
+        """Give the release records that select the bundled Garden its current ID.
+
+        A finished upgrade rollback leaves them, and a later garden-upgrade
+        compares them with the image receipt.
+        """
+        receipt = self._docker["garden_image"]
+        record = self.ctx.state["garden"]
+        for release in (record.get("source"), record.get("upgrade", {}).get("to")):
+            artefact = (release or {}).get("artefact")
+            if artefact and artefact["image"] == receipt["reference"]:
+                artefact["id"] = receipt["id"]
+
+    def _restore_image(self, *, garden: bool = False) -> None:
+        """Build an owned image again if it is gone; one that is there must be ours.
+
+        The caller has checked the source against its recorded fingerprint.
+        """
+        reference, _ = self._image_receipt(garden=garden)
+        if self._optional_image_details(reference) is None:
+            if garden:
+                # Once Garden was upgraded, even if that was rolled back, the
+                # caller's check leaves it out.
+                recorded = self.ctx.state["garden"].get("source", {})
+                expected = recorded.get("garden_fingerprint")
+                if expected not in (None, garden_fingerprint(self.ctx.source)):
+                    raise InstallError(
+                        "Garden's files in the recorded source changed; restore "
+                        f"that checkout: {self.ctx.source}"
+                    )
+            self.ctx.note(f"Building Docker image {reference}; this can take minutes.")
+        self._build_image(garden=garden)
+
+    def restore_images(self) -> None:
+        """Rebuild the images a prune removed, before Compose needs them.
+
+        An upgraded Garden came from another checkout, so its image cannot be
+        rebuilt here; validate_ownership names the way back. A rolled back one
+        is the bundled release again.
+        """
+        self._restore_image()
+        if self._garden_layout_active:
+            reference, _ = self._image_receipt(garden=True)
+            if reference == self._legacy_garden_image:
+                self._restore_image(garden=True)
 
     def lifecycle_argv(self, operation: str) -> list[str]:
         if operation not in {
@@ -1423,6 +1612,7 @@ class Backend:
                 "Owned Garden image is missing; restore it before upgrading"
             )
         self._reconcile_interrupted_removals()
+        self._adopt_instructions_realm()
         paths = [self.config_path, self.env_path, self.compose_path, self.pg_hba_path]
         if self._garden_layout_active:
             paths.extend(
@@ -1481,19 +1671,7 @@ class Backend:
                 )
             network = {"name": network_name, "id": network_id}
 
-        recorded_volumes = dict(self._docker.get("volumes", {}))
-        volumes: dict[str, str] = {}
-        for short_name in self._volume_names:
-            name = f"{self.project}_{short_name}"
-            for volume_id in self._ids("volume", ["--filter", f"name=^{name}$"]):
-                labels = self._inspect_labels("volume", volume_id)
-                self._require_owned(labels, "Docker volume", name)
-                if labels.get("com.docker.compose.project") != self.project:
-                    raise InstallError(f"Docker volume has wrong project label: {name}")
-                volumes[short_name] = volume_id
-        missing_volumes = sorted(set(recorded_volumes) - set(volumes))
-        if missing_volumes:
-            raise self._missing_volumes(missing_volumes)
+        volumes = self._owned_volumes()
 
         images = [("image", self.image)]
         if self._garden_layout_active:
@@ -1515,6 +1693,7 @@ class Backend:
                     raise InstallError(
                         f"Recorded Docker image reference was replaced: {reference}"
                     )
+                self._require_source(labels, receipt, reference)
                 self._docker[key] = {"reference": reference, "id": image_id}
         for role, receipt in self._docker.get("garden_images", {}).items():
             if (
@@ -1538,6 +1717,22 @@ class Backend:
         self._docker["network"] = network
         self._docker["volumes"] = volumes
         self.ctx.save()
+
+    def _owned_volumes(self) -> dict[str, str]:
+        """This installation's volumes; refuses a recorded one that is missing."""
+        volumes: dict[str, str] = {}
+        for short_name in self._volume_names:
+            name = f"{self.project}_{short_name}"
+            for volume_id in self._ids("volume", ["--filter", f"name=^{name}$"]):
+                labels = self._inspect_labels("volume", volume_id)
+                self._require_owned(labels, "Docker volume", name)
+                if labels.get("com.docker.compose.project") != self.project:
+                    raise InstallError(f"Docker volume has wrong project label: {name}")
+                volumes[short_name] = volume_id
+        missing = sorted(set(self._docker.get("volumes", {})) - set(volumes))
+        if missing:
+            raise self._missing_volumes(missing)
+        return volumes
 
     def _can_rollback_missing_garden_image(self) -> bool:
         journal = self.ctx.state.get("garden", {}).get("upgrade", {})
@@ -1770,12 +1965,29 @@ class Backend:
         reason = self.ctx.redact(lines[-1])[:500] if lines else "its log is empty"
         return f"Garden's container keeps stopping: {reason}"
 
-    def garden_kept_retention(self) -> dict[str, Any] | None:
+    def garden_kept_retention(
+        self, *, restore_image: bool = False
+    ) -> dict[str, Any] | None:
         """Read the settings of the stream in this installation's Garden volume.
 
         Garden may be removed, half added or restarting, so this checks the
-        volume itself and mounts it read-only.
+        volume itself and mounts it read-only. The read runs in the Cairn image;
+        restore_image rebuilds a missing one, but only if there is a volume.
         """
+        saved = self._read_garden_volume(_GARDEN_STREAM_CODE, restore_image)
+        try:
+            return None if saved is None else garden.stored_retention(saved)
+        except (KeyError, TypeError, ValueError) as error:
+            raise InstallError(f"{_GARDEN_UNREADABLE}: {error!r}") from error
+
+    def garden_has_data(self) -> bool:
+        return self._read_garden_volume(_GARDEN_DATA_CODE, False) not in (
+            None,
+            "false",
+        )
+
+    def _read_garden_volume(self, code: str, restore_image: bool) -> str | None:
+        """What code prints about the kept Garden volume; None without a volume."""
         name = f"{self.project}_garden-data"
         identifiers = self._ids("volume", ["--filter", f"name=^{name}$"])
         if not identifiers:
@@ -1787,18 +1999,22 @@ class Backend:
         for identifier in identifiers:
             labels = self._inspect_labels("volume", identifier)
             self._require_owned(labels, "Docker volume", name)
-        unreadable = (
-            "Cannot read the stream settings of Garden's kept data; nothing was changed"
-        )
+        if restore_image:
+            # Not validate_ownership: it refuses the interrupted host.json
+            # replacement that the caller finishes with this answer. Another
+            # Docker host must not get the image, though.
+            self._owned_volumes()
+            self._restore_image()
         try:
-            return garden.stored_retention(
-                self._command([*self._data_one_shot(), "-c", _GARDEN_STREAM_CODE])
-            )
+            if self._blitz_image_id() is None:
+                raise InstallError(
+                    "the installation's Cairn image is missing. Run resume --name "
+                    f"{self.ctx.name}, which rebuilds it, then repeat this command"
+                )
+            return self._command([*self._data_one_shot(), "-c", code]).strip()
         except InstallError as error:
-            error.args = (f"{unreadable}: {error}",)
+            error.args = (f"{_GARDEN_UNREADABLE}: {error}",)
             raise
-        except (KeyError, TypeError, ValueError) as error:
-            raise InstallError(f"{unreadable}: {error!r}") from error
 
     def _check_garden_namespace(self) -> None:
         self.validate_ownership()
@@ -2133,7 +2349,7 @@ class Backend:
         )
 
     def garden_restore_data(self, copy: Path) -> None:
-        argv = self._garden_one_shot(writable=True)
+        self._garden_hook()
         self._check_garden_file(copy)
         digest, size = self._garden_tar(copy, "data", cold=True)
         upgrade = self.ctx.state["garden"].get("upgrade", {})
@@ -2152,24 +2368,92 @@ class Backend:
             raise InstallError("Recorded Garden restore aside path changed")
         upgrade["aside"] = aside
         self.ctx.save()
+        self._load_garden_data(copy, identifier)
+
+    def garden_import(self, archive: Path, snapshot_id: str) -> None:
+        self._garden_snapshot_id(snapshot_id)
+        self._load_garden_data(archive, snapshot_id, snapshot_id)
+
+    def garden_principals(self, names: Sequence[str]) -> list[list[str]]:
+        rows = self._catalogue(_garden_principals_sql(names))
+        return [row.split("|") for row in rows if row]
+
+    def garden_held(self) -> list[list[str]]:
+        return [row.split("|") for row in self._catalogue(_GARDEN_HELD_SQL) if row]
+
+    def _catalogue(self, query: str) -> list[str]:
+        """The rows of a read-only query of Cairn's catalogue."""
+        container = self._docker["containers"].get("postgres")
+        if not container:
+            raise InstallError("The owned PostgreSQL container is missing")
+        self._require_owned(
+            self._inspect_labels("container", container), "Docker container", container
+        )
+        return self._command(
+            ["docker", "exec", container, "sh", "-c", _CATALOGUE_SHELL, "sh", query]
+        ).splitlines()
+
+    def _load_garden_data(self, tar: Path, identifier: str, *prefix: str) -> None:
+        """Publish tar's data directory in the volume; a retry with identifier is safe."""
+        argv = self._garden_one_shot(writable=True)
+        # A killed installer leaves its container at work on the same directories.
+        self._end_garden_load()
         # Docker only keeps stdin open with --interactive; no terminal is allocated.
         self.ctx.command(
             [
                 *argv[:3],
                 "--interactive",
+                "--name",
+                self._load_name,
                 *argv[3:],
                 "-c",
                 _GARDEN_RESTORE_CODE,
                 "data",
                 f"data.pre-restore-{identifier}",
                 f"data.restore-{identifier}",
+                *prefix,
             ],
             cwd=self.ctx.directory,
             env={},
             timeout=1800,
             private=True,
-            stdin_path=copy,
+            stdin_path=tar,
         )
+
+    @property
+    def _load_name(self) -> str:
+        # Fixed, so that Docker refuses a second one while the first exists.
+        return f"{self.project}-garden-load"
+
+    def _end_garden_load(self) -> None:
+        """Return once no container is left that loads data into Garden's volume."""
+        deadline = time.monotonic() + _LOAD_REMOVAL_SECONDS
+        while identifiers := self._ids(
+            "container", ["--filter", f"name=^/{self._load_name}$"], extra=["--all"]
+        ):
+            try:
+                labels = self._inspect_labels("container", identifiers[0])
+            except InstallError as error:
+                # Its own --rm may have won; the next listing decides.
+                if error.code == "interrupted":
+                    raise
+                labels = None
+            if labels is not None:
+                self._require_owned(labels, "Docker container", self._load_name)
+                try:
+                    # Returns after the container's process has ended.
+                    self._command(
+                        ["docker", "container", "rm", "--force", identifiers[0]]
+                    )
+                except InstallError as error:
+                    if error.code == "interrupted":
+                        raise
+            if time.monotonic() >= deadline:
+                raise InstallError(
+                    f"The container {self._load_name} of an interrupted run does not "
+                    "end. Remove it with docker rm --force, then repeat this command"
+                )
+            time.sleep(0.5)
 
     def garden_snapshot(self, name: str) -> str:
         self._garden_hook()
@@ -2368,6 +2652,28 @@ class Backend:
     def attach_copy_path(self) -> Path:
         return self.ctx.root / "garden" / "attach" / "compose.pre-add.yaml"
 
+    def garden_forget_detach(self) -> None:
+        """Drop the finished detachment of an earlier Garden; the caller saves.
+
+        Until then its record passes for this Garden's: the layout counts as
+        inactive, and a removal as already carried out.
+        """
+        detach = self._docker.get("garden_detach")
+        if detach is None:
+            return
+        if detach.get("phase") != "complete":
+            raise InstallError(
+                "Garden detach is unfinished; resume it before attaching"
+            )
+        if self._docker.get("garden_image", {}).get("status") == "removed":
+            # A new attachment may use the legacy image again. Restore only
+            # its retained receipt, before reactivating Garden validation.
+            retained = self._docker.get("garden_builds", {}).get(self.garden_image)
+            self._docker["garden_image"] = dict(
+                retained or {"reference": self.garden_image}
+            )
+        del self._docker["garden_detach"]
+
     def garden_attach(self) -> None:
         """Make the owned Cairn container able to host Garden.
 
@@ -2382,24 +2688,8 @@ class Backend:
         garden_state = self.ctx.state["garden"]
         attach = garden_state.get("attach")
         if attach is None:
-            if not self._docker["containers"].get("cairn"):
-                raise InstallError("Garden attach needs the owned Cairn container")
-            detach = self._docker.get("garden_detach")
-            if detach is not None and detach.get("phase") != "complete":
-                raise InstallError(
-                    "Garden detach is unfinished; resume it before attaching"
-                )
-            if (
-                detach is not None
-                and self._docker.get("garden_image", {}).get("status") == "removed"
-            ):
-                # A new attachment may use the legacy image again. Restore only
-                # its retained receipt, before reactivating Garden validation.
-                retained = self._docker.get("garden_builds", {}).get(self.garden_image)
-                self._docker["garden_image"] = dict(
-                    retained or {"reference": self.garden_image}
-                )
-            self._docker.pop("garden_detach", None)
+            # After a rollback there is no Cairn container; attaching makes one.
+            self.garden_forget_detach()
             self._check_garden_listener()
             raw = read_owned(self.compose_path)
             copy = self.attach_copy_path
@@ -2420,9 +2710,10 @@ class Backend:
             )
             attach["phase"] = "compose_replaced"
             self.ctx.save()
+        # In every later phase too: a prune may have followed the build.
+        self.restore_images()
         if attach["phase"] == "compose_replaced":
             # Garden services stay stopped: no profile is passed and garden_start owns them.
-            self._build_image(garden=True)
             self._command([*self._all_compose, "config", "--quiet"])
             attach["phase"] = "built"
             self.ctx.save()
@@ -2454,12 +2745,16 @@ class Backend:
         if bool(detach["delete_data"]) != delete_data:
             raise InstallError("Resume the Garden detach with the same data choice")
         if detach["phase"] == "started":
+            self._end_garden_load()
             self._remove_garden_containers()
             detach["phase"] = "containers_removed"
             self.ctx.save()
         if detach["phase"] == "containers_removed":
-            self._restore_pre_add_compose()
-            self._recreate_cairn(running=bool(detach["cairn_running"]))
+            garden_state = self.ctx.state.get("garden", {})
+            # A restore given up before it reached Cairn has nothing to undo there.
+            if "restore" not in garden_state or "attach" in garden_state:
+                self._restore_pre_add_compose()
+                self._recreate_cairn(running=bool(detach["cairn_running"]))
             detach["phase"] = "cairn_recreated"
             self.ctx.save()
         if detach["phase"] == "cairn_recreated":
@@ -2833,6 +3128,8 @@ class Backend:
         self._docker["blitz_intent"] = "remove_all_owned_resources"
         self.ctx.save()
         self._cleanup_recorded_bridge_preflight()
+        if self.garden_enabled:
+            self._end_garden_load()
 
         containers, networks, volumes, image_id = self._blitz_inventory()
         images = [("image", self.image, image_id)]

@@ -44,13 +44,15 @@ def is_safe_outbox_identity(value: str) -> bool:
     return type(value) is str and _OUTBOX_WORK_ID.fullmatch(value) is not None
 
 
-# Slice 7, S5 restated (2 December 2026): one sample per time a request
-# reaches PostgreSQL's ``Event.wait()`` for its query vector, the monotonic
-# time elapsed around that wait in milliseconds; a near-zero sample is
-# typical when the vector is already there, since it includes the caller's
-# own scheduling. The foundation middleware sets a fresh list per request
+# Slice 7, S5 restated (2 December 2026): one sample per query vector a
+# request asks ``PostgresIndex`` for, the monotonic time in milliseconds
+# until it has the vector or gives up. It includes the wait for one of the
+# places for query embeddings, so a long sample can be a busy server as well
+# as a slow provider, and a near-zero one a refusal at once, without a call.
+# A wait for a place that ``close()`` ends leaves no sample.
+# The foundation middleware sets a fresh list per request
 # and logs the sum on ``request_completed``: present, 0.0 included, whenever
-# the request reached that wait; absent otherwise (semantic off, a
+# the request asked for a vector; absent otherwise (semantic off, a
 # refusal before the index step, or one of the index
 # refusals ``PostgresIndex._query_vector`` lists). A list, not a value: the
 # authority runs in an ``anyio.to_thread`` worker on a copy of the
@@ -115,6 +117,14 @@ class LogEvent(StrEnum):
     # may read, because the stored body is not valid UTF-8. ``cairn verify``
     # names such facts; the line does not.
     FACT_BODY_UNREADABLE = "fact_body_unreadable"
+    # A page of proposal-list left out a proposal that its caller may read,
+    # because its reason or its rejection's is not valid UTF-8. The line
+    # names the proposal in ``proposal_id``.
+    PROPOSAL_REASON_UNREADABLE = "proposal_reason_unreadable"
+    # A recall, a page of one or a history left out a disagreement or a
+    # resolution that its caller may read, for the same damage to its reason.
+    # The line names it in ``relationship_id``.
+    RELATIONSHIP_REASON_UNREADABLE = "relationship_reason_unreadable"
     SEMANTIC_INDEX_REFUSED = "semantic_index_refused"
     SEMANTIC_INDEX_RETRYING = "semantic_index_retrying"
     SEMANTIC_INDEX_RECOVERED = "semantic_index_recovered"
@@ -211,7 +221,9 @@ class Transport(StrEnum):
 
 class OutcomeCode(StrEnum):
     """What a request came to. Every refusal of a caller's request is named by
-    its stable failure code (I-32, amended 22 December 2026)."""
+    its stable failure code (I-32, amended 22 December 2026);
+    ``client_disconnected`` is a request whose client left while its body was
+    read, which gets no answer."""
 
     SUCCESS = "success"
     INVALID_REQUEST = "invalid_request"
@@ -221,6 +233,7 @@ class OutcomeCode(StrEnum):
     NOT_FOUND = "not_found"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     INSTANCE_MISMATCH = "instance_mismatch"
+    CLIENT_DISCONNECTED = "client_disconnected"
     INTERNAL_ERROR = "internal_error"
     UNAVAILABLE = "unavailable"
 
@@ -297,6 +310,8 @@ class _LogPayload:
     evidence_id: str | None
     work_id: str | None
     candidate_id: str | None
+    proposal_id: str | None
+    relationship_id: str | None
     similarity: float | None
     canary: int | None
     drift_state: str | None
@@ -367,6 +382,8 @@ class SafeLogger:
         evidence_id: UUID | None = None,
         work_id: str | None = None,
         candidate_id: UUID | None = None,
+        proposal_id: UUID | None = None,
+        relationship_id: UUID | None = None,
         similarity: float | None = None,
         canary: int | None = None,
         drift_state: str | None = None,
@@ -435,6 +452,16 @@ class SafeLogger:
             raise TypeError("work_id must be a 36-character hex/dash identity")
         if candidate_id is not None and type(candidate_id) is not UUID:
             raise TypeError("candidate_id must be a UUID")
+        if proposal_id is not None and (
+            type(proposal_id) is not UUID
+            or event is not LogEvent.PROPOSAL_REASON_UNREADABLE
+        ):
+            raise TypeError("proposal_id is a UUID, on its event only")
+        if relationship_id is not None and (
+            type(relationship_id) is not UUID
+            or event is not LogEvent.RELATIONSHIP_REASON_UNREADABLE
+        ):
+            raise TypeError("relationship_id is a UUID, on its event only")
         if canary is not None and (
             type(canary) is not int or not 0 <= canary < CANARY_POSITIONS
         ):
@@ -504,6 +531,10 @@ class SafeLogger:
                 evidence_id=str(evidence_id) if evidence_id is not None else None,
                 work_id=work_id,
                 candidate_id=(str(candidate_id) if candidate_id is not None else None),
+                proposal_id=str(proposal_id) if proposal_id is not None else None,
+                relationship_id=(
+                    str(relationship_id) if relationship_id is not None else None
+                ),
                 similarity=(round(similarity, 6) if similarity is not None else None),
                 canary=canary,
                 drift_state=drift_state,

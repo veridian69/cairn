@@ -77,7 +77,8 @@ or re-save the content to get a more convenient ID.
 
 Before replacing a statement, read the exact old body. If it is compound,
 preserve all still-valid details in the replacement or separately saved facts
-before invalidating it. Save the replacement first, confirm its custody and
+before invalidating it, and add only what the user stated. An old end date does
+not carry over by itself. Save the replacement first, confirm its custody and
 read back its ID/body. Then call `correct` with `superseded_by` set to the new
 verified fact ID. Read the OLD fact's history afterwards and verify that its
 correction explicitly names the replacement. An absent/null `superseded_by`
@@ -101,8 +102,9 @@ use `recall`. Read limits are fixed by the adapter, not a fact-count argument.
 Adapter `remember` takes one `body`, a known `source_id` and a stable
 `idempotency_key`. `replace` takes the old `fact_id`, its exact
 `expected_old_body`, the `replacement_body`, a known `source_id` and a stable key.
-Preserve all still-valid details. The adapter copies the whole admitted source
-into evidence, verifies the new ID/body, and verifies replacement links itself.
+Preserve all still-valid details and add only what the user stated. The adapter
+copies the whole admitted source into evidence, verifies the new ID/body, and
+verifies replacement links itself.
 Do not provide an `evidence` string, invent a source ID, register source text,
 call raw `correct`, or separately re-save the replacement.
 

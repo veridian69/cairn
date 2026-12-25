@@ -29,7 +29,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from enum import Enum
@@ -381,6 +381,13 @@ def _history_pairs(
             MAX_HISTORY_RECORDS + 1,
         ),
     )
+
+
+def _stored_reason(octets: bytes) -> str | None:
+    """None for one that is not valid UTF-8."""
+    with suppress(UnicodeDecodeError):
+        return octets.decode("utf-8")
+    return None
 
 
 def _fact_descriptors(
@@ -977,14 +984,20 @@ class CairnMemory:
         ceiling: int,
         now: datetime,
         limit: int = MAX_HISTORY_RECORDS,
-    ) -> tuple[list[MemoryDisagreement], list[MemoryResolution], bool]:
+    ) -> tuple[list[MemoryDisagreement], list[MemoryResolution], bool, list[UUID]]:
+        """The records, whether ``limit`` cut them, and the visible ones left
+        out because their reason is not valid UTF-8. Each of those takes its
+        place within ``limit``, and ``_flag_context`` finds it missing."""
         disagreements: list[MemoryDisagreement] = []
         resolutions: list[MemoryResolution] = []
+        damaged: list[UUID] = []
         if not facts:
-            return disagreements, resolutions, False
+            return disagreements, resolutions, False, damaged
         ids = tuple(str(identity) for identity in facts)
         placeholders = ",".join("?" for _ in ids)
         identity_clause = f" AND left_fact_id IN ({placeholders}) AND right_fact_id IN ({placeholders})"
+        # The scope in SQL too: a hidden row's reason is then never read, and
+        # the row takes no place within the bound.
         ancestry = tuple(
             canonical_segments_json(scope.segments[:n])
             for n in range(len(scope.segments) + 1)
@@ -997,9 +1010,17 @@ class CairnMemory:
         bound = " LIMIT ?"
         bounds = (limit + 1,)
         for row in fetch(
-            f"SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, reason, recorded_at FROM memory_disagreements WHERE realm_id = ? {identity_clause} AND classification IN ({level_slots}) AND recorded_at <= ? ORDER BY relationship_id"
+            f"SELECT relationship_id, realm_id, scope_segments, left_fact_id, right_fact_id, classification, principal_id, cairn.octets(reason), recorded_at FROM memory_disagreements WHERE realm_id = ? AND scope_segments IN ({ancestry_slots}){identity_clause} AND classification IN ({level_slots}) AND recorded_at <= ? ORDER BY relationship_id"
             + bound,
-            (scope.realm, *ids, *ids, *levels, canonical_timestamp(now), *bounds),
+            (
+                scope.realm,
+                *ancestry,
+                *ids,
+                *ids,
+                *levels,
+                canonical_timestamp(now),
+                *bounds,
+            ),
         ):
             (
                 identity,
@@ -1009,9 +1030,9 @@ class CairnMemory:
                 right,
                 classification,
                 owner,
-                reason,
+                octets,
                 recorded,
-            ) = cast(tuple[str, str, str, str, str, str, str, str, str], row)
+            ) = cast(tuple[str, str, str, str, str, str, str, bytes, str], row)
             link_scope = _stored_scope(realm, segments)
             if (
                 UUID(left) not in facts
@@ -1021,6 +1042,12 @@ class CairnMemory:
                 )
                 or parse_timestamp(recorded) > now
             ):
+                continue
+            if len(disagreements) + len(resolutions) + len(damaged) >= limit:
+                return disagreements, resolutions, True, damaged
+            reason = _stored_reason(octets)
+            if reason is None:
+                damaged.append(UUID(identity))
                 continue
             disagreement = MemoryDisagreement(
                 UUID(identity),
@@ -1032,11 +1059,9 @@ class CairnMemory:
                 reason,
                 parse_timestamp(recorded),
             )
-            if len(disagreements) + len(resolutions) >= limit:
-                return disagreements, resolutions, True
             disagreements.append(disagreement)
             for resolution in fetch(
-                f"SELECT r.relationship_id, r.evidence_id, r.selected_fact_id, r.classification, r.principal_id, r.reason, r.recorded_at FROM memory_resolutions r JOIN evidence_records e ON e.evidence_id = r.evidence_id WHERE r.disagreement_id = ? AND r.classification IN ({level_slots}) AND r.recorded_at <= ? AND e.realm_id = ? AND e.scope_segments IN ({ancestry_slots}) AND e.classification IN ({level_slots}) AND e.recorded_at <= ? ORDER BY r.relationship_id"
+                f"SELECT r.relationship_id, r.evidence_id, r.selected_fact_id, r.classification, r.principal_id, cairn.octets(r.reason), r.recorded_at FROM memory_resolutions r JOIN evidence_records e ON e.evidence_id = r.evidence_id WHERE r.disagreement_id = ? AND r.classification IN ({level_slots}) AND r.recorded_at <= ? AND e.realm_id = ? AND e.scope_segments IN ({ancestry_slots}) AND e.classification IN ({level_slots}) AND e.recorded_at <= ? ORDER BY r.relationship_id"
                 + bound,
                 (
                     identity,
@@ -1050,7 +1075,7 @@ class CairnMemory:
                 ),
             ):
                 rid, evidence, selected, level, principal, why, at = cast(
-                    tuple[str, str, str | None, str, str, str, str], resolution
+                    tuple[str, str, str | None, str, str, bytes, str], resolution
                 )
                 if (
                     CLEARANCE_ORDER[Classification(level)] > ceiling
@@ -1058,8 +1083,12 @@ class CairnMemory:
                     or _evidence(fetch, UUID(evidence), scope, ceiling, now) is None
                 ):
                     continue
-                if len(disagreements) + len(resolutions) >= limit:
-                    return disagreements, resolutions, True
+                if len(disagreements) + len(resolutions) + len(damaged) >= limit:
+                    return disagreements, resolutions, True, damaged
+                explanation = _stored_reason(why)
+                if explanation is None:
+                    damaged.append(UUID(rid))
+                    continue
                 resolutions.append(
                     MemoryResolution(
                         UUID(rid),
@@ -1069,11 +1098,25 @@ class CairnMemory:
                         None if selected is None else UUID(selected),
                         Classification(level),
                         UUID(principal),
-                        why,
+                        explanation,
                         parse_timestamp(at),
                     )
                 )
-        return disagreements, resolutions, False
+        return disagreements, resolutions, False, damaged
+
+    def _report_damaged_links(
+        self, relationships: Iterable[UUID], correlation_id: UUID
+    ) -> None:
+        """Tells the operator which records a read left out."""
+        if self._logger is not None:
+            for identity in relationships:
+                self._logger.emit(
+                    LogEvent.RELATIONSHIP_REASON_UNREADABLE,
+                    level=logging.WARNING,
+                    transport=None,
+                    correlation_id=correlation_id,
+                    relationship_id=identity,
+                )
 
     def _report_unreadable(self, correlation_id: UUID) -> None:
         """Tells the operator that a read left out a damaged fact."""
@@ -1103,7 +1146,12 @@ class CairnMemory:
         return report
 
     def _semantic(
-        self, query: str, scope: Scope, on_invalid: Callable[[], None]
+        self,
+        query: str,
+        scope: Scope,
+        on_invalid: Callable[[], None],
+        *,
+        queue: bool = True,
     ) -> _Semantic:
         """The index step, called with no catalogue read open. A failure,
         the adapter's own timeout included, degrades recall lexically; a
@@ -1113,7 +1161,7 @@ class CairnMemory:
             # the cut belong to the disclosure read (``_disclosure``).
             try:
                 prepared = self._semantic_evidence.prepare_evidence(
-                    query, _SEMANTIC_LIMIT, _ancestry_partitions(scope)
+                    query, _SEMANTIC_LIMIT, _ancestry_partitions(scope), queue=queue
                 )
             except Exception:
                 return _Semantic(None, frozenset(), True)
@@ -1538,6 +1586,7 @@ class CairnMemory:
         _fold: bool = True,
         _predecessors: bool = True,
         _on_semantic_invalid: Callable[[], None] | None = None,
+        _queue: bool = True,
     ) -> RecallResult | Rejected:
         # Private housekeeping bounds: public defaults retain the original path.
         if _candidate_limit is not None and (
@@ -1623,7 +1672,9 @@ class CairnMemory:
                 )
             # The index step, with no read open.
             on_invalid = _on_semantic_invalid or self._semantic_failure(correlation_id)
-            semantic = self._semantic(command.query, command.scope, on_invalid)
+            semantic = self._semantic(
+                command.query, command.scope, on_invalid, queue=_queue
+            )
             for connection, disclosed, held in self._disclosures(
                 semantic,
                 lambda fetch: self._access(
@@ -1724,9 +1775,18 @@ class CairnMemory:
                 best_skipped_score: float | None = None
                 returned_ids: set[UUID] = set()
                 scope_sizes: dict[Scope, int] = {}
+                # A history the caller did not ask for must not cost a hit that
+                # the current reading returns: predecessors then come last, for
+                # the budget and for the excerpt search bound. Only history has
+                # any, so every other order is the ranking's.
+                admission = (
+                    sorted(ranked, key=lambda hit: hit.superseded_by is not None)
+                    if command.intent is None
+                    else ranked
+                )
                 # Both flags start false, the longer JSON boolean representation.
                 # Admission reserves their maximum cost; final bytes are recomputed.
-                for hit in ranked:
+                for hit in admission:
                     predecessor = hit.superseded_by is not None
                     if predecessor and hit.superseded_by not in returned_ids:
                         continue
@@ -1755,9 +1815,13 @@ class CairnMemory:
                             search_left,
                         )
                         if searched > search_left:
-                            # Never a predecessor: those are among the first
-                            # records, which the bound always covers. The
-                            # budget did not skip it, so it is not exhausted.
+                            # The budget did not skip it, so it is not
+                            # exhausted. Only an inferred history can leave a
+                            # predecessor out here: in a requested one they
+                            # are among the first records, which the bound
+                            # always covers.
+                            if predecessor:
+                                continue
                             excerpt_skipped += 1
                             best_skipped_score = max(
                                 best_skipped_score or 0.0, hit.relevance_score
@@ -1789,11 +1853,14 @@ class CairnMemory:
                     hits.append(_settle(cut, command.query))
                     returned_ids.add(cut.fact.fact_id)
                     consumed += size
+                # Returned in ranking order, whatever the order of admission.
+                place = {hit.fact.fact_id: at for at, hit in enumerate(ranked)}
+                hits.sort(key=lambda hit: place[hit.fact.fact_id])
                 selected = {
                     hit.fact.fact_id: admitted[hit.fact.fact_id] for hit in hits
                 }
                 if _include_relationships and not brief:
-                    links, resolutions, context_limited = self._links(
+                    links, resolutions, context_limited, damaged = self._links(
                         fetch,
                         selected,
                         command.scope,
@@ -1802,7 +1869,7 @@ class CairnMemory:
                         limit=MAX_HISTORY_RECORDS,
                     )
                 else:
-                    links, resolutions, context_limited = [], [], False
+                    links, resolutions, context_limited, damaged = [], [], False, []
                 exhausted |= context_limited
                 disclosed_links: list[MemoryDisagreement] = []
                 disclosed_resolutions: list[MemoryResolution] = []
@@ -1870,6 +1937,7 @@ class CairnMemory:
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
             if result.omitted.unreadable:
                 self._report_unreadable(correlation_id)
+            self._report_damaged_links(damaged, correlation_id)
             # A fact returned as an excerpt was disclosed in part and is
             # recorded as disclosed, like a whole one: the audit names facts.
             self._audit_read(
@@ -1963,8 +2031,12 @@ class CairnMemory:
                     action,
                     scope=command.scope,
                 )
-                loaded, _ = _load_candidates(fetch, (command.fact_id,))
-                if not loaded or not _can_read(loaded[0], command.scope, ceiling, now):
+
+                def may_read(fact: RetrievedFact) -> bool:
+                    return _can_read(fact, command.scope, ceiling, now)
+
+                loaded, _ = _load_candidates(fetch, (command.fact_id,), may_read)
+                if not loaded or not may_read(loaded[0]):
                     raise self._refuse(
                         fetch, actor, correlation_id, action, scope=command.scope
                     )
@@ -1978,10 +2050,8 @@ class CairnMemory:
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    loaded, _ = _load_candidates(fetch, (identity,))
-                    if not loaded or not _can_read(
-                        loaded[0], command.scope, ceiling, now
-                    ):
+                    loaded, _ = _load_candidates(fetch, (identity,), may_read)
+                    if not loaded or not may_read(loaded[0]):
                         continue
                     visible[identity] = loaded[0]
                     rows = _history_pairs(fetch, identity, command.scope, ceiling, now)
@@ -1996,17 +2066,22 @@ class CairnMemory:
                 exhausted |= bool(pending)
                 for identity in visible:
                     rows = fetch(
-                        "SELECT superseded_by, principal_id, reason, invalidated_at FROM fact_invalidations WHERE fact_id = ?",
+                        # The reason as octets: one that is not valid UTF-8
+                        # fails the read only where the correction is shown.
+                        "SELECT superseded_by, principal_id, cairn.octets(reason), invalidated_at FROM fact_invalidations WHERE fact_id = ?",
                         (str(identity),),
                     )
                     if not rows:
                         continue
-                    replacement, owner, reason, at = cast(
-                        tuple[str | None, str, str, str], rows[0]
+                    replacement, owner, octets, at = cast(
+                        tuple[str | None, str, bytes, str], rows[0]
                     )
                     if parse_timestamp(at) <= now and (
                         replacement is None or UUID(replacement) in visible
                     ):
+                        reason = _stored_reason(octets)
+                        if reason is None:
+                            raise StoreError("store_value_unreadable")
                         corrections.append(
                             MemoryCorrection(
                                 identity,
@@ -2020,7 +2095,7 @@ class CairnMemory:
                 if len(corrections) > remaining:
                     exhausted = True
                     corrections = corrections[:remaining]
-                links, resolutions, links_exhausted = self._links(
+                links, resolutions, links_exhausted, damaged = self._links(
                     fetch,
                     visible,
                     command.scope,
@@ -2126,6 +2201,7 @@ class CairnMemory:
                     tuple(kept_descriptors),
                 )
                 authorising = _covering_retrieve_grants(grants, command.scope, now)[0]
+            self._report_damaged_links(damaged, correlation_id)
             self._audit_read(
                 actor,
                 command.scope,
@@ -2214,7 +2290,9 @@ class CairnMemory:
             operation=operation,
             at=now,
         )
-        loaded, _ = _load_candidates(fetch, endpoints)
+        loaded, _ = _load_candidates(
+            fetch, endpoints, lambda f: _can_read(f, command.scope, ceiling, now)
+        )
         if (
             authorising is None
             or len(loaded) != 2

@@ -510,7 +510,8 @@ def _timeout(seconds: float) -> httpx2.Timeout:
     # origin) and each socket write is limited to a third of the budget, at
     # most 5 s; each socket read, including the proxy's CONNECT reply and the
     # origin's headers, to the whole budget. They are separate timers; the
-    # deadline (``_Deadline``) bounds the attempt.
+    # deadline (``_Deadline``) bounds the attempt. The query side's connect limit
+    # must stay above ``pg_index.PROVIDER_HANG_SECONDS``.
     return httpx2.Timeout(min(5.0, seconds / 3), read=seconds)
 
 

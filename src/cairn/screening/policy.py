@@ -4,8 +4,8 @@ Four rules, each a shape nobody writes by accident: Cairn's own token, a
 private key block, a token with a prefix its provider publishes, and a URI
 with a password in it. The screen exists so that an agent does not paste a
 live credential into memory without noticing; it is not a detector of every
-secret. A password after a label, a door code, a card number, a random
-string with no prefix, and anything spaced, split, encoded or otherwise
+secret. In any other shape a password after a label, a door code, a card
+number, a random string, and anything spaced, split, encoded or otherwise
 disguised all pass, on purpose: the owner changes a password that got
 through, and a screen that refuses hyphenated names, hashes, paths,
 identifiers and lines of code costs more than it saves. There is no rule
@@ -42,13 +42,14 @@ _CAIRN_TOKEN = re.compile(
 # Each header line ends at its line break, so a line cannot be split in more
 # than one way. Material is 40 base64 characters, as every real first line
 # has, with a digit, "+" or "/" among them: a header named in prose, or a
-# word or a mask after it, passes, and so does a path (``_private_key``).
+# word or a mask after it, passes, and so do a file name and a path.
 _BREAK = r"(?:\r?\n|\\r\\n|\\n)"
 _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:\s|\\[rn]|>){0,64}"
     r"(?:[A-Za-z-]{1,40}:(?:[^\n\\]|\\[^rn]){0,200}"
     rf"{_BREAK}(?:\s|\\[rn]|>){{0,16}}){{0,4}}"
-    r"(?=[A-Za-z]{0,39}[0-9+/])([A-Za-z0-9+/]{40})"
+    r"(?=[A-Za-z]{0,39}[0-9+/])([A-Za-z0-9+/]{40})(?=([A-Za-z0-9+/]{24}(?![\w+/.-]))?)"
+    r"(?![\w+/-]*\.[A-Za-z][A-Za-z0-9]{1,9}\b)"  # a file name's suffix
 )
 # Prefixes that providers publish so that their tokens can be recognised.
 # The left boundary excludes "_" and "-" as well as alphanumerics: a match
@@ -71,6 +72,8 @@ _PROVIDER_TOKEN = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,4096}\.eyJ[A-Za-z0-9_-]{4,4096}\.[A-Za-z0-9_-]{10,4096}"
     r")"
 )
+# Formats of one length: found only when complete, so a mask after one hides nothing.
+_FIXED_LENGTH = re.compile(r"A[KS]IA|gh[pousr]_|npm_|AIza|SG\.|[0-9]")
 # scheme://user:password@ with the password captured; the user may be empty
 # and holds at most 64 characters, the password at most 128. Neither holds a
 # quote, an angle bracket or a comma: without that a JSON or CSV line with a
@@ -81,13 +84,12 @@ _CREDENTIAL_URI = re.compile(
     r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://"
     r"([^\s:/?#@\"'`<>,]{0,64}):([^\s/?#@\"'`<>,]{1,128})@(?!sha(?:256|512):)"
 )
-# What stands for a secret without being one. Anywhere in a value: a word
-# that says so, or six of one of "X x * # . _ -" in a row (a mask). A provider token
-# may also be a slug: lower-case words and short numbers joined by hyphens or
-# underscores ("sk-proj-production-service-account-v2"). A whole URI
-# password may also be a variable reference in one case, a template or a note in
-# brackets, a format placeholder, the bare word, or a name in capitals
-# ("INSERT_PASSWORD_HERE").
+# What stands for a secret without being one. Anywhere in a value: a word that says
+# so, or six of one of "X x * # . _ -" in a row (a mask). A provider token may also
+# be a slug: lower-case words and short numbers joined by hyphens or underscores
+# ("sk-proj-production-service-account-v2"). A whole URI password may also be a
+# variable reference in one case, a template or a note in brackets, a format
+# placeholder, the bare word, or a name in capitals ("INSERT_PASSWORD_HERE").
 _SAYS_SO = re.compile(
     r"(?i:example|placeholder|redacted|masked|changeme|(?:change|replace)[_-]?me"
     r"|your[_-]|dummy)|([Xx*#._-])\1{5}"
@@ -105,33 +107,32 @@ _STAND_IN = re.compile(
 
 
 def _private_key(text: str) -> bool:
-    # A path after the header is not material: it starts with "/", holds
-    # three or more of them in forty characters and no "+".
+    # A path after the header is not material: no "+", and "/" with no capital letter,
+    # or "/" first, three or more of them, and not the 64 characters of a key's line.
     for found in _PRIVATE_KEY.finditer(text):
-        material = found.group(1)
-        path = material[0] == "/" and material.count("/") >= 3 and "+" not in material
-        if not path:
+        material, tail = found.groups()
+        absolute = not tail and material[0] == "/" and material.count("/") >= 3
+        if "+" in material or not (absolute or "/" in material and material.islower()):
             return True
     return False
 
 
 def _provider_token(text: str) -> bool:
-    """A provider token whose last 20 characters read as generated: at
-    least 8 distinct ones, of at least two kinds among lower case, upper
-    case and digits, in a token that is not a slug and does not say it
-    stands in. ``sk-ant-XXXXXXXX``, GitLab's prefix with a lower-case word
-    repeated and Slack's bot prefix with counting digits pass."""
+    """A provider token whose last 20 characters read as generated: at least 8 distinct
+    ones, of at least two kinds among lower case, upper case and digits. A slug, a token
+    that says it stands in and an open-length one with a mask right after it pass; so do
+    ``sk-ant-XXXXXXXX``, GitLab's prefix with a repeated word and Slack's with digits."""
     for found in _PROVIDER_TOKEN.finditer(text):
         token = found.group()
         tail = token[-20:]
-        kinds = (
-            any(c.islower() for c in tail),
-            any(c.isupper() for c in tail),
-            any(c.isdigit() for c in tail),
-        )
-        generated = len(set(tail)) >= 8 and sum(kinds) >= 2
-        stands_in = _SAYS_SO.search(token) or _SLUG.fullmatch(token)
-        if generated and not stands_in:
+        kinds = (str.islower, str.isupper, str.isdigit)
+        mixed = sum(any(map(kind, tail)) for kind in kinds) >= 2
+        generated = len(set(tail)) >= 8 and mixed
+        says_so = _SAYS_SO.search(text, found.start(), found.end() + 5)
+        in_token = says_so and (says_so[1] or says_so.end() <= found.end())  # [1]: mask
+        stands_in = in_token or _SLUG.fullmatch(token)
+        masked = text.startswith(("*" * 6, "#" * 6, "." * 6), found.end())
+        if generated and not (stands_in or masked and not _FIXED_LENGTH.match(token)):
             return True
     return False
 
@@ -187,8 +188,7 @@ def first_finding(
     is part of each caller's behaviour.
     """
     for field_path, text in fields:
-        findings = screen.screen(field_path, text)
-        if findings:
+        if findings := screen.screen(field_path, text):
             return findings[0]
     return None
 

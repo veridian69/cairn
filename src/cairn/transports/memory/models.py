@@ -133,7 +133,7 @@ class RememberFactBody(FactBody):
         default=None,
         description=(
             "Time with offset, such as 2027-01-31T00:00:00Z. From then on recall "
-            "does not return the fact; history still does. Omit when unsure."
+            "omits the fact; history keeps it. Omit unless stated."
         ),
     )
     supersedes: list[str] | None = Field(
@@ -214,7 +214,12 @@ def _source_principals_field() -> Any:
 
 class RecallRequest(WireModel):
     scope: ScopeBody
-    query: str
+    query: str = Field(
+        description=(
+            "A statement worded like the expected fact; a question only with "
+            "as_given=true."
+        )
+    )
     relevant_only: bool = Field(
         default=True,
         description="Include query matches only. Set false to admit non-matches.",
@@ -246,7 +251,9 @@ class RecallRequest(WireModel):
             "current for live facts, lookup for identifiers. In history, only the "
             "first three ranked hits can add up to 16 direct predecessors each "
             "if they pass filters, their successor is returned and they fit. "
-            "For a specific lineage call history by fact ID. Omit to infer intent."
+            "For a specific lineage call history by fact ID. Omit to infer intent; "
+            "an inferred history adds predecessors only after every live hit that "
+            "fits has its budget."
         ),
         json_schema_extra=_no_default,
     )
@@ -780,7 +787,8 @@ class RecallBody(WireModel):
             "the one inferred by the fixed rules. history means predecessors "
             "of the first hits may be among the hits, each flagged "
             "superseded_by; if that was not wanted, repeat the request with "
-            "intent current. Absent from a server older than the field."
+            "intent current. An inferred history never drops a hit that "
+            "current returns. Absent from a server older than the field."
         )
     )
 
@@ -1034,9 +1042,10 @@ class UnreadableWriteDetailBody(WireModel):
     fact body is blank, or holds a terminal control character or a text
     direction override. ``invalid_validity``: ``observed_at`` is more than a
     day in the future, or ``observed_at``, ``valid_from`` or ``valid_to`` is
-    an instant UTC cannot represent."""
+    an instant UTC cannot represent. ``invalid_descriptor_text``: a
+    ``subject``, question or identifier holds a character a body may not."""
 
-    reason: Literal["invalid_body", "invalid_validity"]
+    reason: Literal["invalid_body", "invalid_validity", "invalid_descriptor_text"]
 
 
 class AlreadyInvalidatedFailureBody(WireModel):

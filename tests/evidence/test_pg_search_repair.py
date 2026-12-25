@@ -44,7 +44,7 @@ from support.tamper import connect as pg_connect
 from cairn.catalogue import verification
 from cairn.catalogue.sql_scan import to_numbered
 from cairn.catalogue.transactions import CatalogueTransactions
-from cairn.catalogue.verification import AtticSearchCheck
+from cairn.catalogue.verification import AtticSearchCheck, VerificationError
 from cairn.evidence.adapter import FetchedPayload
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
@@ -777,6 +777,23 @@ def test_the_search_check_pages_and_never_fetches_a_missing_row(
         assert _checked(world) == _check(4, 0, 1, 0)
     assert sorted(fetched) == sorted(ids[:2] + ids[3:])
     assert _wire(S) <= _texts(sent)
+
+
+def test_a_row_between_the_page_and_its_range_is_unavailable(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each is a read of its own, so the row can be a new one."""
+    _seed(world, SENTENCE, SENTENCE)
+    assert world.attic.repair_search(logger=None) == (2, 0)
+    read_page = verification._attic_page
+    monkeypatch.setattr(
+        verification,
+        "_attic_page",
+        lambda connection, after: read_page(connection, after)[after is None :],
+    )
+    with pytest.raises(VerificationError) as caught:
+        _checked(world)
+    assert caught.value.code == "catalogue_unavailable"
 
 
 @pytest.mark.parametrize(

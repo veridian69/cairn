@@ -23,6 +23,12 @@ from cairn_install.docker import Backend
 from cairn_install.docker_assets import render_compose
 
 from .pg_support import POSTGRES_IMAGE, is_store_command, pulled_image, store_secrets
+from .record_support import (
+    GARDEN_DATABASE,
+    GARDEN_SNAPSHOT,
+    garden_archive,
+    garden_options,
+)
 from .test_docker import OWNER_LABELS, FakeContext
 from .test_docker_blitz_backends import OWNER, DockerContext
 
@@ -293,7 +299,9 @@ def test_kept_stream_settings_are_read_from_the_data_volume(
     backend = Backend(cast(Context, ctx))
     backend._blitz_image_id = lambda **kwargs: "sha256:image"  # type: ignore[method-assign]
     if stream in ("damaged", "unreadable"):
-        with pytest.raises(InstallError, match="nothing was changed") as error:
+        with pytest.raises(
+            InstallError, match="stream settings are unchanged"
+        ) as error:
             backend.garden_kept_retention()
         assert error.value.code == "some_code"
     else:
@@ -1541,6 +1549,8 @@ class GardenHookSim(DockerSim):
         self.calls.append((command, kwargs))
         if command[:2] == ["docker", "run"] and not is_store_command(command):
             self.log.append(command)
+            # Docker would try to pull a missing image from a registry.
+            self._resolve_image(command[command.index("--entrypoint") + 2])
             if command[-1] == "--version":
                 return self.version
             offset = command.index("-c")
@@ -2081,6 +2091,144 @@ def test_garden_restore_streams_stdin_and_keeps_one_aside_on_retry(
         ctx.state["garden"]["upgrade"]["cold_copy"]["sha256"] = "bad"
         with pytest.raises(InstallError, match="digest, size or path"):
             backend.garden_restore_data(path)
+
+
+def _import_archive(root: Path) -> Path:
+    return garden_archive(
+        root / "safe",
+        instance_id="0b7c3f6e-5a1d-4c2b-9e8f-7a6b5c4d3e2f",
+        principals={"22222222-2222-4222-8222-222222222222": "val"},
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "    stage.mkdir(mode=0o700)\n",
+        "                shutil.copyfileobj(source, output, 1024 * 1024)\n",
+        "if not aside.exists():\n",
+        "stage.rename(data)\n",
+        "os.sync()\n",
+    ],
+    ids=["whole", "stage", "file", "staged", "set-aside", "published"],
+)
+def test_garden_import_loads_an_archive_whatever_stopped_it_before(
+    tmp_path: Path, hook_daemon: SimpleNamespace, line: str
+) -> None:
+    """The import script itself, killed at the given line, on a new volume; the
+    retry ends as an uninterrupted import does."""
+    volume = hook_daemon.sim.volume
+    shutil.rmtree(volume / "data")
+    archive = _import_archive(tmp_path)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, hook_daemon.sim)
+        if line:
+            code = docker._GARDEN_RESTORE_CODE
+            position = code.rindex(line)
+            indent = line[: len(line) - len(line.lstrip())]
+            killed = code[:position] + f"{indent}os._exit(9)\n" + code[position:]
+            with hook_daemon.monkeypatch.context() as patch:
+                patch.setattr(docker, "_GARDEN_RESTORE_CODE", killed)
+                with pytest.raises(InstallError):
+                    backend.garden_import(archive, GARDEN_SNAPSHOT)
+        backend.garden_import(archive, GARDEN_SNAPSHOT)
+        # Its phase may still be unsaved: once more must change nothing.
+        backend.garden_import(archive, GARDEN_SNAPSHOT)
+        command, kwargs = [
+            (c, kw) for c, kw in hook_daemon.sim.calls if kw.get("stdin_path")
+        ][-1]
+        _assert_volume_argv(command, backend, writable=True)
+        assert kwargs["stdin_path"] == archive and kwargs["private"]
+    files = {
+        path.relative_to(volume / "data").as_posix(): path
+        for path in (volume / "data").rglob("*")
+    }
+    assert files["state.db"].read_bytes() == GARDEN_DATABASE
+    assert {name for name, path in files.items() if path.is_file()} == {
+        ".garden-owned",
+        "state.db",
+        "jetstream/$G/streams/GARDEN/meta.inf",
+    }
+    assert {stat_mode(path) for path in files.values() if path.is_file()} == {0o600}
+    # Nothing beside the data was unpacked: no keys, no configuration.
+    aside = volume / f"data.pre-restore-{GARDEN_SNAPSHOT}"
+    assert set(volume.iterdir()) == {volume / "data", aside}
+    assert list(aside.iterdir()) == []
+
+
+def test_garden_import_never_replaces_data_garden_has_used(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    archive = _import_archive(tmp_path)
+    volume = hook_daemon.sim.volume
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, hook_daemon.sim)
+        # Data without a stream: no settings to read, but not to be set aside.
+        assert backend.garden_kept_retention() is None
+        assert backend.garden_has_data()
+        with pytest.raises(InstallError, match="Garden data exists already"):
+            backend.garden_import(archive, GARDEN_SNAPSHOT)
+        assert (volume / "data/state.db").read_bytes() == b"old database\n"
+        assert not (volume / f"data.pre-restore-{GARDEN_SNAPSHOT}").exists()
+        shutil.rmtree(volume / "data")
+        assert not backend.garden_has_data()
+        backend.garden_import(archive, GARDEN_SNAPSHOT)
+        state = hook_daemon.sim.volume / "data/state.db"
+        state.write_bytes(b"a new message\n")
+        with pytest.raises(InstallError, match="changed after interrupted restore"):
+            backend.garden_import(archive, GARDEN_SNAPSHOT)
+        assert state.read_bytes() == b"a new message\n"
+
+
+@pytest.mark.parametrize("operation", ["import", "detach", "blitz"])
+def test_the_load_of_a_killed_installer_ends_before_anything_else(
+    tmp_path: Path, hook_daemon: SimpleNamespace, operation: str
+) -> None:
+    """Its container goes on without the installer, in the same directories."""
+    sim = hook_daemon.sim
+    hook_daemon.monkeypatch.setattr("time.sleep", lambda seconds: None)
+    shutil.rmtree(sim.volume / "data")
+    archive = _import_archive(tmp_path)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        backend.garden_import(archive, GARDEN_SNAPSHOT)
+        [run] = [c for c in sim.log if c[:2] == ["docker", "run"] and "--name" in c]
+        name = run[run.index("--name") + 1]
+        assert run.index("--name") < run.index(backend.image)
+        orphan = {
+            "id": "orphan",
+            "name": name,
+            "service": "",
+            "labels": dict(backend._owner_labels),
+            "running": True,
+            "image_id": "",
+            "image_ref": "",
+            "netmode": "none",
+            "volumes": [f"{backend.project}_garden-data"],
+        }
+        sim.containers["orphan"] = orphan
+        sim.log.clear()
+        if operation == "import":
+            backend.garden_import(archive, GARDEN_SNAPSHOT)
+        elif operation == "detach":
+            backend.garden_stop()
+            backend.garden_detach(delete_data=True)
+        else:
+            backend.blitz()
+        removed = sim.log.index(["docker", "container", "rm", "--force", "orphan"])
+        later = [
+            index
+            for index, command in enumerate(sim.log)
+            if "--interactive" in command or command[1:3] == ["volume", "rm"]
+        ]
+        assert later and removed < min(later)
+        if operation == "import":
+            # Another installation's container is left alone, and stops the import.
+            sim.containers["orphan"] = orphan | {"labels": {}}
+            with pytest.raises(InstallError, match="Refusing foreign"):
+                backend.garden_import(archive, GARDEN_SNAPSHOT)
+            assert "orphan" in sim.containers
 
 
 def test_snapshot_retry_recovers_by_name_without_receipt(
@@ -2694,6 +2842,8 @@ def _run_garden_add(
         },
     )
     patch.setattr(workflow, "run_install", lambda ctx: {"status": "verified"})
+    # This daemon has no catalogue to ask.
+    patch.setattr(workflow, "check_new_participants", lambda ctx, options: None)
     code = cli.main(
         ["garden-add", "--name", "alpha", "--state-root", str(_state_root(root))]
         + ["--garden-config", "/unused/garden.json", "--yes", "--non-interactive"]
@@ -2886,3 +3036,369 @@ def test_a_recorded_volume_that_is_gone_is_not_an_absent_stream(
     with _open(tmp_path) as ctx:
         with pytest.raises(InstallError, match="volume is missing"):
             _bind(ctx, sim).garden_kept_retention()
+
+
+def _prune(sim: DockerSim) -> None:
+    """docker image prune -a. PostgreSQL stays: Compose pulls it by digest."""
+    used = {container["image_id"] for container in sim.containers.values()}
+    for image_id, image in list(sim.images.items()):
+        if image_id not in used and any(
+            ref.startswith("cairn-install-") for ref in image["refs"]
+        ):
+            del sim.images[image_id]
+
+
+@pytest.fixture
+def command_line(tmp_path: Path, daemon: SimpleNamespace) -> Callable[..., int]:
+    """Real commands on the simulated daemon; only Cairn's own answers are faked."""
+    daemon.sim = GardenHookSim(tmp_path / "volume")
+    _plain_install(tmp_path, daemon)
+    (tmp_path / "source/src/cairn").mkdir(parents=True)
+
+    def command(ctx: Context, argv: Sequence[str], **options: Any) -> str:
+        if argv[:2] == ["docker", "compose"] and argv[-1] == "down":
+            daemon.sim.containers.clear()
+            return ""
+        return str(daemon.sim.command(argv, **options))
+
+    patch = daemon.monkeypatch
+    patch.setattr(Context, "command", command)
+    patch.setattr(cli, "_assert_cairn_source", lambda ctx, source: None)
+    patch.setattr(Backend, "preflight", lambda self: None)
+    patch.setattr(workflow, "ready", lambda ctx: "token")
+    patch.setattr(workflow, "validate_ingest", lambda receipt: None)
+    patch.setattr(workflow, "verify_reads", lambda ctx, python, receipt: None)
+    for name in ("prepare", "profiles", "verify"):
+        patch.setattr(garden, name, lambda ctx: None)
+    patch.setattr(garden, "enrol", lambda ctx, token: None)
+    with _open(tmp_path) as ctx:
+        ctx.state["status"] = "verified"
+        ctx.state["receipts"]["ingest"] = {"proof": "same"}
+        ctx.save()
+    root = str(_state_root(tmp_path))
+    return lambda verb, *options: cli.main(
+        [verb, "--name", "alpha", "--state-root", root, *options]
+    )
+
+
+def _unfinished_add(root: Path, daemon: SimpleNamespace, reached: str) -> None:
+    """Stop a garden-add once its attachment has reached the given phase."""
+    crash = {"compose_replaced": "build", "built": "recreate"}.get(reached)
+    with _open(root) as ctx:
+        _record_garden(ctx, garden_options(stream=dict(garden.ADD_RETENTION)))
+        ctx.state["garden"]["add"] = {"phase": "recorded"}
+        ctx.state["status"], ctx.state["verified_recheck"] = "failed", True
+        ctx.save()
+        backend = _bind(ctx, daemon.sim)
+        if reached == "unattached":
+            # An add over data an earlier garden-remove kept.
+            daemon.sim.volumes[f"{backend.project}_garden-data"] = {
+                **backend._owner_labels,
+                "com.docker.compose.project": backend.project,
+            }
+        elif crash is None:
+            backend.garden_attach()
+            backend.garden_prepare()
+        else:
+            daemon.sim.interrupt = (_command_crash(crash), "before")
+            with pytest.raises(Interrupted):
+                backend.garden_attach()
+        attach = ctx.state["garden"].get("attach", {"phase": "unattached"})
+        assert attach["phase"] == reached
+
+
+@pytest.mark.parametrize(
+    "reached", ["unattached", "compose_replaced", "built", "recreated"]
+)
+def test_resume_finishes_an_add_after_rollback_and_a_prune(
+    tmp_path: Path,
+    daemon: SimpleNamespace,
+    command_line: Callable[..., int],
+    capsys: pytest.CaptureFixture[str],
+    reached: str,
+) -> None:
+    _unfinished_add(tmp_path, daemon, reached)
+    sim = daemon.sim
+    assert command_line("rollback") == 0
+    _prune(sim)
+    sim.builds.clear()
+    assert command_line("resume") == 0, capsys.readouterr().err
+    images = ["cairn-install-alpha", "cairn-install-alpha-garden"]
+    assert [reference.partition(":")[0] for reference in sim.builds] == images
+    assert sim.running_services() == {"cairn", "postgres", "garden"}
+    with _open(tmp_path) as ctx:
+        assert ctx.state["status"] == "verified"
+        assert ctx.state["garden"]["add"] == {"phase": "complete"}
+        record = ctx.state["resources"]["docker"]
+        assert {record["image"]["id"], record["garden_image"]["id"]} <= set(sim.images)
+    assert command_line("resume") == 0
+    assert len(sim.builds) == 2
+
+
+@pytest.mark.parametrize("with_garden", [False, True])
+def test_resume_of_a_verified_installation_rebuilds_pruned_images(
+    tmp_path: Path,
+    daemon: SimpleNamespace,
+    command_line: Callable[..., int],
+    capsys: pytest.CaptureFixture[str],
+    with_garden: bool,
+) -> None:
+    sim = daemon.sim
+    if with_garden:
+        _unfinished_add(tmp_path, daemon, "recreated")
+        assert command_line("resume") == 0
+    # docker system prune -a on stopped services also removes the containers.
+    sim.containers.clear()
+    _prune(sim)
+    sim.builds.clear()
+    assert command_line("resume") == 0, capsys.readouterr().err
+    assert len(sim.builds) == 1 + with_garden
+    assert "cairn" in sim.running_services()
+
+
+def test_the_probe_rebuilds_a_missing_image_and_never_adopts_a_foreign_one(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    sim = hook_daemon.sim
+    sim.containers.clear()
+    _prune(sim)
+    sim.builds.clear()
+    sim.log.clear()
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        # Without permission to build, the refusal names the way on.
+        with pytest.raises(InstallError, match="Run resume --name alpha"):
+            backend.garden_kept_retention()
+        assert not _mutations(sim.log)
+        foreign = "sha256:" + "f" * 64
+        sim.images[foreign] = {"labels": {}, "refs": {backend.image}}
+        with pytest.raises(InstallError, match="Refusing foreign Docker image"):
+            backend.garden_kept_retention(restore_image=True)
+        assert not _mutations(sim.log)
+        assert not any(command[:2] == ["docker", "run"] for command in sim.log)
+        del sim.images[foreign]
+        # A build that fails or whose receipt was lost is simply repeated.
+        for when, builds in (("before", 0), ("after", 1)):
+            sim.interrupt = (_command_crash("build"), when)
+            with pytest.raises(Interrupted):
+                backend.garden_kept_retention(restore_image=True)
+            assert len(sim.builds) == builds
+        for _ in range(2):
+            assert backend.garden_kept_retention(restore_image=True) is None
+        assert sim.builds == [backend.image]
+        assert sim.images[backend._docker["image"]["id"]]["labels"].items() >= (
+            backend._owner_labels.items()
+        )
+
+
+def test_the_probe_builds_nothing_without_a_garden_volume(
+    tmp_path: Path, daemon: SimpleNamespace
+) -> None:
+    _plain_install(tmp_path, daemon)
+    daemon.sim.containers.clear()
+    _prune(daemon.sim)
+    daemon.sim.log.clear()
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, daemon.sim)
+        assert backend.garden_kept_retention(restore_image=True) is None
+    assert not _mutations(daemon.sim.log)
+
+
+def test_a_garden_image_is_not_rebuilt_from_a_changed_source(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    sim = hook_daemon.sim
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        ctx.state["garden"]["source"] = {
+            "garden_fingerprint": garden.garden_fingerprint(ctx.source)
+        }
+        # A present image needs no source.
+        dockerfile = ctx.source / "garden/Dockerfile"
+        original = dockerfile.read_text()
+        dockerfile.write_text("FROM other\n")
+        sim.builds.clear()
+        backend.restore_images()
+        sim.containers.clear()
+        _prune(sim)
+        with pytest.raises(InstallError, match="recorded source changed"):
+            backend.restore_images()
+        assert sim.builds == [backend.image]
+        dockerfile.write_text(original)
+        backend.restore_images()
+        assert sim.builds == [backend.image, backend.garden_image]
+
+
+def test_an_upgraded_garden_image_is_not_replaced_by_the_first_release(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, hook_daemon.sim)
+        backend.garden_swap(backend.garden_stage(ctx.source))
+        hook_daemon.sim.builds.clear()
+        before = copy.deepcopy(backend._docker["garden_images"])
+        backend.restore_images()
+        assert hook_daemon.sim.builds == []
+        assert backend._docker["garden_images"] == before
+
+
+def _return_to_the_bundled_garden(ctx: Context, backend: Backend) -> None:
+    """The record a finished garden-upgrade and its finished rollback leave."""
+    bundled = dict(backend._docker["garden_image"])
+    artefact = {"image": bundled["reference"], "id": bundled["id"]}
+    release = {
+        "path": str(ctx.source),
+        "garden_fingerprint": garden.garden_fingerprint(ctx.source),
+        "version": "7.8.9",
+        "artefact": artefact,
+    }
+    backend.garden_swap(backend.garden_stage(ctx.source))
+    backend.garden_swap(artefact)
+    ctx.state["garden"]["source"] = copy.deepcopy(release)
+    ctx.state["garden"]["upgrade"] = {
+        "direction": "rollback",
+        "phase": "complete",
+        "to": copy.deepcopy(release),
+    }
+    ctx.save()
+    backend.garden_prune(keep=[artefact])
+    assert backend._docker["garden_images"]["current"] == bundled
+
+
+@pytest.mark.parametrize("interrupted", [None, "before", "after"])
+@pytest.mark.parametrize("path", ["restore_images", "prepare"])
+def test_a_garden_returned_to_the_bundled_release_is_rebuilt(
+    tmp_path: Path, hook_daemon: SimpleNamespace, path: str, interrupted: str | None
+) -> None:
+    """A verified resume restores images; one after cairn-install rollback prepares."""
+    sim = hook_daemon.sim
+    hook_daemon.monkeypatch.setattr(cli, "_assert_cairn_source", lambda *a: None)
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        _return_to_the_bundled_garden(ctx, backend)
+        lost = backend._docker["garden_image"]["id"]
+        sim.containers.clear()
+        _prune(sim)
+        sim.builds.clear()
+        dockerfile = ctx.source / "garden/Dockerfile"
+        original = dockerfile.read_text()
+        dockerfile.write_text("FROM other\n")
+        with pytest.raises(InstallError, match="recorded source changed"):
+            getattr(backend, path)()
+        assert sim.builds == [backend.image]
+        dockerfile.write_text(original)
+        if interrupted:
+            sim.interrupt = (_command_crash("build"), interrupted)
+            with pytest.raises(Interrupted):
+                getattr(backend, path)()
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        backend.validate_ownership()
+        getattr(backend, path)()
+        assert sim.builds == [backend.image, backend._legacy_garden_image]
+        backend.validate_ownership()
+        rebuilt = backend._docker["garden_image"]["id"]
+        assert rebuilt in sim.images and rebuilt != lost
+        # No receipt or release record still names the lost image, so the next
+        # upgrade and a repeated rollback accept the rebuilt one.
+        assert lost not in json.dumps(ctx.state)
+        source = garden_upgrade._source(ctx, cast(workflow.Adapter, backend))
+        assert source["artefact"]["id"] == rebuilt
+
+
+def test_resume_of_an_interrupted_blitz_builds_nothing(
+    tmp_path: Path,
+    daemon: SimpleNamespace,
+    command_line: Callable[..., int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _unfinished_add(tmp_path, daemon, "unattached")
+    assert command_line("rollback") == 0
+    _prune(daemon.sim)
+    with _open(tmp_path) as ctx:
+        ctx.state["status"] = "blitzing"
+        ctx.save()
+        before = copy.deepcopy(ctx.state["resources"])
+    daemon.sim.builds.clear()
+    assert command_line("resume") == 2
+    assert "being deleted; run blitz again" in capsys.readouterr().err
+    assert daemon.sim.builds == []
+    with _open(tmp_path) as ctx:
+        assert ctx.state["resources"] == before
+
+
+def test_the_probe_builds_nothing_where_a_recorded_volume_is_missing(
+    tmp_path: Path, hook_daemon: SimpleNamespace
+) -> None:
+    """Another Docker host may hold a Garden volume of the same installation."""
+    sim = hook_daemon.sim
+    sim.containers.clear()
+    _prune(sim)
+    sim.builds.clear()
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        name = f"{backend.project}_pgdata"
+        volume = sim.volumes.pop(name)
+        with pytest.raises(InstallError, match="recorded Docker volume is missing"):
+            backend.garden_kept_retention(restore_image=True)
+        assert sim.builds == []
+        sim.volumes[name] = volume
+        # The caller finishes an interrupted correction of this file afterwards.
+        host = str(ctx.root / "garden/host.json")
+        ctx.state["file_replacements"] = {host: {"old": "a", "new": "b"}}
+        assert backend.garden_kept_retention(restore_image=True) is None
+        assert sim.builds == [backend.image]
+
+
+@pytest.mark.parametrize("with_garden", [False, True])
+def test_an_image_without_a_recorded_id_must_name_the_recorded_source(
+    tmp_path: Path, hook_daemon: SimpleNamespace, with_garden: bool
+) -> None:
+    sim = hook_daemon.sim
+    with _open(tmp_path) as ctx:
+        backend = _bind(ctx, sim)
+        key = "garden_image" if with_garden else "image"
+        receipt = dict(backend._docker[key])
+        # What a build that failed leaves behind.
+        intent = {"reference": receipt["reference"], "intent": "build"}
+        backend._docker[key] = dict(intent)
+        labels = sim.images[receipt["id"]]["labels"]
+        digest = labels["io.cairn.source.digest"]
+        labels["io.cairn.source.digest"] = "sha256:" + "b" * 64
+        for adopt in (backend.validate_ownership, backend.restore_images):
+            with pytest.raises(InstallError, match="not built from the recorded"):
+                adopt()
+            assert backend._docker[key] == intent
+        labels["io.cairn.source.digest"] = digest
+        backend.validate_ownership()
+        assert backend._docker[key] == receipt
+
+
+def test_resume_corrects_a_short_max_age_after_rollback_and_a_prune(
+    tmp_path: Path,
+    daemon: SimpleNamespace,
+    command_line: Callable[..., int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A first install that never finished: the kept volume holds no stream."""
+    _unfinished_add(tmp_path, daemon, "recreated")
+    with _open(tmp_path) as ctx:
+        state = ctx.state["garden"]
+        del state["origin"], state["add"]
+        state["options"]["stream"] = {"max_age": "1m", "max_bytes": 0}
+        del ctx.state["verified_recheck"]
+        ctx.save()
+        corrected = copy.deepcopy(state["options"])
+    corrected["stream"]["max_age"] = "5m"
+    patch = daemon.monkeypatch
+    patch.setattr(garden, "load_options", lambda *a, **kw: copy.deepcopy(corrected))
+    patch.setattr(workflow, "run_install", lambda ctx: {"status": "verified"})
+    assert command_line("rollback") == 0
+    _prune(daemon.sim)
+    daemon.sim.builds.clear()
+    assert command_line("resume") == 2
+    assert "Garden cannot start with the recorded stream" in capsys.readouterr().err
+    assert command_line("resume", "--garden-config", "/unused/garden.json") == 0
+    assert len(daemon.sim.builds) == 1
+    with _open(tmp_path) as ctx:
+        assert ctx.state["garden"]["options"]["stream"] == corrected["stream"]

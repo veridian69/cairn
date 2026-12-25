@@ -112,9 +112,11 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "without questions, [] when none. A body must hold visible "
             "text and no terminal "
             "control or direction-override character, observed_at may not "
-            "lie more than a day ahead, and no time may lie outside what "
-            "UTC can represent: such a write is invalid_request "
-            "with detail reason invalid_body or invalid_validity. "
+            "lie more than a day ahead, no time may lie outside what "
+            "UTC can represent, and subject, questions and identifiers may "
+            "hold no character a body may not: such a write is "
+            "invalid_request with detail reason invalid_body, "
+            "invalid_validity or invalid_descriptor_text. "
             "A superseded fact that is already withdrawn is refused with "
             "detail reason fact_already_invalidated. A write the secret "
             "screen refuses is secret_rejected, retry never, and stores "
@@ -126,8 +128,8 @@ OPERATIONS: tuple[OperationEntry, ...] = (
             "not store the credential in any wording: "
             "name it by a safe label or leave it out, and write the rest as "
             "a new call with a fresh idempotency_key. A password or key "
-            "written after a label is not refused: leave it out all the "
-            "same."
+            "written after a label is refused only if it has one of these "
+            "shapes: leave it out all the same."
         ),
         RememberRequest,
         RememberResult,
@@ -488,6 +490,9 @@ PROPOSAL_TOOL_NAMES = frozenset(
     {"propose", "proposal-list", "proposal-read", "proposal-accept", "proposal-reject"}
 )
 TOOL_NAMES = frozenset(entry.tool for entry in OPERATIONS)
+EVERYDAY_TOOL_NAMES = frozenset(
+    {"recall", "recall-page", "remember", "correct", "history", "diagnose"}
+)
 SESSION_TOOL_NAMES = frozenset(
     entry.tool for entry in OPERATIONS if entry.result is SessionSnapshotBody
 )
@@ -500,26 +505,28 @@ MCP_DESCRIPTIONS = {
     "remember": (
         "Save candidate claims, one self-contained fact per item. Save only facts "
         "the user stated. Supply real source excerpts for conversation saves. "
-        "When exact evidence (Attic) is disabled, omit evidence_payload to "
-        "avoid an evidence_disabled refusal. Never invent evidence. "
+        "Omit evidence_payload when exact evidence (Attic) is disabled. "
+        "Never invent evidence. "
         "Never send secrets in any wording; name them by a safe label. "
         "A committed or replayed outcome confirms custody only. "
         "fact_ids[i] was saved from facts[fact_indexes[i]]. A null index means "
         "identical facts: report it as unverified. "
-        "full_receipts adds the audit receipts. "
-        "Preserve all still-valid details before choosing how to replace a fact. "
-        "Use supersedes with IDs of live facts you have read at this scope "
-        "to save and correct atomically under correct's rules."
+        "To replace a fact, keep still-valid details and add only what the user "
+        "stated; an old end does not carry over. Put supersedes, with "
+        "IDs of live facts read at this scope, and supersede_reason inside the new "
+        "fact, to save and correct atomically under correct's rules."
     ),
     "recall": (
         "Get ranked candidates. Phrase query as the expected statement, keeping "
         "identifiers and history cues. Never put a secret in the query; name it by "
-        "a safe label. Set as_given=true only to send a question verbatim. "
+        "a safe label. "
         "Use current for live facts and lookup for identifiers. In history intent, "
         "only the first three ranked hits can add up to 16 direct predecessors each "
         "if they pass filters, their successor is returned and they fit. "
-        "For a specific lineage call history by fact ID. Budget is in UTF-8 "
-        "record bytes. For a full excerpted hit, use history with a budget above body_bytes. A miss "
+        "For one lineage call history by fact ID. "
+        "For a shorter answer set detail=brief and budget=8192; "
+        "omit detail if you need recorded_at, the author or relevance_score. "
+        "For a full excerpted hit, use history with a budget above body_bytes. A miss "
         "leaves existence unknown. For whole-record pages use recall-page with "
         "the same query, trust_filters, source_principal_ids and relevant_only. "
         "To read one author's facts, set source_principal_ids to the "
@@ -554,14 +561,14 @@ MCP_DESCRIPTIONS = {
         + _UNTRUSTED
     ),
     "correct": (
-        "Invalidate whole facts and retain history. Preserve all still-valid "
-        "details before choosing how to replace a fact. For an atomic replacement, "
+        "Invalidate whole facts and retain history. To replace a fact, keep "
+        "still-valid details and add only what the user stated. To do it atomically, "
         "use remember with supersedes. For a separate correction, set superseded_by "
         "to a live replacement already saved and verified by ID/body in history. It must be outside the correction "
         "set. Use exact scope and current retrieve access for all IDs. "
         "Omit superseded_by or use null only for deliberate withdrawal. Without "
         "invalidate authority, correct only your own live candidate facts "
-        "with current write access. Any replacement then needs the same scope, "
+        "with current write access. A replacement then needs the same scope, "
         "your authorship and current write access. Withdrawing validated facts "
         "also requires promote authority. On fact_already_invalidated, "
         "read the earlier correction in history. Verify the replacement link at "

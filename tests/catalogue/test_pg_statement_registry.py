@@ -1626,7 +1626,7 @@ def _line_of(source: str) -> Iterator[int]:
 
 # The producer sites above the seam: execute and executemany calls whose
 # SQL is their own.
-PRODUCER_SITES = 174
+PRODUCER_SITES = 191
 
 _INDEX = "src/cairn/projection/pg_index.py::PostgresIndex."
 # Each vector statement at its one producer site.

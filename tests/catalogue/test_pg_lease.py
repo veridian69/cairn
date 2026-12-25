@@ -173,6 +173,16 @@ def test_a_lease_survives_the_roles_timeouts(
     lease.check()
 
 
+def test_the_leases_transactions_turn_jit_off(make: Make) -> None:
+    lease = make()
+    lease.acquire()
+    assert lease._raw is not None
+    assert lease._raw.execute("SHOW jit").fetchone() == ("off",)
+    # The publication's connection is closed by the time publish() returns.
+    assert "; SET LOCAL jit = off; " in pg_lease._PUBLISH
+    lease.publish()
+
+
 def test_an_idle_lease_holds_no_snapshot_and_no_transaction_id(
     make: Make, admin: psycopg.Connection[Any]
 ) -> None:

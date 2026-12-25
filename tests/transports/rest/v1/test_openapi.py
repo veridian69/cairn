@@ -305,14 +305,14 @@ def test_only_the_mutation_routes_require_the_idempotency_key() -> None:
 
 def test_every_route_publishes_the_whole_failure_table() -> None:
     """I-73 never varies by operation, so neither does the document. The
-    two admission refinements ride only where a body is admitted."""
+    three admission refinements ride only where a body is admitted."""
     paths = document()["paths"]
     table = {str(status) for status in STATUS_BY_FAILURE_CODE.values()}
 
     for path, item in paths.items():
         operation = operations(item)
         responses = operation["responses"]
-        admission = {"413", "415"} if "requestBody" in operation else set()
+        admission = {"408", "413", "415"} if "requestBody" in operation else set()
 
         assert set(responses) == {"200"} | table | admission
         assert set(responses["401"]["headers"]) == {

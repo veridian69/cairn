@@ -138,7 +138,9 @@ Rules:
   by identity, then the stored results sorted by `mutation_id`. The events
   decide what is covered: the checkpoint lists nothing. A row or a stored result
   that these events name and that was gone when the checkpoint was written has
-  no line.
+  no line. A start now refuses a catalogue with such a loss, so only an earlier
+  release can have written such a checkpoint, and verification refuses that
+  catalogue too.
   A server's start writes the checkpoints, after its verification has passed
   and before it serves, on a catalogue in which a realm has such writes. No other
   command does. All realms are bound in one transaction, which also keeps the
@@ -188,9 +190,34 @@ Rules:
   their own events, compares the scope index with the events, and binds each
   derived descriptor by its own event and an author's descriptor by the ingest's
   stored result. It checks evidence records, payload copies, the outboxes,
-  principals, credentials and grants only for legal values and for agreement
-  with each other, except that an accepted proposal's event also names the
-  digest of its evidence. It does not check the projection caches.
+  principals, credentials and grants only for legal values, for agreement with
+  each other and for rows that are gone, except that an accepted proposal's
+  event also names the digest of its evidence. It does not check the projection
+  caches. Of any age, it refuses an assertion that no fact belongs to
+  (`custody_assertion_unaccounted`), and a fact whose `ingest` event does not
+  name its assertion alone (`custody_fact_unaccounted`).
+  Cairn deletes no row of these tables, so verification also goes from the
+  events to the rows, for writes of any age. It refuses a committed write that
+  names an assertion, a fact, an evidence record or an invalidation that is gone
+  (`custody_reference_invalid`, unless a digest covers the row and has found
+  it), a recorded disagreement or resolution whose row is gone
+  (`memory_audit_invalid`), and an administration command whose principal, credential, grant or revocation
+  is gone (`authority_row_missing`). The event of a grant or of its revocation
+  names the row; for a principal, a credential and its revocation, only the
+  stored result does, and no digest covers it: verification refuses a second
+  result of the same command that names the same row (`idempotency_invalid`).
+  Every event of an authenticated actor also names the actor's credential, and
+  a credential that an event names and that is gone is `authority_row_missing`.
+  Nothing names the credential that a bootstrap or a recovery creates until it
+  is used.
+  Every mutation has one event and one stored result, under the event's action,
+  except that an accepted proposal's result is under `memory-proposal-accept`
+  and its event is a `promote`. Verification refuses an event that names a
+  mutation without a stored result, as its own or as the one it replays, an
+  event that names both, a second event of a mutation, and a stored result under
+  another operation. It also refuses one of an `invalidate`, `memory-disagree`
+  or `memory-resolve` under another result schema. Each of these is
+  `idempotency_invalid`, unless an earlier check finds it.
   The published `AuditEvent` schema states every rule of the event value that
   a JSON Schema can. Its patterns are ECMA-262 expressions, as JSON Schema
   specifies: a validator whose `$` also matches before a final line feed, as
@@ -403,8 +430,9 @@ From v2.0.2 (Operator's rulings, 9 December 2026):
   source or the scope, is proven. The `/v1` surface keeps the bare `invalid_request`.
 - A fresh ingest is refused as `invalid_request` when a fact body holds no
   character other than separators, controls and format characters (audit
-  reason `invalid_body`), when it holds a C0 or C1 control other than tab,
-  line feed, carriage return and U+0000, or U+202D or U+202E (`invalid_body`),
+  reason `invalid_body`), when it holds DEL, or a C0 or C1 control other
+  than tab, line feed, carriage return and U+0000, or U+202D or U+202E
+  (`invalid_body`),
   or when `observed_at` lies more than one day after the request's evaluation
   time (`invalid_validity`). U+0000 inside a body is still accepted. Rows
   stored before the rule still read back and verify.
@@ -503,6 +531,50 @@ From v3.3.0:
   `invalid_value` and the header's name as `field_path`, in a JSON-RPC error
   with HTTP 400 and the request's own `id`. The submitted value is not
   repeated. The first used to answer 406, and neither carried a Cairn failure.
+
+From v3.4.0:
+
+- A fresh `remember` whose `subject`, `questions` or `identifiers` hold a
+  character a fact body may not (DEL, or a C0 or C1 control other than tab, line
+  feed, carriage return and U+0000, or U+202D or U+202E) is `invalid_request` with
+  `detail.reason` `invalid_descriptor_text`, also the audit reason, where it
+  used to be stored. It is named by the rules above for `invalid_body`: only
+  once the write grant is proven. A write that also breaks the rules for the
+  body or `observed_at` is refused for those. A blank `subject` or question is
+  still accepted. An exact retry of a write committed before the rule returns
+  its receipt, and rows stored before it still read back and verify. A control
+  character in an identifier, tab, line feed, carriage return and U+0000
+  included, stays a descriptor shape failure, refused before standing.
+- `/memory/v2/mcp/everyday` is a second MCP address of the memory surface with
+  a short tool list: `recall`, `recall-page`, `remember`, `correct`, `history`
+  and `diagnose`. Any other tool is refused there as an unknown one. The list
+  leaves out each tool's `outputSchema`; names, descriptions, input schemas,
+  results, failures, authentication and authorisation are those of
+  `/memory/v2/mcp`, whose list does not change. The published manifest
+  describes the full list. The address saves a client's context and is no
+  access control: the same credential may call every tool at the other one.
+- `previously` and `formerly` are history words: a `recall` without `intent`
+  whose query holds one, and does not read as `lookup`, reads as `history`.
+- When `recall` infers `history`, the predecessors it adds never cost a hit
+  that the same request with `intent` `current` returns (Operator's
+  ruling, 24 December 2026). A requested `history` answers as before. The
+  memory surface's `recall`, below, gives both rules.
+- A request body that is silent for 30 seconds before it is complete is refused
+  as `invalid_request` with the new rule `body_timeout`, `field_path` `body` and
+  retry `never`, and the connection is closed (Operator's ruling, 24 December 2026).
+  Under `/v1` and `/memory/v2` the answer is HTTP 408; on both MCP endpoints it
+  is a JSON-RPC error with HTTP 400 and a null `id`, as for every body refused
+  before it is parsed. Each received chunk starts the 30 seconds again, and
+  there is no limit on the whole body's time. The limit is not configurable.
+
+From v3.5.0:
+
+- An answer sent before Cairn has read the whole request body, whatever its
+  status, carries `Connection: close`. Cairn discards what still arrives for at
+  most two seconds and then closes the connection. An answer too large for the
+  network buffers delays the close for as long as the client leaves it unread.
+  After a body read to its end, or a request without one, the connection stays
+  open as before. Statuses and bodies do not change.
 
 `suggest` takes exactly one input: `observation` (1 to 4096 UTF-8 bytes) or
 `fact_ids` (1 to 8 different identities). With both or neither it is
@@ -621,7 +693,9 @@ checks, so a request that breaks both is refused for its `supersedes`, a
 descriptor shape failure, a value of the wrong type included, is refused
 before standing with `invalid_request`
 and an instance-chain `ingest` denial with reason `invalid_descriptors` and
-no fingerprint. Every descriptor string is then screened as fact bodies are,
+no fingerprint. A character a fact body may not hold is refused under the
+writer lock as `invalid_descriptor_text`, before the secret screen. Every
+descriptor string is then screened as fact bodies are,
 under the writer lock, with field paths `facts[i].subject`,
 `facts[i].questions[j]` and `facts[i].identifiers[j]`; a finding is
 `secret_rejected` and stores nothing. The idempotency digest covers
@@ -645,8 +719,9 @@ Refusals and failures do not depend on it. `fact_indexes` holds, per
 when submitted facts with the same body, validity, descriptors and
 `supersedes` leave it unproved. The stored result holds the fact IDs sorted
 and not their order, so a replay derives the indexes from the stored facts,
-whichever release stored the result. The contract `ingest` operation has
-none of these fields.
+whichever release stored the result. For a body that was damaged since, it
+takes the hash kept when the body was written. The contract `ingest`
+operation has none of these fields.
 
 The stored result of a `remember` with descriptors also records, per
 described fact, the SHA-256 of its stored descriptor bytes; it is not part
@@ -841,8 +916,10 @@ what is left of the bound, and is otherwise left out and counted in
 are still considered. The bound counts bytes, not time, so equal requests over
 equal facts get equal answers. It covers 64 bodies of the largest size, more
 than the first three hits of a ranking and all the predecessors shown after
-them, so no predecessor is left out at it. A fact left out at the bound is in
-`not_returned` and does not set `budget_exhausted`. Read it with `recall-page`:
+them, so a requested `history` leaves no predecessor out at it. An inferred
+one searches predecessors last: one left out at the bound is not shown, is in
+no count and does not set `budget_exhausted`. An eligible fact left out at the
+bound is in `not_returned` and does not set `budget_exhausted`. Read it with `recall-page`:
 a larger budget does not bring it back, nor does a `recall` without
 `max_hit_bytes`, whose budget the whole bodies ranked above it fill first.
 `unreadable`, from v3.3.0 and present only when it is above 0, counts facts
@@ -853,6 +930,18 @@ not known, so they are not eligible facts, `relevant_only` does not change the
 count, and no other count includes them. No request brings them back, and
 `history` of such a fact fails with `internal_error`; `cairn verify` names it.
 A predecessor whose body cannot be read is not shown and not counted.
+A `proposal-list` page has an `unreadable` of its own, from v3.5.0 and present
+only when it is above 0: how many proposals of that page, which the caller may
+read, were left out because their stored reason, or that of their rejection,
+is not valid UTF-8. Each takes one of the page's `limit` places, so a page can
+hold fewer items than its limit, or none, and still have a `next_cursor`. A
+strict client from before v3.5.0 refuses a page that has the field.
+From v3.5.0, `recall`, `recall-page`, `history` and `suggest` leave out a
+disagreement or a resolution whose stored reason is not valid UTF-8. A caller who
+may read it sees `disagreement_context_incomplete` true for its facts, and no
+field counts it. It uses no bytes of the budget but still takes its place in the
+limit on relationships, so `budget_exhausted` can be true with fewer shown than
+that limit, or none.
 The counts and the score cover only facts the caller may read. A predecessor shown in
 `history` intent (below) is disclosed but is not an eligible fact: no counter
 includes it, and one that does not fit the budget is not shown and sets
@@ -865,9 +954,9 @@ an invalid value is refused as `invalid_request`. Without it, the query is read 
 fixed rules: a query that holds an identifier and at most six distinct
 content tokens, as `cairn.authority.lexical.tokens` computes them, reads as
 `lookup`;
-otherwise one in which `previous`, `earlier` or `originally` is a
-whole word, or `used to` or `changed from` are two adjacent whole words, reads
-as `history`; otherwise as `current`. `before` is not a history word (from
+otherwise one in which `previous`, `previously`, `formerly`, `earlier` or
+`originally` is a whole word, or `used to` or `changed from` are two adjacent
+whole words, reads as `history`; otherwise as `current`. `before` is not a history word (from
 v2.0.2): "the last Friday before Christmas" asks for no history. The recall
 result's `intent` names the reading used, given or inferred; a server older
 than the field omits it. Identifiers are taken from the query
@@ -892,6 +981,28 @@ ignored), ISO dates that exist in the calendar, and words joined by `.`, `-`,
   that hit, and that hit's `relevance_score`. A predecessor is shown only when
   its successor is returned and the predecessor fits the budget.
   `superseded_by` appears on no other hit.
+  A requested `history` admits hits and predecessors to the budget in the
+  order shown, so a predecessor can take the place of a lower-ranked hit. When
+  `history` is inferred, every eligible hit is admitted first, and
+  predecessors, in the same order, only to the budget and the excerpt search
+  bound then left. Without its predecessors, such a result has the facts that
+  `intent` `current` returns as its hits, in the same order and with the same
+  fields except `disagreement_context_incomplete`, and the same `omitted`. Each
+  predecessor is still shown directly after its successor. Disagreement and
+  resolution records come after both, as in every `recall`, so a predecessor
+  can still leave less room for them; the hit's
+  `disagreement_context_incomplete` then says so.
+
+From v3.4.0 the `policy` of `recall` and `recall-page` is short: the ranking's
+family, a colon and the lists active for the request, for example
+`fused/v2: identifiers, body words, descriptor words, body vectors`, or
+`no lists`. How body words are scored follows from the family and whether body
+vectors are listed; `semantic_degraded` in the answer and `relevant_only` in
+the request show the rest, except two things. That descriptor identifiers
+joined the identifier keys is no longer shown. That the identifier tier comes
+first shows in `recall` as `intent` `lookup` with identifiers listed, and no
+longer in `recall-page`, which has no `intent`. `suggest` keeps the full string, which its clients check against a
+closed set. Below, "the string" is the full one.
 
 Recall's ranking policy is named in `policy`: `fused/v2` when PostgreSQL's
 staged semantic source answered, which supplies pooled whole-body grades (an

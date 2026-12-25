@@ -18,8 +18,10 @@ its next caller once, at admission, and is discarded.
 Every transaction, read or write, begins explicitly at its isolation level
 and access mode and pins its settings with ``SET LOCAL``, then reads them
 back, ``session_replication_role`` among them, which cairn_app cannot set
-and which must be ``origin``. A store is built for a published ownership
-lease (``pg_lease``), and every transaction then proves it. A write ends
+and which must be ``origin``. ``jit`` is turned off the same way but not
+read back: it changes how long a statement takes, never its result.
+A store is built for a published ownership lease (``pg_lease``), and every
+transaction then proves it. A write ends
 its admission with the fence: one statement locks the gate row and gives
 its epoch and run identifier, and the next, run once that lock is held,
 says whether the lease is held by the published lease transaction; unless
@@ -187,6 +189,8 @@ _SET_SERVER_PATH: Final = "SET LOCAL search_path = pg_catalog, pg_temp"
 _SET_SYNCHRONOUS_COMMIT: Final = "SET LOCAL synchronous_commit = on"
 _SET_CLIENT_ENCODING: Final = "SET LOCAL client_encoding = 'UTF8'"
 _SET_STANDARD_STRINGS: Final = "SET LOCAL standard_conforming_strings = on"
+# Compiling a statement's plan at every execution costs more than it saves.
+_SET_JIT: Final = "SET LOCAL jit = off"
 # Templates: the store's timeouts, validated integers, fill the braces.
 _SET_STATEMENT_TIMEOUT: Final = "SET LOCAL statement_timeout = {}"
 _SET_LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = {}"
@@ -247,6 +251,7 @@ OWN_STATEMENTS: Final = (
     _SET_SYNCHRONOUS_COMMIT,
     _SET_CLIENT_ENCODING,
     _SET_STANDARD_STRINGS,
+    _SET_JIT,
     _SET_STATEMENT_TIMEOUT,
     _SET_LOCK_TIMEOUT,
     _SET_IDLE_TIMEOUT,
@@ -281,8 +286,8 @@ _SETTING_NAMES: Final = (
     "session_replication_role",
     "idle_in_transaction_session_timeout",
 )
-# Results of an admission batch: BEGIN, seven SET LOCAL, the read-back.
-_READ_BACK_INDEX: Final = 8
+# Results of an admission batch: BEGIN, eight SET LOCAL, the read-back.
+_READ_BACK_INDEX: Final = 9
 # After a resolution's fence: the statement and lock timeouts set back.
 _RESET_RESULTS: Final = 2
 
@@ -403,6 +408,7 @@ def _admission(
         _SET_SYNCHRONOUS_COMMIT,
         _SET_CLIENT_ENCODING,
         _SET_STANDARD_STRINGS,
+        _SET_JIT,
         _SET_STATEMENT_TIMEOUT.format(statement_ms),
         _SET_LOCK_TIMEOUT.format(lock_ms),
         _SET_IDLE_TIMEOUT.format(idle_ms),
@@ -1612,6 +1618,7 @@ class PostgresStore:
                     (
                         _BEGIN_READ,
                         _SET_SERVER_PATH,
+                        _SET_JIT,
                         resample_statements(self._ownership),
                         _ROLLBACK,
                     )
@@ -1620,12 +1627,12 @@ class PostgresStore:
             )
         finally:
             self._checkin(raw)
-        # BEGIN and SET LOCAL, the two of the sample, ROLLBACK.
-        if len(results) != 3 + FENCE_RESULTS or any(
+        # BEGIN and two SET LOCAL, the two of the sample, ROLLBACK.
+        if len(results) != 4 + FENCE_RESULTS or any(
             result.status == _FATAL for result in results
         ):
             raise StoreError("store_ownership_unknown")
-        return still_held(results[2 : 2 + FENCE_RESULTS])
+        return still_held(results[3 : 3 + FENCE_RESULTS])
 
     def reachable(self, within: float) -> bool:
         """Whether the server answers one round trip on a pooled

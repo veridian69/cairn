@@ -160,10 +160,11 @@ _OVERRIDES: Final = frozenset("\u202d\u202e")
 
 
 def _unreadable(text: str) -> bool:
-    """Whether a subject or question holds a control character or a direction
-    override. Nobody is shown a derived descriptor, so nobody would see it.
-    The author rule (``shape_failure``) allows them there, and must for
-    stored rows: this is asked of a new answer only."""
+    """Whether a subject, question or identifier holds a control character or
+    a direction override. Nobody is shown a derived descriptor, so nobody
+    would see it. The rule for stored rows (``shape_failure``) allows them,
+    but no control character in an identifier, and must: this is asked of a
+    new answer only."""
     return any(c in _OVERRIDES or unicodedata.category(c) == "Cc" for c in text)
 
 
@@ -245,7 +246,7 @@ def _trimmed(
     for identifier in identifiers:
         if (
             _bounded(identifier, 1, descriptor_rules.MAX_IDENTIFIER_BYTES)
-            and not any(unicodedata.category(c) == "Cc" for c in cast(str, identifier))
+            and not _unreadable(cast(str, identifier))
             and cast(str, identifier).casefold() not in named_seen
         ):
             named_seen.add(cast(str, identifier).casefold())

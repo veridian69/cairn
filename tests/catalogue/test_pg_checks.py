@@ -1724,48 +1724,59 @@ def test_the_control_rows_name_every_non_identity_column() -> None:
         ], table
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def test_the_listed_check_cases_are_whole() -> None:
     # The generators cover single-field rules. Keep the hand-written witnesses
-    # for compound and cross-field rules accounted for separately.
+    # for compound and cross-field rules accounted for separately: each
+    # constraint's distinct witnesses, in canonical form and sorted, so that
+    # replacing one by another of the same number is caught.
     assert {
-        entry["constraint"]: len(entry["cases"])
+        entry["constraint"]: _digest(
+            "\n".join(sorted({_canonical(case) for case in entry["cases"]}))
+        )
         for entry in _entries()
         if entry.get("cases")
     } == {
-        "ck_audit_events_chain_identity": 3,
-        "ck_audit_heads_chain_identity": 3,
-        "ck_audit_scope_index_ordinal": 9,
-        "ck_audit_scope_index_root_or_segment": 13,
-        "ck_audit_scope_index_segment_id": 1,
-        "ck_evidence_outbox_attempts": 2,
-        "ck_evidence_records_custody_form": 8,
-        "ck_facts_provenance_form": 10,
-        "ck_facts_validity_order": 10,
-        "ck_grants_delegable_operations_presence": 12,
-        "ck_grants_delegable_operations_no_grant_manage": 7,
-        "ck_memory_disagreements_distinct_facts": 3,
-        "ck_memory_proposal_decisions_state_form": 16,
-        "ck_memory_session_terminals_state_form": 11,
-        "ck_memory_session_turns_replaces_turn_id": 3,
-        "ck_projection_outbox_mutation_id": 5,
+        "ck_audit_events_chain_identity": "d8b0f1bd7af9394eebb449c8bcc19828f69ae827fdc631f5529ab1e4c36bbd14",
+        "ck_audit_heads_chain_identity": "c5bbb48b9e2e8b4a088cd600c673ccd5b4c7e23bef89cf9130916c05c6cc79de",
+        "ck_audit_scope_index_ordinal": "c98e0fc75814adb3a0f109324b8e4891be8e3bd50e790d075941ef9e4fb513a5",
+        "ck_audit_scope_index_root_or_segment": "f9db4b63cf10eda31099aa7b7d4665dc096a7fdcd829f34ac50e503e8bc520a0",
+        "ck_audit_scope_index_segment_id": "b37e155c9c1b145b3ff3a35674f7023dbb8236ca0e33c06cf8c4822ba2b172f1",
+        "ck_evidence_outbox_attempts": "8a197eb11c47f2bbecd65a5ce40abce41343cd9da642f5458b89f789d3367d7b",
+        "ck_evidence_records_custody_form": "835d5ace4f0ddcba5d5aad9200d83b44992db0168cb5e8d5bab190ad9eb08c8c",
+        "ck_facts_provenance_form": "36abfd8954a463b60443261f4451ce19ea470cddca8299ff1cc49485dd6524ea",
+        "ck_facts_validity_order": "6bb2015cda709a57b5480e46dc118cbb2f55caceefc9c2ae2bcf3134e5e03990",
+        "ck_grants_delegable_operations_presence": "17c9224ed1d5b59dea63c1c68dc2db9449001c325b4835b3ad477964df70c23d",
+        "ck_grants_delegable_operations_no_grant_manage": "59485c2a74479dc363df15da8a9771a88455d6780949f4879dd303f814bee96d",
+        "ck_memory_disagreements_distinct_facts": "24b7f2077db83d04f978c2e58881744e670b827898a03f5abb8c48bcd313f71f",
+        "ck_memory_proposal_decisions_state_form": "bc903d16fce0b55b4636efaf35f2c8315e5eac193579361b780a2bf0189b3613",
+        "ck_memory_session_terminals_state_form": "1d36459dd917a4a3c2085154b478fd8c488bca7814522772ef5812d2f777ff25",
+        "ck_memory_session_turns_replaces_turn_id": "5149bc97afdd68ba5ba39eaad080f817f946cfce8c522db6a38c578fe707bf2d",
+        "ck_projection_outbox_mutation_id": "ccaa63fdeaf949652e3684f36f4242e6d06cf867d872232b310f6ab638127789",
     }
 
 
 def test_the_spike_corpus_is_whole_and_exercised() -> None:
-    # Pin the historical samples with their PostgreSQL verdict groupings.
+    # Pin the historical samples with their PostgreSQL verdict groupings. A
+    # group's samples are pinned as a set: their order in the file is free.
     digests = {
-        group: hashlib.sha256(
-            json.dumps(
-                values, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-            ).encode()
-        ).hexdigest()
-        for group, values in DOCUMENT["spike"].items()
+        group: _digest(
+            _canonical({verdict: sorted(values) for verdict, values in samples.items()})
+        )
+        for group, samples in DOCUMENT["spike"].items()
     }
     assert digests == {
-        "realm": "0090f05429a6ded89ee16f959653b60c2336e2a38b1a99eec8c48d58f591f852",
-        "uuid4": "f302508c03d26d912dd9f8f373f41332d5e269a98043570436198cc136415d45",
-        "timestamp": "43985eb1fca17cf52dfb128f91ea1e47a9bce60a2a7bc12065008528e8bedd8f",
-        "json_array": "e9c028deb5222d4313d840f036c160a022c11c1854bea11387e8105aba644f13",
+        "realm": "fa3716ff10b8432ad8413430e49a4b476c44adb3e2944a4dd42b08e48e8689d0",
+        "uuid4": "847b65aed075f006f00b08f58eff6b144f1230991b799b8a77941cccdd47d22d",
+        "timestamp": "3df0f60d21360a98fd8463196b03beab5c731a7bce734ae4d9a4cd8d7ac4fa16",
+        "json_array": "3a99913e2a1ea8779d2abe80615144b2c56793a82fe14e062b3b35da3bdbf384",
     }
     for group, samples in DOCUMENT["spike"].items():
         exercised = {

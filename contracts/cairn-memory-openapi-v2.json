@@ -1164,6 +1164,7 @@
           "rule": {
             "enum": [
               "body_not_object",
+              "body_timeout",
               "body_too_large",
               "duplicate_json_key",
               "idempotency_key_duplicated",
@@ -2255,6 +2256,13 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "unreadable": {
+            "default": 0,
+            "description": "Present only when above 0; absent means none. How many proposals of this page that you may read were left out because their stored reason, or that of their rejection, is damaged. Each takes one of the page's limit places, so a page can hold fewer items, or none, and still have a next_cursor. No request brings them back: tell the operator.",
+            "minimum": 0,
+            "title": "Unreadable",
+            "type": "integer"
           }
         },
         "required": [
@@ -2600,7 +2608,7 @@
             "type": "array"
           },
           "intent": {
-            "description": "How the server read the query: the intent the request gave, or the one inferred by the fixed rules. history means predecessors of the first hits may be among the hits, each flagged superseded_by; if that was not wanted, repeat the request with intent current. Absent from a server older than the field.",
+            "description": "How the server read the query: the intent the request gave, or the one inferred by the fixed rules. history means predecessors of the first hits may be among the hits, each flagged superseded_by; if that was not wanted, repeat the request with intent current. An inferred history never drops a hit that current returns. Absent from a server older than the field.",
             "enum": [
               "current",
               "history",
@@ -3347,7 +3355,7 @@
             "type": "string"
           },
           "intent": {
-            "description": "current for live facts, lookup for identifiers. In history, only the first three ranked hits can add up to 16 direct predecessors each if they pass filters, their successor is returned and they fit. For a specific lineage call history by fact ID. Omit to infer intent.",
+            "description": "current for live facts, lookup for identifiers. In history, only the first three ranked hits can add up to 16 direct predecessors each if they pass filters, their successor is returned and they fit. For a specific lineage call history by fact ID. Omit to infer intent; an inferred history adds predecessors only after every live hit that fits has its budget.",
             "enum": [
               "current",
               "history",
@@ -3364,6 +3372,7 @@
             "type": "integer"
           },
           "query": {
+            "description": "A statement worded like the expected fact; a question only with as_given=true.",
             "title": "Query",
             "type": "string"
           },
@@ -3579,7 +3588,7 @@
               }
             ],
             "default": null,
-            "description": "Time with offset, such as 2027-01-31T00:00:00Z. From then on recall does not return the fact; history still does. Omit when unsure.",
+            "description": "Time with offset, such as 2027-01-31T00:00:00Z. From then on recall omits the fact; history keeps it. Omit unless stated.",
             "title": "Valid To"
           }
         },
@@ -4593,12 +4602,13 @@
       },
       "UnreadableWriteDetailBody": {
         "additionalProperties": false,
-        "description": "remember refused the write and stored nothing. ``invalid_body``: a\nfact body is blank, or holds a terminal control character or a text\ndirection override. ``invalid_validity``: ``observed_at`` is more than a\nday in the future, or ``observed_at``, ``valid_from`` or ``valid_to`` is\nan instant UTC cannot represent.",
+        "description": "remember refused the write and stored nothing. ``invalid_body``: a\nfact body is blank, or holds a terminal control character or a text\ndirection override. ``invalid_validity``: ``observed_at`` is more than a\nday in the future, or ``observed_at``, ``valid_from`` or ``valid_to`` is\nan instant UTC cannot represent. ``invalid_descriptor_text``: a\n``subject``, question or identifier holds a character a body may not.",
         "properties": {
           "reason": {
             "enum": [
               "invalid_body",
-              "invalid_validity"
+              "invalid_validity",
+              "invalid_descriptor_text"
             ],
             "title": "Reason",
             "type": "string"
@@ -4814,6 +4824,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -5066,6 +5095,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -5337,6 +5385,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5596,6 +5663,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5838,6 +5924,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -6113,6 +6218,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6365,6 +6489,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6607,6 +6750,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -6872,6 +7034,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -7154,6 +7335,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7403,6 +7603,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -7665,6 +7884,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -7946,6 +8184,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8067,7 +8324,7 @@
             }
           }
         },
-        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. fact_indexes gives, for each fact_ids entry, the index of the submitted fact it was saved from, or null when identical facts were submitted: report that mapping as unverified. By default audit_sequence is the only reference to the audit record; set full_receipts for assertion_id, supersessions, mutation_receipt and audit_receipt. It changes nothing that is saved, so repeating a call with the same key and full_receipts returns them as a replay. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. With full_receipts the result's supersessions pairs each new fact_id with the IDs it superseded. Each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body. With advise set, a newly committed result carries advice: descriptors_absent for each new fact saved without questions, [] when none. A body must hold visible text and no terminal control or direction-override character, observed_at may not lie more than a day ahead, and no time may lie outside what UTC can represent: such a write is invalid_request with detail reason invalid_body or invalid_validity. A superseded fact that is already withdrawn is refused with detail reason fact_already_invalidated. A write the secret screen refuses is secret_rejected, retry never, and stores nothing; detail names one rule and the field, never the text, and other rules may also have matched. The screen refuses only what is plainly a credential by its shape: a Cairn token, a private key block, a token of a known provider or a JWT, or a URI with a password in it; placeholders and masks pass. Do not store the credential in any wording: name it by a safe label or leave it out, and write the rest as a new call with a fresh idempotency_key. A password or key written after a label is not refused: leave it out all the same."
+        "summary": "Save authenticated observations as candidate agent claims. Keep independently changeable details separate: changing capacity must not withdraw the schedule, venue or unfinished work. For a conversation save, supply its relevant source excerpt in evidence_payload; never invent evidence or imply automatic transcript capture. A committed/replayed outcome confirms candidate custody; there is no separate custody_receipt field. evidence_id concerns evidence, not fact custody. This does not confirm searchability. fact_indexes gives, for each fact_ids entry, the index of the submitted fact it was saved from, or null when identical facts were submitted: report that mapping as unverified. By default audit_sequence is the only reference to the audit record; set full_receipts for assertion_id, supersessions, mutation_receipt and audit_receipt. It changes nothing that is saved, so repeating a call with the same key and full_receipts returns them as a replay. When a new fact replaces facts you have read, put their IDs in that fact's supersedes: one call saves it and corrects them, with superseded_by set to the new fact, under correct's rules, or saves nothing. With full_receipts the result's supersessions pairs each new fact_id with the IDs it superseded. Each fact may also carry subject, questions and identifiers: search keys stored with it, shown in history, never in recall hits and never part of the body. With advise set, a newly committed result carries advice: descriptors_absent for each new fact saved without questions, [] when none. A body must hold visible text and no terminal control or direction-override character, observed_at may not lie more than a day ahead, no time may lie outside what UTC can represent, and subject, questions and identifiers may hold no character a body may not: such a write is invalid_request with detail reason invalid_body, invalid_validity or invalid_descriptor_text. A superseded fact that is already withdrawn is refused with detail reason fact_already_invalidated. A write the secret screen refuses is secret_rejected, retry never, and stores nothing; detail names one rule and the field, never the text, and other rules may also have matched. The screen refuses only what is plainly a credential by its shape: a Cairn token, a private key block, a token of a known provider or a JWT, or a URI with a password in it; placeholders and masks pass. Do not store the credential in any wording: name it by a safe label or leave it out, and write the rest as a new call with a fresh idempotency_key. A password or key written after a label is refused only if it has one of these shapes: leave it out all the same."
       }
     },
     "/memory/v2/resolve": {
@@ -8197,6 +8454,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -8468,6 +8744,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8720,6 +9015,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8962,6 +9276,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -9233,6 +9566,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9484,6 +9836,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -9755,6 +10126,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10006,6 +10396,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",
@@ -10277,6 +10686,25 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10528,6 +10956,25 @@
               }
             },
             "description": "Failure: not_found.",
+            "headers": {
+              "X-Correlation-ID": {
+                "description": "The correlation identifier for this request.",
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailureEnvelope"
+                }
+              }
+            },
+            "description": "Failure: invalid_request.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "The correlation identifier for this request.",

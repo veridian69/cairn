@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import RFC_4122, UUID, uuid4
 
+import anyio
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -66,6 +68,12 @@ TRANSPORT_STATE_KEY = "cairn_transport"
 # transport's body, and it would read the answer back out of a document
 # this layer has no business understanding.
 OUTCOME_STATE_KEY = "cairn_outcome"
+
+# How long the rest of a request body is discarded after an answer that did
+# not wait for it, before the connection is closed. For the whole rest, not
+# per chunk, so that a caller cannot extend it by sending; nor by not reading,
+# as the wait for a large answer to leave is inside it.
+UNREAD_BODY_SECONDS = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,35 +190,34 @@ class _SmallResponseBuffer:
         send: Send,
         correlation_id: UUID,
     ) -> None:
+        # One body message: uvicorn may wait for the client before a second.
+        body = b"".join(
+            message.body
+            for message in response
+            if isinstance(message, _OwnedResponseBody)
+        )
         for message in response:
-            if isinstance(message, _OwnedResponseStart):
-                headers = [
-                    (bytes(name), bytes(value))
-                    for name, value in message.headers
-                    if name.lower() != b"x-correlation-id"
-                ]
-                headers.append(
-                    (
-                        b"x-correlation-id",
-                        str(correlation_id).encode("ascii"),
-                    )
-                )
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": message.status,
-                        "headers": headers,
-                    }
-                )
+            if not isinstance(message, _OwnedResponseStart):
                 continue
-
-            body_message: Message = {
-                "type": "http.response.body",
-                "body": bytes(message.body),
-            }
-            if message.more_body_present:
-                body_message["more_body"] = message.more_body
-            await send(body_message)
+            headers = [
+                (bytes(name), bytes(value))
+                for name, value in message.headers
+                if name.lower() != b"x-correlation-id"
+            ]
+            headers.append((b"x-correlation-id", str(correlation_id).encode("ascii")))
+            # With its length an answer is complete once its body is, though
+            # its end is abandoned (``_UnreadBody.finish``); chunked it is not.
+            framed = {name.lower() for name, _ in headers}
+            if body and not framed & {b"content-length", b"transfer-encoding"}:
+                headers.append((b"content-length", str(len(body)).encode("ascii")))
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": message.status,
+                    "headers": headers,
+                }
+            )
+        await send({"type": "http.response.body", "body": body})
 
     def _accept_start(self, message: Message) -> None:
         if (
@@ -289,6 +296,61 @@ def _snapshot_headers(
     return tuple(owned)
 
 
+class _UnreadBody:
+    """Closes the connection after an answer sent before the request body was
+    read to its end, whichever layer answered and with whatever status.
+
+    The connection is then still inside the request, and uvicorn would keep it
+    for as long as the client goes on sending. Closing it at once would lose
+    answers: the kernel resets a connection that still receives data, and the
+    client may then never read what was sent. So the answer goes out whole, its
+    end is withheld, and the rest of the body is discarded for at most
+    ``UNREAD_BODY_SECONDS``.
+    """
+
+    def __init__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        headers = Headers(scope=scope)
+        # Zero may be written ``00``. Not ``int``, which raises on what is no
+        # number and on one with thousands of digits.
+        self._unread = (
+            "transfer-encoding" in headers
+            or headers.get("content-length", "0").strip("0") != ""
+        )
+        self._end_withheld = False
+        self._receive = receive
+        self._send = send
+
+    async def receive(self) -> Message:
+        message = await self._receive()
+        if message["type"] == "http.request" and not message.get("more_body", False):
+            self._unread = False
+        return message
+
+    async def send(self, message: Message) -> None:
+        if self._unread:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Connection"] = "close"
+            elif not message.get("more_body", False):
+                self._end_withheld = True
+                message = {**message, "more_body": True}
+        await self._send(message)
+
+    async def finish(self) -> None:
+        if not self._end_withheld:
+            return
+        deadline = anyio.current_time() + UNREAD_BODY_SECONDS
+        with anyio.CancelScope(deadline=deadline):
+            while self._unread:
+                if (await self.receive())["type"] == "http.disconnect":
+                    break
+        # uvicorn first waits here until most of the answer has left. A send
+        # that need not wait is made even past the deadline. Abandoned, it
+        # still has uvicorn close the connection once the client has read, or
+        # dropped, what is buffered.
+        with anyio.CancelScope(deadline=deadline):
+            await self._send({"type": "http.response.body", "body": b""})
+
+
 class FoundationMiddleware:
     def __init__(
         self,
@@ -318,8 +380,11 @@ class FoundationMiddleware:
         # What became of the caller's write, which decides the retry class of
         # an ``internal_error``; shared the same way.
         commit = REQUEST_COMMIT.set(RequestCommit())
+        body = _UnreadBody(scope, receive, send)
         try:
-            await self._serve(scope, receive, send)
+            await self._serve(scope, body.receive, body.send)
+            # After the request is recorded, so its duration leaves this out.
+            await body.finish()
         finally:
             REQUEST_COMMIT.reset(commit)
             QUERY_EMBEDDING_WAITS.reset(waits)
@@ -333,6 +398,18 @@ class FoundationMiddleware:
 
         try:
             await self._app(scope, receive, response_buffer.send)
+        except ClientDisconnect:
+            # Only a read of the request body raises this, as the response goes
+            # to a buffer: the client left, which is no fault of Cairn's, and
+            # nobody is there to answer.
+            self._record_request(
+                correlation_id=correlation_id,
+                operation=_operation(scope),
+                transport=_transport(scope),
+                outcome_code=OutcomeCode.CLIENT_DISCONNECTED,
+                duration_ms=_duration_ms(started_at),
+            )
+            return
         except Exception as error:
             duration_ms = _duration_ms(started_at)
             # Both labels are read *after* the application ran: the MCP
@@ -435,11 +512,13 @@ class FoundationMiddleware:
         error: Exception | None = None,
     ) -> None:
         exception_type, stack_location = _safe_exception_details(error)
-        # The sum of the elapsed time around PostgreSQL's query-vector
-        # ``Event.wait()``: present, 0.0 included, whenever the request
-        # reached that wait; absent otherwise (semantic off,
-        # refused before the index step or by the index
-        # before its wait). The log line only, never the metrics below.
+        # The time the request spent on its query vectors, waits for a place
+        # to embed them included, summed over them (suggest asks for several
+        # in turn): present, 0.0 included, whenever it asked for one, a
+        # refusal at once included; absent otherwise (semantic off, refused
+        # before the index step or by the index itself). A query that
+        # ``close()`` ends while it waits for a place adds nothing. The log
+        # line only, never the metrics below.
         waits = QUERY_EMBEDDING_WAITS.get()
         self._logger.emit(
             LogEvent.REQUEST_COMPLETED,

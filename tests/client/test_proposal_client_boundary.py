@@ -582,6 +582,12 @@ async def test_decision_inconsistency_is_refused(case: str) -> None:
         "hidden_cursor",
         "short_page_cursor",
         "extra_page",
+        "zero_unreadable",
+        "boolean_unreadable",
+        "too_many_unreadable",
+        "short_page_cursor_unreadable",
+        "cursor_before_item_unreadable",
+        "cursor_before_after_unreadable",
     ],
 )
 async def test_page_is_bound_to_requested_limit_cursor_and_order(case: str) -> None:
@@ -604,6 +610,20 @@ async def test_page_is_bound_to_requested_limit_cursor_and_order(case: str) -> N
         packet.update(items=[first], next_cursor=first["proposal_id"])
     if case == "extra_page":
         packet["total_hidden"] = 1
+    if case == "zero_unreadable":
+        packet["unreadable"] = 0
+    if case == "boolean_unreadable":
+        packet.update(items=[first], unreadable=True)
+    if case == "too_many_unreadable":
+        packet["unreadable"] = 1
+    if case == "short_page_cursor_unreadable":
+        limit = 4
+        packet.update(unreadable=1, next_cursor=str(UUID(int=3)))
+    if case == "cursor_before_item_unreadable":
+        packet.update(items=[second], unreadable=1, next_cursor=str(UUID(int=1)))
+    if case == "cursor_before_after_unreadable":
+        after = UUID(int=3)
+        packet.update(items=[], unreadable=2, next_cursor=str(UUID(int=3)))
 
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -616,6 +636,43 @@ async def test_page_is_bound_to_requested_limit_cursor_and_order(case: str) -> N
         with pytest.raises(MemoryOperationFailure) as error:
             await make_client(http).proposal_list(limit=limit, after=after)
         assert error.value.failure.code == "invalid_response"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("shown", "unreadable", "cursor", "after"),
+    [
+        ((1,), 1, None, None),
+        ((1,), 1, 2, None),
+        ((2,), 1, 2, None),
+        ((), 2, 5, 3),
+        ((), 1, None, 3),
+    ],
+)
+async def test_a_page_may_count_proposals_it_leaves_out(
+    shown: tuple[int, ...], unreadable: int, cursor: int | None, after: int | None
+) -> None:
+    items = [{**snapshot(), "proposal_id": str(UUID(int=n))} for n in shown]
+    packet = {
+        "items": items,
+        "next_cursor": None if cursor is None else str(UUID(int=cursor)),
+        "unreadable": unreadable,
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=diagnosis() if request.url.path.endswith("diagnose") else packet
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1"
+    ) as http:
+        page = await make_client(http).proposal_list(
+            limit=2, after=None if after is None else UUID(int=after)
+        )
+    assert [item.proposal_id.int for item in page.items] == list(shown)
+    assert page.unreadable == unreadable
+    assert page.next_cursor == (None if cursor is None else UUID(int=cursor))
 
 
 @pytest.mark.anyio

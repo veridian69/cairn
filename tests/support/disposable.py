@@ -19,10 +19,14 @@ Run as a command (``python tests/support/disposable.py DIRECTORY --port
 PORT``, from the repository root), it starts one such PostgreSQL, makes one
 empty catalogue in it, writes ``DIRECTORY/config.yaml``, a configuration with
 a ``store:`` block for that catalogue, and keeps the database until it is
-sent SIGTERM, SIGINT or SIGHUP. ``DIRECTORY`` must not exist: the command
-creates it, 0700, and works only through descriptors of the directories it
+sent SIGTERM, SIGINT or SIGHUP. ``DIRECTORY`` must not exist, and its parent
+must be a private directory of the calling user (owned by it, no access for group or others; the command
+refuses otherwise, before creating anything). The command creates
+``DIRECTORY``, 0700, and works only through descriptors of the directories it
 created, so nothing in them predates it and a renamed or substituted
-directory cannot redirect a write or a removal. On exit it removes each
+directory cannot redirect a write or a removal. It does not defend against
+the same user, or a user who can write to the parent, interfering while it
+runs: a private parent, which keeps its path, is how it keeps others out. On exit it removes each
 file it created, the configuration and then the password file, if that
 entry is still the file it created; then the database and the container;
 then its directories with ``rmdir``, which leaves a directory that holds
@@ -235,9 +239,11 @@ def _new_directory(teardown: Teardown, name: str, dir_fd: int) -> int:
     # reused, so a directory that replaces this one cannot have its identity.
     teardown.callback(os.close, descriptor)
     status = os.fstat(descriptor)
-    teardown.callback(_rmdir_if_same, name, identity(status), dir_fd)
+    # Before the removal is registered: a directory that is not this user's
+    # is not this command's to remove.
     if status.st_uid != os.geteuid():
         raise PermissionError(f"{name} is not this user's")
+    teardown.callback(_rmdir_if_same, name, identity(status), dir_fd)
     os.fchmod(descriptor, 0o700)
     return descriptor
 
@@ -264,6 +270,12 @@ def serve_config(directory: Path, port: int, stop: threading.Event) -> None:
     with Teardown() as teardown:
         parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         teardown.callback(os.close, parent)
+        found = os.fstat(parent)
+        if found.st_uid != os.geteuid() or found.st_mode & 0o077:
+            raise PermissionError(
+                f"{directory.parent} is not a private directory of this user's "
+                "(owner this user, no access for group or others)"
+            )
         top = _new_directory(teardown, directory.name, parent)
         credentials = _new_directory(teardown, "credentials", top)
         _new_directory(teardown, CATALOGUES, top)
@@ -324,9 +336,11 @@ def serve_config(directory: Path, port: int, stop: threading.Event) -> None:
             dir_fd=top,
             created=lambda same, held: partial.append((same, held)),
         )
-        os.link(_PARTIAL, CONFIG, src_dir_fd=top, dst_dir_fd=top, follow_symlinks=False)
         same, held = partial[0]
+        # Registered before the link: a removal of an entry that is not there
+        # yet is a no-op, and a failure to duplicate leaves nothing linked.
         made(CONFIG, top)(same, os.dup(held))
+        os.link(_PARTIAL, CONFIG, src_dir_fd=top, dst_dir_fd=top, follow_symlinks=False)
         # Removed and dropped: whatever takes the name from now on is not
         # this command's.
         removed_partial()

@@ -45,11 +45,15 @@ from support.pg_relay import Relay
 from support.pg_tools import postgres_tools, use_container_runner
 from support.postgres import EmptyDatabase, PostgresDatabase, PostgresLogin
 from support.served import lease_free
-from support.stored_texts import STORED_TEXTS, require_bound, write_every_text
+from support.stored_texts import (
+    STORED_TEXTS,
+    require_bound,
+    write_every_text,
+    write_other_reasons,
+)
 from support.tamper import connect as pg_connect
 from test_serving import (
     _BEST,
-    _GRADED_POLICY,
     FACT,
     MEMORY_SCOPE,
     _call,
@@ -461,11 +465,13 @@ def test_pg_backup_writes_and_syncs_the_v2_bundle_in_order(
     monkeypatch.setattr(os, "fsync", sync)
     monkeypatch.setattr(Path, "rename", publish)
     result = _run_pg_backup(tmp_path, tmp_path / "new" / "backups")
-    assert commands[:4] == [
+    assert commands[:6] == [
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
         "SET LOCAL statement_timeout = 0",
         "SET LOCAL idle_in_transaction_session_timeout = 0",
         "SET LOCAL transaction_timeout = 0",
+        "SET LOCAL search_path = pg_catalog, pg_temp",
+        "SET LOCAL jit = off",
     ]
     exported = commands.index("SELECT pg_catalog.pg_export_snapshot()")
     assert commands.index(pg_backup._SNAPSHOT_SETTINGS) < exported < len(commands) - 1
@@ -2690,7 +2696,7 @@ class _RestoreTarget:
                         self.opening
                         == (
                             "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
-                            "SET LOCAL search_path = pg_catalog, pg_temp",
+                            "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL jit = off",
                         )[: len(self.opening)]
                     )
                     return None
@@ -3974,6 +3980,18 @@ def test_pg_restore_keeps_and_verifies_denials_with_and_without_digests(
     config, backup_password = _live_restore_bundle(
         tmp_path, pytestconfig, monkeypatch, source
     )
+    with pg_connect(source.conninfo(), autocommit=True) as admin:
+        admin.execute(
+            "INSERT INTO cairn.principals (principal_id, kind, label, created_at) "
+            "VALUES (%s, 'workload', 'refused-workload', %s)",
+            (str(PRINCIPAL_ID), TS),
+        )
+        admin.execute(
+            "INSERT INTO cairn.credentials "
+            "(credential_id, principal_id, verifier, created_at) "
+            "VALUES (%s, %s, %s, %s)",
+            (str(CREDENTIAL_ID), str(PRINCIPAL_ID), bytes(32), TS),
+        )
     actor = Actor(PRINCIPAL_ID, CREDENTIAL_ID)
     owner = ownership.open_owner(config)
     try:
@@ -4574,7 +4592,7 @@ class _SettlementSignals:
             )
         assert query in {
             "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
-            "SET LOCAL search_path = pg_catalog, pg_temp",
+            "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL jit = off",
         }
         return SimpleNamespace()
 
@@ -5498,6 +5516,26 @@ def _write_every_text(
         owner.release()
 
 
+def _damage_other_reasons(
+    admin: PgConnection, config: CairnConfig, bootstrapped: BootstrapResult
+) -> None:
+    actor = Actor(bootstrapped.principal_id, bootstrapped.credential_id)
+    owner = ownership.open_owner(config)
+    try:
+        reasons = write_other_reasons(owner.acquire().store, actor, REALM, NOW)
+    finally:
+        owner.release()
+    admin.execute("SET session_replication_role = replica")
+    for table in reasons:
+        changed = admin.execute(
+            pg_sql.SQL("UPDATE cairn.{} SET reason = %s").format(
+                pg_sql.Identifier(table)
+            ),
+            (b"\xff secret",),
+        )
+        assert changed.rowcount == 1, table
+
+
 def _damage_every_text(
     admin: PgConnection, config: CairnConfig, bootstrapped: BootstrapResult
 ) -> None:
@@ -5582,6 +5620,8 @@ def pg_restore_finish_case(
             admin.execute("UPDATE cairn.facts SET body = %s", (b"\xff secret",))
         elif damage == "every_text":
             _damage_every_text(admin, source_config, bootstrapped)
+        elif damage == "other_reasons":
+            _damage_other_reasons(admin, source_config, bootstrapped)
         elif damage == "uncovered_hash":
             # The reason of a fact that is still valid.
             admin.execute(
@@ -5854,6 +5894,26 @@ def test_pg_restore_finish_live_judges_the_text_hashes_before_activation(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("pg_restore_finish_case", ["bound"], indirect=True)
+def test_pg_restore_whose_verification_waits_for_a_lock_in_vain_is_no_finding(
+    monkeypatch: pytest.MonkeyPatch, pg_restore_finish_case: _LiveFinish
+) -> None:
+    case = pg_restore_finish_case
+
+    def locked(*args: Any, **options: Any) -> Any:
+        with pg_connect(case.target.conninfo()) as admin:
+            admin.execute("LOCK TABLE cairn.facts IN ACCESS EXCLUSIVE MODE")
+            try:
+                return verify_store(*args, **options)
+            finally:
+                admin.rollback()
+
+    monkeypatch.setattr(pg_restore, "verify_store", locked)
+    _finish_error(case.run, "data_unavailable")
+    _refuses_app_open(case.config, case.target, "store_not_activated")
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("pg_restore_finish_case", ["orphan_hash"], indirect=True)
 def test_pg_restore_refuses_a_text_hash_of_no_fact(
     pg_restore_finish_case: _LiveFinish,
@@ -5948,6 +6008,38 @@ def test_pg_restore_finish_live_restores_and_counts_accepted_texts(
         assert verify_catalogue(case.config).unreadable_texts is None
     accepted = verify_catalogue(case.config, stored_text="report")
     assert accepted.unreadable_texts == result.unreadable_texts
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("accept", [False, True])
+@pytest.mark.parametrize("pg_restore_finish_case", ["other_reasons"], indirect=True)
+def test_the_restore_command_names_and_accepts_the_reasons_of_no_fact(
+    pg_restore_finish_case: _LiveFinish,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    accept: bool,
+) -> None:
+    case = pg_restore_finish_case
+    monkeypatch.setattr(cli, "load_config", lambda _, **__: case.config)
+    argv = _restore_argv(case.bundle, case.password)
+    if accept:
+        assert cli.main([*argv, "--accept-unreadable-texts"]) == 0
+    else:
+        assert cli.main(argv) == 4
+    captured = capsys.readouterr()
+    assert "secret" not in captured.out + captured.err
+    printed = _cli_payload(captured, "out" if accept else "err")
+    if not accept:
+        assert printed["code"] == "stored_text_unreadable"
+    found = printed["unreadable_texts"]
+    assert (found["facts"], found["other_reasons"]) == (0, 5)
+    assert [row["table"] for row in found["others"]] == [
+        "memory_disagreements",
+        "memory_proposal_decisions",
+        "memory_proposals",
+        "memory_resolutions",
+        "memory_session_abandonments",
+    ]
 
 
 @pytest.mark.postgres
@@ -7089,6 +7181,7 @@ def test_pg_restore_live_blocks_writers_after_activation_table_locks(
         ("idle_in_transaction_session_timeout", "5s", "0"),
         ("transaction_timeout", "1s", "10min"),
         ("search_path", "public", "pg_catalog, pg_temp"),
+        ("jit", "on", "off"),
         ("lock_timeout", "5s", "1min"),
         ("transaction_isolation", "repeatable read", "read committed"),
         ("transaction_read_only", "on", "off"),
@@ -8259,7 +8352,7 @@ def test_pg_restore_through_the_command_spends_only_on_inherited_work(
     graded, degraded = anyio.run(complete_then_recall)
     colour = "Indexed fact about colour."
     assert graded["semantic_degraded"] is False, graded
-    assert graded["policy"] == _GRADED_POLICY, graded
+    assert graded["policy"] == "fused/v2: body words, body vectors", graded
     # Best in every list that scores. Without the vector leg there is no
     # hit at all, with the flag still false.
     assert graded["hits"], graded
@@ -8433,7 +8526,7 @@ def _play_release(
         monkeypatch.setattr(module, "load_pg_migration_set", lambda *_: real_set(root))
     if ("cairn", "text_hashes") not in head_tables:
         # A release whose head lacks the table has no verifier that reads it.
-        monkeypatch.setattr(verification, "_hash_page", lambda *_: [])
+        monkeypatch.setattr(verification, "_verify_text_hashes", lambda *_: None)
     triggers = json.loads((root / "manifest.json").read_text())["triggers"]
     monkeypatch.setattr(
         postgres_verifier,

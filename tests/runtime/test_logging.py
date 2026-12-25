@@ -696,3 +696,40 @@ def test_the_store_certificate_fields_are_refused_on_any_other_event() -> None:
             days_left=3,
         )
     assert stream.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    ("event", "field"),
+    [
+        (LogEvent.PROPOSAL_REASON_UNREADABLE, "proposal_id"),
+        (LogEvent.RELATIONSHIP_REASON_UNREADABLE, "relationship_id"),
+    ],
+)
+def test_an_unreadable_reason_event_names_its_record_and_no_other_does(
+    event: LogEvent, field: str
+) -> None:
+    stream = StringIO()
+    logger = configure_logging(stream)
+    named: dict[str, Any] = {field: CORRELATION_ID}
+    logger.emit(
+        event,
+        level=logging.WARNING,
+        transport=None,
+        correlation_id=CORRELATION_ID,
+        **named,
+    )
+    payload = json.loads(stream.getvalue())
+    assert payload == {
+        "correlation_id": str(CORRELATION_ID),
+        "event": event.value,
+        field: str(CORRELATION_ID),
+        "time": payload["time"],
+    }
+    for other, value in (
+        (event, SENTINEL),
+        (LogEvent.FACT_BODY_UNREADABLE, CORRELATION_ID),
+    ):
+        refused: dict[str, Any] = {field: value}
+        with pytest.raises(TypeError, match=f"^{field} is a UUID, on its event"):
+            logger.emit(other, transport=None, **refused)
+    assert len(stream.getvalue().splitlines()) == 1

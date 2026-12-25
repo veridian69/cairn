@@ -34,6 +34,7 @@ STAGES = (
     ("start", "Start Cairn"),
     ("verify", "Verify identity and exact saved data"),
     ("garden_prepare", "Prepare Garden runtime and configuration"),
+    ("garden_import", "Load Garden's data from the backup archive"),
     ("garden_start", "Start Garden"),
     ("garden_verify", "Verify Garden endpoint and participant bindings"),
     ("garden_restart", "Restart Garden and verify the same bindings"),
@@ -56,6 +57,7 @@ class Adapter(Protocol):
     def runtime_python(self) -> str | Path: ...
     def preflight(self) -> None: ...
     def prepare(self) -> None: ...
+    def restore_images(self) -> None: ...
     def validate_ownership(self) -> None: ...
     def is_running(self) -> bool: ...
     def start(self) -> None: ...
@@ -81,7 +83,9 @@ class GardenAdapter(Protocol):
     def garden_start(self) -> None: ...
     def garden_stop(self) -> None: ...
     def garden_crash(self) -> str | None: ...
-    def garden_kept_retention(self) -> dict[str, Any] | None: ...
+    def garden_kept_retention(
+        self, *, restore_image: bool = False
+    ) -> dict[str, Any] | None: ...
     def garden_open_endpoint(self) -> None: ...
     def garden_close_endpoint(self) -> None: ...
 
@@ -109,6 +113,29 @@ class GardenAdapter(Protocol):
 
         Move current data aside using the recorded upgrade id and retain that
         path in the journal so retries reuse it. The engine owns phase changes.
+        """
+        ...
+
+    def garden_forget_detach(self) -> None:
+        """Drop an earlier Garden's finished detachment, unsaved."""
+        ...
+
+    def garden_held(self) -> list[list[str]]:
+        """Request key, kind, principal and ID of what Garden's principals hold."""
+        ...
+
+    def garden_has_data(self) -> bool:
+        """Whether the Garden volume holds a data directory; read-only."""
+        ...
+
+    def garden_principals(self, names: Sequence[str]) -> list[list[str]]:
+        """ID, label and kind of the principals Cairn holds for these participants."""
+        ...
+
+    def garden_import(self, archive: Path, snapshot_id: str) -> None:
+        """Load a checked garden-backup archive before Garden first starts.
+
+        Repeatable: a retry finishes or confirms what an earlier one left.
         """
         ...
 
@@ -142,13 +169,90 @@ def _garden_adapter(adapter: Adapter) -> GardenAdapter:
     return cast(GardenAdapter, adapter)
 
 
-def kept_retention(ctx: Context) -> dict[str, Any] | None:
-    """Settings of the Garden stream this installation holds, or None without one."""
+def kept_retention(
+    ctx: Context, *, restore_image: bool = False
+) -> dict[str, Any] | None:
+    """Settings of the Garden stream this installation holds, or None without one.
+
+    restore_image may build, so pass it only once the source and options passed.
+    """
     adapter = backend(ctx)
     try:
-        return _garden_adapter(adapter).garden_kept_retention()
+        return _garden_adapter(adapter).garden_kept_retention(
+            restore_image=restore_image
+        )
     finally:
         _close_adapter(adapter)
+
+
+def holds_garden_data(ctx: Context) -> bool:
+    """Whether this installation's Garden volume holds data, with a stream or not."""
+    adapter = backend(ctx)
+    try:
+        return _garden_adapter(adapter).garden_has_data()
+    finally:
+        _close_adapter(adapter)
+
+
+def _held_principals(ctx: Context, names: Sequence[str]) -> list[list[str]]:
+    """GardenAdapter.garden_principals, for a command that has changed nothing yet."""
+    adapter = backend(ctx)
+    try:
+        return _garden_adapter(adapter).garden_principals(names)
+    except InstallError as error:
+        error.args = (
+            f"Cannot read Cairn's principals: {error}. Nothing was changed. Run "
+            f"resume --name {ctx.name}, which starts the installation, then repeat "
+            "this command",
+        )
+        raise
+    finally:
+        _close_adapter(adapter)
+
+
+def check_new_participants(ctx: Context, options: dict[str, Any]) -> None:
+    """Refuse participants whose principal Cairn holds and this record does not know.
+
+    Cairn never takes a label twice. A Garden removed here left its principals in
+    garden_history, to be used again; one from before a restored backup did not.
+    """
+    new = sorted(set(options["participants"]) - set(_retained_principals(ctx, options)))
+    held = {label for _, label, _ in _held_principals(ctx, new)} if new else set()
+    if taken := [name for name in new if f"garden-{name}" in held]:
+        raise InstallError(
+            f"Cairn already holds principals for the participants {', '.join(taken)}, "
+            "which this installation did not create. To bring their Garden back, add "
+            "--garden-backup with its garden-backup archive; for an empty Garden, use "
+            "other participant names. Nothing was changed.",
+            "invalid_arguments",
+        )
+
+
+def check_restore_principals(ctx: Context, restore: dict[str, Any]) -> None:
+    """Refuse a Garden backup whose principals this Cairn does not hold."""
+    held = _held_principals(ctx, sorted(restore["principals"]))
+    missing = [
+        name
+        for name, identifier in sorted(restore["principals"].items())
+        if [identifier, f"garden-{name}", "workload"] not in held
+    ]
+    if missing:
+        raise InstallError(
+            "This Cairn does not hold the principals of the Garden backup's "
+            f"participants {', '.join(missing)}. Install from a Cairn backup taken "
+            "after that Garden was added. Nothing was changed.",
+            "garden_backup_refused",
+        )
+
+
+def _import_garden(ctx: Context, adapter: GardenAdapter) -> None:
+    from cairn_install.garden_backup import restore_copy
+
+    restore = ctx.state["garden"]["restore"]
+    adapter.garden_import(restore_copy(ctx), restore["snapshot_id"])
+    # stage() saves this with its own status, before Garden first starts: from
+    # then on the data is Garden's.
+    restore["phase"] = "complete"
 
 
 def _garden_add_incomplete(garden: dict[str, Any]) -> bool:
@@ -335,6 +439,8 @@ def status_install(ctx: Context) -> dict[str, Any]:
         "credential_file": str(ctx.root / "credentials" / "admin.token"),
         "note": "Recorded result; status does not probe the live service.",
     }
+    if "garden_unrevoked" in ctx.state:
+        result["garden_unrevoked"] = ctx.state["garden_unrevoked"]
     if ctx.mode in REMOVED_MODES:
         result["mode_removed"] = removed_mode_message(ctx.state)
     if ctx.mode == "docker":
@@ -455,6 +561,8 @@ def run_install(ctx: Context) -> dict[str, Any]:
 
 
 def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
+    from cairn_install import garden
+
     garden_adapter = _garden_adapter(adapter) if "garden" in ctx.state else None
     previously_verified = (
         ctx.state["status"] == "verified" or ctx.state.get("verified_recheck") is True
@@ -472,10 +580,14 @@ def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
             adapter.validate_ownership()
             adapter.preflight()
 
+        def settle_garden(token: str) -> None:
+            if "garden_unrevoked" in ctx.state:
+                garden.revoke(ctx, token, _garden_adapter(adapter).garden_held)
+            if garden_adapter is not None:
+                garden.enrol(ctx, token)
+
         stage(ctx, "preflight", preflight)
         if garden_adapter is not None:
-            from cairn_install import garden
-
             stage(ctx, "garden_files", lambda: garden.prepare(ctx))
         if previously_verified:
             receipt = ctx.state["receipts"].get("ingest")
@@ -486,15 +598,20 @@ def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
             validate_ingest(receipt)
             if adding and garden_adapter is not None:
                 stage(ctx, "garden_reconfigure", garden_adapter.garden_attach)
+
+            def start() -> None:
+                if not adding:
+                    adapter.restore_images()
+                adapter.start()
+
             # Starting is idempotent and reconciles stopped persistent services.
             # Reuse the saved proof: never bootstrap or submit another write here.
-            stage(ctx, "start", adapter.start)
+            stage(ctx, "start", start)
 
             def verify_saved() -> None:
                 token = ready(ctx)
                 verify_reads(ctx, str(adapter.runtime_python), receipt)
-                if garden_adapter is not None:
-                    garden.enrol(ctx, token)
+                settle_garden(token)
 
             stage(ctx, "verify", verify_saved)
         else:
@@ -518,13 +635,23 @@ def _run_install(ctx: Context, adapter: Adapter) -> dict[str, Any]:
                     grant_restored_admin(ctx, token)
                 receipt = ingest(ctx, token)
                 verify_reads(ctx, str(adapter.runtime_python), receipt)
-                if garden_adapter is not None:
-                    garden.enrol(ctx, token)
+                settle_garden(token)
 
             stage(ctx, "verify", verify)
 
         if garden_adapter is not None:
             stage(ctx, "garden_prepare", garden_adapter.garden_prepare)
+            restore = ctx.state["garden"].get("restore")
+            if restore is not None:
+                from cairn_install.garden_backup import discard_restore
+
+                if restore["phase"] != "complete":
+                    stage(
+                        ctx,
+                        "garden_import",
+                        lambda: _import_garden(ctx, garden_adapter),
+                    )
+                discard_restore(ctx)
             stage(ctx, "garden_start", garden_adapter.garden_start)
             stage(ctx, "garden_verify", lambda: _verify_garden(ctx, garden_adapter))
             if adding:
@@ -627,8 +754,13 @@ def _garden_remove_pending(ctx: Context) -> str:
     return f"Garden removal is in progress; run garden-remove --name {ctx.name} again"
 
 
-def add_garden(ctx: Context, options: dict[str, Any]) -> dict[str, Any]:
-    """Journal the Garden add before any side effect, then run its verified flow."""
+def add_garden(
+    ctx: Context, options: dict[str, Any], restore: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Journal the Garden add before any side effect, then run its verified flow.
+
+    restore is a checked Garden backup: its principals are adopted, not created.
+    """
     from cairn_install import garden
 
     if pending := _garden_pending(ctx):
@@ -650,6 +782,15 @@ def add_garden(ctx: Context, options: dict[str, Any]) -> dict[str, Any]:
         },
         "agents": _retained_principals(ctx, options),
     }
+    # An earlier Garden's stages say nothing about this one.
+    for key in [key for key in ctx.state["steps"] if key.startswith("garden_")]:
+        del ctx.state["steps"][key]
+    if restore is not None:
+        ctx.state["garden"]["restore"] = restore
+        ctx.state["garden"]["agents"] = {
+            name: {"adopted": identifier}
+            for name, identifier in restore["principals"].items()
+        }
     ctx.save()
     return run_install(ctx)
 
@@ -662,13 +803,17 @@ def _retained_principals(
     Removal revokes credentials and grants but keeps principals, so a re-add
     carries over only the create-principal operation. A committed receipt is
     reused as is; a request whose response was lost keeps its key, so Cairn
-    replays the original creation. Enrolment then issues a fresh credential
-    and grant.
+    replays the original creation. A principal adopted from a Garden backup has
+    no creation here, so its ID is carried over. Enrolment then issues a fresh
+    credential and grant.
     """
     agents: dict[str, dict[str, Any]] = {}
     for record in reversed(ctx.state.get("garden_history", [])):
         for name, agent in record.get("agents", {}).items():
             if name not in options["participants"] or name in agents:
+                continue
+            if "adopted" in agent:
+                agents[name] = {"adopted": agent["adopted"]}
                 continue
             created = agent.get("operations", {}).get("create-principal")
             if isinstance(created, dict) and {"key", "body"} <= set(created):
@@ -688,12 +833,25 @@ def check_garden_remove(ctx: Context, *, delete_data: bool) -> None:
         raise InstallError("This instance is being deleted; run blitz again to finish")
     recorded = ctx.state.get("garden")
     if not isinstance(recorded, dict):
-        raise InstallError("Garden is not managed by this installation")
+        if "garden_unrevoked" not in ctx.state:
+            raise InstallError("Garden is not managed by this installation")
+        if delete_data and not ctx.state["garden_history"][-1]["remove"]["delete_data"]:
+            raise InstallError(
+                "Garden was already removed keeping its data; run garden-remove "
+                "without --delete-data to finish"
+            )
+        if ctx.state["status"] != "verified":
+            raise InstallError(
+                f"Cairn is not verified; run resume --name {ctx.name} first"
+            )
+        return  # finish_revocation has work left.
     if ctx.mode != "docker":
         raise InstallError("Garden removal supports docker installations")
     remove = recorded.get("remove")
     if remove is None:
-        if _garden_add_incomplete(recorded):
+        # An add with a Garden backup can be given up at any point: Cairn holds its
+        # principals already, so nothing it created stands in the way of another.
+        if _garden_add_incomplete(recorded) and "restore" not in recorded:
             raise InstallError(
                 f"Garden add is incomplete; run resume --name {ctx.name} first"
             )
@@ -719,27 +877,35 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
     """Stop Garden, revoke its grants, detach it, then archive its record.
 
     The recorded remove phase makes a rerun continue after any interruption.
-    Revocation and detachment are idempotent, so their saved keys are reused.
+    Revocation and detachment can both be repeated.
     """
     from cairn_install import garden
+    from cairn_install.garden_backup import discard_restore
 
     check_garden_remove(ctx, delete_data=delete_data)
     recorded: dict[str, Any] = ctx.state["garden"]
     remove = recorded.get("remove")
+    adapter = backend(ctx)
+    garden_adapter = _garden_adapter(adapter)
     if remove is None:
+        # Left if this Garden was never attached; saved with the new removal, so
+        # that a rerun of this one finds its own detachment.
+        garden_adapter.garden_forget_detach()
         remove = {"phase": "stopping", "delete_data": delete_data}
         recorded["remove"] = remove
     elif delete_data:
         remove["delete_data"] = True
     ctx.save()
-    adapter = backend(ctx)
     try:
-        garden_adapter = _garden_adapter(adapter)
         garden_adapter.garden_stop()
         stage(ctx, "start", adapter.start)
         token = ready(ctx)
         if remove["phase"] == "stopping":
-            stage(ctx, "garden_revoke", lambda: garden.revoke(ctx, token))
+            stage(
+                ctx,
+                "garden_revoke",
+                lambda: garden.revoke(ctx, token, garden_adapter.garden_held),
+            )
             remove["phase"] = "revoked"
             ctx.save()
         if remove["phase"] == "revoked":
@@ -762,11 +928,16 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
                 raise InstallError(
                     "Verified installation has no retained ingest receipt"
                 )
-            ready(ctx)
+            token = ready(ctx)
             verify_reads(ctx, str(adapter.runtime_python), receipt)
+            # Look again, whatever phase this run began in. Cairn may still have been
+            # working on a killed installer's request the first time; the process
+            # that did ended when detachment recreated its container.
+            garden.revoke(ctx, token, garden_adapter.garden_held)
 
         stage(ctx, "verify", verify_retained)
         _close_adapter(adapter)
+        discard_restore(ctx)
         archived = {**recorded, "removed_at": _utc_timestamp()}
         ctx.state.setdefault("garden_history", []).append(archived)
         del ctx.state["garden"]
@@ -779,7 +950,6 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
         ctx.state.pop("verified_recheck", None)
         ctx.state.pop("last_error", None)
         ctx.save()
-        return status_install(ctx)
     except (InstallError, KeyboardInterrupt) as error:
         ctx.state["status"] = (
             "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
@@ -787,6 +957,20 @@ def remove_garden(ctx: Context, *, delete_data: bool) -> dict[str, Any]:
         ctx.state["last_error"] = ctx.redact(str(error))
         ctx.save()
         raise
+    return status_install(ctx)
+
+
+def finish_revocation(ctx: Context) -> dict[str, Any]:
+    """garden-remove once Garden is gone but something it issued may be live."""
+    from cairn_install import garden
+
+    adapter = backend(ctx)
+    try:
+        adapter.start()
+        garden.revoke(ctx, ready(ctx), _garden_adapter(adapter).garden_held)
+    finally:
+        _close_adapter(adapter)
+    return status_install(ctx)
 
 
 def _utc_timestamp() -> str:

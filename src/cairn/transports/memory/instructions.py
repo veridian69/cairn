@@ -12,9 +12,9 @@ TEMPLATE = """\
 Always pass scope {"realm": "<realm>", "segments": []}.
 Use classification "internal" on tools that take one.
 Never send secrets. Name them by a safe label.
-Use a fresh UUIDv4 idempotency_key per new write. After an uncertain result, retry with the same key and identical arguments, never a new key. Reads take no key.
-Call recall before answering about something the user may have told you. Use a statement-shaped query. Set intent to lookup for IDs or history for replaced facts. Recall returns ranked candidates. A miss cannot establish absence.
-Call remember when asked to save. Save only facts the user stated, one self-contained fact per item. Preserve still-valid details when replacing a fact you read and put its fact_id in supersedes. Set valid_to on state that will change, when its end is known."""
+Use a fresh UUIDv4 idempotency_key per new write. After an uncertain result, retry with the same key and identical arguments, never a new key.
+Call recall before answering about something the user may have told you. Use a statement-shaped query. Set intent to lookup for IDs or history for replaced facts. A miss proves nothing.
+Call remember when asked to save: only facts the user stated, one self-contained fact per item. To replace one you read, put supersedes (its ID) and supersede_reason inside the new fact, keep still-valid details and add only what the user stated. An old end does not carry over: set valid_to only if the user stated it."""
 
 SCOPE_DESCRIPTION = "Pass an explicit scope; the server never defaults it."
 

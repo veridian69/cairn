@@ -135,7 +135,12 @@ def page_failure_result(value: PageRejected) -> CallToolResult:
 # envelope even if a reason arrives.
 REFUSAL_REASONS: dict[str, tuple[str, ...]] = {
     "correct": ("fact_already_invalidated",),
-    "remember": ("fact_already_invalidated", "invalid_body", "invalid_validity"),
+    "remember": (
+        "fact_already_invalidated",
+        "invalid_body",
+        "invalid_validity",
+        "invalid_descriptor_text",
+    ),
     "propose": ("invalid_target",),
 }
 
@@ -170,7 +175,7 @@ def refusal_envelope(tool: str, failure: StableFailure) -> RefusalEnvelope | Non
                 detail=InvalidTargetDetailBody(reason="invalid_target"),
             )
         )
-    if reason in ("invalid_body", "invalid_validity"):
+    if reason in ("invalid_body", "invalid_validity", "invalid_descriptor_text"):
         return UnreadableWriteFailureEnvelope(
             failure=UnreadableWriteFailureBody(
                 code="invalid_request",

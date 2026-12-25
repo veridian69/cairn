@@ -224,6 +224,7 @@ class Fake:
         self.expired = False
         self.proposal_items: list[ProposalSnapshot] = []
         self.proposal_size = 2
+        self.proposal_unreadable = 0
         self.list_failure: BrowseFailure | None = None
         self.read_failure: BrowseFailure | None = None
         self.read_override: ProposalSnapshot | None = None
@@ -263,7 +264,11 @@ class Fake:
             items = [p for p in items if str(p.proposal_id) > str(after)]
         chunk = items[: self.proposal_size]
         more = len(items) > self.proposal_size
-        return ProposalPage(tuple(chunk), chunk[-1].proposal_id if more else None)
+        return ProposalPage(
+            tuple(chunk),
+            chunk[-1].proposal_id if more else None,
+            self.proposal_unreadable,
+        )
 
     async def proposal(self, proposal_id: UUID) -> ProposalSnapshot:
         self.calls.append(("proposal", proposal_id))
@@ -908,6 +913,18 @@ async def test_proposals_skip_decided_pages_automatically() -> None:
     await c.handle("P")
     assert [p.proposal_id for p in c.pending] == [backend.proposal_items[4].proposal_id]
     assert len([call for call in backend.calls if call[0] == "proposals"]) == 3
+
+
+@pytest.mark.anyio
+async def test_proposals_say_how_many_damaged_ones_are_not_shown() -> None:
+    c, backend = controller([fact(1)])
+    backend.proposal_items = [proposal(n) for n in range(1, 4)]
+    await c.start()
+    await c.handle("P")
+    assert "damaged" not in screen(c)
+    backend.proposal_unreadable = 1  # On each page.
+    await keys(c, "r", "G")
+    assert "3/3 loaded  2 damaged, not shown" in screen(c)
 
 
 @pytest.mark.anyio

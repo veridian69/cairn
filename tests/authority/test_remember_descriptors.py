@@ -7,7 +7,8 @@ them is byte for byte what it was.
 
 import json
 from collections.abc import Callable
-from datetime import timedelta
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID
@@ -22,11 +23,13 @@ from test_retrieval import (
     _SCOPE,
     _agent_actor,
     _authority,
+    _insert_credential,
+    _insert_principal,
     _outsider_actor,
     _rows,
 )
 
-from cairn.authority import memory
+from cairn.authority import memory, mutations
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.housekeeping_types import Suggest
 from cairn.authority.memory_codec import memory_value
@@ -387,6 +390,130 @@ def test_a_secret_in_a_descriptor_is_refused_with_its_path_and_stores_nothing(
     assert _stored(tmp_path, catalogue) == []
 
 
+# --- characters a body may not hold ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("descriptors", "path"),
+    [
+        *(
+            (Descriptors(subject=f"the {character}kiln"), "facts[1].subject")
+            for character in ("\x01", "\x1b", "\x7f", "\x9b", "\u202d", "\u202e")
+        ),
+        (
+            Descriptors(questions=(_QUESTION, "Clear \x1b[2J the screen?")),
+            "facts[1].questions[1]",
+        ),
+        (
+            Descriptors(identifiers=("v0.12.0", "invoice \u202egnp.exe")),
+            "facts[1].identifiers[1]",
+        ),
+        (
+            Descriptors(identifiers=("left \u202dforced",)),
+            "facts[1].identifiers[0]",
+        ),
+    ],
+    ids=ascii,
+)
+def test_a_descriptor_character_a_body_may_not_hold_is_refused(
+    catalogue: Catalogue, tmp_path: Path, descriptors: Descriptors, path: str
+) -> None:
+    _seed(tmp_path)
+    facts = _facts(tmp_path)
+    result = _remember(tmp_path, ("one", "two"), (None, descriptors))
+    assert _reason(tmp_path, result) == (
+        FailureCode.INVALID_REQUEST,
+        "realm",
+        "ingest",
+        "invalid_descriptor_text",
+    )
+    assert isinstance(result, Rejected) and result.failure.detail is not None
+    assert result.failure.detail.rule == "invalid_descriptor_text"
+    assert result.failure.detail.field_path == path
+    assert _facts(tmp_path) == facts
+    assert _stored(tmp_path, catalogue) == []
+
+
+def test_descriptor_text_a_body_may_hold_is_still_remembered(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Tab, line ends, U+0000, the marks and isolates of mixed-direction
+    text, and blank text: a descriptor is optional, so it may say nothing."""
+    _seed(tmp_path)
+    described = Descriptors(
+        "a\tb\r\n\x00c", ("\u05e9\u200f \u2067\u0645\u2069?", " " * 8), ("\u200b",)
+    )
+    result = _remember(
+        tmp_path, ("one", "two"), (described, Descriptors(subject="\u200b "))
+    )
+    assert isinstance(result, Committed)
+    assert len(_stored(tmp_path, catalogue)) == 2
+
+
+@pytest.mark.parametrize(
+    ("body", "observed_at", "reason"),
+    [
+        ("Clear \x1b[2J the screen.", None, "invalid_body"),
+        ("body", _NOW + timedelta(days=2), "invalid_validity"),
+        # Before the secret screen, as a body's characters are.
+        (
+            "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAx7Rk2Pq9vT4mZc8LwYh1NbXs5Dfa0Ge",
+            None,
+            "invalid_descriptor_text",
+        ),
+    ],
+)
+def test_the_order_of_the_fresh_write_rules(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    body: str,
+    observed_at: datetime | None,
+    reason: str,
+) -> None:
+    _seed(tmp_path)
+    result = _authority(tmp_path).ingest(
+        _agent_actor(),
+        replace(_command((body,)), observed_at=observed_at),
+        idempotency_key=_KEY,
+        correlation_id=_CORRELATION_ID,
+        reauthorise_at_commit=True,
+        descriptors=(Descriptors(subject="the \u202ekiln"),),
+    )
+    assert _reason(tmp_path, result)[-1] == reason
+
+
+def test_descriptor_text_stored_before_the_rule_replays_reads_and_verifies(
+    catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_path)
+    described = Descriptors(
+        "the \x1b[2Jkiln", ("Where is the \u202ekiln?",), ("PR \u202e9104",)
+    )
+    with monkeypatch.context() as before:
+        before.setattr(mutations, "_unreadable_write_failure", lambda *_: None)
+        first = _remember(tmp_path, ("body",), (described,))
+    assert isinstance(first, Committed)
+
+    again = _remember(tmp_path, ("body",), (described,))
+    assert isinstance(again, Replayed)
+    assert again.value == first.value
+
+    (fact,) = first.value.fact_ids
+    history = _memory(tmp_path, now=_NOW + timedelta(seconds=1)).history(
+        _agent_actor(), memory.History(_SCOPE, fact), correlation_id=_CORRELATION_ID
+    )
+    assert isinstance(history, memory.MemoryHistory)
+    (shown,) = history.descriptors
+    assert (shown.subject, shown.questions, shown.identifiers) == (
+        described.subject,
+        described.questions,
+        described.identifiers,
+    )
+    document = memory_value(history)
+    assert validate_history(document, budget=16384) == document
+    assert _verify(catalogue, tmp_path) is not None
+
+
 # --- storage, receipt, history, recall ------------------------------------------
 
 
@@ -486,8 +613,11 @@ def test_descriptors_are_stored_advised_shown_in_history_and_never_recalled(
         for item in cast(list[object], document[key])
     )
 
+    outsider = _outsider_actor()
+    _insert_principal(tmp_path, outsider.principal_id, label="outsider")
+    _insert_credential(tmp_path, outsider.credential_id, outsider.principal_id)
     refused = _memory(tmp_path, now=later).history(
-        _outsider_actor(), memory.History(_SCOPE, oven), correlation_id=_CORRELATION_ID
+        outsider, memory.History(_SCOPE, oven), correlation_id=_CORRELATION_ID
     )
     assert isinstance(refused, Rejected)
 

@@ -44,6 +44,7 @@ REMOVE_FAULTS = [
     ("garden_detach", 1, "detaching"),
     ("ready", 2, "detached"),
     ("verify_reads", 1, "detached"),
+    ("revoke", 2, "detached"),
 ]
 
 ADD_CALLS = [
@@ -73,6 +74,7 @@ REMOVE_CALLS = [
     "garden_detach",
     "ready",
     "verify_reads",
+    "revoke",
 ]
 
 
@@ -156,6 +158,9 @@ class CairnHooks:
     def prepare(self) -> None:
         raise AssertionError("verified paths never prepare")
 
+    def restore_images(self) -> None:
+        self.world.hit("restore_images")
+
     def is_running(self) -> bool:
         return self.world.running
 
@@ -206,6 +211,12 @@ class GardenHooks:
             self.world.garden_data = False
         self.world.detach_requests.append(delete_data)
         self.world.hit("garden_detach")
+
+    def garden_forget_detach(self) -> None:
+        pass
+
+    def garden_held(self) -> list[list[str]]:
+        return []
 
     def garden_prepare(self) -> None:
         self.world.garden_data = True
@@ -312,8 +323,10 @@ class Env:
         agent["principal_id"] = key
         ctx.save()
 
-    def _revoke(self, ctx: Any, token: str) -> None:
+    def _revoke(self, ctx: Any, token: str, held: Any) -> None:
         garden_state = ctx.state["garden"]
+        if "remove" not in garden_state:
+            return
         for name in sorted(garden_state.get("agents", {})):
             record = garden_state.setdefault("revocations", {}).setdefault(name, {})
             key = record.setdefault("revoke_key", str(uuid4()))
@@ -707,7 +720,8 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         garden, "load_options", lambda path, mode, *, retained=None: dict(options)
     )
 
-    def add_garden(ctx: Any, opts: dict[str, Any]) -> dict[str, str]:
+    def add_garden(ctx: Any, opts: dict[str, Any], restore: Any) -> dict[str, str]:
+        assert restore is None
         calls.append(("add", opts))
         return {"status": "verified"}
 
@@ -717,8 +731,14 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(workflow, "add_garden", add_garden)
     monkeypatch.setattr(workflow, "remove_garden", remove_garden)
-    env = SimpleNamespace(kept=None)
-    monkeypatch.setattr(workflow, "kept_retention", lambda ctx: env.kept)
+    env = SimpleNamespace(kept=None, probes=[])
+
+    def kept_retention(ctx: Any, *, restore_image: bool = False) -> Any:
+        env.probes.append(restore_image)
+        return env.kept
+
+    monkeypatch.setattr(workflow, "kept_retention", kept_retention)
+    monkeypatch.setattr(workflow, "check_new_participants", lambda ctx, options: None)
     monkeypatch.setattr(
         "builtins.input",
         lambda prompt: pytest.fail(f"unexpected prompt: {prompt}"),
@@ -1325,10 +1345,13 @@ def test_resume_repairs_an_add_recorded_against_the_kept_retention(
         ctx.check_file(stuck_add.path)
 
 
+MESSAGE_KEPT = "resume cannot change that to max_age 168h"
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({}, "resume cannot change that to max_age 168h"),
+        ({}, MESSAGE_KEPT),
         (
             {"stream": UNLIMITED, "endpoint": "https://other.example.test/mcp"},
             "Recorded Garden options differ",
@@ -1354,6 +1377,8 @@ def test_resume_validates_everything_before_it_repairs_an_add(
     assert message in err
     assert stuck_add.seen == []
     assert (stuck_add.state.read_bytes(), stuck_add.path.read_bytes()) == before
+    # The probe may build an image, so only what needs its answer comes after it.
+    assert cli_env.probes == ([] if message != MESSAGE_KEPT else [True])
 
 
 def test_resume_finishes_an_interrupted_repair(
@@ -1497,7 +1522,7 @@ def test_resume_corrects_a_short_max_age_only_when_it_is_safe(
         cli_env.options["endpoint"] = "https://other.example.test/mcp"
     if case == "unreadable":
 
-        def unreadable(ctx: Any) -> None:
+        def unreadable(ctx: Any, **options: Any) -> None:
             raise InstallError("Cannot read the stream settings of Garden's kept data")
 
         monkeypatch.setattr(workflow, "kept_retention", unreadable)
@@ -1507,6 +1532,7 @@ def test_resume_corrects_a_short_max_age_only_when_it_is_safe(
     assert code == 2 and message in err
     assert short_add.seen == []
     assert (short_add.state.read_bytes(), short_add.path.read_bytes()) == before
+    assert cli_env.probes == ([True] if case == "no config" else [])
 
 
 def test_resume_prefers_a_kept_stream_to_a_corrected_max_age(
@@ -1566,7 +1592,7 @@ def test_resume_corrects_the_short_max_age_of_an_unfinished_install(
         ("verified", "resume with the original configuration"),
         ("recheck", "resume with the original configuration"),
         ("finished, rolled back", "resume with the original configuration"),
-        ("blitzing", "resume with the original configuration"),
+        ("blitzing", "being deleted; run blitz again"),
     ],
 )
 def test_resume_corrects_an_install_only_when_it_is_unfinished_and_safe(
@@ -1604,6 +1630,12 @@ def test_resume_corrects_an_install_only_when_it_is_unfinished_and_safe(
     assert code == 2 and message in err
     assert short_install.seen == []
     assert (short_install.state.read_bytes(), short_install.path.read_bytes()) == before
+    if case == "other stream":
+        # The probe may have built an image, so not "nothing was changed".
+        assert "Garden's data and stream settings are unchanged" in err
+        assert "othing was changed" not in err
+    # Only these two need the probe, which may build an image, to be refused.
+    assert cli_env.probes == ([True] if case in ("no config", "other stream") else [])
 
 
 @pytest.mark.parametrize("config", [True, False])

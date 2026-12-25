@@ -452,9 +452,10 @@ through `proposal-list`, 50 per request. `proposal-list` returns proposals in
 every state, ordered by proposal ID rather than by time; the browser shows only
 the pending ones and fetches up to ten further pages per keypress to fill the
 view. The pages are not a snapshot across requests, which the header states;
-`r` starts the listing again. Each row shows the recorded time, the state, the
-target scope, the start of the source fact ID and the first line of the
-proposal's reason. The movement keys work as in the list, and Esc, Backspace
+`r` starts the listing again. The header also counts the proposals left out
+because a stored reason is damaged. Each row shows the recorded time, the
+state, the target scope, the start of the source fact ID and the first line of
+the proposal's reason. The movement keys work as in the list, and Esc, Backspace
 or `q` return to the list.
 
 Enter reads the selected proposal again through `proposal-read` and shows its

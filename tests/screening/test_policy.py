@@ -13,6 +13,7 @@ import dataclasses
 import json
 import os
 import random
+import re
 import string
 import time
 import uuid
@@ -61,6 +62,9 @@ def test_the_corpus_has_every_verdict_and_every_rule() -> None:
     assert {entry["rule"] for entry in _POSITIVES} == set(RULES)
     for entry in _POSITIVES:
         assert len(entry["material"]) >= 8 and entry["material"] in entry["content"]
+        if entry["rule"] == policy.PRIVATE_KEY:
+            # The key itself, not the 32-character IV of an encrypted block.
+            assert re.fullmatch(r"[A-Za-z0-9+/]{40,}", entry["material"])
 
 
 # Indexed, never the content: a failing test must not print a secret shape
@@ -175,6 +179,255 @@ def test_every_listed_provider_prefix_is_refused(name: str) -> None:
     assert _rules(f"deploy with {token} today") == [policy.PROVIDER_TOKEN]
     # Inside a longer run it is not this provider's token.
     assert _rules(f"x-{token}") == [] and _rules(f"x_{token}") == []
+
+
+def _uri(password: str, user: str = "svc") -> str:
+    return f"postgres://{user}:{password}@db.example.invalid/app"
+
+
+def _key(after_header: str) -> str:
+    return f"-----BEGIN RSA PRIVATE KEY-----\n{after_header}\n"
+
+
+_G = _generated(40)
+_SK = "sk-proj-" + _G[:20]
+_LETTERS = string.ascii_letters[:40]
+_IV = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC," + "0123456789ABCDEF" * 2 + "\n\n"
+
+# Each decided edge of a rule (I-107) as a pair: text that must pass, and its
+# near neighbour that must be refused. Moving the edge, or dropping the
+# exemption, fails one half.
+_EDGES = {
+    # A mask is six of one character in a row.
+    **{
+        f"uri-mask-{c}": (_uri(f"aB7q{c * 6}Zr75"), _uri(f"aB7q{c * 5}Zr75"))
+        for c in "Xx*._-"
+    },
+    **{f"provider-mask-{c}": (_SK + c * 6, _SK + c * 5) for c in "Xx_-"},
+    # A word that says the value is a stand-in.
+    **{
+        f"uri-says-{word}": (_uri(f"aB7{word}9"), _uri(f"aB7{word[:-1]}9"))
+        for word in (
+            "example placeholder redacted REDACTED masked changeme change_me "
+            "change-me replaceme your_ your- dummy"
+        ).split()
+    },
+    # The mask characters that no token holds end the match before the mask.
+    **{f"provider-mask-{c}": (f"{_SK}{c * 6}Zr75", f"{_SK}{c * 5}Zr75") for c in "*#."},
+    "provider-mask-apart": (_SK + "*" * 6, _SK + " " + "*" * 6),
+    # A format of fixed length is found only when it is complete.
+    **{
+        f"provider-mask-fixed-{prefix}": (
+            f"{prefix}{body[:-1]}{'.' * 6}",
+            f"{prefix}{body}{'.' * 6}",
+        )
+        for prefix, body in {
+            "AKIA": "AB7CD9EF" * 2,
+            "ghp_": ("aB7cD9eF" * 5)[:36],
+            "npm_": ("aB7cD9eF" * 5)[:36],
+            "AIza": ("aB7cD9eF" * 5)[:35],
+            "SG.": f"{('aB7cD9eF' * 3)[:22]}.{('aB7cD9eF' * 6)[:43]}",
+            "12345678:AA": ("aB7cD9eF" * 5)[:33],
+        }.items()
+    },
+    "provider-says-example": (_SK + "example", _SK + "exampl"),
+    # A mask that starts inside a fixed-length token and ends after it.
+    **{
+        f"provider-mask-straddles-{prefix}": (
+            f"{prefix}{body[:-2]}{'X' * 6}",
+            f"{prefix}{body[:-2]}{'X' * 5}",
+        )
+        for prefix, body in {
+            "ghp_": _generated(36),
+            "npm_": _generated(36),
+            "AIza": _generated(35),
+        }.items()
+    },
+    # A path goes on after those 64 characters, or holds one that is not base64.
+    **{
+        f"key-path-line-{name}": (
+            _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + tail),
+            _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + _G[:21]),
+        )
+        for name, tail in {
+            "hyphen": _G[:21] + "-archive",
+            "dot": _G[:21] + ".d/key",
+            "underscore": _G[:10] + "_" + _G[:10],
+        }.items()
+    },
+    # A word directly after a token says nothing about it.
+    "provider-word-after-token": (
+        "ghp_" + _generated(31) + "dummy",
+        "ghp_" + _generated(36) + "dummy",
+    ),
+    # A character that neither a URI's user nor its password holds.
+    **{
+        f"uri-password-holds-{ord(c)}": (_uri(f"aB7q{c}Zr75"), _uri("aB7qZr75"))
+        for c in "\"'`<>,"
+    },
+    **{
+        f"uri-user-holds-{ord(c)}": (_uri(_G[:14], f"s{c}vc"), _uri(_G[:14], "svc"))
+        for c in "\"'`<>,"
+    },
+    # A whole URI password that is a template, a note or a name.
+    "uri-note-square": (_uri(f"[{_G[:14]}]"), _uri(f"[{_G[:14]}")),
+    "uri-note-round": (_uri(f"({_G[:14]})"), _uri(f"({_G[:14]}")),
+    "uri-note-curly": (_uri(f"{{{_G[:14]}}}"), _uri(f"{{{_G[:14]}")),
+    "uri-variable-braced": (_uri(f"${{{_G[:14]}}}"), _uri(f"${{{_G[:14]}")),
+    "uri-command": (_uri(f"$({_G[:14]})"), _uri(f"$({_G[:14]}")),
+    "uri-variable-upper": (_uri("$DB_PASSWORD9"), _uri("$DB_PASSWORd9")),
+    "uri-variable-lower": (_uri("$db_password9"), _uri("$db_Password9")),
+    "uri-format": (_uri("%(db_password)s"), _uri("%2Bdb_password")),
+    "uri-capitals": (_uri("DATABASE_LOGIN"), _uri("DATABASE_LOGIN9")),
+    "uri-short-mask": (_uri("xX*-"), _uri("xX*-9")),
+    **{
+        f"uri-word-{word}": (_uri(word), _uri(f"{word}9"))
+        for word in (
+            "password",
+            "passwd",
+            "Password",
+            "secret",
+            "token",
+            "nONe",
+            "nUlL",
+        )
+    },
+    "uri-user-as-password": (_uri(_G[:14], _G[:14]), _uri(_G[:14], _G[:13])),
+    "uri-three-distinct": (_uri("aB7" * 4), _uri("aB7c" * 3)),
+    "uri-image-digest": (
+        "docker://python:3.12-slim@sha256:" + "0123456789abcdef" * 4,
+        "docker://python:3.12-slim@registry.example.invalid",
+    ),
+    "uri-image-digest-512": (
+        "docker://python:3.12-slim@sha512:" + "0123456789abcdef" * 8,
+        "docker://python:3.12-slim@sha51:" + "0123456789abcdef" * 8,
+    ),
+    # A provider token whose last twenty characters do not read as generated.
+    "provider-distinct": ("sk-" + "aB7cD9e" * 4, "sk-" + "aB7cD9eF" * 4),
+    "provider-tail": (_SK + "aB7c" * 5, _SK + "aB7c" * 3),
+    "provider-tail-length": (
+        "sk-Fa" + ("aB7cD9e" * 3)[:19],
+        "sk-aF" + ("aB7cD9e" * 3)[:19],
+    ),
+    "provider-kinds": (
+        "sk-" + string.ascii_uppercase,
+        "sk-" + string.ascii_uppercase + "7",
+    ),
+    "provider-slug": (
+        "glpat-token-rotation-runbook-2026",
+        "glpat-token-rotation-Runbook-2026",
+    ),
+    "provider-slug-number": (
+        "glpat-token-rotation-runbook-2026",
+        "glpat-token-rotation-runbook-20261",
+    ),
+    # Key material is forty base64 characters, a digit, "+" or "/" among them.
+    "key-length": (_key(_G[:39]), _key(_G)),
+    "key-encrypted-length": (_key(_IV + _G[:39]), _key(_IV + _G)),
+    **{
+        f"key-letters-{c}": (_key(_LETTERS + c), _key(_LETTERS[:39] + c)) for c in "7+/"
+    },
+    # A path has no "+". It has a leading "/" and three or more of them, or
+    # any "/" and no capital letter.
+    "key-path-slashes": (
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}"),
+        _key(f"/{_G[:12]}/{_G[12:]}"),
+    ),
+    # A run of exactly 64 characters is a key's line, even when it starts like a path.
+    "key-path-longer-than-a-line": (
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + _G[:22]),
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + _G[:21]),
+    ),
+    "key-path-line-length": (
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + _G[:20]),
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}" + _G[:21]),
+    ),
+    "key-path-plus": (
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}"),
+        _key(f"/{_G[:12]}/{_G[12:24]}/+{_G[24:]}"),
+    ),
+    "key-path-lower-capital": (
+        _key("config/certificates/production/applications"),
+        _key("config/certificates/production/Applications"),
+    ),
+    "key-path-lower-plus": (
+        _key("config/certificates/production/applications"),
+        _key("config/certificates/production+applications"),
+    ),
+    "key-path-lower-slash": (
+        _key("config7certificates/production7applications"),
+        _key("config7certificates7production7applications"),
+    ),
+    # A file name, whatever its capitals: a suffix ends the run.
+    **{
+        f"key-file-name-{suffix}": (
+            _key(f"config/certificates/production/Application-2.{suffix}"),
+            _key(f"config/certificates/production/Application-2 {suffix}"),
+        )
+        for suffix in ("key", "p12", "backup")
+    },
+    # The run ends at any space, so that a file named after a key hides nothing.
+    **{
+        f"key-file-name-after-{ord(gap)}": (
+            _key(f"{_G}.key"),
+            _key(f"{_G}{gap}server.key"),
+        )
+        for gap in " \t\r\n"
+    },
+    "key-path-start": (
+        _key(f"/{_G[:12]}/{_G[12:24]}/{_G[24:]}"),
+        _key(f"{_G[:12]}/{_G[12:24]}/{_G[24:34]}/{_G[34:]}"),
+    ),
+    # Every part of a shape has a length limit (I-107, 24 December 2026): the
+    # value one past it passes, the value at it is refused.
+    "uri-scheme-short": (
+        f"a://svc:{_G[:14]}@db.example.invalid",
+        f"ab://svc:{_G[:14]}@db.example.invalid",
+    ),
+    "uri-scheme-long": (
+        f"{'s' * 22}://svc:{_G[:14]}@db.example.invalid",
+        f"{'s' * 21}://svc:{_G[:14]}@db.example.invalid",
+    ),
+    "uri-user-long": (_uri(_G[:14], "u" * 65), _uri(_G[:14], "u" * 64)),
+    "uri-password-long": (_uri(_generated(129)), _uri(_generated(129)[:128])),
+    "key-type-long": (
+        f"-----BEGIN {'A' * 41}PRIVATE KEY-----\n{_G}",
+        f"-----BEGIN {'A' * 40}PRIVATE KEY-----\n{_G}",
+    ),
+    "key-gap-long": (
+        f"-----BEGIN PRIVATE KEY-----{' ' * 65}{_G}",
+        f"-----BEGIN PRIVATE KEY-----{' ' * 64}{_G}",
+    ),
+    "key-header-lines-many": (_key("H: v\n" * 5 + _G), _key("H: v\n" * 4 + _G)),
+    "key-header-name-long": (
+        _key(f"{'H' * 41}: v\n{_G}"),
+        _key(f"{'H' * 40}: v\n{_G}"),
+    ),
+    "key-header-value-long": (
+        _key(f"H:{'v' * 201}\n{_G}"),
+        _key(f"H:{'v' * 200}\n{_G}"),
+    ),
+    "key-indent-long": (_key(f"H: v\n{' ' * 17}{_G}"), _key(f"H: v\n{' ' * 16}{_G}")),
+    "provider-jwt-first-part-long": (
+        f"eyJ{_generated(4097)}.eyJ{_generated(4)}.{_generated(10)}",
+        f"eyJ{_generated(4096)}.eyJ{_generated(4)}.{_generated(10)}",
+    ),
+    "provider-jwt-second-part-long": (
+        f"eyJ{_generated(10)}.eyJ{_generated(4097)}.{_generated(10)}",
+        f"eyJ{_generated(10)}.eyJ{_generated(4096)}.{_generated(10)}",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EDGES))
+def test_each_decided_edge_holds_on_both_sides(name: str) -> None:
+    passes, refused = (_rules(text) for text in _EDGES[name])
+    rule = {
+        "uri": policy.CREDENTIAL_URI,
+        "provider": policy.PROVIDER_TOKEN,
+        "key": policy.PRIVATE_KEY,
+    }[name.split("-")[0]]
+    assert (passes, refused) == ([], [rule])
 
 
 # Each input is the worst case of one pattern: a long run that almost

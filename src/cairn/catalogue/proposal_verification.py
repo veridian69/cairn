@@ -8,18 +8,35 @@ not. This runs after the general structural, audit and custody checks.
 
 import hashlib
 import json
-from typing import Any
+from collections.abc import Callable, Iterable, Sequence
+from functools import partial
+from typing import Any, cast
 from uuid import UUID
 
 from cairn.catalogue.audit import AuditEvent, Scope, ScopeSegment
 from cairn.catalogue.errors import CatalogueStorageError
-from cairn.catalogue.store import UTF8_HEX, StoreConnection, StoreError
+from cairn.catalogue.paged_reads import RowsUnread, uncounted_pages
+from cairn.catalogue.session_verification import (
+    named_rows,
+    operation_records,
+    table_rows,
+)
+from cairn.catalogue.store import (
+    UNDECODABLE_TEXT,
+    UTF8_HEX,
+    StoreConnection,
+    StoreResult,
+)
 from cairn.catalogue.timestamps import canonical_timestamp, parse_timestamp
 
 _PROPOSE = "memory-propose"
 _ACCEPT = "memory-proposal-accept"
 _REJECT = "memory-proposal-reject"
 _OPERATIONS = {_PROPOSE, _ACCEPT, _REJECT}
+# The actions whose allowed events this module judges, whatever else they say.
+PROPOSAL_ACTIONS = frozenset({"promote", *_OPERATIONS})
+# How many identities one statement names, and how many publications one gives.
+_READ_ROWS = 256
 _LEVELS = ("public", "internal", "restricted")
 
 
@@ -59,6 +76,9 @@ def _timestamp(value: Any) -> None:
 
 
 def _reason(value: Any) -> None:
+    """One that is not valid UTF-8 is the stored-text check's to count."""
+    if value is UNDECODABLE_TEXT:
+        return
     _require(type(value) is str and 1 <= len(value.encode()) <= 4096)
 
 
@@ -84,12 +104,87 @@ def _ancestor(target: Scope, source: Scope) -> bool:
     )
 
 
-def _rows(
-    connection: StoreConnection, table: str, columns: str = "*"
+def _facts(connection: StoreConnection, keys: Sequence[str]) -> StoreResult:
+    placeholders = ", ".join("?" for _ in keys)
+    return connection.execute(
+        "SELECT fact_id, realm_id, scope_segments, classification, trust, "
+        "assertion_id, derived_from, evidence_id, promoted_by, valid_from, "
+        f"valid_to FROM facts WHERE fact_id IN ({placeholders})",
+        tuple(keys),
+    )
+
+
+def _publications(
+    connection: StoreConnection, sources: Iterable[str]
 ) -> list[dict[str, Any]]:
-    cursor = connection.execute(f"SELECT {columns} FROM {table}")
-    names = [column[0] for column in cursor.description or ()]
-    return [dict(zip(names, row, strict=True)) for row in cursor]
+    """The facts derived from ``sources``, which are those of every proposal,
+    a page at a time: a source can have any number of them."""
+    wanted = sorted(sources)
+    rows = [
+        row
+        for start in range(0, len(wanted), _READ_ROWS)
+        for page in uncounted_pages(
+            partial(_publication_page, connection, wanted[start : start + _READ_ROWS]),
+            lambda row: cast(str, row["fact_id"]),
+        )
+        for row in page
+    ]
+    if len(rows) != _publication_count(connection):
+        raise RowsUnread("store_rows_unread")
+    return rows
+
+
+def _publication_page(
+    connection: StoreConnection, keys: Sequence[str], after: str | None
+) -> list[dict[str, Any]]:
+    placeholders = ", ".join("?" for _ in keys)
+    return named_rows(
+        connection.execute(
+            "SELECT fact_id, realm_id, scope_segments, classification, trust, "
+            "assertion_id, derived_from, evidence_id, promoted_by, valid_from, "
+            f"valid_to FROM facts WHERE derived_from IN ({placeholders}) "
+            "AND fact_id > ? ORDER BY fact_id LIMIT ?",
+            # "" sorts before every fact_id, which custody has found canonical.
+            (*keys, after or "", _READ_ROWS),
+        )
+    )
+
+
+def _publication_count(connection: StoreConnection) -> int:
+    """How many facts are derived from the source of a proposal. It reads all
+    of ``facts``, so it runs once, not for each batch of sources. Both tables
+    are read themselves, as in ``row_count``: an index could answer for the
+    sources or for ``derived_from``, but none holds the hash of the latter."""
+    rows = connection.execute(
+        "SELECT count(*) FROM facts f WHERE EXISTS "
+        "(SELECT 1 FROM memory_proposals p "
+        "WHERE md5(p.source_fact_id) = md5(f.derived_from) "
+        "AND CAST(octet_length(p.reason) AS bigint) >= 0) "
+        "AND CAST(octet_length(f.body) AS bigint) >= 0"
+    )
+    return int(rows.fetchall()[0][0])
+
+
+def _evidence(connection: StoreConnection, keys: Sequence[str]) -> StoreResult:
+    placeholders = ", ".join("?" for _ in keys)
+    return connection.execute(
+        "SELECT evidence_id, realm_id, scope_segments, classification, "
+        f"payload_digest FROM evidence_records WHERE evidence_id IN ({placeholders})",
+        tuple(keys),
+    )
+
+
+def _read(
+    connection: StoreConnection,
+    read: Callable[[StoreConnection, Sequence[str]], StoreResult],
+    keys: Iterable[str],
+) -> list[dict[str, Any]]:
+    wanted = sorted(keys)
+    return [
+        row
+        for start in range(0, len(wanted), _READ_ROWS)
+        for row in named_rows(read(connection, wanted[start : start + _READ_ROWS]))
+    ]
 
 
 def _accept_command(
@@ -114,7 +209,8 @@ def _accept_command(
 def verify_proposals(
     connection: StoreConnection, instance_id: UUID, events: dict[str, AuditEvent]
 ) -> None:
-    """Validate bidirectional inventories and each historical decision's custody."""
+    """Validate bidirectional inventories and each historical decision's custody.
+    A read that fails goes on to the caller as it is."""
     try:
         _History(connection, instance_id, events).verify()
     except ProposalVerificationError:
@@ -126,7 +222,6 @@ def verify_proposals(
         OverflowError,
         AttributeError,
         RecursionError,
-        StoreError,
         CatalogueStorageError,
     ):
         raise ProposalVerificationError("proposal_integrity_invalid") from None
@@ -145,35 +240,41 @@ class _History:
             connection.execute("SELECT instance_id FROM catalogue_metadata").fetchone()
             == (str(instance_id),)
         )
-        self.records = {
-            r["mutation_id"]: r for r in _rows(connection, "idempotency_records")
-        }
+        self.records = operation_records(connection, PROPOSAL_ACTIONS)
         self.proposals = {
-            r["proposal_id"]: r for r in _rows(connection, "memory_proposals")
+            r["proposal_id"]: r for r in table_rows(connection, "memory_proposals")
         }
         self.decisions = {
-            r["proposal_id"]: r for r in _rows(connection, "memory_proposal_decisions")
+            r["proposal_id"]: r
+            for r in table_rows(connection, "memory_proposal_decisions")
         }
         self.entities = {
             r["mutation_id"]: r
             for r in (*self.proposals.values(), *self.decisions.values())
         }
-        # Compare publication bodies inside the catalogue; do not load unrelated fact
-        # content into an offline diagnostic process.
+        # Only the proposed facts, what was published from them and the
+        # evidence of the decisions: the other rows grow with every write.
+        # Publication bodies are compared inside the catalogue; no fact
+        # content is loaded into an offline diagnostic process.
+        self.sources = {p["source_fact_id"] for p in self.proposals.values()}
         self.facts = {
             r["fact_id"]: r
-            for r in _rows(
-                connection,
-                "facts",
-                "fact_id, realm_id, scope_segments, classification, trust, assertion_id, derived_from, evidence_id, promoted_by, valid_from, valid_to",
+            for rows in (
+                _read(connection, _facts, self.sources),
+                _publications(connection, self.sources),
             )
+            for r in rows
         }
         self.evidence = {
             r["evidence_id"]: r
-            for r in _rows(
+            for r in _read(
                 connection,
-                "evidence_records",
-                "evidence_id, realm_id, scope_segments, classification, payload_digest",
+                _evidence,
+                {
+                    d["evidence_id"]
+                    for d in self.decisions.values()
+                    if d["evidence_id"] is not None
+                },
             )
         }
         self.fact_creators: dict[str, list[AuditEvent]] = {}
@@ -188,13 +289,16 @@ class _History:
             ):
                 continue
             if d.action_code in {"ingest", "promote"}:
-                for identity in d.affected_fact_ids:
-                    self.fact_creators.setdefault(str(identity), []).append(event)
-                for identity in d.affected_evidence_ids:
-                    self.evidence_mentions.setdefault(str(identity), []).append(event)
+                for identity in map(str, d.affected_fact_ids):
+                    if identity in self.facts:
+                        self.fact_creators.setdefault(identity, []).append(event)
+                for identity in map(str, d.affected_evidence_ids):
+                    if identity in self.evidence:
+                        self.evidence_mentions.setdefault(identity, []).append(event)
             if d.action_code == "invalidate":
-                for identity in d.affected_fact_ids:
-                    self.invalidations.setdefault(str(identity), []).append(event)
+                for identity in map(str, d.affected_fact_ids):
+                    if identity in self.sources:
+                        self.invalidations.setdefault(identity, []).append(event)
 
     def verify(self) -> None:
         _require(len(self.entities) == len(self.proposals) + len(self.decisions))
@@ -232,6 +336,12 @@ class _History:
                             for fid in draft.affected_fact_ids
                         ):
                             continue
+                        if p["reason"] is UNDECODABLE_TEXT:
+                            # Its digest cannot be made. A custody digest that
+                            # covers the promotion's stored result refuses a
+                            # relabelled one. Nothing does in a store written
+                            # before those digests and not started since.
+                            continue
                         if (
                             draft.evidence_reference is not None
                             and draft.classification_transition is not None
@@ -255,9 +365,8 @@ class _History:
         Legacy promotion remains a separate legitimate publisher. Matching a
         source/evidence pair alone never makes that publication an acceptance.
         """
-        sources = {p["source_fact_id"] for p in self.proposals.values()}
         for fact in self.facts.values():
-            if fact["derived_from"] not in sources:
+            if fact["derived_from"] not in self.sources:
                 continue
             creators = self.fact_creators.get(fact["fact_id"], [])
             _require(len(creators) == 1)
@@ -277,7 +386,7 @@ class _History:
     def _binding(
         self,
         row: dict[str, Any],
-        command: dict[str, object],
+        digest: bytes,
         result: object,
         schema: str,
         scope: Scope,
@@ -285,7 +394,6 @@ class _History:
         for field in ("proposal_id", "principal_id", "idempotency_key", "mutation_id"):
             _uuid(row[field])
         _timestamp(row["recorded_at"])
-        digest = _digest(command)
         record = self.records[row["mutation_id"]]
         _require(
             all(
@@ -323,12 +431,19 @@ class _History:
     def _recorded(
         self, row: dict[str, Any], scope: Scope, command: dict[str, object]
     ) -> AuditEvent:
+        # Without its reason a command has no digest to compare: the row's own
+        # stands in, which its receipt and its audited event have to repeat.
+        digest = (
+            row["command_digest"]
+            if command["reason"] is UNDECODABLE_TEXT
+            else _digest(command)
+        )
         result = {
             "proposal_id": row["proposal_id"],
             "mutation_id": row["mutation_id"],
-            "command_digest": _digest(command).hex(),
+            "command_digest": digest.hex(),
         }
-        event = self._binding(row, command, result, "cairn.proposal.recorded/v1", scope)
+        event = self._binding(row, digest, result, "cairn.proposal.recorded/v1", scope)
         d = event.draft
         _require(
             d.action_code == row["operation"]
@@ -429,7 +544,12 @@ class _History:
             return
         _require(len(events) == 1)
         event = events[0]
-        record = self.records[str(event.draft.mutation_id)]
+        (record,) = named_rows(
+            self.connection.execute(
+                "SELECT * FROM idempotency_records WHERE mutation_id = ?",
+                (str(event.draft.mutation_id),),
+            )
+        )
         _require(
             record["operation"] == "invalidate"
             and record["result_schema"] == "cairn.authority.invalidation/v1"
@@ -456,11 +576,22 @@ class _History:
         evidence_id, fact_id = decision["evidence_id"], decision["promoted_fact_id"]
         _uuid(evidence_id)
         _uuid(fact_id)
-        command = _accept_command(p, evidence_id, level)
+        # The digest covers the proposal's reason, as in ``_recorded``.
+        if p["reason"] is UNDECODABLE_TEXT:
+            digest = decision["command_digest"]
+            # It is at least not that of another proposal of this source.
+            for other in self.proposals.values():
+                _require(
+                    other["source_fact_id"] != p["source_fact_id"]
+                    or other["reason"] is UNDECODABLE_TEXT
+                    or digest != _digest(_accept_command(other, evidence_id, level))
+                )
+        else:
+            digest = _digest(_accept_command(p, evidence_id, level))
         result = {
             "mutation_receipt": {
                 "mutation_id": decision["mutation_id"],
-                "command_digest": _digest(command).hex(),
+                "command_digest": digest.hex(),
             },
             "result": {
                 "evidence_id": evidence_id,
@@ -468,7 +599,7 @@ class _History:
             },
         }
         event = self._binding(
-            decision, command, result, "cairn.authority.promotion/v1", scope
+            decision, digest, result, "cairn.authority.promotion/v1", scope
         )
         evidence, fact = self.evidence[evidence_id], self.facts[fact_id]
         _require(

@@ -709,7 +709,7 @@ def test_tool_streams_and_passfile_are_private(
         # Startup options outrank the role's stored defaults: a quoted
         # search_path in a loaded function moves the definition digest.
         assert conninfo["options"] == (
-            "-c quote_all_identifiers=off -c synchronous_commit=on"
+            "-c quote_all_identifiers=off -c synchronous_commit=on -c jit=off"
         )
         assert set(conninfo) == LOGIN_KEYWORDS - pg_tools._LIBPQ_18_ONLY - {
             "password",

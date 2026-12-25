@@ -72,16 +72,22 @@ _UNREADABLE = ["\x00", "\x01", "\t", "\n", "\x7f", "\x85", "\u202d", "\u202e"]
 def test_a_control_character_or_direction_override_is_not_taken_in(
     character: str,
 ) -> None:
-    """A question that holds one is dropped and a subject refused. The rule
-    is the intake's alone: stored bytes that hold one still parse, for an
+    """A question or identifier that holds one is dropped and a subject
+    refused. The rule is the intake's alone: stored bytes that hold one still parse, for an
     author's descriptor and for a derived row written before the rule."""
     question = f"Where is the {character}kiln now?"
     read = derive.read_descriptor(
-        _answer(questions=[question, "Where is the kiln?"]), BODY
+        _answer(
+            questions=[question, "Where is the kiln?"],
+            # The body supports it: the character adds no lookup key.
+            identifiers=[f"hall-B{character}", "kiln"],
+        ),
+        BODY,
     )
     assert isinstance(read, tuple)
     parsed = parse_stored(read[0])
-    assert parsed is not None and parsed[1] == ("Where is the kiln?",)
+    assert parsed is not None
+    assert parsed[1:] == (("Where is the kiln?",), ("kiln",))
     subject = f"the {character}kiln"
     assert derive.read_descriptor(_answer(subject=subject), BODY) == "answer_subject"
     stored = canonical_bytes(document(subject, (question,), None))

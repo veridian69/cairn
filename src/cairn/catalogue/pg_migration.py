@@ -1816,7 +1816,7 @@ MIGRATION_SESSION_PINS: Final = (
     "SET LOCAL statement_timeout = 0; "
     "SET LOCAL idle_in_transaction_session_timeout = 0; "
     f"SET LOCAL transaction_timeout = '{WRITE_TRANSACTION_TIMEOUT_MIN}min'; "
-    + _PIN_PATH
+    "SET LOCAL jit = off; " + _PIN_PATH
 )
 MIGRATION_WRITE_PINS: Final = (
     MIGRATION_SESSION_PINS + "; SET LOCAL synchronous_commit = on; "

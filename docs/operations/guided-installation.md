@@ -313,7 +313,10 @@ unavailable; the installer announces this and asks for confirmation first.
 
 ### prepare — Prepare runtime and configuration
 
-Builds the owned image and protected configuration. Compose manifests are materialised in the private
+Builds the owned image and protected configuration. From v3.5.0 the configuration
+of a new installation sets `mcp.instructions_realm` to `local`, or to the
+recovery realm of a restore, so that agents are told which realm to use. An
+existing configuration [stays as it is](#tell-agents-which-realm-to-use). Compose manifests are materialised in the private
 installation directory rather than run from mutable checkout files.
 
 This stage also generates the PostgreSQL passwords and TLS bundle with `cairn store secrets` into the
@@ -395,7 +398,8 @@ For a verified replacement installation, follow [Restore from a backup](#restore
 ### start — Start Cairn
 
 Starts only the Compose project whose ownership is recorded for this
-installation name.
+installation name. When `resume` starts a verified installation, it first
+rebuilds images that were [pruned](#inspect-and-resume).
 
 ### verify — Verify identity and exact saved data
 
@@ -408,6 +412,13 @@ saved so resume does not ingest a committed check twice.
 When Garden is selected, prepares the owned Garden runtime and configuration
 after Cairn has passed its own verification. It does not replace or adopt a
 pre-existing Garden service.
+
+### garden_import — Load Garden's data from the backup archive
+
+From v3.5.0, used only by `garden-add --garden-backup`. Loads the data from the
+installer's own copy of the checked archive into Garden's volume before Garden
+first starts, then deletes the copy. A rerun after an interruption finishes the load or confirms
+it. See [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation).
 
 ### garden_start — Start Garden
 
@@ -446,9 +457,9 @@ credentials and configuration for resume.
 
 ### garden_revoke — Revoke Garden participant credentials and grants
 
-Used by `garden-remove`. Revokes each participant's Garden credential, then its
-grant, using the saved revocation keys. A rerun after an interruption reuses
-those keys and does not create new revocations.
+Used by `garden-remove`. Asks Cairn's catalogue which of the credentials and
+grants issued to the participants are live, and revokes those. A rerun after an
+interruption asks again and revokes only what is left.
 
 ### garden_detach — Detach Garden runtime and preserve requested data
 
@@ -570,8 +581,56 @@ and repeats
 authenticated identity and saved-data reads before reporting
 success. It does not submit another verification write.
 
+Rollback removes the containers, so a later `docker image prune -a` can delete
+the installation's images. `resume` rebuilds the Cairn and Garden images from
+the recorded source, after checking that the source is unchanged, and Compose
+pulls the PostgreSQL image again by its digest. This takes minutes and needs
+access to the image and package registries. An image that is still there must
+carry this installation's labels and recorded identity, or `resume` refuses.
+After a build that did not finish there is no recorded identity; the image must
+then carry the digest of the recorded source. Once `garden-upgrade --rollback`
+has returned Garden to the release it was installed with, `resume` rebuilds that
+image like any other. The image of an upgraded Garden came from another checkout, so `resume` cannot
+rebuild it, and the same prune usually takes the earlier release that
+`garden-upgrade --rollback` needs. Do not run `docker image prune -a` while such
+an installation is rolled back, or first keep copies with `docker image save`.
+
 Retained bootstrap captures must agree with the administrator token; contradictory
 or missing captures require credential recovery rather than a new bootstrap.
+
+## Tell agents which realm to use
+
+Cairn sends its working instructions to memory MCP clients only if its
+configuration names a realm in `mcp.instructions_realm`. Without them an agent
+does not know which realm to pass. New installations have the setting from
+v3.5.0. The installer never adds it to an earlier one by itself.
+
+To add it, use the `cairn-install` of a v3.5.0 or newer checkout, and keep using
+it for this installation from then on. The checkout that the installation was
+made from must still be there, unchanged. Replace `notes` in all three places. If
+you installed with `--state-root`, add it to both commands and change the path in
+the first line. If `ls` shows a recovery realm, write that name in place of
+`local`. Cairn is stopped for a short time:
+
+```sh
+config="$HOME/.local/state/cairn-install/notes/instance/config.yaml"
+if [ ! -f "$config" ]; then
+  echo "Stop: there is no $config; nothing was changed" >&2; false
+else
+  ./cairn-install rollback --name notes &&
+    { grep -q '^mcp:' "$config" ||
+      printf 'mcp:\n  instructions_realm: "local"\n' >> "$config"; } &&
+    ./cairn-install resume --name notes
+fi
+```
+
+You should see `Status: verified`. Then reconnect the agents. `Stop: there is no`
+means that the path is wrong, or that the installation was interrupted before it
+had a configuration: finish it with `resume` first, then run the block again.
+
+The installer accepts exactly this addition, with the installation's own realm and in quotes,
+and records it. After any other edit it refuses with `Owned file changed`: undo
+the edit and run the block again.
 
 ## Replace the store's certificate authority
 
@@ -810,24 +869,27 @@ Read what it brings back before you run it:
   carrying its instance label. It cannot see another state root, a manual
   Compose deployment, another daemon or another host; the attestation and
   the confirmation carry that.
-- Garden is not restored, and for the same participants it cannot be
-  added again. A catalogue Garden used holds a principal for each of its
-  participants, labelled `garden-NAME`, and principal labels can never be
-  reused. `garden-add` on the restored installation creates those
-  principals afresh, so for a participant name the old Garden had it is
-  refused: `/v1/create-principal` answers HTTP 400 `invalid_request`, and
-  Cairn's audit records the reason, `label_exists`. With
-  new participant names, `garden-add` starts an empty Garden on an installation
-  recovered in `local`. The installer cannot attach a managed Garden to an
-  installation recovered in another realm. A Garden run manually under its
-  own runbook is unaffected by this installer restriction. No installer
-  command restores a `garden-backup` archive. So restoring an installation
-  that used Garden recovers Cairn's memories, including what its
-  participants wrote, but not a working Garden for the same participants,
-  and not Garden's own messages. The old participants' credentials are
-  restored with the catalogue and authenticate again wherever their tokens
-  survive; revoke them with `/v1/revoke-credential` if you can identify
-  them. Decide this before you delete the original installation.
+- Garden is not in the bundle. From v3.5.0, `garden-add --garden-backup`
+  brings a managed Garden back afterwards, with its messages, participants and
+  read positions, from an archive `garden-backup` took before you deleted the
+  original installation: see
+  [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation).
+  Without that archive, the same participants cannot be added again. A
+  catalogue Garden used holds a principal for each of its participants,
+  labelled `garden-NAME`, and principal labels can never be reused. From v3.5.0,
+  a plain `garden-add` with a participant name the old Garden had is refused
+  before anything is changed. An earlier installer refuses it only after it was
+  recorded, and the way on is `blitz` and the restore again. With new
+  participant names, `garden-add` starts an empty Garden. Either way the installation
+  must be recovered in `local`; the
+  installer cannot attach a managed Garden to one recovered in another realm.
+  A Garden run manually under its own runbook is unaffected by these
+  restrictions. The old participants' credentials are restored with the
+  catalogue and authenticate again wherever their tokens survive, until they
+  expire. To prevent that, run `garden-remove` on the original installation
+  before you take the bundle, or list and revoke them as
+  [Remove Garden only](managed-garden.md#remove-garden-only) shows. Credentials
+  the original had itself inherited from a restored bundle need the second way.
 - The installer's administrator is new: `cairn recover` adds a principal
   `restored-admin-SUFFIX`, a suffix of eight hexadecimal digits the
   installer chooses and records before it mints, so a backup of a
@@ -920,7 +982,8 @@ after a catalogue move.
    and check that copy, where it lies, as [Check a bundle](#check-a-bundle)
    shows. Keep the Cairn source version that took it. Do the same for any
    Garden archive you need: `garden-backup` writes into the installation's
-   directory unless given `--output`.
+   directory unless given `--output`. Without one, a managed Garden cannot be
+   brought back.
 2. Read [what a restore brings back](#restore-from-a-backup), Garden
    included. Prove the restore on an isolated host or Docker daemon with a
    separate state root before a v2-to-v3 replacement. Keep the source fenced
@@ -937,6 +1000,9 @@ after a catalogue move.
 5. Install with `--restore-from` from the copy you checked, under the same
    name or another one. Use the installer and state root chosen for the
    replacement.
+6. If the installation had a managed Garden, add it from its archive, as
+   [Move Garden to a new installation](managed-garden.md#move-garden-to-a-new-installation)
+   shows (from v3.5.0).
 
 ### Check a bundle
 
@@ -1030,7 +1096,8 @@ an answer it cannot read changes nothing.
 - `restore_target_dirty`: the database holds a loaded but unactivated
   restore. See [Before you blitz a restore](#before-you-blitz-a-restore).
   If the message says that the bundle holds texts that cannot be read, it
-  names up to 100 of the affected facts. Restoring the same bundle again
+  names up to 100 of the affected facts, and up to 100 of the damaged reasons
+  that belong to no fact, each by its table and ids. Restoring the same bundle again
   stops in the same way. Use a bundle from before the damage, or, after the
   blitz, install again with `--accept-unreadable-texts` beside
   `--restore-from`: everything is restored, and `status` shows how many

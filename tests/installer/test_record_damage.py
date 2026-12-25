@@ -149,7 +149,7 @@ def installed(
     for name in ("prepare", "profiles", "verify"):
         patch.setattr(garden, name, lambda ctx: None)
     for name in ("enrol", "revoke"):
-        patch.setattr(garden, name, lambda ctx, token: None)
+        patch.setattr(garden, name, lambda ctx, token, held=None: None)
     (tmp_path / "source" / "src" / "cairn").mkdir(parents=True)
     return Installation(tmp_path, hook_daemon.sim, removed=request.param)
 

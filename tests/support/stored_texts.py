@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from cairn.authority import session_types
 from cairn.authority.custody import FactDraft, SourceType
 from cairn.authority.gate import Actor
+from cairn.authority.memory import CairnMemory, Disagree, Resolve
 from cairn.authority.mutations import (
     CairnAuthority,
     IngestAssertion,
@@ -19,7 +20,7 @@ from cairn.authority.mutations import (
     PromoteFacts,
     Supersede,
 )
-from cairn.authority.proposal_types import AcceptProposal, ProposeMemory
+from cairn.authority.proposal_types import AcceptProposal, ProposeMemory, RejectProposal
 from cairn.authority.proposals import CairnProposals
 from cairn.authority.sessions import CairnSessions
 from cairn.catalogue.audit import (
@@ -159,3 +160,64 @@ def write_every_text(
     facts["session"], facts["session-second"] = committed.custody_result.fact_ids
     assert facts.keys() == STORED_TEXTS.keys()
     return facts
+
+
+def write_other_reasons(
+    store: CatalogueStore, actor: Actor, realm: str, now: datetime
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """Through the product's own commands, after ``write_every_text``: one
+    reason in each table whose reasons belong to no fact, and what names its
+    row there."""
+    root = Scope(realm, ())
+    internal = Classification.INTERNAL
+    transactions = CatalogueTransactions(
+        store, writer_gate=threading.Lock(), clock=lambda: now, uuid_factory=uuid4
+    )
+    screen = SecretScreen()
+    authority = CairnAuthority(store, transactions, lambda: now, uuid4, True, screen)
+    proposals = CairnProposals(store, transactions, lambda: now, screen, authority)
+    sessions = CairnSessions(store, transactions, lambda: now, uuid4, screen, authority)
+    memory = CairnMemory(store, transactions, lambda: now, uuid4, screen)
+
+    def call(service: Any, method: str, command: Any) -> Any:
+        result = getattr(service, method)(
+            actor, command, idempotency_key=uuid4(), correlation_id=uuid4()
+        )
+        assert isinstance(result, Committed), result
+        return result.value
+
+    written = call(
+        authority,
+        "ingest",
+        IngestAssertion(
+            root,
+            internal,
+            SourceType.AGENT_CLAIM,
+            tuple(FactDraft(body, None, None) for body in ("one account", "another")),
+            evidence_payload=b"evidence for one",
+        ),
+    )
+    left, right = written.fact_ids
+    proposal = uuid4()
+    call(proposals, "propose", ProposeMemory(root, proposal, left, root, "for all"))
+    call(proposals, "reject", RejectProposal(root, proposal, "of no use"))
+    link = call(memory, "disagree", Disagree(root, left, right, internal, "differ"))
+    settled = call(
+        memory,
+        "resolve",
+        Resolve(root, link.relationship_id, written.evidence_id, left, "checked"),
+    )
+    session, turn = uuid4(), uuid4()
+    call(sessions, "open", session_types.OpenSession(root, session, internal))
+    call(sessions, "begin", session_types.BeginTurn(root, session, turn, uuid4()))
+    call(sessions, "abandon", session_types.AbandonTurn(root, session, turn, "late"))
+    return {
+        "memory_disagreements": (("relationship_id", str(link.relationship_id)),),
+        "memory_proposal_decisions": (("proposal_id", str(proposal)),),
+        "memory_proposals": (("proposal_id", str(proposal)),),
+        "memory_resolutions": (("relationship_id", str(settled.relationship_id)),),
+        "memory_session_abandonments": (
+            ("session_id", str(session)),
+            ("turn_id", str(turn)),
+        ),
+    }

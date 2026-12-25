@@ -2628,13 +2628,7 @@ async def test_the_memory_transport_remembers_recalls_and_diagnoses_on_postgres(
     assert diagnosed["instance_id"] == str(INSTANCE), diagnosed
     # Without semantic: (slice 6) there is no index: lexical recall as above,
     # and retrieve disabled.
-    assert recalled["policy"] == recall_pipeline.policy(
-        (recall_pipeline.BODY_WORDS,),
-        words_count=True,
-        lookup_tier=False,
-        relevant_only=True,
-        degraded=False,
-    )
+    assert recalled["policy"] == "fused/v1: body words"
     failure = retrieved["failure"]  # audited as retrieval_disabled
     assert (failure["code"], failure["retry"]) == ("invalid_request", "never")
     assert list(config.paths.data.iterdir()) == []
@@ -2860,7 +2854,7 @@ _WORDS_ONLY = 0.6
 def _graded(answer: dict[str, Any]) -> dict[str, float]:
     """Each hit's relevance score, after checking the fused/v2 policy."""
     assert answer["semantic_degraded"] is False, answer
-    assert answer["policy"] == _GRADED_POLICY, answer
+    assert answer["policy"] == "fused/v2: body words, body vectors", answer
     return {hit["fact_id"]: hit["relevance_score"] for hit in answer["hits"]}
 
 
@@ -3314,8 +3308,8 @@ async def test_a_query_that_cannot_be_embedded_falls_back_within_the_wait(
         assert 0.0 <= line["query_embedding_wait_ms"] <= line["duration_ms"]
 
 
-# Every ``request_completed`` field of a request that never reached
-# PostgreSQL's query-vector ``Event.wait()``.
+# Every ``request_completed`` field of a request that never asked
+# ``PostgresIndex`` for a query vector.
 _REQUEST_FIELDS = {"correlation_id", "duration_ms", "event", "operation"}
 _REQUEST_FIELDS |= {"outcome_code", "time", "transport"}
 
@@ -3341,13 +3335,16 @@ async def test_a_request_reports_its_query_embedding_wait_and_no_other_does(
     transport: str,
 ) -> None:
     """Slice 7, S5 restated, on a controlled clock for the index alone: a
-    graded recall's ``request_completed`` reports exactly its one sample
-    around the query-vector ``Event.wait()``, and suggest over two facts
-    exactly the sum of its two. Remember and a recall refused at admission
-    never reach that wait and have no such field. Only the name ``time``
+    graded recall's ``request_completed`` reports exactly its one sample,
+    from asking for the query vector (the first of each four readings) to
+    the end of the wait for it (the fourth; the others give the time left),
+    and suggest over two facts exactly the sum of its two. Remember and a
+    recall refused at admission never ask for a vector and have no such
+    field. Only the name ``time``
     in ``pg_index`` is replaced, so the middleware's ``duration_ms`` still
     reads the real clock."""
-    readings = [10.0, 10.25, 20.0, 20.5, 30.0, 30.125]
+    readings = [10.0, 10.0, 10.0, 10.25, 20.0, 20.0, 20.0, 20.5]
+    readings += [30.0, 30.0, 30.0, 30.125]
     monkeypatch.setattr(
         pg_index_module, "time", SimpleNamespace(monotonic=lambda: readings.pop(0))
     )
@@ -4110,7 +4107,8 @@ async def _drift_shown(application: Any, token: str, *, degraded: bool) -> Any:
     assert mcp["embedding_drift"] == shown
     for answer in (recalled, suggested):
         assert answer["semantic_degraded"] is degraded, answer
-        assert ("semantic-unavailable" in answer["policy"]) is degraded, answer
+        assert ("body vectors" not in answer["policy"]) is degraded, answer
+    assert ("semantic-unavailable" in suggested["policy"]) is degraded, suggested
     # The client requires TLS or a numeric loopback address.
     async with AsyncClient(
         transport=ASGITransport(app=application),
@@ -5505,7 +5503,10 @@ async def test_configured_recall_uses_ranks_and_retrieve_uses_the_recipe_floor(
         ):
             answer = await _call(client, token, "rest", operation, payload)
             assert answer["semantic_degraded"] is True
-            assert answer["policy"].endswith(recall_pipeline.SEMANTIC_UNAVAILABLE)
+            if operation == "suggest":
+                assert answer["policy"].endswith(recall_pipeline.SEMANTIC_UNAVAILABLE)
+            else:
+                assert answer["policy"] == "fused/v1: body words"
             assert answer["items" if operation == "suggest" else "hits"] == []
             events = logged.named("recall_semantic_degraded")
             assert len(events) == n
@@ -5982,6 +5983,7 @@ async def test_the_index_is_told_once_and_before_teardown(
         "close requested",
         "session manager closed",
         "session manager closed",
+        "session manager closed",
         "index closed",
         "close requested",
     ]
@@ -6200,20 +6202,9 @@ async def test_a_refused_embedder_start_holds_no_key(
     assert held and not any(held)
 
 
-def test_the_policy_strings_used_here_are_pinned_literally() -> None:
-    """The expected policies above come from the production formatter;
-    these literals make a change to its text fail here too."""
-    assert recall_pipeline.policy(
-        (recall_pipeline.BODY_WORDS,),
-        words_count=True,
-        lookup_tier=False,
-        relevant_only=True,
-        degraded=False,
-    ) == (
-        "fused/v1: body words (content-token count); RRF k 60; ties "
-        "newest then id; relevant_only: word, identifier or "
-        "semantic-member match"
-    )
+def test_the_full_policy_string_used_here_is_pinned_literally() -> None:
+    """The expected full policy above comes from the production formatter;
+    this literal makes a change to its text fail here too."""
     assert _GRADED_POLICY == (
         "fused/v2: body words (BM25 k1 1.2 b 0.75, scope "
         "statistics), body vectors (pooled cosine, depth 256); convex fusion "

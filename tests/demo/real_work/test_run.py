@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,63 @@ def no_real_venv(monkeypatch: pytest.MonkeyPatch) -> None:
 
     BUILT.clear()
     monkeypatch.setattr(workspace, "build_venv", fake)
+
+
+@pytest.fixture(autouse=True)
+def garden_binary(request: pytest.FixtureRequest) -> None:
+    """The demo launches Garden; a run that needs it skips, saying why, when
+    ``garden/garden`` has not been built. Not in the gate, which requires
+    PostgreSQL and builds Garden first: there a missing binary fails."""
+    if (
+        request.node.get_closest_marker("postgres")
+        and not run.GARDEN_BIN.is_file()
+        and os.environ.get("CAIRN_REQUIRE_POSTGRES") != "1"
+    ):
+        pytest.skip(f"{run.GARDEN_BIN} is not built")
+
+
+def test_a_garden_that_cannot_be_launched_leaves_no_log_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from support.disposable import Teardown
+
+    made = {
+        name: SimpleNamespace(principal=name, token_path=tmp_path / name)
+        for name in run.GARDEN_ACTORS
+    }
+    out = tmp_path / "out"
+    out.mkdir()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    streams: list[Any] = []
+
+    def refused(*_: object, stdout: Any, **__: object) -> None:
+        streams.append(stdout)
+        raise FileNotFoundError
+
+    monkeypatch.setattr("scripts.real_work_demo.run.subprocess.Popen", refused)
+    with pytest.raises(FileNotFoundError), Teardown() as teardown:
+        run._garden(runtime, "http://127.0.0.1:1", "id", made, out, teardown)
+    assert [stream.closed for stream in streams] == [True]
+
+
+def test_a_server_thread_that_outlives_the_join_is_an_error() -> None:
+    import threading
+    import types
+
+    release = threading.Event()
+    thread = threading.Thread(target=release.wait, daemon=True)
+    thread.start()
+    real_join = thread.join
+    thread.join = lambda timeout=None: real_join(0.01)  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="did not stop"):
+            run._stop_server(types.SimpleNamespace(should_exit=False), thread)
+    finally:
+        release.set()
+        real_join()
 
 
 def test_timeout_kills_the_group_and_reports(tmp_path: Path) -> None:

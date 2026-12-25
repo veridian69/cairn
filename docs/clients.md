@@ -1,6 +1,6 @@
 # Cairn client guide
 
-**Last updated:** 23 December 2026.
+**Last updated:** 24 December 2026.
 
 This guide is for software calling one Cairn v0.1 instance through REST or
 MCP. Operators deploying or backing up an instance should use the
@@ -13,7 +13,7 @@ The generated contracts are the wire authority:
 
 | Surface | Artefact | SHA-256 |
 | --- | --- | --- |
-| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `2c85bdace5c42fc4181a1635bd0367f08d86bac4625fd6274f420475d20dca16` |
+| REST | [`contracts/cairn-openapi-v1.json`](../contracts/cairn-openapi-v1.json) | `a02bf436a2be0441845d8c80e83b63647994ea44b2253f3a7f93930bd2a0e283` |
 | MCP | [`contracts/cairn-mcp-tools-v1.json`](../contracts/cairn-mcp-tools-v1.json) | `bcba6e4f815e0b8e6418e882af715877633d98d8593c0512a4388bd5ea54999c` |
 
 Verify a checkout before generating a client or accepting its schemas:
@@ -40,7 +40,8 @@ Cairn v2.0.6 and every v3 release serve memory under `/memory/v2` (MCP at
 pointing to `/memory/v1` receives 404. The core contract remains at `/v1`.
 
 From v2.0.6 to v3.2.0 the core digests are identical; v3.3.0 changes both,
-for the [audit-event schema](#audit-events-from-v330). Update any pins
+for the [audit-event schema](#audit-events-from-v330), and v3.4.0 changes the core
+OpenAPI for the refusal `body_timeout`. Update any pins
 for the regenerated [memory REST](../contracts/cairn-memory-openapi-v2.json)
 and [memory MCP](../contracts/cairn-memory-mcp-tools-v2.json) contracts.
 When moving from a release that only serves memory v1, also check the
@@ -69,7 +70,8 @@ authenticated `POST /memory/v2/diagnose` returns `contract_identity`
 
 Take and verify a [PostgreSQL backup bundle](operations/backup-restore.md)
 with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6,
-v3.0.x and v3.1.x. v3.2.0 has a later one, and v3.3.0 a later one again; each
+v3.0.x and v3.1.x. v3.2.0 has a later one, and v3.3.0 a later one again, which
+v3.4.0 and v3.5.0 keep; each of the two
 refuses an older catalogue until `cairn store migrate` has run with Cairn stopped (see
 [Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version));
 earlier releases refuse a migrated catalogue. Once v3 writes a
@@ -226,6 +228,11 @@ place of `body`; without it every hit keeps its old shape. `recall-page`,
 one `recall` with `max_hit_bytes` against a memory longer than the cap. Operator
 accepted this break for the same release line on 3 December 2026.
 
+From v3.4.0 the `policy` of `recall` and `recall-page` holds only the family and
+the active lists, for example `fused/v2: body words, body vectors`. A client that
+checks for the `fused/v1` or `fused/v2` prefix, as Cairn's own do, needs no change;
+one that compares the whole string does. `suggest` keeps the full string.
+
 The fused ranking changes recall again. `policy` strings of `recall` and
 `recall-page` move to the `fused/v1` family, which names the lists active for
 the request (for `recall-page`, the policy its first page computed); `suggest`'s `policy`, when it is not null, is a `fused/v1`
@@ -311,6 +318,12 @@ no upgrade order: an earlier client refuses only a packet that carries it
 (`object_fields`), and an earlier server fails that `recall` altogether.
 `recall-page` has no new field and reports `selection_complete` false.
 
+From v3.5.0, a `proposal-list` page carries `unreadable` when the stored reason
+of a proposal, or of its rejection, is damaged: how many such proposals of the
+page were left out. Absent means none. The field sets no upgrade order: a
+strict client from before v3.5.0 refuses only a page that has it
+(`object_fields`), and an earlier server fails that `proposal-list` altogether.
+
 Also from v3.3.0, an excerpt starts and ends at a sentence, paragraph or list
 line boundary when one is near its edges, and otherwise between words as
 before. Its fields and limits are unchanged, so it sets no upgrade order. An
@@ -323,6 +336,23 @@ which still redirects to `/v1/mcp`. On both MCP endpoints a request whose
 `MCP-Protocol-Version` is not supported, is now an `invalid_request` JSON-RPC
 error with HTTP 400 that carries the Cairn failure and the request's `id`; the
 first used to be HTTP 406.
+
+From v3.4.0, a request body that is silent for 30 seconds before it is complete
+is refused as `invalid_request` with rule `body_timeout`, `field_path` `body`
+and retry `never`, and the connection is closed. Under `/v1` and `/memory/v2`
+that is HTTP 408; on both MCP endpoints it is a JSON-RPC error with HTTP 400
+and a null `id`. Such a request used to stay open for as long as the client did.
+Each received chunk starts the 30 seconds again, so a slow upload is not refused.
+A client that checks `rule` against a closed list must add `body_timeout`.
+
+From v3.5.0, every answer sent before Cairn has read the whole request body
+carries `Connection: close`: a 401, 404, 405, 413 or 415, for example, and the
+HTTP 400 that answers a body over 2 MiB or a wrong `Content-Type` on the MCP
+endpoints. Cairn discards the rest of the body for at most two seconds and then
+closes the connection, or later if the client has not yet read the answer. A
+client that sends a large body should therefore read the answer while it is
+still sending. The next request needs a new connection, which HTTP libraries
+open by themselves.
 
 Also from v3.2.0, `recall` accepts `detail`, only with the value `brief`: each
 hit is then `fact_id`, `trust` and the body or excerpt, with
@@ -450,7 +480,9 @@ envelope, and `grant-manage` itself cannot be delegated in v0.1.
 ## REST calls
 
 All request bodies are strict JSON: unknown fields and duplicate keys are
-refused, and the body limit is 2 MiB. Send `Content-Type: application/json`.
+refused, and the body limit is 2 MiB. A body that is silent for 30 seconds
+before it is complete is refused with HTTP 408. Send
+`Content-Type: application/json`.
 An optional UUIDv4 `X-Correlation-ID` is echoed; an invalid value is replaced
 rather than rejected.
 
@@ -475,6 +507,9 @@ The three reads reject `Idempotency-Key`:
 | `POST /v1/retrieve` | `retrieve` covering the requested scope | Return reconciled facts within a byte budget. |
 | `POST /v1/read-audit-events` | `audit-read` covering the requested prefix | Return metadata-only events; it is a POST so scopes never enter URLs. Ingest events carry unkeyed content digests that can confirm a guessed fact body, so grant `audit-read` only to principals trusted to read that content. |
 | `GET /v1/instance` | authenticated credential | Return instance and contract identity. |
+
+Without search by meaning, which the guided installer does not set up,
+`/v1/retrieve` answers `invalid_request`; use `/memory/v2/recall`.
 
 The OpenAPI artefact is authoritative for every field and response. Mutation
 successes always return HTTP 200 with `outcome`, `result`,
@@ -743,6 +778,37 @@ the [relay operations guide](operations/cairn-mcp-relay.md) for its STDIO and
 HTTP configurations, credential-file rules and rotation procedure.
 
 Browser connectors do not use the relay. They reach the memory MCP mount through the edge mapper described in [the edge runbook](operations/cairn-edge.md) and are set up per [the browser connector guide](operations/browser-connectors.md).
+
+The memory MCP surface has two addresses with the same credential, results and
+grants. `/memory/v2/mcp` lists all 23 tools. From v3.4.0,
+`/memory/v2/mcp/everyday` lists only `recall`, `recall-page`, `remember`,
+`correct`, `history` and `diagnose`, without output schemas: about 16 KB of
+JSON on the wire instead of 142 KB. How much of an agent's context that saves
+depends on its client. In Claude Code 2.1.358 a session started with 11,237 fewer
+tokens when all tools were loaded, but with only 232 fewer when it loaded
+tools on demand, as it does with its default tool set (one run each).
+Use the full address for sessions, proposals, disagreements, suggestions and
+evidence. The short list is no access control.
+
+An agent has to name a realm in every call, and no tool tells it which. Set
+`mcp.instructions_realm` in the server's configuration, and Cairn sends its
+working instructions, with that realm, to every memory MCP client that connects:
+
+```yaml
+mcp:
+  instructions_realm: "local"
+```
+
+Without it no instructions are sent, and a new agent can only guess the realm
+and is refused. The setting is guidance only: it grants nothing, and Cairn never
+fills in a scope. A new guided installation has it from v3.5.0; to add it to an
+earlier one, see
+[Tell agents which realm to use](operations/guided-installation.md#tell-agents-which-realm-to-use).
+The [Compose guide](operations/compose-deployment.md#step-3-create-the-instance)
+sets it too. For any other deployment, add the block with your realm and restart
+Cairn. Then reconnect the client: it reads the instructions when it connects.
+Some clients ignore them; see
+[the browser connector guide](operations/browser-connectors.md#connector-instructions).
 
 Many MCP clients keep the tool list they fetched when they connected. After
 a server upgrade, refresh or reconnect each connector and start new agent

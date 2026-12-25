@@ -233,7 +233,9 @@ class Ranked:
 _RAW_WORD = re.compile(r"\w+")
 # "before" is not a cue: "the last Friday before Christmas" asks for no
 # history, and office language says it often (v2.0.2).
-_HISTORY_WORDS = frozenset({"previous", "earlier", "originally"})
+_HISTORY_WORDS = frozenset(
+    {"previous", "previously", "formerly", "earlier", "originally"}
+)
 _HISTORY_PAIRS = frozenset({("used", "to"), ("changed", "from")})
 
 
@@ -868,6 +870,13 @@ def policy(
     text += "; ties newest then id"
     text += RELEVANT_SUFFIX if relevant_only else UNFILTERED_SUFFIX
     return text + SEMANTIC_UNAVAILABLE if degraded else text
+
+
+def named_lists(policy: str) -> str:
+    """``policy`` as recall answers show it: the family and the active lists,
+    such as ``fused/v2: identifiers, body words``. ``suggest`` shows it whole:
+    its clients check it against a closed set."""
+    return re.sub(r" \([^()]*\)", "", policy.partition(";")[0])
 
 
 def fused_policies(*, relevant_only: bool = True) -> frozenset[str]:

@@ -33,6 +33,7 @@ from cairn.runtime.logging import OutcomeCode
 # rule added or renamed without updating it fails a test rather than
 # drifting into the contract unnoticed.
 RULE_BODY_NOT_OBJECT = "body_not_object"
+RULE_BODY_TIMEOUT = "body_timeout"
 RULE_BODY_TOO_LARGE = "body_too_large"
 RULE_DUPLICATE_JSON_KEY = "duplicate_json_key"
 RULE_IDEMPOTENCY_KEY_DUPLICATED = "idempotency_key_duplicated"
@@ -55,6 +56,7 @@ CONTRACT_IDENTITY = "cairn/v1"
 WIRE_RULES = frozenset(
     {
         RULE_BODY_NOT_OBJECT,
+        RULE_BODY_TIMEOUT,
         RULE_BODY_TOO_LARGE,
         RULE_DUPLICATE_JSON_KEY,
         RULE_IDEMPOTENCY_KEY_DUPLICATED,
@@ -228,7 +230,7 @@ def invalid_request_envelope(
     same string on both transports". One constructor is how that becomes a
     property of the code rather than of two renderings agreeing by
     inspection. What differs is only the wrapper: REST returns this body
-    under the refined I-73 status (413/415), MCP puts it in a JSON-RPC
+    under the refined I-73 status (408/413/415), MCP puts it in a JSON-RPC
     error object's ``data`` under I-88, where those statuses have no
     counterpart.
     """

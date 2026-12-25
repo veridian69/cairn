@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -144,6 +145,52 @@ def test_a_directory_that_already_exists_is_refused_and_left_alone(
     assert sorted(os.listdir(tmp_path)) == before
     if kind.endswith("directory"):
         assert os.listdir(directory) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("fault", ["open to the group", "open to others", "not ours"])
+def test_a_parent_that_is_not_a_private_directory_of_ours_is_refused_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _nothing_started(monkeypatch)
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(
+        {"open to the group": 0o750, "open to others": 0o705}.get(fault, 0o700)
+    )
+    if fault == "not ours":
+        monkeypatch.setattr(os, "geteuid", lambda: os.stat(parent).st_uid + 1)
+    with pytest.raises(PermissionError, match="private directory"):
+        disposable.serve_config(parent / "demo", 8123, threading.Event())
+    assert os.listdir(parent) == []
+
+
+def test_a_directory_that_is_not_ours_is_not_registered_for_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+    try:
+        with pytest.raises(PermissionError, match="is not this user's"):
+            with disposable.Teardown() as teardown:
+                disposable._new_directory(teardown, "demo", parent)
+    finally:
+        os.close(parent)
+    assert (tmp_path / "demo").is_dir()
+
+
+def test_a_file_whose_descriptor_cannot_be_duplicated_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def exhausted(_: int) -> int:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(os, "dup", exhausted)
+    told: list[object] = []
+    with pytest.raises(OSError, match="Too many open files"):
+        served.create_private(
+            tmp_path / "secret", b"x", created=lambda *args: told.append(args)
+        )
+    assert not told and os.listdir(tmp_path) == []
 
 
 @pytest.mark.parametrize("port", ["0", "65536", "-1", "http"])
@@ -291,6 +338,35 @@ def test_the_command_publishes_private_files_and_removes_all_it_made(
 
 
 @pytest.mark.postgres
+def test_nothing_stays_when_the_configuration_descriptor_cannot_be_duplicated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The third descriptor taken of the partial file's inode (password
+    excluded) is the configuration's: its duplication fails."""
+    directory = tmp_path / "demo"
+    real_dup = os.dup
+    taken = 0
+
+    def dup(descriptor: int) -> int:
+        nonlocal taken
+        try:
+            partial = os.stat(directory / ".config.yaml")
+            same = served.identity(os.fstat(descriptor)) == served.identity(partial)
+        except OSError:
+            same = False
+        taken += same
+        if same and taken == 2:
+            raise OSError(24, "Too many open files")
+        return real_dup(descriptor)
+
+    monkeypatch.setattr(os, "dup", dup)
+    with pytest.raises(OSError, match="Too many open files"):
+        disposable.serve_config(directory, 8123, threading.Event())
+    assert taken == 2
+    assert not directory.exists()
+
+
+@pytest.mark.postgres
 def test_a_file_that_takes_the_partial_name_after_publication_is_not_removed(
     tmp_path: Path,
 ) -> None:
@@ -381,3 +457,33 @@ def test_a_helper_directory_inside_the_tests_directory_stays_on_postgres(
         instance = Instance(tmp_path / "demo" / "cairn")
         assert instance.rows("SELECT realm_id FROM realms") == [("acme",)]
         assert not os.listdir(instance.data_path)
+
+
+_CALL_AT_MODULE_LEVEL = """
+import resource
+resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30))
+from functools import cache
+from unittest.mock import call
+from support.memory_catalogue import SENTINEL, reaches_instance
+class Instance: pass
+setattr(Instance, SENTINEL, True)
+@cache
+def helper(): return Instance()
+def uses_call(): return call.emit()
+def reaches(): return call.emit(), helper()
+print(reaches_instance([uses_call]), reaches_instance([reaches]))
+"""
+
+
+def test_the_mark_pass_ends_for_a_module_that_imports_mock_call() -> None:
+    """``call`` answers ``__wrapped__`` with a new object each time. In a
+    process with a memory limit of its own, because following that chain
+    fills the machine's memory."""
+    found = subprocess.run(
+        [sys.executable, "-c", _CALL_AT_MODULE_LEVEL],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (found.returncode, found.stdout) == (0, "False True\n"), found.stderr[-2000:]

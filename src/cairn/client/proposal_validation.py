@@ -199,9 +199,16 @@ def snapshot(
 def page(
     value: object, *, scope: Scope, limit: int, after: UUID | None
 ) -> ProposalPage:
-    document = _object(value, frozenset(ProposalPageBody.model_fields))
+    fields = frozenset(ProposalPageBody.model_fields)
+    # From v3.5.0, and only when some were left out; absent means none.
+    if type(value) is dict and "unreadable" not in value:
+        fields -= {"unreadable"}
+    document = _object(value, fields)
     body = ProposalPageBody.model_validate(document)
-    if len(body.items) > limit:
+    if document.get("unreadable") == 0:
+        raise ValueError("invalid_unreadable")
+    places = len(body.items) + body.unreadable
+    if places > limit:
         raise ValueError("oversized_page")
     items = tuple(
         snapshot(raw, scope=scope) for raw in cast(list[object], document["items"])
@@ -212,9 +219,17 @@ def page(
         after is not None and any(i <= str(after) for i in ids)
     ):
         raise ValueError("invalid_order")
-    if cursor is not None and (len(items) != limit or cursor != items[-1].proposal_id):
-        raise ValueError("invalid_cursor")
-    return ProposalPage(items, cursor)
+    if cursor is not None:
+        # The page's last proposal, which may be one left out.
+        if body.unreadable == 0:
+            valid = str(cursor) == ids[-1] if ids else False
+        else:
+            valid = (not ids or str(cursor) >= ids[-1]) and (
+                after is None or str(cursor) > str(after)
+            )
+        if places != limit or not valid:
+            raise ValueError("invalid_cursor")
+    return ProposalPage(items, cursor, body.unreadable)
 
 
 def _digest(value: object) -> str:

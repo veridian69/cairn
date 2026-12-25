@@ -44,7 +44,7 @@ project in the same shape and is tested against them.
   configuration without `store:`.
 - `.env.example`: one instance's parameters. The image pins live in
   `../images.lock` alone, passed as the first `--env-file`. The Cairn and edge
-  tags name local builds of the [v3.3.0 source release](../../docs/releases/v3.3.0.md).
+  tags name local builds of the [v3.5.0 source release](../../docs/releases/v3.5.0.md).
 
 `tests/deploy/test_compose_project.py` and
 `tests/deploy/test_compose_postgres.py` hold the files' posture.

@@ -74,10 +74,16 @@ class StagedEvidenceSource(Protocol):
     read's own snapshot: the query is embedded with no read
     open, scored on the disclosure read's connection, and cut to
     ``GRADE_LIMIT`` over the facts that read admitted. Each step raises
-    ``SemanticEvidenceError`` on any failure."""
+    ``SemanticEvidenceError`` on any failure. Without ``queue`` the query is
+    embedded only if that can start at once."""
 
     def prepare_evidence(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        *,
+        queue: bool = True,
     ) -> object: ...
 
     def scored_evidence(

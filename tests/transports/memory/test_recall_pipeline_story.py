@@ -15,6 +15,7 @@ from memory_support import SCOPE, Api, Instance, serve
 from pydantic import ValidationError
 
 from cairn.authority.memory_types import RELEVANT_POLICY
+from cairn.authority.recall_pipeline import fused_policies
 from cairn.catalogue.audit import Classification, Scope, ScopeSegment
 from cairn.client import MemoryClient, RecallFailure
 from cairn.client.validation import _canonical_size, validate_recall
@@ -125,12 +126,19 @@ async def test_lookup_puts_the_identifier_match_first(
         query = "harbour crane release 4.2.1"
         hinted = await api.call("recall", _query(query, intent="lookup"))
         unhinted = await api.call("recall", _query(query))
+        paged = await api.call("recall-page", _query(query))
+        expected = {"expected_instance_id": str(instance.config.instance_id)}
+        suggested = await api.call(
+            "suggest", {"scope": SCOPE, "observation": query, **expected}
+        )
     # One identifier and four content tokens: read as lookup without a hint.
     assert unhinted == hinted
     assert [hit["fact_id"] for hit in hinted["hits"]] == [release, crane]
     first, second = (hit["relevance_score"] for hit in hinted["hits"])
     assert first >= 0.5 >= second
-    assert "; identifier tier first, in the upper half of scores" in hinted["policy"]
+    # An answer names the lists alone; suggest's clients check the full string.
+    assert hinted["policy"] == paged["policy"] == "fused/v1: identifiers, body words"
+    assert suggested["policy"] in fused_policies()
     validate_recall(hinted, budget=16384)
 
 

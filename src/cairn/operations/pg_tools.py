@@ -91,10 +91,12 @@ _LIBPQ_18_ONLY: Final = frozenset(
 # quote_all_identifiers = on, the server stores a loaded function's
 # SET search_path with every name quoted, which moves the definition
 # digest; synchronous_commit = on makes the load's commit as durable as
-# the owner's own transactions. Both tools set their own timeouts,
-# lock_timeout and search_path. Cairn's provisioned owner lacks the
-# privilege to set session_replication_role.
-_SESSION_OPTIONS: Final = "-c quote_all_identifiers=off -c synchronous_commit=on"
+# the owner's own transactions; jit is off as in those. Both tools set
+# their own timeouts, lock_timeout and search_path. Cairn's provisioned
+# owner lacks the privilege to set session_replication_role.
+_SESSION_OPTIONS: Final = (
+    "-c quote_all_identifiers=off -c synchronous_commit=on -c jit=off"
+)
 
 type Tool = Literal["pg_dump", "pg_restore"]
 type ToolCode = Literal[

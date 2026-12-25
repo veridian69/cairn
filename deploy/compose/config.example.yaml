@@ -74,3 +74,9 @@ delivery:
   # `semantic:` is first enabled on an existing catalogue. 0 turns the
   # start-up check off.
   repair_cap: 50
+# The realm that Cairn names in the instructions it sends to memory MCP
+# clients. Unset, it sends none, and an agent does not know which realm to
+# pass. Guidance only: it grants nothing and no scope is filled in. Add it
+# with the realm that you bootstrap:
+#   mcp:
+#     instructions_realm: "local"

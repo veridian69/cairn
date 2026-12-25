@@ -166,7 +166,22 @@ def _check_status(state: dict[str, Any], name: str) -> None:
     except _Unavailable:
         raise _Damaged("identity or options") from None
     _need(state, "", steps=_table)
-    _allow(state, "", file_replacements=_tables, restored_from=_table)
+    _allow(
+        state,
+        "",
+        file_replacements=_tables,
+        restored_from=_table,
+        garden_unrevoked=_list(
+            _shape(
+                participant=_text,
+                principal_id=_text,
+                kind=_one_of("credential", "grant"),
+                valid_until=_expiry,
+                key=_text,
+                id=_text,
+            )
+        ),
+    )
     garden = state.get("garden")
     if garden is None:
         return
@@ -302,7 +317,6 @@ def _check_change(state: dict[str, Any]) -> None:
         tls=_table,
         verification=_tables,
         agents=_agents,
-        revocations=_agents,
         source=_release,
         previous=_release,
         upgrade=_upgrade,
@@ -318,6 +332,7 @@ def _check_change(state: dict[str, Any]) -> None:
         attach=_shape(
             phase=_text, copy=_text, pre_add_compose=_text, cairn_running=_flag
         ),
+        restore=_shape(phase=_text, archive=_text, sha256=_text, snapshot_id=_text),
         upgrades=_list(_shape(id=_text, cold_copy=_or_none(_cold_copy))),
         backups=_list(_shape(id=_text)),
     )

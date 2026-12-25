@@ -23,11 +23,15 @@ Operator's rulings of 30 November 2026, as this module meets them:
   is simply not scored. ``coverage_valid=True`` means that the scoring read
   succeeded over the eligible indexed subset, nothing more, and
   ``set_coverage_verified`` is accepted and never read.
-* Query embedding waits up to ``QUERY_SECONDS`` (3 s). Recall falls back to
-  words on any semantic failure. Retrieve continues with words and the Attic
-  on ``QueryEmbeddingError``, including a refused worker start. Each query
-  embedding runs on its own non-daemon thread, at most four at once. A fifth
-  arrival falls back at once. An abandoned call ends on its own timeouts.
+* Query embedding waits up to ``QUERY_SECONDS`` (3 s), the wait for a place
+  included. Recall falls back to words on any semantic failure. Retrieve
+  continues with words and the Attic on ``QueryEmbeddingError``, including a
+  refused worker start. Each query embedding runs on its own non-daemon
+  thread, at most four at once. Up to sixteen more wait for a place, in
+  order of arrival; a later one falls back at once, and so does every one
+  without a place after a call that failed slowly
+  (``PROVIDER_HANG_SECONDS``), until a call ends otherwise. Suggest's never
+  wait for a place. An abandoned call ends on its own timeouts.
   ``close()`` and the interpreter at exit wait for every such thread to exit
   (design note 2b, decision 4).
 * At shutdown (7) ``request_close()`` sets a flag read before each fact and
@@ -62,6 +66,7 @@ import struct
 import threading
 import time
 from array import array
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -147,6 +152,19 @@ from cairn.runtime.logging import record_query_embedding_wait
 # Design note 2b, decision 4: four query embeddings at most, in flight or
 # abandoned and still running.
 QUERY_WORKERS = 4
+# Queries that may wait for one of those places. Each keeps the worker thread
+# its request runs on, one of the 40 (AnyIO's default) that all requests
+# share, so recalls hold at most half of them while they wait for vectors.
+QUERY_WAITERS = 16
+# A call that fails after more than this, 0.75 s, shows a provider that hangs,
+# and nobody waits behind it. It must stay below the query client's connect
+# limit (``embedding._timeout``: a third of ``QUERY_SECONDS``, 1 s), at which
+# a call to a provider that cannot be connected to ends: change neither
+# without the other. An error about the text itself never counts, however slow.
+# Another slow error from a provider that works does; that costs queries their
+# semantic search until a call ends otherwise, while a mark above the connect
+# limit would make every query wait for as long as an outage lasts.
+PROVIDER_HANG_SECONDS = QUERY_SECONDS / 4
 REBUILD_REQUIRED = "embedding_space_rebuild_required"
 # The drift check (configured compatible provider only). EMBEDDING_DRIFT is a
 # permanent refusal: recall answers by words with semantic_degraded true and
@@ -700,12 +718,17 @@ class PostgresIndex:
         )
         self._query_wait = query_wait
         # A place is taken before its thread starts and given back by that
-        # thread alone as its call ends, or here if the thread never started.
+        # thread alone as its call ends, or by the caller if the thread never
+        # started. The condition guards the queue for a place and the outcome
+        # of the last call to end; it is never held together with the lock.
         # A start prunes the handles of threads that have already exited and
         # retains every other; the lock orders starts against close(), so
         # close() joins every retained thread and no thread is missing from
         # them unless it had already exited.
         self._query_slots = threading.BoundedSemaphore(QUERY_WORKERS)
+        self._query_turn = threading.Condition()
+        self._query_queue: deque[object] = deque()
+        self._provider_hangs = False
         self._query_lock = threading.Lock()
         self._query_threads: list[threading.Thread] = []
         self._queries_closed = False
@@ -1225,15 +1248,15 @@ class PostgresIndex:
         self._closing.set()
 
     def close(self) -> None:
-        """Refuses new queries, joins the retained query threads (a start
-        prunes only those that have already exited), and only then closes
-        the embedder, whose clients an active call may be using (design note
-        2b, decision 4). It returns once all query threads have exited, so
-        nothing of theirs runs afterwards. That
+        """Refuses new queries and those waiting for a place, then runs one
+        more reconciliation while a drift-state read or write is owed (a
+        failure is counted for ``take_drift_reports``), joins the retained
+        query threads (a start prunes only those that have already exited),
+        and only then closes the embedder, whose clients an active call may
+        be using (design note 2b, decision 4). It returns once all query
+        threads have exited, so nothing of theirs runs afterwards. That
         waits for each call to end by the query client's deadline (3 s for
-        each provider request), not by the request's wait. While a
-        drift-state read or write is owed, one more reconciliation runs
-        first (a failure is counted for ``take_drift_reports``).
+        each provider request), not by the request's wait.
         Idempotent: a second call waits for the first to finish, then
         returns."""
         self.request_close()
@@ -1241,13 +1264,16 @@ class PostgresIndex:
             if self._closed:
                 return
             self._closed = True
-            if self._reconciled is Reconciled.RETRY:
-                # The last chance to write what the store refused.
-                with contextlib.suppress(PostgresIndexError):
-                    self._reconcile()
             with self._query_lock:
                 self._queries_closed = True
                 threads = list(self._query_threads)
+            with self._query_turn:
+                self._query_turn.notify_all()
+            if self._reconciled is Reconciled.RETRY:
+                # The last chance to write what the store refused. It needs no
+                # query, and the store may keep it waiting.
+                with contextlib.suppress(PostgresIndexError):
+                    self._reconcile()
             for thread in threads:
                 thread.join()
             self._embedding.close()
@@ -1784,11 +1810,17 @@ class PostgresIndex:
         raise SemanticEvidenceError()
 
     def prepare_evidence(
-        self, query: str, limit: int, partition_keys: tuple[str, ...]
+        self,
+        query: str,
+        limit: int,
+        partition_keys: tuple[str, ...],
+        *,
+        queue: bool = True,
     ) -> object:
         """Graded recall, step one, with no catalogue read open: the
         request's checks and its query embedding, waited for as ``search``
-        waits. ``limit`` is validated and not applied: the authority caps
+        waits; without ``queue`` it does not wait for a place, and fails at
+        once when none is free. ``limit`` is validated and not applied: the authority caps
         pooled membership per partition after admission. Any failure raises
         ``SemanticEvidenceError`` for lexical fallback."""
         try:
@@ -1804,7 +1836,7 @@ class PostgresIndex:
             if not query.strip():
                 return _Prepared(query_hash, partition_keys, "", [], {}, None)
             realm, segments, tags = self._requested(partition_keys)
-            vector = self._query_vector(query)
+            vector = self._query_vector(query, queue=queue)
             return _Prepared(query_hash, partition_keys, realm, segments, tags, vector)
         except Exception:
             pass
@@ -2025,18 +2057,69 @@ class PostgresIndex:
         padded = segments + [segments[0]] * (PARTITION_LIMIT - len(segments))
         return realm, padded, tags
 
-    def _query_vector(self, query: str) -> str:
-        """The query embedding as a vector parameter, after one wait of
-        ``query_wait`` seconds at most (ruling 5). With four calls
-        outstanding, answered or abandoned, it refuses at once and starts
-        nothing; an abandoned call keeps its place until it ends, by the
-        client's own deadline, which can be later than the wait, so all four
-        can stay taken."""
+    def _take_query_place(self, deadline: float, queue: bool) -> bool:
+        """One of the ``QUERY_WORKERS`` places, waited for until ``deadline``
+        and given in order of arrival. False when the time is used up, and
+        at once, for a query that would have to wait, when ``queue`` is
+        false, when ``QUERY_WAITERS`` already do or when the last call to end
+        showed a provider that hangs (``_embed_query``): every wait would
+        then last its full time for nothing. With no one waiting a free
+        place is always given, so calls go on and the next to end otherwise
+        ends that state. A place can come as the time runs out: the caller
+        looks at the deadline before it starts a call."""
+        turn = object()
+        with self._query_turn:
+            if self._queries_closed:
+                raise PostgresIndexError("index_closed")
+            if not self._query_queue and self._query_slots.acquire(blocking=False):
+                return True
+            if (
+                not queue
+                or self._provider_hangs
+                or len(self._query_queue) >= QUERY_WAITERS
+            ):
+                return False
+            self._query_queue.append(turn)
+            try:
+                while self._query_turn.wait(max(0.0, deadline - time.monotonic())):
+                    if self._queries_closed:
+                        raise PostgresIndexError("index_closed")
+                    if self._provider_hangs:
+                        return False
+                    if self._query_queue[0] is turn and self._query_slots.acquire(
+                        blocking=False
+                    ):
+                        return True
+                return False
+            finally:
+                self._query_queue.remove(turn)
+                self._query_turn.notify_all()  # another may be first now
+
+    def _query_vector(self, query: str, *, queue: bool = True) -> str:
+        """The query embedding as a vector parameter, within ``query_wait``
+        seconds at most (ruling 5), the wait for a place included. Without a
+        place, or with its time used up, it starts nothing. An abandoned call
+        keeps its place until it ends, by the client's own deadline, which can
+        be later than the wait."""
         if self.refusal is not None:
             raise _PostgresQueryEmbeddingError(self.refusal)
+        # The request's embedding wait (slice 7, S5 restated): monotonic time
+        # from here to the end of the wait for the query vector, on the clock
+        # ``duration_ms`` uses. It covers the wait for a place, the start of
+        # the thread and the wait for the vector, however they end (vector,
+        # failure, timeout, no place or a thread that would not start), so a
+        # near-zero sample can also be a refusal at once. Reading the outcome
+        # and turning the vector into text come after. Nothing is recorded
+        # for a refusal of the index itself, for index_closed, also when
+        # close() ends a wait for a place, or for a blank
+        # query, an invalid argument or an empty partition list, which return
+        # or raise before this method. The request reports the sum of its
+        # samples (suggest embeds several queries in turn).
+        began = time.monotonic()
+        deadline = began + self._query_wait
         call = _QueryCall()
         if self._recipe is not None:
-            call.deadline = time.monotonic() + self._query_wait
+            call.deadline = deadline
         thread = threading.Thread(
             target=self._embed_query,
             args=(query.replace("\n", " "), call),
@@ -2044,41 +2127,31 @@ class PostgresIndex:
             daemon=False,  # not the caller's: exit waits for the call to end
         )
         code: str | None = None
-        with self._query_lock:
-            if self._queries_closed:
+        if not self._take_query_place(deadline, queue):
+            code = "query_embedding_busy"
+        else:
+            with self._query_lock:
+                closed = self._queries_closed
+                call.began = time.monotonic()
+                if not closed and call.began >= deadline:
+                    code = "query_embedding_busy"
+                elif not closed:
+                    try:
+                        thread.start()
+                    except RuntimeError:  # never started, so never releases
+                        code = "query_embedding_unavailable"
+                    else:
+                        self._query_threads = [
+                            *(held for held in self._query_threads if held.is_alive()),
+                            thread,
+                        ]
+            if closed or code is not None:
+                self._release_query_place()
+            if closed:
                 raise PostgresIndexError("index_closed")
-            if not self._query_slots.acquire(blocking=False):
-                code = "query_embedding_busy"
-            else:
-                try:
-                    thread.start()
-                except RuntimeError:  # never started, so never releases
-                    self._query_slots.release()
-                    code = "query_embedding_unavailable"
-                else:
-                    self._query_threads = [
-                        *(held for held in self._query_threads if held.is_alive()),
-                        thread,
-                    ]
-        if code is None:
-            # The request's embedding wait (slice 7, S5 restated): monotonic
-            # time elapsed around this ``done.wait`` for the query vector, on
-            # the clock ``duration_ms`` uses, however the wait ends (vector,
-            # failure or timeout). Recorded whenever the wait is reached,
-            # 0.0 included; a near-zero sample is typical when the vector is
-            # already there, since it includes this thread's own scheduling.
-            # Taking the slot and starting the thread come before it;
-            # reading the outcome and turning the vector into text come
-            # after. Nothing is recorded for index_closed, a busy refusal, a
-            # thread that would not start, or a blank query, an invalid
-            # argument or an empty partition list, which return or raise
-            # before this method. The request reports the sum of its samples
-            # (suggest may wait more than once).
-            began = time.monotonic()
-            answered = call.done.wait(self._query_wait)
-            record_query_embedding_wait((time.monotonic() - began) * 1000)
-            if not answered:
-                code = "query_embedding_unavailable"
+        if code is None and not call.done.wait(max(0.0, deadline - time.monotonic())):
+            code = "query_embedding_unavailable"
+        record_query_embedding_wait((time.monotonic() - began) * 1000)
         if code is None:
             code = call.code
         if code is None and self.refusal is not None:
@@ -2094,6 +2167,11 @@ class PostgresIndex:
         if code is not None and code in _QUERY_EMBEDDING_CODES:
             raise _PostgresQueryEmbeddingError(code)
         raise PostgresIndexError(_QUERY_EMBEDDING_FAILED)
+
+    def _release_query_place(self) -> None:
+        with self._query_turn:
+            self._query_slots.release()
+            self._query_turn.notify_all()
 
     def _embed_query(self, text: str, call: "_QueryCall") -> None:
         """The thread's body: only a closed code leaves it, whatever the
@@ -2116,6 +2194,7 @@ class PostgresIndex:
                 ):
                     raise
                 call.code = error.code
+                call.refused = error.fault == "content"
             except InvalidEmbeddingVector:
                 call.code = "vector_invalid"
 
@@ -2123,7 +2202,18 @@ class PostgresIndex:
             try:
                 run_embedding(embed())
             finally:
-                self._query_slots.release()
+                # Only its time tells a provider that hangs from a quick
+                # refusal, which costs those who wait next to nothing; one that
+                # refused this text has answered. In one step with the release, so that none of them takes
+                # the place to ask that provider.
+                hangs = (
+                    call.vector is None
+                    and not call.refused
+                    and time.monotonic() - call.began > PROVIDER_HANG_SECONDS
+                )
+                with self._query_turn:
+                    self._provider_hangs = hangs
+                    self._release_query_place()
         except BaseException:
             call.code = _QUERY_EMBEDDING_FAILED
         finally:
@@ -2133,9 +2223,11 @@ class PostgresIndex:
 @dataclass
 class _QueryCall:
     deadline: float | None = None
+    began: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
     vector: list[float] | None = None
     code: str | None = None
+    refused: bool = False  # by the provider, for what the text is
 
 
 def _utf8_length(text: str) -> int | None:

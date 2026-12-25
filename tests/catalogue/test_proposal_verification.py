@@ -43,7 +43,7 @@ from cairn.catalogue.proposal_verification import (
 from cairn.catalogue.store import CatalogueStore
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, Committed, Replayed
-from cairn.catalogue.verification import VerificationError
+from cairn.catalogue.verification import VerificationError, verify_store
 from cairn.screening import SecretScreen
 
 # The tests' own statements, which a PostgreSQL store accepts through the
@@ -316,6 +316,61 @@ def test_reverse_receipt_inventory(
     assert caught.value.code == (
         "idempotency_invalid" if receipt_first else "proposal_integrity_invalid"
     )
+
+
+@pytest.mark.parametrize("state", ["pending", "rejected", "accepted"])
+def test_a_damaged_reason_is_left_to_the_stored_text_check(
+    catalogue: Catalogue, state: str
+) -> None:
+    """The proposal's own, which the digest of its acceptance covers too."""
+    _seed(catalogue, state)
+    with catalogue.tamper("c", "data") as c:
+        c.execute("UPDATE memory_proposals SET reason=?", (b"\xff",))
+    with pytest.raises(VerificationError, match="stored_text_unreadable"):
+        catalogue.verify("c", f.INSTANCE_ID)
+
+
+def test_a_relabelled_acceptance_of_a_damaged_proposal_is_refused(
+    catalogue: Catalogue,
+) -> None:
+    """Its digest cannot be compared, but the custody digest of what it
+    published holds the operation of the stored result."""
+    _seed(catalogue, "accepted")
+    with catalogue.tamper("c", "data") as c:
+        c.execute("UPDATE memory_proposals SET reason=?", (b"\xff",))
+        c.execute("DELETE FROM memory_proposal_decisions")
+        c.execute(
+            "UPDATE idempotency_records SET operation='promote' "
+            "WHERE operation='memory-proposal-accept'"
+        )
+    with pytest.raises(VerificationError) as caught:
+        verify_store(catalogue.store("c"), f.INSTANCE_ID, stored_text="skip")
+    assert caught.value.code == "custody_binding_mismatch"
+
+
+def test_an_acceptance_moved_to_a_damaged_proposal_is_refused(
+    catalogue: Catalogue,
+) -> None:
+    """Of two proposals of one source and target: its digest is that of the
+    other one, whose reason can be read."""
+    proposal, command, _ = _seed(catalogue)
+    _, service = _services(catalogue.store("c"))
+    other = replace(proposal, proposal_id=uuid4(), reason="Another reason")
+    _call(service, "propose", other)
+    _call(service, "accept", command)
+    with catalogue.tamper("c", "data") as c:
+        c.execute(
+            "UPDATE memory_proposals SET reason=? WHERE proposal_id=?",
+            (b"\xff", str(other.proposal_id)),
+        )
+    verify_store(catalogue.store("c"), f.INSTANCE_ID, stored_text="skip")
+    with catalogue.tamper("c", "data") as c:
+        c.execute(
+            "UPDATE memory_proposal_decisions SET proposal_id=?",
+            (str(other.proposal_id),),
+        )
+    with pytest.raises(VerificationError, match="proposal_integrity_invalid"):
+        verify_store(catalogue.store("c"), f.INSTANCE_ID, stored_text="skip")
 
 
 @pytest.mark.parametrize("replay", [False, True])

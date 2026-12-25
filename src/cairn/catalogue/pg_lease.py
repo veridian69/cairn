@@ -155,6 +155,7 @@ _TAKE: Final = (
     "SET tcp_keepalives_interval = 10; "
     "SET tcp_keepalives_count = 3; "
     "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; "
+    "SET LOCAL jit = off; "
     "SELECT pg_catalog.pg_try_advisory_xact_lock({key1}, {key2}), "
     "pg_catalog.pg_backend_pid(), "
     "pg_catalog.current_setting('idle_in_transaction_session_timeout'), "
@@ -172,6 +173,7 @@ _PUBLISH: Final = (
     "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; "
     "SET LOCAL search_path = pg_catalog, pg_temp; "
     "SET LOCAL synchronous_commit = on; "
+    "SET LOCAL jit = off; "
     "SET LOCAL statement_timeout = {wait}; "
     "SET LOCAL lock_timeout = {wait}; "
     # The gate first, then the lease, as in the fence.
@@ -192,11 +194,11 @@ _PUBLISH: Final = (
     "COMMIT"
 )
 _PROBE: Final = "SELECT 1"
-# Results of _TAKE: eight SET, BEGIN, the two SELECT. Of _PUBLISH: BEGIN,
-# four SET LOCAL, the gate, the UPDATE, COMMIT.
-_TAKE_RESULTS: Final = 11
-_PUBLISH_RESULTS: Final = 8
-_PUBLISH_UPDATE: Final = 6
+# Results of _TAKE: eight SET, BEGIN, SET LOCAL, the two SELECT. Of _PUBLISH:
+# BEGIN, five SET LOCAL, the gate, the UPDATE, COMMIT.
+_TAKE_RESULTS: Final = 12
+_PUBLISH_RESULTS: Final = 9
+_PUBLISH_UPDATE: Final = 7
 # In a fence's results: the gate row, then the lease.
 FENCE_RESULTS: Final = 2
 

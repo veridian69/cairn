@@ -159,7 +159,7 @@ def _parser() -> argparse.ArgumentParser:
     # backup chain and stayed in their custody (D10).
     restore_parser.add_argument("--owner-password-file", type=Path)
     restore_parser.add_argument("--attest-trusted-source", action="store_true")
-    # Fact bodies and invalidation reasons that are not valid UTF-8 are
+    # Fact bodies and stored reasons that are not valid UTF-8 are
     # restored as they are and counted; every other finding still refuses.
     restore_parser.add_argument("--accept-unreadable-texts", action="store_true")
 

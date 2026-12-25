@@ -43,7 +43,9 @@ They refuse any stored default for `search_path`,
 any stored default must match its pin (`synchronous_commit` must be `on`,
 `client_encoding` must be `UTF8`, `standard_conforming_strings` must be
 `on`, `session_replication_role` must be `origin`,
-`default_transaction_read_only` must be `off`).
+`default_transaction_read_only` must be `off`). A stored default for `jit`
+is not checked: Cairn turns it off in its own transactions, and other
+sessions keep the server's setting.
 The codes are `role_defaults_present` for migrate and `store_role_defaults`
 for serve.
 

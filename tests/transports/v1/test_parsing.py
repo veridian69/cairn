@@ -1,7 +1,9 @@
+import asyncio
 import gc
 import weakref
 from collections.abc import Awaitable, Callable
 
+import anyio
 import pytest
 from starlette.requests import Request
 from starlette.types import Message, Scope
@@ -16,6 +18,7 @@ from cairn.transports.v1.requests import RetrieveRequest
 from cairn.transports.v1.translation import validated
 from cairn.transports.v1.wire import (
     RULE_BODY_NOT_OBJECT,
+    RULE_BODY_TIMEOUT,
     RULE_BODY_TOO_LARGE,
     RULE_DUPLICATE_JSON_KEY,
     RULE_INVALID_CONTENT_TYPE,
@@ -183,6 +186,58 @@ async def test_a_streamed_body_over_the_cap_is_413_despite_its_declaration() -> 
     assert_rejects(
         caught.value, status=413, rule=RULE_BODY_TOO_LARGE, field_path="body"
     )
+
+
+def paced_request(pause: float, chunks: list[bytes]) -> Request:
+    """A request whose every chunk after the first arrives after ``pause``,
+    and which then says nothing more: complete it with an empty chunk."""
+    remaining = list(chunks)
+
+    async def receive() -> Message:
+        if len(remaining) < len(chunks):
+            await anyio.sleep(pause)
+        if not remaining:
+            await anyio.sleep_forever()
+        body = remaining.pop(0)
+        return {"type": "http.request", "body": body, "more_body": body != b""}
+
+    return Request({"type": "http", "headers": _JSON_CONTENT_TYPE}, receive)
+
+
+@pytest.mark.anyio
+async def test_a_body_that_stops_arriving_is_408(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cairn.transports.v1.parsing.BODY_SILENCE_SECONDS", 0.05)
+    with anyio.fail_after(5), pytest.raises(WireRejection) as caught:
+        await admit_body(paced_request(0, [b'{"private": "wor']))
+    assert_rejects(caught.value, status=408, rule=RULE_BODY_TIMEOUT, field_path="body")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.anyio
+async def test_each_chunk_starts_the_limit_on_silence_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Four pauses of 0.4 s: longer than the limit only together."""
+    monkeypatch.setattr("cairn.transports.v1.parsing.BODY_SILENCE_SECONDS", 1.0)
+    request = paced_request(0.4, [b"{", b'"a"', b":", b"1}", b""])
+    assert await admit_body(request) == {"a": 1}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit", [30.0, 0.0])
+async def test_a_cancellation_from_outside_is_not_taken_for_silence(
+    monkeypatch: pytest.MonkeyPatch, limit: float
+) -> None:
+    """With no limit left as well: the deadline and the cancellation then
+    fall into the same turn of the event loop."""
+    monkeypatch.setattr("cairn.transports.v1.parsing.BODY_SILENCE_SECONDS", limit)
+    task = asyncio.create_task(admit_body(paced_request(0, [b"{"])))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.anyio

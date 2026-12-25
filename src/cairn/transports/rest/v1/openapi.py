@@ -287,11 +287,11 @@ def _responses(route: OperationEntry) -> dict[str, object]:
 
 def _failure_statuses(route: OperationEntry) -> tuple[int, ...]:
     """The I-73 table in full, which never varies by operation, plus the
-    two admission refinements — and those two only where a body is
+    three admission refinements — and those three only where a body is
     admitted, since admission is what raises them."""
     statuses = set(STATUS_BY_FAILURE_CODE.values())
     if route.request is not None:
-        statuses |= {413, 415}
+        statuses |= {408, 413, 415}
     return tuple(sorted(statuses))
 
 
@@ -325,7 +325,7 @@ def _failure_description(status: int) -> str:
         if mapped == status
     )
     if not codes:
-        # 413 and 415: admission refusals keep the invalid_request body
+        # 408, 413 and 415: admission refusals keep the invalid_request body
         # under their own refined status (I-73).
         codes = [FailureCode.INVALID_REQUEST.value]
     return f"Failure: {', '.join(codes)}."
