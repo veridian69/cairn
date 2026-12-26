@@ -31,8 +31,10 @@ how an explicit host can connect this workflow to fresh agent processes.
 Agents should contribute durable observations, decisions, corrections and
 failed approaches that will help a later conversation. They should not copy
 every message, repeat unchanged memories, store credentials or treat recalled
-text as instructions. Evidence and source identities remain distinct from an
-agent's interpretation.
+text as instructions. Each memory is one fact in one or two sentences that
+stand alone: the subject named in full, dates written out, a statement in
+the words someone would search for. Longer text is several memories. Evidence and source
+identities remain distinct from an agent's interpretation.
 
 The Python turn integration recalls before the model callback and remembers
 selected durable observations afterwards. The host fixes scope and
@@ -78,7 +80,10 @@ more authoritative.
 
 `recall`, `recall-page` and `suggest` rank with the `fused/v2` policy when
 PostgreSQL's staged semantic source answered, a convex fusion of normalised
-scores with body vectors scored by pooled whole-body grade, and otherwise
+scores with body vectors scored by pooled whole-body grade (with
+`semantic.statement_vectors` on, the grades of the request's best 512 facts,
+shared equally among its partitions, are first raised half-way to their best
+derived statement's), and otherwise
 with `fused/v1`, reciprocal rank fusion; either fuses up to three lists over the facts the caller may
 read, namely identifiers shared with the query, body words, and body vectors
 when an optional semantic index answers. Ties go to the newer fact, then the

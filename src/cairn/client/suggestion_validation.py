@@ -9,7 +9,7 @@ from cairn.authority.memory_types import (
     RELEVANT_POLICY,
     SEMANTIC_UNAVAILABLE,
 )
-from cairn.authority.recall_pipeline import fused_policies
+from cairn.authority.recall_pipeline import earlier_fused_policies, fused_policies
 from cairn.catalogue.audit import Scope
 from cairn.client.suggestion_types import SuggestedMemory
 from cairn.client.types import freeze_object
@@ -23,8 +23,10 @@ from cairn.client.validation import (
     validate_history,
 )
 
-# Every fused/v1 and fused/v2 string recall can produce under relevant_only.
-_FUSED_POLICIES = fused_policies()
+# Every fused/v1 and fused/v2 string recall can produce under relevant_only,
+# with and without grades raised by statements, and the strings a server before
+# v3.6 wrote.
+_FUSED_POLICIES = fused_policies() | earlier_fused_policies()
 _RESULT_FIELDS = frozenset(
     {"items", "budget_consumed", "budget_exhausted", "semantic_degraded", "policy"}
 )

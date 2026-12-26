@@ -1172,6 +1172,7 @@ def test_non_linux_refuses_install_before_creating_state(
         ["garden-remove", "--yes"],
         ["garden-upgrade", "--yes"],
         ["garden-backup", "--yes"],
+        ["rehearse-restore", "--remove-leftovers"],
     ],
     ids=lambda value: value[0],
 )

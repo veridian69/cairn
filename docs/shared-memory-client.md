@@ -186,9 +186,16 @@ a new key. Reads take no key.
 
 ### Capture and correction
 
-Save one self-contained candidate claim per item. Keep independently
-changeable details separate. For example, save room capacity separately
-from the meeting schedule and venue. When exact evidence (Attic) is enabled,
+Save one candidate claim per item, written for a reader who has seen nothing
+else: one or two sentences on one subject, with the subject named in full
+("invoice 4711", not "the invoice"), dates written out (not "today") and the words a
+later question would use. Keep independently changeable details separate. For
+example, save room capacity separately from the meeting schedule and venue.
+A progress note or handover is several facts, one per item: what is done,
+what is open and what comes next each stand alone. A short single fact can be
+corrected without touching the others. When a replacement for one old fact is
+split into several items, name the old fact in `supersedes` of one item only:
+naming it twice in a call is refused with `duplicate_identity`. When exact evidence (Attic) is enabled,
 send the relevant real excerpt as `evidence_payload` for a conversation save.
 Cairn stores it as screened supporting evidence. Omit `evidence_payload` when
 Attic is disabled. Supplying it then causes Cairn to refuse the entire save

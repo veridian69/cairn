@@ -244,6 +244,7 @@ def _parser() -> ArgumentParser:
             "garden-remove",
             "garden-upgrade",
             "garden-backup",
+            "rehearse-restore",
         ),
         default="install",
     )
@@ -304,14 +305,25 @@ def _parser() -> ArgumentParser:
     parser.add_argument(
         "--attest-trusted-source",
         action="store_true",
-        help="with --restore-from, state that the bundle is this instance's own backup "
+        help="with --restore-from or rehearse-restore, state that the bundle is this instance's own backup "
         "and stayed in your custody",
     )
     parser.add_argument(
         "--accept-unreadable-texts",
         action="store_true",
-        help="with --restore-from, restore a bundle in which some stored texts (fact "
-        "bodies and reasons) cannot be read, and report how many",
+        help="with --restore-from or rehearse-restore, restore a bundle in which some "
+        "stored texts (fact bodies and reasons) cannot be read, and report how many",
+    )
+    parser.add_argument(
+        "--bundle",
+        type=Path,
+        help="with rehearse-restore, the absolute path of the backup bundle to try with "
+        "this release, in a spare database that is removed again",
+    )
+    parser.add_argument(
+        "--remove-leftovers",
+        action="store_true",
+        help="with rehearse-restore, only remove what a killed rehearsal left",
     )
     parser.add_argument(
         "--verbose",
@@ -566,7 +578,11 @@ def _render_result(result: object, *, operation: str, verbose: bool) -> None:
         "garden-remove": "Garden removal complete",
         "garden-upgrade": "Garden upgrade complete",
         "garden-backup": "Garden backup complete",
+        "rehearse-restore": "Restore rehearsal complete",
     }[operation]
+    if "removed" in result:
+        # Nothing was rehearsed.
+        heading = "Rehearsal leftovers"
     print(paint(heading, "success"))
     if operation == "blitz":
         for label, key in (("Name", "name"), ("Status", "status")):
@@ -580,6 +596,11 @@ def _render_result(result: object, *, operation: str, verbose: bool) -> None:
         ("Credential", "credential_file"),
         ("Garden", "garden_endpoint"),
         ("Garden adapters", "garden_profiles"),
+        ("Bundle manifest SHA-256", "manifest_sha256"),
+        ("Rehearsal image", "rehearsal_image"),
+        ("Rehearsal image ID", "rehearsal_image_id"),
+        ("Removed", "removed"),
+        ("Left alone", "left_alone"),
     )
     for label, key in fields:
         if value := result.get(key):
@@ -882,13 +903,28 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         )
     if args.restore_from is None and args.restore_realm is not None:
         raise InstallError("--restore-realm needs --restore-from", "invalid_arguments")
-    if args.restore_from is None and args.attest_trusted_source:
+    if args.attest_trusted_source and (
+        args.restore_from is None and args.bundle is None
+    ):
         raise InstallError(
-            "--attest-trusted-source needs --restore-from", "invalid_arguments"
+            "--attest-trusted-source needs --restore-from, or --bundle with "
+            "rehearse-restore",
+            "invalid_arguments",
         )
-    if args.restore_from is None and args.accept_unreadable_texts:
+    if args.accept_unreadable_texts and (
+        args.restore_from is None and args.bundle is None
+    ):
         raise InstallError(
-            "--accept-unreadable-texts needs --restore-from", "invalid_arguments"
+            "--accept-unreadable-texts needs --restore-from, or --bundle with "
+            "rehearse-restore",
+            "invalid_arguments",
+        )
+    if operation != "rehearse-restore" and (
+        args.bundle is not None or args.remove_leftovers
+    ):
+        raise InstallError(
+            "--bundle and --remove-leftovers are only valid with rehearse-restore",
+            "invalid_arguments",
         )
     if args.restore_from is not None and args.garden_config is not None:
         raise InstallError(
@@ -969,6 +1005,15 @@ def _run(args: argparse.Namespace, default_source: Path | None) -> int | None:
         if isinstance(result, int):
             return result
         _render_result(result, operation=operation, verbose=args.verbose)
+        return None
+    if operation == "rehearse-restore":
+        from . import rehearsal
+
+        _render_result(
+            rehearsal.run(args, state_root, default_source),
+            operation=operation,
+            verbose=args.verbose,
+        )
         return None
     if operation == "blitz":
         from . import workflow
@@ -1351,6 +1396,8 @@ def _main(argv: Sequence[str] | None, default_source: Path | None) -> int:
             "garden-remove": "state retained. Run garden-remove again.",
             "garden-upgrade": "state retained. Run garden-upgrade again.",
             "garden-backup": "state retained. Run garden-backup again.",
+            "rehearse-restore": "the installation is unchanged. Keep the "
+            "installation. Run rehearse-restore again.",
         }.get(operation or "", "state retained. Use resume.")
         emit(
             f"{paint('error', 'error', fd=2)} [interrupted]: interrupted; {recovery}",

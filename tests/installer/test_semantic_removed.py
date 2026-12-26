@@ -91,6 +91,7 @@ def _forbid_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
         ["garden-remove", "--yes"],
         ["garden-upgrade", "--yes"],
         ["garden-backup", "--yes"],
+        ["rehearse-restore", "--remove-leftovers"],
     ],
     ids=lambda value: value[0] if isinstance(value, list) else value,
 )

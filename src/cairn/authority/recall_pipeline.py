@@ -40,7 +40,12 @@ The steps:
    (identifier keys shared, BM25, and the pooled whole-body grade above
    the floor, the lowest retained of the ``LIST_DEPTH`` best pooled grades
    the caller may read), weighted ``W_IDENTIFIERS``, ``W_WORDS`` and
-   ``W_VECTORS``; clause grades then only confer membership. Otherwise
+   ``W_VECTORS``; clause grades then only confer membership. When the
+   source says so (``VectorEvidence.raised``) the request's
+   ``STATEMENT_DEPTH`` best pooled grades, shared equally among its
+   partitions, were raised part-way to the fact's best
+   statement (``raised_grade``) before the cut; ranking reads them as any
+   other and only names the rule. Otherwise
    (fused/v1: no source, degraded, members only, or any other source):
    reciprocal rank fusion, k 60, equal weights. In ``lookup``, facts in
    the identifier list form a first tier.
@@ -69,6 +74,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 from cairn.authority import lexical
+from cairn.projection.semantic_evidence import STATEMENT_DEPTH
 
 Intent = Literal["current", "history", "lookup"]
 INTENTS: frozenset[str] = frozenset({"current", "history", "lookup"})
@@ -94,7 +100,13 @@ W_VECTORS = 2
 # list still forms the lookup tier and confers relevance; it adds no score.
 W_IDENTIFIERS = 0
 K1 = 1.2
-B = 0.75
+# Length normalisation. 0.4 since v3.6 (0.75 before): measured on 25 December
+# 2026 on real recall queries against a store copy, graded blind, the rule
+# fixed before measuring. On 132 fresh queries with a stored answer the right
+# fact came first for 86 against 83 and nDCG@10 rose by 0.015 (95 % interval
+# 0.003 to 0.027). Long notes that answer a query lost too much at 0.75. On
+# the synthetic corpus no shape moved recall@10 by more than one query.
+B = 0.4
 LIST_DEPTH = 256
 LOOKUP_MAX_TOKENS = 6
 JACCARD_NUMERATOR, JACCARD_DENOMINATOR = 9, 10
@@ -176,13 +188,16 @@ class VectorEvidence:
     no pooled grades (any source but PostgreSQL's staged one); its clause
     grades order the vector side as before (fused/v1). ``graded`` is false
     for a source that answers members only and never grades (the legacy
-    index); a graded source may still return no grades."""
+    index); a graded source may still return no grades. ``raised`` says that
+    the source applied ``semantic_evidence.raised_grade`` to the pooled grades, which only the
+    policy string shows; it needs ``pooled``."""
 
     grades: Mapping[UUID, float]
     members: Set[UUID]
     graded: bool = True
     bounded_membership: bool = False
     pooled: Mapping[UUID, float] | None = None
+    raised: bool = False
 
 
 def fused_v2(vectors: VectorEvidence | None) -> bool:
@@ -633,7 +648,7 @@ def _bm25_at(
 def bm25(
     bodies: Mapping[UUID, Mapping[str, int]], query_tokens: Set[str]
 ) -> dict[UUID, float]:
-    """BM25 (k1 1.2, b 0.75) of every body that shares a query token, with
+    """BM25 (k1 1.2, b 0.4) of every body that shares a query token, with
     N, df and the average length taken over exactly ``bodies``. Query tokens
     are summed in sorted order, so the result does not depend on hashing. A
     token counted zero times is not held: it adds to no df and no score."""
@@ -806,6 +821,10 @@ _LIST_TEXT = MappingProxyType(
     }
 )
 _POOLED_TEXT = f"body vectors (pooled cosine, depth {LIST_DEPTH})"
+_RAISED_TEXT = (
+    f"body vectors (pooled cosine, the best {STATEMENT_DEPTH} raised half-way "
+    f"to their best statement, depth {LIST_DEPTH})"
+)
 _NAMED_TEXT = "identifiers (body and descriptors)"
 _BM25_TEXT = f"body words (BM25 k1 {K1} b {B}, scope statistics)"
 _COUNT_TEXT = "body words (content-token count)"
@@ -830,6 +849,7 @@ def policy(
     degraded: bool,
     convex: bool = False,
     descriptor_identifiers: bool = False,
+    raised: bool = False,
 ) -> str:
     """The string naming the active lists, in fixed order: ``fused/v2``
     when the staged PostgreSQL source answered (``convex``), else
@@ -838,10 +858,14 @@ def policy(
     ``descriptor_identifiers`` (fused/v2 with an identifier list only)
     says that some fact's descriptor identifiers joined the identifier
     keys. A request in which no descriptor took part has the string it had
-    before."""
+    before. ``raised`` (fused/v2 with body vectors only) says that pooled
+    grades are raised by statements; it states the rule, not that a
+    statement changed this answer."""
     if DESCRIPTOR_WORDS in lists and not convex:
         raise ValueError("invalid_rank_input")
     if descriptor_identifiers and not (convex and IDENTIFIERS in lists):
+        raise ValueError("invalid_rank_input")
+    if raised and not (convex and BODY_VECTORS in lists):
         raise ValueError("invalid_rank_input")
     names = [
         (
@@ -854,7 +878,7 @@ def policy(
         if name == BODY_WORDS
         else _NAMED_TEXT
         if descriptor_identifiers and name == IDENTIFIERS
-        else _POOLED_TEXT
+        else (_RAISED_TEXT if raised else _POOLED_TEXT)
         if convex and name == BODY_VECTORS
         else _LIST_TEXT[name]
         for name in LIST_ORDER
@@ -883,7 +907,8 @@ def fused_policies(*, relevant_only: bool = True) -> frozenset[str]:
     """Every string ``rank`` can produce, for a closed client check.
     Descriptor words need body words (both need a content token of the
     query) and the fused/v2 path; descriptor identifiers need the
-    identifier list and the fused/v2 path."""
+    identifier list and the fused/v2 path; grades raised by statements need
+    the fused/v2 path."""
     found: set[str] = set()
     for has_ids in (False, True):
         for has_words in (False, True):
@@ -904,8 +929,12 @@ def fused_policies(*, relevant_only: bool = True) -> frozenset[str]:
                                 for name, on in zip(LIST_ORDER, flags, strict=True)
                                 if on
                             ]
-                            for named in (
-                                (False, True) if convex and has_ids else (False,)
+                            for named, raised in (
+                                (named, raised)
+                                for named in (
+                                    (False, True) if convex and has_ids else (False,)
+                                )
+                                for raised in ((False, True) if convex else (False,))
                             ):
                                 found.add(
                                     policy(
@@ -916,9 +945,28 @@ def fused_policies(*, relevant_only: bool = True) -> frozenset[str]:
                                         degraded=degraded,
                                         convex=convex,
                                         descriptor_identifiers=named,
+                                        raised=raised,
                                     )
                                 )
     return frozenset(found)
+
+
+# The length normalisation of servers before v3.6, as their policy text
+# spells it. Clients and servers are upgraded separately, so a client's
+# closed check accepts those strings too; nothing here produces them.
+_EARLIER_B_TEXT = "b 0.75"
+
+
+def earlier_fused_policies(*, relevant_only: bool = True) -> frozenset[str]:
+    """The strings of ``fused_policies`` as a server before v3.6 wrote
+    them: the same lists and rules, with the earlier BM25 ``b``. No such
+    server raised grades by statements, so no string that says so is one."""
+    current = f"b {B}"
+    return frozenset(
+        text.replace(current, _EARLIER_B_TEXT)
+        for text in fused_policies(relevant_only=relevant_only)
+        if current in text and _RAISED_TEXT not in text
+    )
 
 
 # ---------------------------------------------------------------- the pipeline
@@ -997,6 +1045,9 @@ def rank(
     if type(degraded) is not bool or (degraded and vectors is not None):
         raise ValueError("invalid_rank_input")
     if vectors is not None and type(vectors.graded) is not bool:
+        raise ValueError("invalid_rank_input")
+    raised = vectors is not None and vectors.raised
+    if type(raised) is not bool or (raised and not fused_v2(vectors)):
         raise ValueError("invalid_rank_input")
     reading = read_query(query, intent)
     facts = list(candidates)
@@ -1377,5 +1428,6 @@ def rank(
             descriptor_identifiers=convex
             and IDENTIFIERS in lists
             and any(c.identifiers for c in facts),
+            raised=raised,
         ),
     )

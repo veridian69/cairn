@@ -3489,6 +3489,7 @@
         "additionalProperties": false,
         "properties": {
           "body": {
+            "description": "One fact in one or two sentences, understandable alone.",
             "title": "Body",
             "type": "string"
           },

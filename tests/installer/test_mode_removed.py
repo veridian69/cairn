@@ -188,6 +188,7 @@ def _forbid_changes(monkeypatch: pytest.MonkeyPatch) -> None:
         ["garden-remove", "--yes"],
         ["garden-upgrade", "--yes"],
         ["garden-backup", "--yes"],
+        ["rehearse-restore", "--remove-leftovers"],
         ["install", "--port", "8126"],
         ["install", "--mode", "docker", "--port", "8126"],
         # --store is refused with the record, never applied to it.

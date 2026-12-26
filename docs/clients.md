@@ -71,7 +71,7 @@ authenticated `POST /memory/v2/diagnose` returns `contract_identity`
 Take and verify a [PostgreSQL backup bundle](operations/backup-restore.md)
 with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6,
 v3.0.x and v3.1.x. v3.2.0 has a later one, and v3.3.0 a later one again, which
-v3.4.0 and v3.5.0 keep; each of the two
+v3.4.0 and v3.6.0 keep; each of the two
 refuses an older catalogue until `cairn store migrate` has run with Cairn stopped (see
 [Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version));
 earlier releases refuse a migrated catalogue. Once v3 writes a
@@ -243,7 +243,18 @@ first; an upgraded client accepts the `fused/v1` strings and every earlier
 one. `omitted` gains `folded`, the identities of up to 16 near duplicates left
 out, and `subject_capped`, a count that is always 0 from this server; an
 upgraded client requires both on a `fused/v1` packet and refuses them, and
-`superseded_by`, under an earlier policy. A `recall` whose
+`superseded_by`, under an earlier policy. From v3.6 the
+length normalisation named in those strings is `b 0.4` where it was `b 0.75`:
+the same rule applies, so upgrade clients first; an upgraded client accepts
+both, and a client before v3.6 refuses a `suggest` answer from a v3.6 server
+with `invalid_response`. `recall` and `recall-page` are not affected. The same
+holds for one more `suggest` string: from a server with
+`semantic.statement_vectors` on, a `fused/v2` policy names "body vectors (pooled
+cosine, the best 512 raised half-way to their best statement, depth 256)" where it otherwise
+names "body vectors (pooled cosine, depth 256)". The 512 are the request's best,
+shared equally among its partitions. A client that does not know the
+string refuses it with `invalid_response`, so upgrade clients before you turn the
+setting on; an upgraded client accepts both. A `recall` whose
 `intent` is `history`, or whose query reads as history without one, may
 return predecessors of its first three ranked hits, each with `superseded_by` and
 an `invalidated_at`; an old client that validates the closed hit schema

@@ -93,6 +93,7 @@ def _recorded(state_root: Path) -> dict[str, Any]:
         ["garden-remove", "--yes"],
         ["garden-upgrade", "--yes"],
         ["garden-backup", "--yes"],
+        ["rehearse-restore", "--remove-leftovers"],
         ["install", "--port", "8126"],
         # --store postgres never reinterprets the record as PostgreSQL.
         ["install", "--store", "postgres", "--port", "8126"],

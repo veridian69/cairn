@@ -16,7 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -977,7 +977,9 @@ class Backend:
         config: bool = False,
         names: tuple[str, ...] = ("ca.crt", "cairn_owner"),
         extra: Sequence[str] = (),
+        image: str | None = None,
         timeout: float = 300,
+        pass_fds: tuple[int, ...] = (),
     ) -> str:
         """Run one shipped `cairn store` command in a one-off container.
 
@@ -1034,13 +1036,14 @@ class Backend:
                 "no-new-privileges:true",
                 *labels,
                 *mounts,
-                self.image,
+                image or self.image,
                 *arguments,
             ],
             cwd=self.ctx.directory,
             env={},
             timeout=timeout,
             private=True,
+            pass_fds=pass_fds,
         )
 
     @staticmethod
@@ -1193,7 +1196,9 @@ class Backend:
                 restored["unreadable_texts"] = found["unreadable_texts"]
             self.ctx.save()
             return
-        manifest = self._confirmed_manifest()
+        manifest = self._confirmed_manifest(
+            restored, self.ctx.root / "postgres" / "restore-manifest.json", "resume"
+        )
         secure_directory(self.restore_staging_path, private=True)
         record["restore"] = "running"
         self.ctx.save()
@@ -1215,23 +1220,9 @@ class Backend:
                 config=True,
                 # Restore also checks its result as the application role.
                 names=("ca.crt", "cairn_owner", "cairn_app"),
-                # Two files, not the bundle directory: a file bind pins what it
-                # binds, so replacing either file on the host afterwards
-                # changes nothing restore reads. Restore loads the archive
-                # only if its digest matches the confirmed manifest.
-                extra=[
-                    "--mount",
-                    f"type=bind,source={manifest},"
-                    f"target={_RESTORE_BUNDLE}/manifest.json,readonly",
-                    "--mount",
-                    f"type=bind,source={restored['bundle']}/{_ARCHIVE},"
-                    f"target={_RESTORE_BUNDLE}/{_ARCHIVE},readonly",
-                    "--mount",
-                    f"type=bind,source={self.restore_staging_path},"
-                    f"target={_RESTORE_STAGING}",
-                    "--env",
-                    f"TMPDIR={_RESTORE_STAGING}",
-                ],
+                extra=self._bundle_mounts(
+                    manifest, Path(restored["bundle"]), self.restore_staging_path
+                ),
                 timeout=3600,
             )
         except InstallError as error:
@@ -1254,23 +1245,37 @@ class Backend:
         accepted = restored.get("accept_unreadable_texts") is True
         return ["--accept-unreadable-texts"] if accepted else []
 
-    def _confirmed_manifest(self) -> Path:
+    @staticmethod
+    def _bundle_mounts(manifest: Path, bundle: Path, staging: Path) -> list[str]:
+        """What a restore sees of a bundle, and where it stages the archive.
+
+        Two files, not the bundle directory: a file bind pins what it binds, so
+        replacing either file on the host afterwards changes nothing restore
+        reads. Restore loads the archive only if its digest matches the
+        confirmed manifest.
+        """
+        return [
+            "--mount",
+            f"type=bind,source={manifest},"
+            f"target={_RESTORE_BUNDLE}/manifest.json,readonly",
+            "--mount",
+            f"type=bind,source={bundle}/{_ARCHIVE},"
+            f"target={_RESTORE_BUNDLE}/{_ARCHIVE},readonly",
+            "--mount",
+            f"type=bind,source={staging},target={_RESTORE_STAGING}",
+            "--env",
+            f"TMPDIR={_RESTORE_STAGING}",
+        ]
+
+    def _confirmed_manifest(
+        self, restored: Mapping[str, Any], copy: Path, then: str
+    ) -> Path:
         """A private copy of the bundle's manifest, if it is the one confirmed.
 
         Restore stages the archive and loads it only if its digest matches
         this manifest, so the archive loaded is the one confirmed too.
         """
-        restored = self.ctx.state["restored_from"]
-        path = Path(restored["bundle"]) / "manifest.json"
-        raw = read_owned(path) if path.is_file() else b""
-        if hashlib.sha256(raw).hexdigest() != restored["manifest_sha256"]:
-            raise InstallError(
-                f"The bundle is missing or changed since it was confirmed: {path} "
-                "no longer has the recorded digest. Put the confirmed bundle back "
-                "and resume.",
-                "bundle_changed",
-            )
-        copy = self.ctx.root / "postgres" / "restore-manifest.json"
+        raw = self._confirmed_bytes(restored, then)
         self.ctx.note(
             f"# Copy the confirmed manifest (sha256 {restored['manifest_sha256']}) "
             f"to {copy}; contents omitted.",
@@ -1278,6 +1283,22 @@ class Backend:
         )
         atomic_write(copy, raw)
         return copy
+
+    @staticmethod
+    def _confirmed_bytes(restored: Mapping[str, Any], then: str) -> bytes:
+        path = Path(restored["bundle"]) / "manifest.json"
+        try:
+            raw = read_owned(path) if path.is_file() else b""
+        except InstallError:
+            raw = b""
+        if hashlib.sha256(raw).hexdigest() != restored["manifest_sha256"]:
+            raise InstallError(
+                f"The bundle is missing or changed since it was confirmed: {path} "
+                "no longer has the recorded digest. Put the confirmed bundle back "
+                f"and {then}.",
+                "bundle_changed",
+            )
+        return raw
 
     def _restore_probe(self, network: str) -> dict[str, Any] | None:
         """Verify's answer if an earlier attempt activated this catalogue.
@@ -1387,8 +1408,38 @@ class Backend:
             self._docker.get("garden_images", {}).pop("current", None)
             self._docker.get("garden_builds", {}).pop(reference, None)
         self.ctx.save()
+        self.docker_build(
+            reference,
+            context,
+            source=source,
+            fingerprint=fingerprint,
+            version=version,
+            labels=self._owner_labels,
+        )
+        observed, image_id = self._image_details(reference)
+        self._require_owned(observed, "Docker image", reference)
+        receipts[key] = {"reference": reference, "id": image_id}
+        if garden and not staging:
+            self._sync_bundled_garden()
+        self.ctx.save()
+        return dict(receipts[key])
+
+    def docker_build(
+        self,
+        reference: str,
+        context: Path,
+        *,
+        source: Path,
+        fingerprint: str,
+        version: str | None = None,
+        labels: Mapping[str, str],
+        iidfile: Path | None = None,
+    ) -> None:
+        """Build one image from source; records nothing.
+
+        Docker writes the ID of what it built to iidfile, if there is one."""
         label_arguments: list[str] = []
-        for label, value in self._owner_labels.items():
+        for label, value in labels.items():
             label_arguments.extend(["--label", f"{label}={value}"])
         label_arguments.extend(
             ["--label", f"{_SOURCE_DIGEST_LABEL}=sha256:{fingerprint}"]
@@ -1406,17 +1457,11 @@ class Backend:
                 f"VERSION={version or source_version(source)}",
                 "--tag",
                 reference,
+                *(["--iidfile", str(iidfile)] if iidfile else []),
                 str(context),
             ],
             timeout=1800,
         )
-        observed, image_id = self._image_details(reference)
-        self._require_owned(observed, "Docker image", reference)
-        receipts[key] = {"reference": reference, "id": image_id}
-        if garden and not staging:
-            self._sync_bundled_garden()
-        self.ctx.save()
-        return dict(receipts[key])
 
     def _require_source(
         self, labels: dict[str, str], receipt: dict[str, Any], reference: str
@@ -3433,18 +3478,23 @@ class Backend:
         filters: list[str],
         *,
         extra: list[str] | None = None,
+        timeout: float = 120,
     ) -> list[str]:
         output = self._command(
-            ["docker", kind, "ls", *(extra or []), "--quiet", *filters]
+            ["docker", kind, "ls", *(extra or []), "--quiet", *filters],
+            timeout=timeout,
         )
         return [line for line in output.splitlines() if line]
 
-    def _inspect_labels(self, kind: str, identifier: str) -> dict[str, str]:
+    def _inspect_labels(
+        self, kind: str, identifier: str, *, timeout: float = 120
+    ) -> dict[str, str]:
         template = (
             "{{json .Config.Labels}}" if kind == "container" else "{{json .Labels}}"
         )
         raw = self._command(
-            ["docker", kind, "inspect", "--format", template, identifier]
+            ["docker", kind, "inspect", "--format", template, identifier],
+            timeout=timeout,
         ).strip()
         try:
             labels = json.loads(raw)

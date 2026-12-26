@@ -580,7 +580,7 @@ def test_the_policy_strings_used_here_are_pinned_literally() -> None:
     assert _fused(
         recall_pipeline.BODY_WORDS, recall_pipeline.BODY_VECTORS, relevant_only=True
     ) == (
-        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
+        "fused/v1: body words (BM25 k1 1.2 b 0.4, scope "
         "statistics), body vectors (grade rank, depth 256); RRF k "
         "60; ties newest then id; relevant_only: word, identifier or "
         "semantic-member match"

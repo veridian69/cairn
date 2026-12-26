@@ -222,6 +222,9 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/operations/derive_descriptors.py::_select#1": (
         "the realm's facts with no author or recipe descriptor, not invalidated"
     ),
+    "src/cairn/operations/derive_descriptors.py::_select#2": (
+        "the same, for a recipe that takes facts an author described too"
+    ),
     "src/cairn/operations/derive_descriptors.py::_body#1": (
         "one selected fact's body, read just before it is sent"
     ),
@@ -405,6 +408,9 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
         "R4, the fact's question rows grouped by source and stamp, with counts, "
         "highest ordinals and width bounds, same snapshot"
     ),
+    "src/cairn/projection/pg_index.py::PostgresIndex._whole#5": (
+        "the fact's derived statements, same snapshot, with statement vectors on"
+    ),
     "src/cairn/projection/pg_index.py::PostgresIndex._replace.<locals>.work#1": (
         "W1, a fact's chunks out, under the writer gate"
     ),
@@ -481,6 +487,10 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
         "A4, the partition's question rows grouped by fact, source and stamp, "
         "with counts, highest ordinals and width bounds, same snapshot"
     ),
+    "src/cairn/projection/pg_index.py::PostgresIndex.coverage_audit#5": (
+        "A5, the partition's derived statements, same snapshot, with statement "
+        "vectors on"
+    ),
     "src/cairn/projection/pg_index.py::PostgresIndex.search#1": (
         "S2, retrieve's plain search over pooled vectors"
     ),
@@ -490,11 +500,14 @@ POSTGRES_ONLY_SITES: dict[str, str] = {
     "src/cairn/projection/pg_index.py::PostgresIndex._graded#2": (
         "S3, graded recall: pooled hits and their catalogue bodies"
     ),
+    "src/cairn/projection/pg_index.py::PostgresIndex._best_statements#1": (
+        "S4, graded recall: the chosen facts' statements, with statement vectors on"
+    ),
     "src/cairn/authority/memory.py::_search_keys#1": (
         "the allowed set's author descriptors, by its fact ids alone"
     ),
     "src/cairn/authority/memory.py::_search_keys#2": (
-        "the allowed set's derived descriptors, by its fact ids alone"
+        "the allowed set's derived descriptors of one search-key recipe"
     ),
 }
 
@@ -1644,7 +1657,9 @@ CALLED_FUNCTIONS: dict[str, str] = {
         "is the exact to_tsvector call"
     ),
     "pg_catalog.min(text)": ("min over a text column"),
-    "pg_catalog.min(double precision)": "least guarded distance over a fact's chunks",
+    "pg_catalog.min(double precision)": (
+        "least guarded distance over a fact's chunks or statements"
+    ),
     "pg_catalog.min(integer)": "least stored chunk width",
     "pg_catalog.octet_length(bytea)": (
         "StoreConnection.octet_length on a bytea column"
@@ -1999,7 +2014,13 @@ _CHUNK_DISTANCE = (
     "THEN cosine_distance(c.embedding, ?::text::vector) END"
 )
 
-# Every search scores only what clearance, trust and time let the caller read.
+_STATEMENT_DISTANCE = (
+    "CASE WHEN vector_dims(q.embedding)::bigint = ? "
+    "THEN cosine_distance(q.embedding, ?::text::vector) END"
+)
+
+# S1 to S3 score only what clearance, trust and time let the caller read; S4
+# takes the ids of facts already admitted.
 _READABLE = (
     "AND f.classification IN (?) AND f.trust IN (?) "
     "AND f.recorded_at <= ? AND (f.valid_from IS NULL OR f.valid_from <= ?) "
@@ -2048,6 +2069,11 @@ VECTOR_CANDIDATES = {
     "JOIN facts f ON f.fact_id = q.fact_id "
     "WHERE f.realm_id = ? AND f.scope_segments = ? "
     "GROUP BY q.fact_id, q.source, q.space, q.identity, q.fingerprint",
+    # The audit's derived statements (statement vectors). The reuse check's
+    # own read of them is the verifier's shape, which has two sites.
+    "A5": "SELECT d.fact_id, d.descriptor FROM fact_derived_descriptors d "
+    "JOIN facts f ON f.fact_id = d.fact_id "
+    "WHERE d.recipe = ? AND f.realm_id = ? AND f.scope_segments = ?",
     "M2": "SELECT 1 FROM fact_question WHERE space <> ? LIMIT 1",
     "C0": "DELETE FROM fact_question",
     # Each distance has its own guard. Only S2 applies a similarity floor.
@@ -2065,6 +2091,11 @@ VECTOR_CANDIDATES = {
     "S3": f"SELECT s.fact_id, md5(f.scope_segments), s.fingerprint, {_POOLED_GRADE}, cairn.octets(f.body) "
     "FROM fact_state s JOIN facts f ON f.fact_id = s.fact_id "
     f"WHERE f.realm_id = ? AND f.scope_segments IN (?) AND s.identity = ? {_READABLE}",
+    # Read by the ids of the facts recall chose, of one space and identity.
+    "S4": "SELECT q.fact_id, "
+    f"(2 - min({_STATEMENT_DISTANCE})) / 2 "
+    "FROM fact_question q WHERE q.source = ? AND q.space = ? "
+    "AND q.identity = ? AND q.fact_id IN (?) GROUP BY q.fact_id",
 }
 
 
@@ -2077,11 +2108,11 @@ def _vector_shapes(*names: str) -> dict[str, str]:
 
 
 # The only shapes in which the vector class applies, as the Attic
-# verifier's VECTOR_TEST_SHAPES (PR 5.5c): cosine_distance in the three
+# verifier's VECTOR_TEST_SHAPES (PR 5.5c): cosine_distance in the four
 # searches alone, and a value for a vector column in the three inserts
 # alone (the question vectors' W6 the third). A variant (another bound, another comparison, ON CONFLICT, a
 # RETURNING) is another shape and is refused, however its operands read.
-VECTOR_SEARCH_SHAPES = _vector_shapes("S1", "S2", "S3")
+VECTOR_SEARCH_SHAPES = _vector_shapes("S1", "S2", "S3", "S4")
 VECTOR_WRITE_SHAPES = _vector_shapes("W3", "W4", "W6")
 VECTOR_WIDTH_SHAPES = _vector_shapes("R1", "R2", "R4", "A1", "A2", "A4")
 # The embedding drift record's insert (D8): beside pooled retrieve, the one

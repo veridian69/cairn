@@ -1626,7 +1626,7 @@ def _line_of(source: str) -> Iterator[int]:
 
 # The producer sites above the seam: execute and executemany calls whose
 # SQL is their own.
-PRODUCER_SITES = 191
+PRODUCER_SITES = 195
 
 _INDEX = "src/cairn/projection/pg_index.py::PostgresIndex."
 # Each vector statement at its one producer site.
@@ -1645,11 +1645,13 @@ _PRODUCERS = {
     "A2": "coverage_audit#2",
     "A3": "coverage_audit#3",
     "A4": "coverage_audit#4",
+    "A5": "coverage_audit#5",
     "M1": "check_space#1",
     "M2": "check_space#2",
     "S1": "_graded#1",
     "S2": "search#1",
     "S3": "_graded#2",
+    "S4": "_best_statements#1",
 }
 
 
@@ -1780,6 +1782,7 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
         ]
     ): [
         "src/cairn/catalogue/verification.py::_verify_derived_descriptors#1",
+        "src/cairn/projection/pg_index.py::PostgresIndex._whole#5",
     ],
     json.dumps(
         [
@@ -1787,6 +1790,13 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
         ]
     ): [
         "src/cairn/operations/derive_descriptors.py::_select#1",
+    ],
+    json.dumps(
+        [
+            "SELECT f.fact_id, f.classification, octet_length(f.body) FROM facts f WHERE f.realm_id = ? AND NOT EXISTS (SELECT 1 FROM fact_derived_descriptors x WHERE x.fact_id = f.fact_id AND x.recipe = ?) AND NOT EXISTS (SELECT 1 FROM fact_invalidations i WHERE i.fact_id = f.fact_id) ORDER BY f.fact_id"
+        ]
+    ): [
+        "src/cairn/operations/derive_descriptors.py::_select#2",
     ],
     json.dumps(
         [
@@ -1994,14 +2004,14 @@ POSTGRES_ONLY_DECLARED: dict[str, list[str]] = {
         )
     },
     # Descriptors on the read side: the allowed set's descriptors, author
-    # and derived, by its fact ids alone.
+    # and derived, by its fact ids, the derived ones a recipe at a time.
     json.dumps(
         ["SELECT fact_id, descriptor FROM fact_descriptors WHERE fact_id IN ", ""]
     ): ["src/cairn/authority/memory.py::_search_keys#1"],
     json.dumps(
         [
-            "SELECT fact_id, recipe, descriptor FROM fact_derived_descriptors "
-            "WHERE fact_id IN ",
+            "SELECT fact_id, descriptor FROM fact_derived_descriptors "
+            "WHERE recipe = ? AND fact_id IN ",
             "",
         ]
     ): ["src/cairn/authority/memory.py::_search_keys#2"],
@@ -3699,8 +3709,8 @@ def test_the_null_test_admits_the_search_tables_vector_alone(
 
 # --- Vectors (slice 6, design note 1, decisions 5 and 8 to 12) -------------------------
 #
-# The twelve statements of decision 10 and the pooled recall read (PR 7.2)
-# are the tool's candidates, registered at their producer sites.
+# The twelve statements of decision 10, the pooled recall read (PR 7.2) and
+# the statement recall read (S4) are the tool's candidates, registered at their producer sites.
 
 VECTORS = tool.VECTOR_CANDIDATES
 _COSINE = "vector:" + tool.COSINE_DISTANCE
@@ -3718,7 +3728,7 @@ def test_the_vector_candidates_resolve_and_are_packaged_at_their_producer_sites(
     other (decision 12)."""
     entries = {k: resolver.resolve(normalise(t)[0]) for k, t in VECTORS.items()}
     vector = {k for k, e in entries.items() for f in e["functions"] if "vector:" in f}
-    assert vector == {"R1", "R2", "R4", "A1", "A2", "A4", "S1", "S2", "S3"}
+    assert vector == {"R1", "R2", "R4", "A1", "A2", "A4", "S1", "S2", "S3", "S4"}
     for key in ("W3", "W4", "W6"):
         assert not any("vector:" in f for f in entries[key]["functions"])
         assert _INPUT in entries[key]["support"]
@@ -3745,6 +3755,8 @@ def test_the_vector_candidates_resolve_and_are_packaged_at_their_producer_sites(
             ],
         ),
         ("S3", [*grade, *scope_filter, *readable]),
+        # Width and query, then source, space and identity, then the ids.
+        ("S4", [*grade[1:], text, text, text, scopes]),
     ):
         assert {f for f in entries[key]["functions"] if "vector:" in f} == {
             _COSINE,
@@ -3974,7 +3986,7 @@ _S1_REVISION_1 = (
 )
 _SEARCHED = ("vector", f"{tool.COSINE_DISTANCE} outside the two searches")
 # Variants whose operands the vector class admits, each another shape than
-# the four it is gated on (decision 10's texts), refused as such.
+# those it is gated on (decision 10's texts), refused as such.
 VECTOR_SHAPE_REFUSALS: dict[str, tuple[str, tuple[str, str]]] = {
     "s1-identity-guard-dropped": (
         _variant("S1", "CASE WHEN s.identity = ? THEN ", "").replace(
@@ -3991,6 +4003,19 @@ VECTOR_SHAPE_REFUSALS: dict[str, tuple[str, tuple[str, str]]] = {
     "s1-revision-1": (
         _S1_REVISION_1,
         ("function", "aggregate: pg_catalog.max(double precision)"),
+    ),
+    "s4-any-source": (
+        _variant("S4", "q.source = ? AND ", ""),
+        _SEARCHED,
+    ),
+    "s4-any-identity": (
+        _variant("S4", "AND q.identity = ? ", ""),
+        _SEARCHED,
+    ),
+    "s4-limited": (VECTORS["S4"] + " LIMIT ?", _SEARCHED),
+    "s4-per-statement": (
+        _variant("S4", "GROUP BY q.fact_id", "GROUP BY q.fact_id, q.ordinal"),
+        _SEARCHED,
     ),
     "s2-floor-hard-coded": (_variant("S2", "> ?::", "> '0.6'::"), _SEARCHED),
     "s2-limited": (VECTORS["S2"] + " LIMIT ?", _SEARCHED),
@@ -4054,7 +4079,7 @@ def test_the_vector_class_is_the_five_shapes_alone(
     resolver: tool.Resolver, sql: str, expected: tuple[str, str]
 ) -> None:
     """Design note 1, decisions 8 and 10, as the Attic verifier's shapes
-    (PR 5.5c): cosine_distance in S1 to S3 alone, a vector
+    (PR 5.5c): cosine_distance in S1 to S4 alone, a vector
     column's value in W3's and W4's alone, each checked after its operands.
     A changed score predicate, ON CONFLICT DO NOTHING (which could skip a
     chunk unseen) or a RETURNING is refused by rule and detail."""
@@ -4301,6 +4326,9 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
     distance of two qualifying), a good chunk's score beside a zero chunk's
     NaN, and NULL for a fact with no usable chunk. S2 drops a zero pooled
     vector. S3 returns its NaN and the catalogue body for Python to filter.
+    S4 returns one row per fact with a statement of the source, space and
+    identity asked for: its best statement's grade, a good statement's beside
+    a zero vector's NaN, and NaN for a fact with a zero vector alone.
     Only S2 excludes scores
     at or below 0.6. All three exclude score-1 controls differing in identity,
     scope or realm. R1, R2, A1 and A2 return
@@ -4347,6 +4375,33 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
             _write(store, facts["OTHER_REALM"], _A, _E0, _E0)
             _write(store, facts["NO_CHUNK"], _A, _E1)
             _write(store, facts["BELOW"], _A, _E1, _E1, _BELOW)
+            with store.write() as w:
+                for name in ("GOOD", "MIXED", "BELOW"):
+                    for source in ("author", "statements/v1"):
+                        w.execute(VECTORS["W5"], (facts[name], source))
+                for name, source, ordinal, space, identity, vector in (
+                    ("GOOD", "statements/v1", 0, _A, _A, _NEAR),
+                    ("GOOD", "statements/v1", 1, _A, _B, _E0),
+                    ("GOOD", "statements/v1", 2, _B, _A, _E0),
+                    ("GOOD", "author", 0, _A, _A, _E0),
+                    ("MIXED", "statements/v1", 0, _A, _A, _E0),
+                    ("MIXED", "statements/v1", 1, _A, _A, _NEAR),
+                    ("MIXED", "statements/v1", 2, _A, _A, _E1),
+                    ("BELOW", "statements/v1", 0, _A, _A, _E0),
+                ):
+                    w.execute(
+                        VECTORS["W6"],
+                        (
+                            facts[name],
+                            source,
+                            ordinal,
+                            space,
+                            identity,
+                            _fingerprint(facts[name]),
+                            _vector(vector),
+                        ),
+                    )
+                w.commit()
             # The zero vectors, past any validation, by the superuser.
             with pg_connect(postgres_database.conninfo()) as admin:
                 admin.execute(f"SET search_path = {SEARCH_PATH.format(quoted)}")
@@ -4354,6 +4409,11 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
                     "UPDATE cairn_index.fact_chunk SET embedding = %s WHERE "
                     "fact_id = %s AND ordinal = 1",
                     (_vector(_ZERO), facts["MIXED"]),
+                )
+                admin.execute(
+                    "UPDATE cairn_index.fact_question SET embedding = %s WHERE "
+                    "fact_id IN (%s, %s) AND ordinal = 0",
+                    (_vector(_ZERO), facts["MIXED"], facts["BELOW"]),
                 )
                 admin.execute(
                     "UPDATE cairn_index.fact_state SET pooled = %s WHERE fact_id = %s",
@@ -4370,6 +4430,10 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
                 s1 = sorted(r.execute(VECTORS["S1"], graded).fetchall())
                 s2 = sorted(r.execute(VECTORS["S2"], searched).fetchall())
                 s3 = sorted(r.execute(VECTORS["S3"], graded).fetchall())
+                s4 = {}
+                for name in ("GOOD", "MIXED", "ZERO", "BELOW"):
+                    stating = (_DIM, query, "statements/v1", _A, _A, facts[name])
+                    s4[name] = r.execute(VECTORS["S4"], stating).fetchall()
                 r1 = r.execute(VECTORS["R1"], (facts["MIXED"],)).fetchall()
                 r2 = r.execute(VECTORS["R2"], (facts["MIXED"],)).fetchall()
                 a1 = sorted(r.execute(VECTORS["A1"], (_REALM, _SCOPE)).fetchall())
@@ -4393,6 +4457,10 @@ def test_the_vector_statements_run_through_the_store_wherever_pgvector_is(
                 ]
             )
             assert s2 == sorted([returned("GOOD", 1.0), returned("MIXED", score)])
+            assert (s4["GOOD"], s4["ZERO"]) == ([(facts["GOOD"], score)], [])
+            assert s4["MIXED"] == [(facts["MIXED"], score)]
+            ((below, unusable),) = s4["BELOW"]
+            assert below == facts["BELOW"] and math.isnan(unusable)
             (zero_pooled,) = [row for row in s3 if row[0] == facts["ZERO"]]
             assert zero_pooled[:3] == returned("ZERO") and math.isnan(zero_pooled[3])
             assert zero_pooled[4] == b"x"

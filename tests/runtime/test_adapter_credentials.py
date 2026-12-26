@@ -9,6 +9,7 @@ carries a value out of the directory.
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 from uuid import UUID
@@ -19,6 +20,7 @@ import pytest
 import cairn.projection.embedding as embedding
 import cairn.runtime.composition as composition
 from cairn.catalogue.pg_migration import Secret
+from cairn.projection.pg_index import DeterministicEmbedder
 from cairn.runtime.composition import AdapterCredentialError
 from cairn.runtime.config import OPENAI_API_KEY_FILE, CairnConfig
 
@@ -251,3 +253,65 @@ def test_a_compatible_provider_never_gets_the_store_password(
         with pytest.raises(embedding.EmbeddingError, match=f"^{code}$"):
             embedding.run_embedding(built[0].query.create_batch(["query"]))
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("setting", ["question_vectors", "statement_vectors"])
+@pytest.mark.parametrize("route", ["test", "openai", "compatible", "refused"])
+def test_every_index_composition_builds_is_given_the_vector_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, setting: str
+) -> None:
+    """Each setting alone, on every branch that builds an index, the one
+    held by a refused embedder included. The provider's clients are stubbed:
+    the real ones also read the environment the tests run in."""
+    credentials = _directory(tmp_path)
+    (credentials / "openai-api-key").write_text("synthetic-openai-key\n")
+    semantic: dict[str, object] = {"enabled": True, setting: True}
+    if route in ("compatible", "refused"):
+        semantic |= {
+            "base_url": "https://127.0.0.1:1/v1",
+            "model": "site-model",
+            "model_revision": "fixed-revision",
+            "native_dimension": 8,
+            "dimension": 8,
+            "retrieve_similarity_floor": 0.60,
+        }
+    config = CairnConfig.model_validate(
+        {
+            "schema_version": "cairn.config/v1",
+            "instance_id": UUID("11111111-1111-4111-8111-111111111111"),
+            "mode": "test" if route == "test" else "production",
+            "http": {"host": "127.0.0.1", "port": 8000},
+            "paths": {"data": tmp_path, "credentials": credentials},
+            "store": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "test_catalogue",
+                "user": "test_app",
+                "password_file": tmp_path / "cairn_app",
+                "sslmode": "disable",
+            },
+            "semantic": semantic,
+        }
+    )
+    side = SimpleNamespace(config=DeterministicEmbedder.config)
+    monkeypatch.setattr(
+        composition,
+        "open_openai_embedding",
+        lambda _: SimpleNamespace(query=side, projection=side),
+    )
+    monkeypatch.setattr(
+        embedding,
+        "_http_transport",
+        lambda **_: httpx2.MockTransport(lambda _: httpx2.Response(503)),
+    )
+    if route == "refused":
+
+        def refused(*_: Any, **__: Any) -> None:
+            raise embedding.EmbeddingError("embedding_key_refused")
+
+        monkeypatch.setattr(composition, "CompatibleEmbedding", refused)
+    index = composition.postgres_index(config, Mock(), Secret("synthetic-password"))
+    assert index is not None
+    assert (index.refusal is not None) == (route == "refused")
+    assert index.question_vectors is (setting == "question_vectors")
+    assert index.statement_vectors is (setting == "statement_vectors")

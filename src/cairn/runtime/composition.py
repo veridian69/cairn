@@ -285,6 +285,7 @@ def postgres_index(
         return None
     assert config.semantic is not None
     questions = config.semantic.question_vectors
+    statements = config.semantic.statement_vectors
     recipe = resolve_embedding_recipe(config)
     if recipe.route == "test":
         return PostgresIndex(
@@ -293,6 +294,7 @@ def postgres_index(
             space=recipe.space,
             recipe=recipe,
             question_vectors=questions,
+            statement_vectors=statements,
         )
     if recipe.route == "compatible":
         try:
@@ -308,7 +310,11 @@ def postgres_index(
             )
         except EmbeddingError as error:
             disabled = offline_index(
-                transactions, config.mode, recipe=recipe, question_vectors=questions
+                transactions,
+                config.mode,
+                recipe=recipe,
+                question_vectors=questions,
+                statement_vectors=statements,
             )
             disabled.refusal = error.code
             return disabled
@@ -318,6 +324,7 @@ def postgres_index(
             space=recipe.space,
             recipe=recipe,
             question_vectors=questions,
+            statement_vectors=statements,
         )
     refusal: tuple[EmbeddingCode, str | None] | None = None
     try:
@@ -334,6 +341,7 @@ def postgres_index(
         space=recipe.space,
         recipe=recipe,
         question_vectors=questions,
+        statement_vectors=statements,
     )
 
 
@@ -510,6 +518,8 @@ def build_application(
                 recipe=recipe,
                 question_vectors=config.semantic is not None
                 and config.semantic.question_vectors,
+                statement_vectors=config.semantic is not None
+                and config.semantic.statement_vectors,
             )
             index = owned_index
     # Delivery and retrieval share the Attic. Its payloads use the same

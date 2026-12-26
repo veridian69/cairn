@@ -139,6 +139,7 @@ from cairn.projection.semantic_evidence import (
     SemanticEvidence,
     SemanticEvidenceSource,
     StagedEvidenceSource,
+    StatementEvidenceSource,
 )
 from cairn.runtime.logging import LogEvent, SafeLogger
 from cairn.screening import SecretScreen, audit_reason_code, first_finding
@@ -433,15 +434,18 @@ def _search_keys(
     trust filter: the only fact identities either statement binds are the
     allowed set's, in chunks of the shared loader's size: every author row
     (``fact_descriptors``) and every derived row
-    (``fact_derived_descriptors``), treated alike. A derived row of a recipe
-    this release does not know and a descriptor that does not parse as stored
-    are skipped (the verifier reports both). Parsing goes
-    through ``descriptor_cache`` under ``namespace`` (the realm), which
-    returns exactly what parsing returns. A source whose subject and
+    (``fact_derived_descriptors``) of a recipe in ``SEARCH_KEY_RECIPES``,
+    treated alike. The database is asked for those recipes by name, so a row
+    of any other is never fetched: one this release does not know (the
+    verifier reports it), or ``statements/v1``, which holds no search keys and
+    up to 8 KB a fact. A descriptor that does not parse as stored is skipped
+    (the verifier reports it). Parsing goes through ``descriptor_cache`` under
+    ``namespace`` (the realm), which returns exactly what parsing returns. A source whose subject and
     questions equal an earlier source's adds identifiers only."""
     if type(allowed) is not frozenset:
         raise TypeError("allowed must be a frozenset")
     ordered = sorted(allowed, key=lambda identity: identity.int)
+    recipes = sorted(descriptor_rules.SEARCH_KEY_RECIPES)
     found: dict[UUID, list[tuple[str, bytes]]] = {}
     # Author first, then derived by recipe: a fixed order for the text.
     for start in range(0, len(ordered), _SELECT_CHUNK):
@@ -454,15 +458,14 @@ def _search_keys(
             found.setdefault(UUID(cast(str, fact_id)), []).append(
                 ("", bytes(cast(bytes, raw)))
             )
-        for fact_id, recipe, raw in connection.execute(
-            f"SELECT fact_id, recipe, descriptor FROM fact_derived_descriptors WHERE fact_id IN ({placeholders})",
-            chunk,
-        ).fetchall():
-            if recipe not in descriptor_rules.DERIVED_RECIPES:
-                continue
-            found.setdefault(UUID(cast(str, fact_id)), []).append(
-                (cast(str, recipe), bytes(cast(bytes, raw)))
-            )
+        for recipe in recipes:
+            for fact_id, raw in connection.execute(
+                f"SELECT fact_id, descriptor FROM fact_derived_descriptors WHERE recipe = ? AND fact_id IN ({placeholders})",
+                (recipe, *chunk),
+            ).fetchall():
+                found.setdefault(UUID(cast(str, fact_id)), []).append(
+                    (recipe, bytes(cast(bytes, raw)))
+                )
     keys: dict[UUID, _SearchKeys] = {}
     for identity, described in found.items():
         if identity not in allowed:
@@ -668,9 +671,11 @@ class _Semantic:
 @dataclass(slots=True)
 class _Held:
     """The authority (grants and ceiling) a disclosure read's body used,
-    for ``_disclosures`` to re-check after it."""
+    for ``_disclosures`` to re-check after it. ``failed`` says that the
+    body ended because a semantic read failed its transaction."""
 
     authority: object = None
+    failed: bool = False
 
 
 @dataclass(slots=True)
@@ -1225,6 +1230,9 @@ class CairnMemory:
         scoring in it ends the read before anything else is asked, as the
         index's own read failed on main, and a fresh read discloses
         lexically, marked degraded; that fresh read's own failure propagates.
+        The same holds for the statement read, which follows admission and so
+        runs in the body: ``_candidates`` answers None, the body sets
+        ``_Held.failed`` and goes round again, and nothing of it is kept.
 
         That snapshot predates the scoring, so after the body, before any
         publication or allow audit, ``recheck`` asks current authority in a
@@ -1258,7 +1266,7 @@ class CairnMemory:
                     scored = None
                 if scored is not None:
                     yield connection, replace(semantic, scored=scored), held
-            if scored is not None:
+            if scored is not None and not held.failed:
                 with self._store.read() as connection:
                     current = recheck(fetch_from(connection))
                 if current == held.authority:
@@ -1284,12 +1292,15 @@ class CairnMemory:
         predecessors: bool = False,
         source_principals: frozenset[UUID] = frozenset(),
         connection: StoreConnection,
-    ) -> _Candidates:
+    ) -> _Candidates | None:
         """Admitted, filtered candidates and their fused ranking, in
         the disclosure read: the catalogue scan and the index's answer are
         joined against this one snapshot, and every list is computed over
         the allowed set only. ``connection`` is the disclosure read's own,
-        on which PostgreSQL reads the allowed set's descriptors."""
+        on which PostgreSQL reads the allowed set's descriptors and, with
+        statement vectors on, the best facts' statement vectors. None when
+        that last read failed: the transaction may be failed too, so the
+        caller must ask nothing more on it (``_disclosures``)."""
         # source_time reads this module's visibility rules, so it imports this one.
         from cairn.authority.source_time import written_by
 
@@ -1361,14 +1372,23 @@ class CairnMemory:
             # The cut to GRADE_LIMIT runs over the facts this
             # snapshot admitted, so an excluded fact takes no place. Every
             # identity it can name is one of them, so nothing more loads.
+            recorded = {i: admitted[i].recorded_at for i in allowed}
+            scored = semantic.scored
+            if isinstance(source, StatementEvidenceSource):
+                try:
+                    scored = source.statement_evidence(
+                        connection, scored, frozenset(allowed), recorded
+                    )
+                except Exception:
+                    # The caller sees semantic_degraded; the operator needs
+                    # the event, or a lost privilege degrades every recall
+                    # with no trace.
+                    on_invalid()
+                    return None
             try:
                 partitions = _ancestry_partitions(scope)
                 advice = semantic_ranking.validate(
-                    source.admitted_evidence(
-                        semantic.scored,
-                        frozenset(allowed),
-                        {i: admitted[i].recorded_at for i in allowed},
-                    ),
+                    source.admitted_evidence(scored, frozenset(allowed), recorded),
                     query,
                     partitions,
                     recipe=self._embedding_recipe,
@@ -1431,6 +1451,7 @@ class CairnMemory:
                 frozenset(semantic_ids),
                 bounded_membership=staged,
                 pooled=pooled,
+                raised=advice.raised,
             )
         elif (
             self._semantic_evidence is None
@@ -1709,6 +1730,9 @@ class CairnMemory:
                     source_principals=command.source_principals,
                     connection=connection,
                 )
+                if found is None:
+                    held.failed = True
+                    continue
                 # A predecessor is disclosed like any hit: built, budgeted
                 # and audited from the same snapshot.
                 admitted = {**found.predecessors, **found.admitted}

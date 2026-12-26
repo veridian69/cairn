@@ -259,7 +259,7 @@ installation's name and status, because its former paths and endpoint are no
 longer usable. Detailed prerequisite probes, commands and command output still
 go to the owner-only `commands.log`, with credentials redacted.
 
-Install, resume and rollback finish with one copyable `Transcript: /absolute/path`
+Install, resume, rollback and `rehearse-restore` finish with one copyable `Transcript: /absolute/path`
 line pointing to that command transcript. Failed operations also print this line
 when a transcript was created. File-generation details appear in the transcript
 and verbose output. Successful blitz removes its transcript with the instance;
@@ -1019,7 +1019,10 @@ sha256sum "$BUNDLE/catalogue.pgdump"; stat -c %s "$BUNDLE/catalogue.pgdump"
 ```
 
 This checks the bundle's bytes. Prove restorability with a restore into the
-version you intend to run, which must have compatible packaged migrations.
+version you intend to run, which must have compatible packaged migrations. While
+the original installation still runs, `cairn-install rehearse-restore` of that
+version, v3.6.0 or later, does it in a spare database: see
+[Rehearse the restore](postgres-store.md#rehearse-the-restore).
 
 ### When restore stops
 

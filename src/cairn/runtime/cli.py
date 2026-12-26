@@ -560,6 +560,7 @@ def _stage_postgres_index(config: CairnConfig, *, rebuild: bool, dry_run: bool) 
             config.mode,
             recipe=resolve_embedding_recipe(config),
             question_vectors=config.semantic.question_vectors,
+            statement_vectors=config.semantic.statement_vectors,
         )
         if rebuild:
             superseded, queued = stage_rebuild(

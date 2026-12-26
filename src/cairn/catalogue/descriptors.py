@@ -17,7 +17,8 @@ with no field given is not a descriptor.
 import hashlib
 import json
 import re
-from typing import cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import Final, cast
 
 MAX_SUBJECT_BYTES = 160
 MAX_QUESTIONS = 5
@@ -33,6 +34,19 @@ FIELDS = frozenset({"subject", "questions", "identifiers"})
 # search instead of a category lookup per character; a test compares it
 # with ``unicodedata.category(char) == "Cc"`` over every code point.
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+# Atomic statements (recipe ``statements/v1``): a long fact rewritten as
+# short statements that each stand alone. A body under
+# ``MIN_STATEMENT_BODY_BYTES`` is short enough to be its own statement.
+MAX_STATEMENTS = 16
+MIN_STATEMENT_BYTES = 8
+MAX_STATEMENT_BYTES = 400
+MAX_STATEMENTS_BYTES = 8192
+MIN_STATEMENT_BODY_BYTES = 400
+# The Hangul fillers: the only code points Unicode classes as letters and
+# also as default ignorable, so they pass for letters and show nothing.
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0")
+# The two direction overrides, which no statement may hold.
+_OVERRIDE = re.compile("[\u202d\u202e]")
 
 
 def _utf8_length(text: object) -> int | None:
@@ -150,14 +164,90 @@ def parse_stored(
     )
 
 
+def statement_ok(text: object) -> bool:
+    """Whether one statement is legal by itself: a string within the byte
+    bounds, with no control character and no direction override, and with
+    a letter or digit that shows: a row is permanent, and one of spaces,
+    marks or blank fillers alone would count its fact as done while saying
+    nothing."""
+    length = _utf8_length(text)
+    return (
+        length is not None
+        and MIN_STATEMENT_BYTES <= length <= MAX_STATEMENT_BYTES
+        and _CONTROL.search(str(text)) is None
+        and _OVERRIDE.search(str(text)) is None
+        and any(
+            character.isalnum() and character not in _BLANK_LETTERS
+            for character in str(text)
+        )
+    )
+
+
+def statements_bytes(statements: Sequence[str]) -> bytes:
+    """The stored form of ``statements``, legal or not."""
+    return canonical_bytes({"statements": list(statements)})
+
+
+def parse_statements(value: object) -> tuple[str, ...] | None:
+    """A stored row's statements, or None unless ``value`` is exactly the
+    canonical bytes of a legal statements object: that one field, 1 to
+    ``MAX_STATEMENTS`` legal statements, distinct after casefolding."""
+    if type(value) is not bytes or len(value) > MAX_STATEMENTS_BYTES:
+        return None
+    try:
+        loaded = json.loads(value.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if type(loaded) is not dict or set(loaded) != {"statements"}:
+        return None
+    statements = loaded["statements"]
+    if (
+        type(statements) is not list
+        or not 1 <= len(statements) <= MAX_STATEMENTS
+        or not all(statement_ok(statement) for statement in statements)
+        or len({statement.casefold() for statement in statements}) != len(statements)
+        or statements_bytes(statements) != value
+    ):
+        return None
+    return tuple(statements)
+
+
 # Derived descriptors (recall v3, stage 5): written by the offline pass
 # ``cairn derive-descriptors`` under a named recipe, each row with one audit
-# event that binds it. The recipes a row may name; a later recipe is added
-# here and to the pass's registry together.
-DERIVED_RECIPES = frozenset({"descriptors/v1"})
+# event that binds it. The recipes a row may name, each with the most bytes
+# a row of it holds and the parser that decides whether they are legal; a
+# later recipe is added here and to the pass's registry together.
+_DERIVED_RULES: Final[Mapping[str, tuple[int, Callable[[object], object | None]]]] = {
+    "descriptors/v1": (MAX_DESCRIPTOR_BYTES, parse_stored),
+    "statements/v1": (MAX_STATEMENTS_BYTES, parse_statements),
+}
+DERIVED_RECIPES = frozenset(_DERIVED_RULES)
+# The recipes whose rows ranking reads as search keys, beside the author's
+# descriptors. Listed, not derived from the set above, so that a new recipe
+# stays out of ranking until it is named here. Statements stay out: as words
+# or identifiers they made ranking worse.
+SEARCH_KEY_RECIPES = frozenset({"descriptors/v1"})
 DERIVE_ACTION = "derive-descriptors"
 DERIVE_REASON = "descriptor_derived"
 DERIVED_DIGEST_VERSION = "cairn.derived-descriptor/v1"
+
+
+def derived_length_ok(recipe: object, length: object) -> bool:
+    """Whether a derived row of ``recipe`` may hold ``length`` bytes, asked
+    before the bytes are fetched. False for an unknown recipe."""
+    rule = _DERIVED_RULES.get(recipe) if type(recipe) is str else None
+    return (
+        rule is not None
+        and type(length) is int
+        and MIN_DESCRIPTOR_BYTES <= length <= rule[0]
+    )
+
+
+def derived_shape_ok(recipe: object, value: object) -> bool:
+    """Whether ``value`` is the legal stored form of a row of ``recipe``, by
+    that recipe's own rule. False for an unknown recipe."""
+    rule = _DERIVED_RULES.get(recipe) if type(recipe) is str else None
+    return rule is not None and rule[1](value) is not None
 
 
 def derived_binding(
