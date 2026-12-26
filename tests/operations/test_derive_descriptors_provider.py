@@ -4,7 +4,9 @@ read, and the ``/chat/completions`` client against an in-process server."""
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import unicodedata
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,7 +15,13 @@ from typing import Any
 import pytest
 
 from cairn.authority.recall_pipeline import identifiers as lookup_keys
-from cairn.catalogue.descriptors import canonical_bytes, document, parse_stored
+from cairn.catalogue import descriptors as rules
+from cairn.catalogue.descriptors import (
+    canonical_bytes,
+    document,
+    parse_statements,
+    parse_stored,
+)
 from cairn.operations import derive_descriptors as derive
 from cairn.projection import embedding
 from cairn.runtime.config import DescriptorProviderConfig
@@ -219,6 +227,254 @@ def test_malformed_json_content_is_refused() -> None:
     assert derive.parse_answer(recipe, '{"subject": NaN}', BODY) == "answer_malformed"
     duplicate = '{"subject":"a","subject":"b","questions":[],"identifiers":[]}'
     assert derive.parse_answer(recipe, duplicate, BODY) == "answer_malformed"
+
+
+# --- statements/v1 ------------------------------------------------------------
+
+KILN = "The kiln is in hall-B."
+
+
+def _stated(*statements: object) -> dict[str, object]:
+    return {"statements": list(statements)}
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ["x" * rules.MIN_STATEMENT_BYTES],
+        ["x" * rules.MAX_STATEMENT_BYTES],
+        ["\u00e9" * 200],  # 400 bytes in 200 characters
+        [f"statement {n}" for n in range(rules.MAX_STATEMENTS)],
+        ["the kiln \u05d4\u05ea\u200f"],  # a mark mixed-direction text needs
+    ],
+)
+def test_legal_statements_parse_as_stored(statements: list[str]) -> None:
+    stored = canonical_bytes(_stated(*statements))
+    assert parse_statements(stored) == tuple(statements)
+    assert rules.derived_shape_ok("statements/v1", stored)
+    assert rules.derived_length_ok("statements/v1", len(stored))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _stated(),
+        _stated("x" * (rules.MIN_STATEMENT_BYTES - 1)),
+        _stated("x" * (rules.MAX_STATEMENT_BYTES + 1)),
+        _stated("\u00e9" * 201),
+        _stated(*(f"statement {n}" for n in range(rules.MAX_STATEMENTS + 1))),
+        _stated("The kiln is hot.", "the KILN is hot."),
+        _stated("The kiln\nis hot."),
+        _stated("The kiln\x85is hot."),
+        _stated("The \u202dkiln is hot."),
+        _stated("The \u202ekiln is hot."),
+        # Nothing to read: spaces or marks alone.
+        _stated(" " * 8),
+        _stated("\u200b" * 8),
+        _stated("... --- ..."),
+        # Letters by class that show nothing: the Hangul fillers.
+        _stated("\u3164" * 3),
+        _stated("\u115f\u1160\u3164\uffa0"),
+        _stated("The kiln is hot.", 7),
+        _stated(None),
+        {"statements": "The kiln is hot."},
+        {"statements": None},
+        {**_stated("The kiln is hot."), "subject": "the kiln"},
+        {"subject": "the kiln"},
+        {},
+    ],
+    ids=ascii,
+)
+def test_illegal_statements_do_not_parse(value: dict[str, object]) -> None:
+    assert parse_statements(canonical_bytes(value)) is None
+    assert not rules.derived_shape_ok("statements/v1", canonical_bytes(value))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"statements": ["The kiln is hot."]}',  # a space
+        b'{"statements":["The kiln is hot."]}\n',
+        b'{"statements":["The \\u006biln is hot."]}',  # an escape
+        b'{"statements":["The kiln is hot."],"statements":["The kiln is hot."]}',
+        b'{"statements":["The kiln \\ud800 is hot."]}',  # a lone surrogate
+        b'{"statements":["The kiln \xff is hot."]}',
+        b'["The kiln is hot."]',
+        b"{",
+        b"",
+        '{"statements":["The kiln is hot."]}',
+        bytearray(b'{"statements":["The kiln is hot."]}'),
+        None,
+    ],
+    ids=ascii,
+)
+def test_only_the_exact_canonical_bytes_parse(raw: object) -> None:
+    assert parse_statements(raw) is None
+
+
+def test_the_whole_stored_object_is_bounded() -> None:
+    """Quotes are stored escaped, two bytes for one, so sixteen legal
+    statements can pass the total."""
+    quoted = [f"{n:02d}" + '"' * 398 for n in range(rules.MAX_STATEMENTS)]
+    assert all(rules.statement_ok(statement) for statement in quoted)
+    stored = canonical_bytes(_stated(*quoted))
+    assert len(stored) > rules.MAX_STATEMENTS_BYTES
+    assert parse_statements(stored) is None
+    # Exactly at the bound, and one byte past it.
+    for extra, legal in ((0, True), (1, False)):
+        base = quoted[:10]
+        room = rules.MAX_STATEMENTS_BYTES - len(canonical_bytes(_stated(*base, "")))
+        fits = canonical_bytes(_stated(*base, "x" * (room + extra)))
+        assert len(fits) == rules.MAX_STATEMENTS_BYTES + extra
+        assert (parse_statements(fits) is not None) is legal
+        assert rules.derived_length_ok("statements/v1", len(fits)) is legal
+
+
+def test_each_recipe_has_its_own_rule() -> None:
+    descriptor = canonical_bytes(document("the kiln", None, None))
+    statements = canonical_bytes(_stated("The kiln is hot."))
+    assert rules.derived_shape_ok("descriptors/v1", descriptor)
+    assert not rules.derived_shape_ok("descriptors/v1", statements)
+    assert not rules.derived_shape_ok("statements/v1", descriptor)
+    assert not rules.derived_length_ok("descriptors/v1", 2049)
+    assert rules.derived_length_ok("statements/v1", 2049)
+    for unknown in ("made-up/v9", None, ["statements/v1"]):
+        assert not rules.derived_shape_ok(unknown, statements)
+        assert not rules.derived_length_ok(unknown, len(statements))
+    for length in (None, True, "40", 1):
+        assert not rules.derived_length_ok("statements/v1", length)
+
+
+def test_statements_are_never_search_keys() -> None:
+    assert rules.SEARCH_KEY_RECIPES == {"descriptors/v1"}
+    assert rules.DERIVED_RECIPES == {"descriptors/v1", "statements/v1"}
+
+
+def test_a_legal_statements_answer_is_stored_as_canonical_bytes() -> None:
+    answer = _stated("The kiln is in hall-B.", "The kiln is hot.")
+    read = derive.read_statements(answer, KILN)
+    assert read == (canonical_bytes(answer), 0)
+
+
+def test_statements_that_break_a_rule_are_dropped_and_not_counted() -> None:
+    kept = "The kiln is in hall-B."
+    read = derive.read_statements(
+        _stated(
+            "short", "x" * 401, 7, None, "The kiln\tis hot.", "The \u202ekiln is.",
+            "bad \ud800 text", " " * 12, kept, "the kiln is in HALL-B.",
+        ),
+        KILN,
+    )  # fmt: skip
+    assert read == (canonical_bytes(_stated(kept)), 0)
+
+
+def test_a_statement_with_a_key_the_body_lacks_is_dropped_and_counted() -> None:
+    body = "Release v2.0.10 of the kiln, PR 7220001, went out on 2026-12-18."
+    good = [
+        "Release v2.0.10 of the kiln contains PR 7220001.",
+        "Release v2.0.10 went out on 2026-12-18.",
+    ]
+    bad = [
+        "Release v2.0.1 of the kiln went out.",
+        "Release v2.0.10 contains PR 722000.",
+        "Release v2.0.10 went out on 2026-12-17.",
+        "The kiln release is in /srv/kiln now.",
+    ]
+    read = derive.read_statements(
+        _stated(bad[0], good[0], bad[1], bad[1].upper(), bad[2], good[1], bad[3]), body
+    )
+    assert read == (canonical_bytes(_stated(*good)), 4)
+
+
+def test_an_answer_of_blank_statements_is_refused_and_would_not_verify() -> None:
+    # A stored row is permanent and ends the asking for its fact, so an
+    # answer that says nothing must not become one.
+    blank = _stated(" " * 8, "\u200b" * 8, "\u3164" * 3)
+    assert derive.read_statements(blank, KILN) == "answer_empty"
+    assert not rules.derived_shape_ok("statements/v1", canonical_bytes(blank))
+
+
+def test_statements_are_cut_to_the_cap_after_the_other_drops() -> None:
+    absent = [f"The kiln has part absent-{n}." for n in range(5)]
+    plain = [f"The kiln has {'very ' * n}hot walls." for n in range(20)]
+    read = derive.read_statements(_stated(*absent, *plain), KILN)
+    assert read == (canonical_bytes(_stated(*plain[: rules.MAX_STATEMENTS])), 5)
+
+
+def test_the_last_statements_go_while_the_whole_is_too_large() -> None:
+    quoted = [f"{n:02d}" + '"' * 398 for n in range(rules.MAX_STATEMENTS)]
+    read = derive.read_statements(_stated(*quoted), KILN)
+    assert isinstance(read, tuple)
+    parsed = parse_statements(read[0])
+    assert parsed is not None and read[1] == 0
+    assert parsed == tuple(quoted[: len(parsed)])
+    more = canonical_bytes(_stated(*quoted[: len(parsed) + 1]))
+    assert len(read[0]) <= rules.MAX_STATEMENTS_BYTES < len(more)
+
+
+@pytest.mark.parametrize(
+    "statements", [(), ("short",), ("The kiln is version 9.9.9.",)]
+)
+def test_an_answer_with_no_statement_left_is_refused(
+    statements: tuple[str, ...],
+) -> None:
+    assert derive.read_statements(_stated(*statements), KILN) == "answer_empty"
+
+
+def test_a_secret_in_a_kept_statement_refuses_the_answer() -> None:
+    answer = _stated("The kiln is hot.", f"The kiln key is {SECRET} today.")
+    body = f"{KILN} Its key is {SECRET} today."
+    assert derive.read_statements(answer, body) == "answer_secret"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        [],
+        "text",
+        None,
+        {},
+        {"statements": "The kiln is hot."},
+        {"statements": None},
+        {**_stated("The kiln is hot."), "note": "x"},
+        _answer(),
+    ],
+)
+def test_anything_but_the_statements_object_is_refused(answer: object) -> None:
+    assert derive.read_statements(answer, KILN) == "answer_shape"
+
+
+def test_the_statements_request_names_its_schema_and_cap() -> None:
+    payload: Any = derive.request_payload(derive.STATEMENTS_V1, "m", "BODY")
+    assert payload["max_tokens"] == 8192
+    assert payload["response_format"]["json_schema"] == {
+        "name": "statements_v1",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "statements": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["statements"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def test_the_statements_prompt_asks_for_few_and_keeps_open_items_open() -> None:
+    payload: Any = derive.request_payload(derive.STATEMENTS_V1, "m", "BODY")
+    [system, user] = payload["messages"]
+    assert user == {"role": "user", "content": "BODY"}
+    assert system["role"] == "system"
+    assert (
+        "Write as few statements as carry everything of substance: usually "
+        "three to six, never more than 16." in system["content"]
+    )
+    assert (
+        "Keep each status as the note gives it (open, proposed, planned, pending, "
+        "not done, done), a later change of status included, and never conclude "
+        "from a plan that something was done." in system["content"]
+    )
 
 
 def test_the_request_sends_the_body_only_as_the_user_message() -> None:
@@ -1237,3 +1493,16 @@ def test_tls_checks_the_configured_name_not_the_resolved_address(
     assert (answers[0].code, answers[0].sent) == (None, True)
     assert answers[0].content is not None
     assert (answers[1].code, answers[1].sent) == ("provider_unavailable", False)
+
+
+def test_the_blank_letters_are_every_letter_unicode_calls_ignorable() -> None:
+    # Default_Ignorable_Code_Point is not in unicodedata; its letters are the
+    # four Hangul fillers. This pins that no other code point is both
+    # alphanumeric and without a name a reader would see as text: every
+    # alphanumeric code point named a FILLER is in the set.
+    fillers = {
+        chr(point)
+        for point in range(sys.maxunicode + 1)
+        if chr(point).isalnum() and "FILLER" in unicodedata.name(chr(point), "")
+    }
+    assert fillers == rules._BLANK_LETTERS

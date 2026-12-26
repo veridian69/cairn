@@ -503,7 +503,10 @@ AUDITED_READ_TOOL_NAMES = frozenset({"recall", "recall-page", "evidence-window"}
 # Keep compact MCP guidance separate from the published REST summaries.
 MCP_DESCRIPTIONS = {
     "remember": (
-        "Save candidate claims, one self-contained fact per item. Save only facts "
+        "Save candidate claims, one fact per item: one or two sentences on one "
+        "subject that a reader with no other context understands, with the subject "
+        "named in full, dates written out and the words a later question would "
+        "use. Split longer text into several items. Save only facts "
         "the user stated. Supply real source excerpts for conversation saves. "
         "Omit evidence_payload when exact evidence (Attic) is disabled. "
         "Never invent evidence. "
@@ -514,7 +517,8 @@ MCP_DESCRIPTIONS = {
         "To replace a fact, keep still-valid details and add only what the user "
         "stated; an old end does not carry over. Put supersedes, with "
         "IDs of live facts read at this scope, and supersede_reason inside the new "
-        "fact, to save and correct atomically under correct's rules."
+        "fact, to save and correct atomically under correct's rules. If the "
+        "replacement is several items, name each old ID in one of them only."
     ),
     "recall": (
         "Get ranked candidates. Phrase query as the expected statement, keeping "

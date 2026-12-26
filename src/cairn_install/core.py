@@ -547,6 +547,7 @@ class Context:
         stdin_path: Path | None = None,
         allowed: tuple[int, ...] = (0,),
         finish_seconds: float = 0,
+        pass_fds: tuple[int, ...] = (),
     ) -> str:
         """Run a bounded command, optionally streaming protected file input.
 
@@ -556,7 +557,8 @@ class Context:
 
         stdout_limit applies only to stdout_path; stderr and returned stdout
         retain MAX_OUTPUT. stdin_path streams an owned regular file without
-        symlinks, requires private=True and is exclusive with stdin_data.
+        symlinks, requires private=True and is exclusive with stdin_data. The
+        command inherits the descriptors in pass_fds.
         """
         if (stdin_data is not None or stdin_path is not None) and not private:
             raise InstallError("Command stdin requires private output")
@@ -678,6 +680,7 @@ class Context:
                             stdout=capture_fd if capture_fd is not None else out,
                             stderr=err,
                             start_new_session=True,
+                            pass_fds=pass_fds,
                         )
                     if cancelled:
                         raise KeyboardInterrupt
@@ -955,6 +958,7 @@ def open_context(
     inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
     check_record: Callable[[Context], None] | None = None,
     purpose: Purpose | None = None,
+    save: bool = True,
 ) -> Context:
     """check, if given, runs with the state root locked exclusively, so no
     other installer records or deletes an installation before this one's
@@ -963,7 +967,10 @@ def open_context(
     inspect_record reports on locked state before mode and store validation.
     check_record runs under the instance lock before preparing the instance
     directory or saving state. Every command names its purpose, which selects
-    the recorded fields that must be readable (record.py)."""
+    the recorded fields that must be readable (record.py). save=False only
+    locks and reads: a record an operator repaired by hand, or another release
+    reads next, keeps its bytes. Use it with require_existing, so that an
+    unfinished blitz is refused before its directory is made again."""
     with state_root_guard(state_root, exclusive=check is not None):
         if check is not None:
             check()
@@ -975,6 +982,7 @@ def open_context(
             inspect_record=inspect_record,
             check_record=check_record,
             purpose=purpose,
+            save=save,
         )
 
 
@@ -1124,6 +1132,7 @@ def _open_context_locked(
     inspect_record: Callable[[Mapping[str, Any]], None] | None = None,
     check_record: Callable[[Context], None] | None = None,
     purpose: Purpose | None = None,
+    save: bool = True,
 ) -> Context:
     from . import record
 
@@ -1245,8 +1254,9 @@ def _open_context_locked(
         ctx = Context(directory, state, lock, prepare_root=False)
         if check_record is not None:
             check_record(ctx)
-        secure_directory(ctx.root, private=True)
-        ctx.save()
+        if save:
+            secure_directory(ctx.root, private=True)
+            ctx.save()
         return ctx
     except BaseException:
         os.close(lock)

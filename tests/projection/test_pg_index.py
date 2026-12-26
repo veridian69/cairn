@@ -45,16 +45,18 @@ import pytest
 from support.tamper import connect as pg_connect
 
 import cairn.authority.memory as memory_module
+import cairn.authority.retrieval as retrieval
 import cairn.projection.embedding as embedding_module
 import cairn.projection.pg_index as pg_index
 from cairn.authority import descriptor_cache, recall_pipeline, semantic_ranking
 from cairn.authority.gate import Actor
 from cairn.authority.housekeeping import suggest
-from cairn.authority.housekeeping_types import Suggest
+from cairn.authority.housekeeping_types import Suggest, SuggestionResult
 from cairn.authority.lexical import overlap
 from cairn.authority.memory import CairnMemory
 from cairn.authority.memory_page_types import (
     PagedMemoryFact,
+    RecallContinue,
     RecallPage,
     RecallPageResult,
 )
@@ -71,7 +73,12 @@ from cairn.catalogue.audit import (
     ScopeSegment,
     TrustClass,
 )
-from cairn.catalogue.descriptors import canonical_bytes, document, parse_stored
+from cairn.catalogue.descriptors import (
+    canonical_bytes,
+    document,
+    parse_stored,
+    statements_bytes,
+)
 from cairn.catalogue.pg_migration import initialise_instance
 from cairn.catalogue.pg_statements import load_document
 from cairn.catalogue.postgres_store import SEARCH_PATH, PostgresStore
@@ -136,6 +143,7 @@ from cairn.projection.semantic_evidence import (
     GRADE_LIMIT,
     PG_RECALL_SEARCH_POLICY,
     SEARCH_POLICY,
+    STATEMENT_DEPTH,
     FactGrade,
     PartitionGrades,
     SemanticEvidence,
@@ -2347,7 +2355,8 @@ def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order
 ) -> None:
     """Descriptors on the read side, over admitted facts only: ``crowd``
     excluded facts whose descriptor words and identifiers beat every
-    readable fact's, and whose question rows are nearer the query, leave
+    readable fact's, and whose question and statement rows are nearer the
+    query, leave
     recall, recall-page, suggest, their counters and the audit exactly as
     they are without them. Descriptors are read for the allowed set alone,
     so the joined words statistics cannot see an excluded fact; question
@@ -2444,6 +2453,11 @@ def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order
             world, fact, "descriptors/v1", "orbital satellite orbital",
             ("Where is the orbital satellite?",), ("orbital-7",),
         )  # fmt: skip
+        world.admin(
+            "INSERT INTO fact_question (fact_id, source, ordinal, space, identity, "
+            "fingerprint, embedding) VALUES (?, 'statements/v1', 0, ?, ?, ?, ?::vector)",
+            str(fact), index.space, index.question_identity, "f" * 64, literal(E0),
+        )  # fmt: skip
         excluded.append(fact)
     crowded, crowded_audit = answers()
     assert crowded == alone
@@ -2476,7 +2490,7 @@ def test_excluded_descriptors_and_question_grades_move_no_visible_score_or_order
     assert all(
         w.tables == {"fact_descriptors", "fact_derived_descriptors"} for w in watched
     )
-    assert values and set(values) == readable_ids
+    assert set(values) == readable_ids | descriptor_rules.SEARCH_KEY_RECIPES
     # Every readable fact's author row and readable[2]'s derived row; no
     # row of an excluded fact, of either table.
     assert sorted(fetched) == sorted([*readable_ids, str(readable[2])])
@@ -2649,7 +2663,7 @@ def test_a_source_repeating_another_adds_no_descriptor_text(
     differs does count, so the comparison can tell."""
     monkeypatch.setattr(
         descriptor_rules,
-        "DERIVED_RECIPES",
+        "SEARCH_KEY_RECIPES",
         frozenset({"descriptors/v1", "descriptors/v2"}),
     )
     index = _fixed(world)
@@ -2710,13 +2724,11 @@ def test_ranking_reads_derived_rows_of_known_recipes_only(
             for q in ("orbital", "orbital satellite", "orbital-7")
         ])  # fmt: skip
 
-    class EveryRecipe:
-        def __contains__(self, _: object) -> bool:
-            return True
+    every = frozenset({"descriptors/v1", "made-up/v9"})
 
     def reading_every_recipe() -> str:
         with monkeypatch.context() as patch:
-            patch.setattr(descriptor_rules, "DERIVED_RECIPES", EveryRecipe())
+            patch.setattr(descriptor_rules, "SEARCH_KEY_RECIPES", every)
             return answers()
 
     bare = answers()
@@ -2733,6 +2745,83 @@ def test_ranking_reads_derived_rows_of_known_recipes_only(
     )  # fmt: skip
     assert answers() == known
     assert reading_every_recipe() != known
+
+
+def test_ranking_reads_nothing_of_a_statements_row(
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Statements that hold every query word and identifier move no answer:
+    order, scores, lists and policy are those of a store without them, for a
+    fact with no descriptor and for one with an author and a derived one. The
+    read, watched at the connection, binds the search-key recipes and no
+    other, so the database returns no statements row. The same words in a
+    ``descriptors/v1`` row do move the answers, so the comparison can tell."""
+    index = _fixed(world)
+    facts = []
+    for n, body in enumerate(
+        ("first plain body", "second plain body", "orbital satellite notes")
+    ):
+        fact = world.fact(body)
+        world.rows(index, fact, body, NEAR, pooled=_unit(0.3 + n / 10))
+        facts.append(fact)
+    _described_with_rows(
+        world, index, facts[1], "orbital note", ("Which orbital note?",), _unit(0.5)
+    )
+    _derived_row(world, facts[1], "descriptors/v1", "a kiln", (), ("kiln-7",))
+    memory = CairnMemory(
+        world.store, world.transactions(), lambda: NOW, uuid4, SecretScreen(),
+        semantic_evidence=index,
+    )  # fmt: skip
+    cid = UUID(int=544, version=4)
+    reads: list[tuple[list[str], list[str]]] = []
+    real_keys = memory_module._search_keys
+
+    def keys(connection: Any, allowed: frozenset[UUID], namespace: str) -> Any:
+        bound: list[str] = []
+        fetched: list[str] = []
+        reads.append((bound, fetched))
+        return real_keys(_WatchedRead(connection, bound, fetched), allowed, namespace)
+
+    monkeypatch.setattr(memory_module, "_search_keys", keys)
+
+    def answers() -> str:
+        found = [
+            memory.recall(
+                recall_actor,
+                Recall(Scope(REALM, ()), query, relevant_only=relevant_only),
+                correlation_id=cid,
+            )
+            for query in ("orbital satellite", "orbital-7", "kiln-7", "zeppelin")
+            for relevant_only in (True, False)
+        ]
+        assert all(isinstance(result, RecallResult) for result in found)
+        return repr(found)
+
+    without = answers()
+    for fact in facts[:2]:
+        world.admin(
+            "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, "
+            "descriptor, recorded_at) VALUES (?, 'statements/v1', ?, ?, ?)",
+            str(fact), str(uuid4()),
+            statements_bytes([
+                "The orbital satellite orbital-7 is a zeppelin.",
+                "The kiln-7 orbital satellite is a zeppelin.",
+            ]),
+            AT,
+        )  # fmt: skip
+    reads.clear()
+    assert answers() == without
+    assert reads
+    for bound, fetched in reads:
+        assert set(bound) == {str(fact) for fact in facts} | {"descriptors/v1"}
+        # Its author's row and its descriptors/v1 row; no statements row, of
+        # it or of the fact that has nothing else.
+        assert fetched == [str(facts[1])] * 2
+    _derived_row(
+        world, facts[0], "descriptors/v1", "orbital satellite zeppelin", (),
+        ("orbital-7",),
+    )  # fmt: skip
+    assert answers() != without
 
 
 def test_without_an_admitted_set_the_index_fails_closed(world: World) -> None:
@@ -6242,7 +6331,7 @@ def test_stale_or_damaged_question_rows_are_replaced_and_the_body_reused(
 def _failing_question_writes(
     monkeypatch: pytest.MonkeyPatch, index: PostgresIndex, mode: str
 ) -> list[bool]:
-    """``_failing_writes`` for the question write, whose arguments are three."""
+    """``_failing_writes`` for the question write, whose arguments are four."""
     real = index._replace_questions
     armed = [True]
 
@@ -6765,6 +6854,1001 @@ def test_derived_descriptors_get_no_question_rows_and_are_not_owed_any(
     assert index.project(state(derived_only, "The kiln is hot.")) == FactProjected()
     assert index.project(state(both, KILN)) == FactProjected()
     assert pair.projection.calls == calls
+
+
+# --- Statement vectors: the questions' code over another source ---------------
+
+STATEMENTS = ("The kiln stands in hall B.", "Hall B holds the only kiln.")
+
+
+def _state_facts(
+    world: World, fact: UUID, statements: tuple[str, ...] = STATEMENTS
+) -> None:
+    """The fact's ``statements/v1`` row, written past the operator pass."""
+    world.admin(
+        "INSERT INTO fact_derived_descriptors (fact_id, recipe, principal_id, "
+        "descriptor, recorded_at) VALUES (?, 'statements/v1', ?, ?, ?)",
+        str(fact), str(uuid4()), statements_bytes(statements), AT,
+    )  # fmt: skip
+
+
+def _stated(world: World, body: str = KILN) -> UUID:
+    fact = world.fact(body)
+    _state_facts(world, fact)
+    return fact
+
+
+def _stating(world: World, **options: Any) -> tuple[PostgresIndex, Pair, Recording]:
+    """An index with statement vectors on, question vectors as given."""
+    pair = Pair()
+    recording = Recording(world.store, world.gate)
+    index = world.index(pair, store=recording, statement_vectors=True, **options)
+    return index, pair, recording
+
+
+def _of(rows: list[tuple[Any, ...]], source: str) -> list[tuple[Any, ...]]:
+    return [row for row in rows if row[1] == source]
+
+
+def test_statement_rows_are_written_with_the_setting_on_alone(world: World) -> None:
+    """One row per statement, source 'statements/v1', ordinals in the row's
+    order, each embedded as a document as it is stored, in one request, under
+    the questions' identity. The author's questions of the same fact are
+    neither read nor embedded, and a fact without statements gets no row.
+    With the setting off no statement is read or embedded."""
+    index, pair, recording = _stating(world)
+    off_pair, off_recording = Pair(), Recording(world.store, world.gate)
+    off = world.index(off_pair, store=off_recording)
+    assert off.identity == index.identity
+    assert off.question_identity == index.question_identity
+    fact, plain = _described(world), world.fact("The kiln is hot.")
+    _state_facts(world, fact)
+    assert off.project(state(fact, KILN)) == FactProjected()
+    assert off.coverage_audit(key()).defective == frozenset()
+    assert off_pair.projection.calls == 2 and _asked(world) == []
+    assert not any("fact_derived" in sql for sql, _ in off_recording.queried)
+    assert not any("fact_question" in sql for sql, _ in off_recording.queried)
+    assert index.project(state(fact, KILN)) == FactProjected()
+    assert index.project(state(plain, "The kiln is hot.")) == FactProjected()
+    assert pair.projection.calls == 1 + 2  # statements, the plain body
+    assert pair.projection.texts[:2] == list(STATEMENTS)
+    fingerprint = question_fingerprint(
+        index.question_representation_sha256, "statements/v1", STATEMENTS
+    )
+    assert [row[:6] for row in _asked(world)] == [
+        (
+            str(fact), "statements/v1", n, index.space, index.question_identity,
+            fingerprint,
+        )
+        for n in range(2)
+    ]  # fmt: skip
+    for ordinal, text in enumerate(STATEMENTS):
+        stored = vector_text(quantize_unit(deterministic_vector(text), DIM), unit=True)
+        assert world.admin(
+            "SELECT count(*) FROM fact_question WHERE fact_id = ? AND ordinal = ? "
+            "AND embedding = ?::vector",
+            str(fact), ordinal, stored,
+        ) == [(1,)]  # fmt: skip
+    assert index.coverage_audit(key()).defective == frozenset()
+    assert not any("fact_descriptors" in sql for sql, _ in recording.queried)
+
+
+def test_the_largest_statements_row_is_one_request(world: World) -> None:
+    index, pair, _ = _stating(world)
+    fact = world.fact(KILN)
+    statements = tuple(f"{n:02} ".ljust(400, "s") for n in range(16))
+    _state_facts(world, fact, statements)
+    assert index.project(state(fact, KILN)) == FactProjected()
+    assert pair.projection.calls == 2 + 1  # body, statements
+    assert pair.projection.texts[-16:] == list(statements)
+    assert [row[2] for row in _asked(world)] == list(range(16))
+
+
+def test_statements_that_appear_are_embedded_without_the_body(world: World) -> None:
+    """A statements row is only ever inserted, so a fact projected before it
+    is owed the statements alone: one request, one write, the body rows as
+    they were; and nothing the next time."""
+    index, pair, recording = _stating(world)
+    fact = world.fact(KILN)
+    assert index.project(state(fact, KILN)) == FactProjected()
+    assert index.coverage_audit(key()).defective == frozenset()
+    body, calls, writes = world.held(fact), pair.projection.calls, recording.writes
+    _state_facts(world, fact)
+    assert index.coverage_audit(key()).defective == {str(fact)}
+    for _ in range(2):
+        assert index.project(state(fact, KILN)) == FactProjected()
+        assert pair.projection.calls == calls + 1
+        assert recording.writes == writes + 1
+    assert pair.projection.texts[-2:] == list(STATEMENTS)
+    assert world.held(fact) == body and len(_asked(world)) == 2
+    assert index.coverage_audit(key()).defective == frozenset()
+
+
+STATEMENT_DAMAGE = {
+    name: sql for name, sql in QUESTION_DAMAGE.items() if name != "questions_changed"
+} | {
+    "statements_changed": "UPDATE fact_derived_descriptors SET descriptor = "
+    + "'\\x"
+    + statements_bytes(("The kiln moved to hall C.",)).hex()
+    + "'::bytea WHERE fact_id = ?",
+}
+
+
+@pytest.mark.parametrize("change", [*STATEMENT_DAMAGE, "recipe"])
+def test_stale_or_damaged_statement_rows_are_replaced_and_the_body_reused(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """As for the questions: each departure is defective under the audit and
+    replaced by one request and one write, another embedding identity of the
+    questions included, and the body is never embedded again."""
+    first, _, _ = _stating(world)
+    fact = _stated(world)
+    assert first.project(state(fact, KILN)) == FactProjected()
+    body = world.held(fact)
+    if change == "recipe":
+        _next_recipe(monkeypatch)
+    else:
+        world.admin(STATEMENT_DAMAGE[change], str(fact))
+    index, pair, recording = _stating(world)
+    assert index.identity == first.identity
+    assert index.coverage_audit(key()).defective == {str(fact)}
+    writes = recording.writes
+    assert index.project(state(fact, KILN)) == FactProjected()
+    said = (
+        ("The kiln moved to hall C.",) if change == "statements_changed" else STATEMENTS
+    )
+    assert pair.projection.calls == 1 and pair.projection.texts == list(said)
+    assert recording.writes == writes + 1
+    assert world.held(fact) == body
+    rows = _asked(world)
+    assert [row[1:3] for row in rows] == [
+        ("statements/v1", n) for n in range(len(said))
+    ]
+    assert {row[4] for row in rows} == {index.question_identity}
+    assert index.coverage_audit(key()).defective == frozenset()
+
+
+def test_both_sources_coexist_and_leave_each_other_alone(world: World) -> None:
+    """With both settings on, a fact with questions and statements holds the
+    rows of each, one request a source, the author's exactly as question
+    vectors alone write them. Damage to one source's rows is repaired
+    without the other's being embedded or rewritten."""
+    alone, alone_pair, _ = _questioned(world)
+    fact = _described(world)
+    _state_facts(world, fact)
+    assert alone.project(state(fact, KILN)) == FactProjected()
+    authored, calls = _asked(world), alone_pair.projection.calls
+    assert [row[1] for row in authored] == ["author"] * 2
+    texts = list(alone_pair.projection.texts)
+    alone.clear(None)
+    both, pair, _ = _stating(world, question_vectors=True)
+    assert both.project(state(fact, KILN)) == FactProjected()
+    assert pair.projection.calls == calls + 1
+    assert pair.projection.texts == [*texts, *STATEMENTS]
+    rows = _asked(world)
+    assert _of(rows, "author") == authored
+    assert len(_of(rows, "statements/v1")) == 2 and len(rows) == 4
+    assert both.coverage_audit(key()).defective == frozenset()
+    for source, said in (
+        ("author", [q.replace("\n", " ") for q in QUESTIONS]),
+        ("statements/v1", list(STATEMENTS)),
+    ):
+        world.admin("DELETE FROM fact_question WHERE source = ?", source)
+        assert both.coverage_audit(key()).defective == {str(fact)}
+        calls = pair.projection.calls
+        assert both.project(state(fact, KILN)) == FactProjected()
+        assert pair.projection.calls == calls + 1
+        assert pair.projection.texts[-2:] == said
+        assert _asked(world) == rows
+
+
+def test_a_failed_statement_embedding_keeps_the_body_and_the_questions(
+    world: World,
+) -> None:
+    """The provider refuses the statements, which come last: the body and
+    question rows stay committed, no statement row is written, the outbox
+    row is kept with the closed code, and the retry embeds the statements
+    alone."""
+    index, pair, _ = _stating(world, question_vectors=True)
+    pair.projection.fail = STATEMENTS[1]
+    pair.projection.fault = "content"
+    fact = _described(world)
+    _state_facts(world, fact)
+    assert index.project(state(fact, KILN)) == ProjectionFailed(
+        "embedding_unavailable", "content"
+    )
+    world.enqueue(fact)
+    assert deliver(world, index).failed == 1
+    assert world.outbox() == [(str(fact), 1, "embedding_unavailable")]
+    body, authored = world.held(fact), _asked(world)
+    assert body[0] != () and [row[1] for row in authored] == ["author"] * 2
+    pair.projection.fail = None
+    calls = pair.projection.calls
+    assert deliver(world, index).delivered == 1 and world.outbox() == []
+    assert pair.projection.calls == calls + 1
+    assert pair.projection.texts[-2:] == list(STATEMENTS)
+    assert world.held(fact) == body and _of(_asked(world), "author") == authored
+    assert len(_asked(world)) == 4
+
+
+@pytest.mark.parametrize("row", ["absent", "unparsable", "another recipe's"])
+def test_a_fact_without_readable_statements_has_no_statement_rows(
+    world: World, row: str
+) -> None:
+    """No row, a row that does not parse (damage met while serving: a start
+    refuses the store) or a descriptor of another recipe: the projection
+    embeds the body, nothing in it fails and no statement row is written. Rows left from before are defective and go
+    without a request; with the setting off they are left and not judged."""
+    index, pair, _ = _stating(world)
+    fact, stale = world.fact(KILN), _stated(world, "The kiln is hot.")
+    assert index.project(state(stale, "The kiln is hot.")) == FactProjected()
+    assert len(_asked(world, stale)) == 2
+    for one in (fact, stale):
+        world.admin("DELETE FROM fact_derived_descriptors WHERE fact_id = ?", str(one))
+        if row == "unparsable":
+            _state_facts(world, one)
+            world.admin(
+                "UPDATE fact_derived_descriptors SET descriptor = ? WHERE fact_id = ?",
+                b'{"statements":[]}', str(one),
+            )  # fmt: skip
+        elif row == "another recipe's":
+            _derived_row(world, one, "descriptors/v1", "the kiln", QUESTIONS[:1])
+    calls = pair.projection.calls
+    assert index.project(state(fact, KILN)) == FactProjected()
+    assert pair.projection.calls == calls + 2  # the body alone
+    assert world.held(fact)[0] != () and _asked(world, fact) == []
+    off = world.index()
+    assert off.coverage_audit(key()).defective == frozenset()
+    assert off.project(state(stale, "The kiln is hot.")) == FactProjected()
+    assert len(_asked(world, stale)) == 2
+    assert index.coverage_audit(key()).defective == {str(stale)}
+    calls = pair.projection.calls
+    assert index.project(state(stale, "The kiln is hot.")) == FactProjected()
+    assert pair.projection.calls == calls and _asked(world) == []
+    assert index.coverage_audit(key()).defective == frozenset()
+
+
+def test_switching_statement_vectors_off_keeps_the_rows_for_later(
+    world: World,
+) -> None:
+    index, _, _ = _stating(world)
+    fact = _stated(world)
+    assert index.project(state(fact, KILN)) == FactProjected()
+    rows = _asked(world)
+    off, off_pair, _ = _questioned(world)  # question vectors on, statements off
+    assert off.coverage_audit(key()).defective == frozenset()
+    assert off.project(state(fact, KILN)) == FactProjected()
+    assert off_pair.projection.calls == 0 and _asked(world) == rows
+    again, again_pair, again_recording = _stating(world)
+    assert again.project(state(fact, KILN)) == FactProjected()
+    assert (again_pair.projection.calls, again_recording.writes) == (0, 0)
+    assert _asked(world) == rows
+
+
+def test_repair_queues_the_facts_owed_statement_rows_within_the_cap(
+    world: World,
+) -> None:
+    """Every body is whole when statement vectors are switched on: over the
+    cap the start-up pass queues nothing and says how many are owed;
+    uncapped, ``repair-index``'s pass queues those facts alone, and delivery
+    embeds their statements alone."""
+    off = world.index()
+    bodies = {world.fact(f"Fact {n}."): f"Fact {n}." for n in range(4)}
+    plain, *owed = bodies
+    for fact, body in bodies.items():
+        assert off.project(state(fact, body)) == FactProjected()
+    for fact in owed:
+        _state_facts(world, fact)
+    on, pair, _ = _stating(world)
+    capped = repair_index(world.transactions(), on, uuid_factory=uuid4, cap=2)
+    assert (capped.over_cap, capped.targets, capped.enqueued) == (True, 3, 0)
+    assert world.outbox() == []
+    report = repair_index(world.transactions(), on, uuid_factory=uuid4, cap=None)
+    assert report.enqueued == 3
+    assert {row[0] for row in world.outbox()} == {str(fact) for fact in owed}
+    assert deliver(world, on).delivered == 3 and pair.projection.calls == 3
+    assert set(pair.projection.texts) == set(STATEMENTS)
+    assert len(_asked(world)) == 6 and _asked(world, plain) == []
+    again = repair_index(world.transactions(), on, uuid_factory=uuid4, cap=None)
+    assert again.targets == 0
+
+
+def test_a_rebuild_embeds_the_statements_again(world: World) -> None:
+    index, pair, _ = _stating(world, question_vectors=True)
+    fact = _described(world)
+    _state_facts(world, fact)
+    assert index.project(state(fact, KILN)) == FactProjected()
+    rows, calls = _asked(world), pair.projection.calls
+    stage_rebuild(
+        cast(CatalogueStore, world.store), world.transactions(), index,
+        uuid_factory=uuid4,
+    )  # fmt: skip
+    assert _asked(world) == [] and len(world.outbox()) == 1
+    assert deliver(world, index).delivered == 1
+    assert pair.projection.calls == 2 * calls and _asked(world) == rows
+
+
+def test_recall_is_the_same_with_and_without_statement_rows(
+    world: World, recall_actor: Actor
+) -> None:
+    """With the setting off nothing reads the statement rows: a recall whose
+    query is one of the statements, word for word, answers byte for byte the
+    same with the rows present and with them gone, says nothing of statements
+    in its policy, and reads the table in neither case."""
+    writer, _, _ = _stating(world)
+    for body in ("The kiln is in hall B.", "The oven is in hall C.", "Kilns are hot."):
+        assert writer.project(state(_stated(world, body), body)) == FactProjected()
+    assert len(_asked(world)) == 6
+    recording, memory = _recording_memory(world, world.index())
+    correlation = uuid4()
+
+    def recalled() -> str:
+        answer = memory.recall(
+            recall_actor,
+            Recall(Scope(REALM, ()), STATEMENTS[0], relevant_only=True),
+            correlation_id=correlation,
+        )
+        assert isinstance(answer, RecallResult) and answer.hits
+        assert not answer.semantic_degraded  # body vectors were read
+        assert "body vectors (pooled cosine, depth 256)" in answer.policy
+        return repr(answer)
+
+    present = recalled()
+    world.admin("DELETE FROM fact_question")
+    assert recalled() == present
+    assert any("fact_state" in sql for sql, _ in recording.queried)
+    assert not any("fact_question" in sql for sql, _ in recording.queried)
+
+
+# --- Ranking by statement vectors ---------------------------------------------
+
+_STATED_POLICY = (
+    "body vectors (pooled cosine, the best 512 raised half-way to their best "
+    "statement, depth 256)"
+)
+_STATED_SCORING = "FROM fact_question q WHERE q.source = ?"
+
+
+def _ranked_by_statements(world: World, on: bool = True) -> PostgresIndex:
+    """An index whose every query embeds as E0, statement vectors as given."""
+    return world.index(Pair(query=Stub(lambda text: E0)), statement_vectors=on)
+
+
+def _statement_rows(
+    world: World,
+    index: PostgresIndex,
+    fact: UUID,
+    *vectors: list[float],
+    source: str = "statements/v1",
+    space: str | None = None,
+    identity: str | None = None,
+) -> None:
+    """Question rows written past the index, for constructed vectors."""
+    for ordinal, vector in enumerate(vectors):
+        world.admin(
+            "INSERT INTO fact_question (fact_id, source, ordinal, space, identity, "
+            "fingerprint, embedding) VALUES (?, ?, ?, ?, ?, ?, ?::vector)",
+            str(fact), source, ordinal, space or index.space,
+            identity or index.question_identity, "a" * 64, literal(vector),
+        )  # fmt: skip
+
+
+def _cosine(grade: float) -> list[float]:
+    """A unit vector whose grade against E0 is ``grade``."""
+    return _unit(2 * grade - 1)
+
+
+def _pooled_facts(world: World, index: PostgresIndex, *grades: float) -> list[UUID]:
+    """One fact per pooled grade, without a usable chunk or a query word."""
+    facts = []
+    for grade in grades:
+        body = f"pooled {world.numbered}"
+        fact = world.fact(body)
+        world.rows(index, fact, body, ZERO, pooled=_cosine(grade))
+        facts.append(fact)
+    return facts
+
+
+def _recalled(
+    world: World, actor: Actor, index: PostgresIndex, **options: Any
+) -> RecallResult:
+    _, memory = _recording_memory(world, index)
+    options = {"relevant_only": False, "budget": 1_048_576} | options
+    result = memory.recall(
+        actor,
+        Recall(Scope(REALM, ()), "orbital", **options),
+        correlation_id=UUID(int=77, version=4),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    return result
+
+
+def _shown_scores(result: RecallResult) -> list[tuple[UUID, float]]:
+    return [(hit.fact.fact_id, hit.relevance_score) for hit in result.hits]
+
+
+def _pooled_grades(index: PostgresIndex) -> dict[UUID, float]:
+    evidence = index.search_with_evidence("orbital", 256, (key(),), everyone())
+    return {grade.fact_id: grade.score for grade in evidence.pooled}
+
+
+def test_a_better_statement_raises_its_facts_grade_half_way(
+    world: World, recall_actor: Actor
+) -> None:
+    """Pooled grades 0.8, 0.7 and 0.5. The second fact's best statement
+    grades 1.0, so it ranks at 0.7 + (1.0 - 0.7) / 2 = 0.85, above 0.8. Each
+    vector score is the grade less the floor over the best less the floor,
+    and vectors alone score here. The answer is the same each time."""
+    on, off = _ranked_by_statements(world), _ranked_by_statements(world, on=False)
+    first, second, last = _pooled_facts(world, on, 0.8, 0.7, 0.5)
+    _statement_rows(world, on, second, _cosine(0.6), E0, _cosine(0.9))
+    assert _pooled_grades(on) == pytest.approx({first: 0.8, second: 0.85, last: 0.5})
+    assert _pooled_grades(off) == pytest.approx({first: 0.8, second: 0.7, last: 0.5})
+    plain, raised = (_recalled(world, recall_actor, index) for index in (off, on))
+    assert _shown_scores(plain) == [
+        (first, 1.0),
+        (second, pytest.approx(0.2 / 0.3, abs=2e-6)),
+        (last, 0.0),
+    ]
+    assert _shown_scores(raised) == [
+        (second, 1.0),
+        (first, pytest.approx(0.3 / 0.35, abs=2e-6)),
+        (last, 0.0),
+    ]
+    assert _STATED_POLICY in raised.policy
+    assert "body vectors (pooled cosine, depth 256)" in plain.policy
+    for _ in range(3):
+        assert repr(_recalled(world, recall_actor, on)) == repr(raised)
+
+
+def test_a_statement_no_better_than_the_body_changes_nothing(
+    world: World, recall_actor: Actor
+) -> None:
+    """A better statement in the same store then does."""
+    on = _ranked_by_statements(world)
+    first, second, last = _pooled_facts(world, on, 0.8, 0.7, 0.5)
+    without, grades = repr(_recalled(world, recall_actor, on)), _pooled_grades(on)
+    _statement_rows(world, on, first, _cosine(0.75), _cosine(0.1))
+    _statement_rows(world, on, second, _cosine(0.7))
+    assert _pooled_grades(on) == grades
+    assert repr(_recalled(world, recall_actor, on)) == without
+    _statement_rows(world, on, last, E0)
+    assert _pooled_grades(on) == pytest.approx({**grades, last: 0.75})
+    assert repr(_recalled(world, recall_actor, on)) != without
+
+
+def test_the_cut_to_256_is_made_over_the_raised_grades(
+    world: World, recall_actor: Actor
+) -> None:
+    """257 facts, all within the 512. By its pooled grade ``outside`` is last,
+    so it is no member; its statement takes it into the 256 and the fact then
+    last goes.
+    With ``relevant_only`` membership alone admits any of them."""
+    on, off = _ranked_by_statements(world), _ranked_by_statements(world, on=False)
+    displaced, *inside = _pooled_facts(
+        world, on, *(0.6 + n / 1000 for n in range(GRADE_LIMIT))
+    )
+    (outside,) = _pooled_facts(world, on, 0.55)
+    _statement_rows(world, on, outside, _cosine(0.75))  # raised to 0.65
+    for index, absent in ((off, outside), (on, displaced)):
+        members = {displaced, outside, *inside} - {absent}
+        evidence = index.search_with_evidence("orbital", 256, (key(),), everyone())
+        assert set(evidence.candidate_ids) == members
+        assert len(evidence.pooled) == GRADE_LIMIT
+        result = _recalled(world, recall_actor, index, relevant_only=True)
+        assert {hit.fact.fact_id for hit in result.hits} == members
+    scores = dict(_shown_scores(result))
+    # The floor is now the next lowest pooled grade, 0.601, the best 0.855.
+    assert scores[outside] == pytest.approx(0.049 / 0.254, abs=5e-6)
+
+
+def test_equal_raised_grades_follow_the_ranking_order(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without recorded times (tools) identity decides among grades that
+    quantise alike, whatever the unquantised ones say, at the cut at 256 as
+    at the statement depth."""
+    on, off = _ranked_by_statements(world), _ranked_by_statements(world, on=False)
+
+    def found(index: PostgresIndex) -> tuple[UUID, ...]:
+        evidence = index.search_with_evidence("orbital", 256, (key(),), everyone())
+        return evidence.candidate_ids
+
+    low, high = _pooled_facts(world, on, 0.8, 0.8000002)
+    assert low < high
+    grades = _pooled_grades(on)
+    assert grades[low] < grades[high]
+    assert found(on) == (low, high)
+    # Off, the unquantised grade decides, as before there were raised grades.
+    assert found(off) == (high, low)
+    monkeypatch.setattr(pg_index, "GRADE_LIMIT", 1)
+    assert found(on) == (low,)
+    monkeypatch.undo()
+    # The one place at the statement depth is the lower identity's too.
+    monkeypatch.setattr(pg_index, "STATEMENT_DEPTH", 1)
+    for fact in (low, high):
+        _statement_rows(world, on, fact, E0)
+    assert _pooled_grades(on) == pytest.approx({low: 0.9, high: grades[high]})
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    ["space", "identity", "width", "zero", "author", "other-scope", "stale-body",
+     "no-state", "other-state", "unusable-pooled"],
+)  # fmt: skip
+def test_unusable_statement_rows_contribute_nothing(
+    world: World, recall_actor: Actor, unusable: str
+) -> None:
+    """Each statement below would grade 1.0. Nothing of it reaches a grade,
+    a member or a score, while ``control``'s usable one counts throughout."""
+    on = _ranked_by_statements(world)
+    _, target, control = _pooled_facts(world, on, 0.8, 0.7, 0.5)
+    _statement_rows(world, on, control, E0)
+    vector, change = E0, dict[str, Any]()
+    if unusable == "space":
+        change = {"space": "another space"}
+    elif unusable == "identity":
+        change = {"identity": "b" * 64}
+    elif unusable == "author":
+        change = {"source": "author"}
+    elif unusable == "width":
+        vector = [1.0, 0.0, 0.0]
+    elif unusable == "zero":
+        vector = ZERO
+    else:
+        scope = SIBLING if unusable == "other-scope" else ROOT
+        target = world.fact("unlisted", scope)
+        if unusable != "no-state":
+            world.rows(
+                on, target, "unlisted", ZERO,
+                pooled=ZERO if unusable == "unusable-pooled" else _cosine(0.9),
+                identity="c" * 64 if unusable == "other-state" else None,
+                fingerprint="d" * 64 if unusable == "stale-body" else None,
+            )  # fmt: skip
+    without, grades = repr(_recalled(world, recall_actor, on)), _pooled_grades(on)
+    assert grades[control] == pytest.approx(0.75)
+    _statement_rows(world, on, target, vector, **change)
+    assert _pooled_grades(on) == grades
+    assert repr(_recalled(world, recall_actor, on)) == without
+
+
+def test_an_unusable_statement_hides_no_good_one(world: World) -> None:
+    """A zero vector and one of another width beside a statement at 0.9."""
+    on = _ranked_by_statements(world)
+    (fact,) = _pooled_facts(world, on, 0.5)
+    _statement_rows(world, on, fact, ZERO, [1.0, 0.0, 0.0], _cosine(0.9))
+    assert _pooled_grades(on) == pytest.approx({fact: 0.7})
+
+
+def _bound_facts(recording: Recording) -> list[list[str]]:
+    """The fact ids each statement read bound, after its five fixed values."""
+    return [
+        [str(value) for value in p[5:]]
+        for q, p in recording.bound
+        if _STATED_SCORING in q
+    ]
+
+
+def test_only_admitted_facts_statements_are_read(
+    world: World, recall_actor: Actor
+) -> None:
+    """The read names the admitted facts and no other, on the disclosure
+    read's connection: read A, the disclosure read and the re-check are all
+    the reads there are. The answers equal those with the hidden facts'
+    statements gone."""
+    index = _ranked_by_statements(world)
+    readable, hidden = _mixed(world, index)
+    for fact in (*readable, *hidden):
+        _statement_rows(world, index, fact, _cosine(0.95), _cosine(0.2))
+    recording, memory = _recording_memory(world, index)
+
+    def answers() -> str:
+        recording.reads, recording.bound = 0, []
+        result = memory.recall(
+            recall_actor,
+            Recall(
+                Scope(REALM, ()), "q", trust_filters=_VALIDATED, relevant_only=False
+            ),
+            correlation_id=UUID(int=77, version=4),
+        )
+        assert isinstance(result, RecallResult) and not result.semantic_degraded
+        assert {hit.fact.fact_id for hit in result.hits} == set(readable)
+        assert _STATED_POLICY in result.policy
+        (bound,) = _bound_facts(recording)
+        assert sorted(bound) == sorted(str(fact) for fact in readable)
+        assert recording.reads == 3
+        return repr(result)
+
+    before = answers()
+    assert hidden
+    for fact in hidden:
+        world.admin("DELETE FROM fact_question WHERE fact_id = ?", str(fact))
+    assert answers() == before
+
+
+def test_a_fact_past_the_512_best_plain_grades_is_never_raised(
+    world: World, recall_actor: Actor
+) -> None:
+    """514 facts. The 512th by plain grade has a perfect statement and enters
+    the 256; the two after it have one too, are not read and stay out."""
+    assert STATEMENT_DEPTH == 512
+    index = _ranked_by_statements(world)
+    facts = _pooled_facts(world, index, *(0.9 - n / 2000 for n in range(514)))
+    for fact in facts[511:]:
+        _statement_rows(world, index, fact, E0)
+    recording, memory = _recording_memory(world, index)
+    result = memory.recall(
+        recall_actor,
+        Recall(Scope(REALM, ()), "orbital", budget=1_048_576),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    assert {hit.fact.fact_id for hit in result.hits} == {*facts[:255], facts[511]}
+    bound = _bound_facts(recording)
+    assert [len(ids) for ids in bound] == [400, 112]
+    assert pg_index._STATEMENT_CHUNK == retrieval._SELECT_CHUNK
+    assert {i for ids in bound for i in ids} == {str(fact) for fact in facts[:512]}
+
+
+def test_a_stale_body_takes_no_place_among_the_512(
+    world: World, recall_actor: Actor
+) -> None:
+    """The 512 are chosen among the facts the cut at 256 would accept. A
+    fact whose stored fingerprint is not its body's has the best grade; the
+    fact it would push out of the 512 is the one with a statement, which
+    takes it from last to first."""
+    index = _ranked_by_statements(world)
+    stale = world.fact("stale")
+    world.rows(index, stale, "stale", ZERO, pooled=_cosine(0.99), fingerprint="d" * 64)
+    *_, last = facts = _pooled_facts(world, index, *[0.75] * 511, 0.7)
+    for fact in (stale, last):
+        _statement_rows(world, index, fact, E0)
+    recording, memory = _recording_memory(world, index)
+    result = memory.recall(
+        recall_actor,
+        Recall(Scope(REALM, ()), "orbital", budget=1_048_576),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(result, RecallResult) and not result.semantic_degraded
+    assert result.hits[0].fact.fact_id == last
+    assert {i for ids in _bound_facts(recording) for i in ids} == set(map(str, facts))
+    grades = _pooled_grades(index)
+    assert grades[last] == pytest.approx(0.85) and stale not in grades
+
+
+def test_a_tie_at_the_statement_depth_follows_the_ranking_order(
+    world: World, recall_actor: Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three facts of one plain grade after quantising, for one last place:
+    the newest takes it, then the lower identity, whatever the unquantised
+    grade says. Without recorded times identity decides among exact equals."""
+    monkeypatch.setattr(pg_index, "STATEMENT_DEPTH", 2)
+    index = _ranked_by_statements(world)
+    first, *tied = _pooled_facts(world, index, 0.9, 0.8000002, 0.8, 0.8)
+    for fact, at in zip(tied, ("10", "09", "11"), strict=True):
+        world.admin(
+            "UPDATE facts SET recorded_at = ? WHERE fact_id = ?",
+            f"2026-11-30T{at}:00:00.000000Z", str(fact),
+        )  # fmt: skip
+        _statement_rows(world, index, fact, E0)
+    recording, memory = _recording_memory(world, index)
+
+    def bound() -> list[str]:
+        recording.bound = []
+        memory.recall(
+            recall_actor,
+            Recall(Scope(REALM, ()), "orbital"),
+            correlation_id=uuid4(),
+        )
+        (ids,) = _bound_facts(recording)
+        return ids
+
+    assert bound() == [str(first), str(tied[2])]
+    world.admin("UPDATE facts SET recorded_at = ?", AT)
+    assert bound() == [str(first), str(tied[0])]
+    world.admin(
+        "UPDATE fact_state SET pooled = ?::vector WHERE fact_id = ?",
+        literal(_cosine(0.8)), str(tied[0]),
+    )  # fmt: skip
+    evidence = index.search_with_evidence("orbital", 256, (key(),), everyone())
+    grades = {grade.fact_id: grade.score for grade in evidence.pooled}
+    assert [grades[fact] for fact in tied] == pytest.approx([0.9, 0.8, 0.8])
+
+
+def test_the_statement_depth_is_shared_equally_among_the_partitions(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The best of each partition are raised, however they compare with
+    another partition's: 0.6 here, and not 0.8 there. The odd third place
+    goes to nobody."""
+    monkeypatch.setattr(pg_index, "STATEMENT_DEPTH", 3)
+    recording = Recording(world.store, world.gate)
+    index = world.index(
+        Pair(query=Stub(lambda text: E0)), store=recording, statement_vectors=True
+    )
+    expected: dict[UUID, float] = {}
+    chosen = []
+    for scope, best in ((ROOT, 0.9), (CHILD, 0.6)):
+        for grade in (best, best - 0.1):
+            fact = world.fact(f"in {scope} {grade}", scope)
+            world.rows(index, fact, f"in {scope} {grade}", ZERO, pooled=_cosine(grade))
+            _statement_rows(world, index, fact, E0)
+            expected[fact] = (grade + 1) / 2 if grade == best else grade
+            if grade == best:
+                chosen.append(str(fact))
+    evidence = index.search_with_evidence(
+        "orbital", 256, (key(), key(CHILD)), everyone()
+    )
+    assert {g.fact_id: g.score for g in evidence.pooled} == pytest.approx(expected)
+    assert _bound_facts(recording) == [chosen]
+
+
+def _scoped_facts(
+    world: World, index: PostgresIndex, scope: str, count: int, **options: Any
+) -> list[str]:
+    """Facts of ``scope``, best plain grade first, each with a statement."""
+    facts = []
+    for n in range(count):
+        body = f"scoped {world.numbered}"
+        fact = world.fact(body, scope)
+        world.rows(index, fact, body, ZERO, pooled=_cosine(0.9 - n / 2000), **options)
+        _statement_rows(world, index, fact, E0)
+        facts.append(str(fact))
+    return facts
+
+
+@pytest.mark.parametrize(
+    ("partitions", "share"), [(1, 512), (2, 256), (3, 170), (17, 30)]
+)
+def test_a_request_reads_the_statements_of_512_facts_at_most(
+    world: World, partitions: int, share: int
+) -> None:
+    """Every partition holds one fact more than its share: the best ``share``
+    of each are read and raised, no other."""
+    recording = Recording(world.store, world.gate)
+    index = world.index(
+        Pair(query=Stub(lambda text: E0)), store=recording, statement_vectors=True
+    )
+    scopes = [ROOT, *(f'[{{"id":"s{n}","kind":"project"}}]' for n in range(16))]
+    scopes = scopes[:partitions]
+    held = [_scoped_facts(world, index, scope, share + 1) for scope in scopes]
+    evidence = index.search_with_evidence(
+        "orbital", 256, tuple(key(scope) for scope in scopes), everyone()
+    )
+    read = [fact for ids in _bound_facts(recording) for fact in ids]
+    assert len(read) == len(set(read)) == partitions * share <= STATEMENT_DEPTH == 512
+    assert set(read) == {fact for facts in held for fact in facts[:share]}
+    grades = {str(grade.fact_id): grade.score for grade in evidence.pooled}
+    for facts in held:
+        assert grades[facts[0]] == pytest.approx(0.95)
+        if share < GRADE_LIMIT:  # else the one past the share is cut
+            assert grades[facts[share - 1]] == pytest.approx(
+                (1.9 - (share - 1) / 2000) / 2
+            )
+            assert grades[facts[share]] == pytest.approx(0.9 - share / 2000)
+
+
+def test_a_partition_without_an_eligible_hit_takes_no_share(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of six partitions one is empty, one holds only a stale body, one only a
+    fact not admitted and one only an unusable grade. The other two halve the
+    budget; what the smaller leaves goes to nobody."""
+    monkeypatch.setattr(pg_index, "STATEMENT_DEPTH", 6)
+    recording = Recording(world.store, world.gate)
+    index = world.index(
+        Pair(query=Stub(lambda text: E0)), store=recording, statement_vectors=True
+    )
+    empty, stale, refused, unusable = (
+        f'[{{"id":"{name}","kind":"project"}}]'
+        for name in ("empty", "stale", "refused", "unusable")
+    )
+    many = _scoped_facts(world, index, ROOT, 5)
+    one = _scoped_facts(world, index, CHILD, 1)
+    _scoped_facts(world, index, stale, 2, fingerprint="d" * 64)
+    hidden = _scoped_facts(world, index, refused, 2)
+    world.rows(index, world.fact("unusable", unusable), "unusable", ZERO, pooled=ZERO)
+    scopes = (empty, stale, refused, unusable, ROOT, CHILD)
+    index.search_with_evidence(
+        "orbital",
+        256,
+        tuple(map(key, scopes)),
+        everyone() - {UUID(fact) for fact in hidden},
+    )
+    (read,) = _bound_facts(recording)
+    assert sorted(read) == sorted([*many[:3], *one])
+
+
+def test_the_grouped_read_gives_each_facts_best_usable_statement(
+    world: World,
+) -> None:
+    """One row per fact, whose grade is the best of its statements' own grades
+    that are numbers in [0, 1], bit for bit: the rule before the read was
+    grouped. A fact with none has a NULL or NaN grade and is left out."""
+    index = _ranked_by_statements(world)
+    short, opposite = [1.0, 0.0, 0.0], _cosine(0.0)
+    held = {
+        fact: vectors
+        for fact, vectors in zip(
+            _pooled_facts(world, index, *[0.5] * 7),
+            (
+                (_cosine(0.3), _cosine(0.9), _cosine(0.7)),
+                (ZERO, _cosine(0.8)),
+                (_cosine(0.8), ZERO, short),
+                (short, _cosine(0.2)),
+                (opposite, ZERO),
+                (ZERO, short),
+                (short,),
+            ),
+            strict=True,
+        )
+    }
+    for fact, vectors in held.items():
+        _statement_rows(world, index, fact, *vectors)
+    expected: dict[str, float] = {}
+    for fact, score in world.admin(
+        "SELECT fact_id, (2 - CASE WHEN vector_dims(embedding) = ? "
+        "THEN cosine_distance(embedding, ?::text::vector) END) / 2 FROM fact_question",
+        DIM, literal(E0),
+    ):  # fmt: skip
+        if type(score) is float and 0.0 <= score <= 1.0:
+            expected[fact] = max(score, expected.get(fact, 0.0))
+    assert set(expected) == {str(fact) for fact in [*held][:5]}
+    prepared = index.prepare_evidence("orbital", 256, (key(),))
+    chosen = tuple(map(str, held))
+    rows: list[Any] = []
+
+    class Counted:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def execute(self, sql: str, parameters: Any) -> Any:
+            found = self.inner.execute(sql, parameters).fetchall()
+            rows.extend(found)
+            return SimpleNamespace(fetchall=lambda: found)
+
+    with world.store.read() as connection:
+        best = index._best_statements(
+            cast(Any, Counted(connection)), cast(Any, prepared), chosen
+        )
+    assert best == expected
+    assert sorted(fact for fact, _ in rows) == sorted(chosen)
+
+
+def test_a_refused_facts_statement_gives_it_no_place(world: World) -> None:
+    """A fact outside the admitted set takes no place, however good its
+    statement; the admitted one's counts, and so does the other's once it is
+    admitted."""
+    on = _ranked_by_statements(world)
+    kept, refused = _pooled_facts(world, on, 0.6, 0.5)
+    _statement_rows(world, on, kept, _cosine(0.8))
+    _statement_rows(world, on, refused, E0)
+    evidence = on.search_with_evidence("orbital", 256, (key(),), frozenset({kept}))
+    assert {g.fact_id: g.score for g in evidence.pooled} == pytest.approx({kept: 0.7})
+    assert evidence.candidate_ids == (kept,)
+    assert _pooled_grades(on) == pytest.approx({kept: 0.7, refused: 0.75})
+
+
+def test_a_failed_statement_read_answers_by_words(
+    world: World, recall_actor: Actor
+) -> None:
+    """The server refuses the statement read, which fails the disclosure
+    read's transaction after admission. Nothing more is asked on it: a fresh
+    read answers by words, marked degraded, in recall and in recall-page."""
+    index = _ranked_by_statements(world)
+    (fact,) = _pooled_facts(world, index, 0.6)
+    _statement_rows(world, index, fact, E0)
+    recording, memory = _recording_memory(world, index)
+    asked: list[str] = []
+
+    def refuse(sql: str) -> None:
+        asked.append(sql)
+        if _STATED_SCORING in sql:
+            world.admin("REVOKE SELECT ON fact_question FROM cairn_app")
+
+    recording.before = refuse
+    scope = Scope(REALM, ())
+    reported: list[None] = []
+    recalled = memory.recall(
+        recall_actor,
+        Recall(scope, "pooled"),
+        correlation_id=uuid4(),
+        _on_semantic_invalid=lambda: reported.append(None),
+    )
+    assert isinstance(recalled, RecallResult) and recalled.semantic_degraded
+    assert [hit.fact.fact_id for hit in recalled.hits] == [fact]
+    assert recalled.policy.startswith("fused/v1: ")
+    # The operator's event: without it a lost privilege leaves no trace.
+    assert reported == [None]
+    # Read A, the disclosure read, and the fresh one: no re-check between.
+    assert recording.reads == 3
+    paged = CairnMemoryPages(memory, SnapshotStore()).recall_page(
+        recall_actor, RecallPage(scope, "pooled"), correlation_id=uuid4()
+    )
+    assert isinstance(paged, RecallPageResult) and paged.semantic_degraded
+    assert [hit.memory.fact.fact_id for hit in paged.hits] == [fact]
+    assert recording.reads == 6
+    assert sum(_STATED_SCORING in sql for sql in asked) == 2
+
+
+def test_drift_confirmed_during_the_statement_read_answers_by_words(
+    world: World, recall_actor: Actor
+) -> None:
+    index = _ranked_by_statements(world)
+    (fact,) = _pooled_facts(world, index, 0.6)
+    recording, memory = _recording_memory(world, index)
+
+    def drift(sql: str) -> None:
+        if _STATED_SCORING in sql:
+            _confirmed_drift(index)
+
+    recording.before = drift
+    result = memory.recall(
+        recall_actor, Recall(Scope(REALM, ()), "pooled"), correlation_id=uuid4()
+    )
+    assert isinstance(result, RecallResult) and result.semantic_degraded
+    assert [hit.fact.fact_id for hit in result.hits] == [fact]
+
+
+def test_the_pages_and_suggest_rank_by_statements_too(
+    world: World, recall_actor: Actor
+) -> None:
+    """recall-page orders as recall does and names the rule; its next page
+    keeps the first page's order and policy although the statements are gone
+    by then. suggest's internal recall ranks the same way, and its full
+    policy is one the client's closed check accepts."""
+    index = _ranked_by_statements(world)
+    first, second, last = _pooled_facts(world, index, 0.8, 0.7, 0.5)
+    _statement_rows(world, index, second, E0)
+    scope = Scope(REALM, ())
+    _, memory = _recording_memory(world, index)
+    pages = CairnMemoryPages(memory, SnapshotStore())
+    page = pages.recall_page(
+        recall_actor, RecallPage(scope, "orbital", limit=1), correlation_id=uuid4()
+    )
+    assert isinstance(page, RecallPageResult) and page.next_cursor is not None
+    assert [hit.memory.fact.fact_id for hit in page.hits] == [second]
+    assert _STATED_POLICY in page.policy
+    suggested = suggest(
+        memory, recall_actor, Suggest(scope, "orbital"), correlation_id=uuid4()
+    )
+    assert isinstance(suggested, SuggestionResult) and suggested.policy is not None
+    assert not suggested.semantic_degraded
+    assert _STATED_POLICY in suggested.policy
+    assert suggested.policy in recall_pipeline.fused_policies()
+    assert [item.facts[0].fact.fact_id for item in suggested.items] == [
+        second,
+        first,
+        last,
+    ]
+    world.admin("DELETE FROM fact_question")
+    rest = pages.recall_continue(
+        recall_actor, RecallContinue(scope, page.next_cursor), correlation_id=uuid4()
+    )
+    assert isinstance(rest, RecallPageResult)
+    assert [hit.memory.fact.fact_id for hit in rest.hits] == [first, last]
+    assert rest.policy == page.policy
+
+
+def test_retrieve_reads_no_statement_vector(world: World) -> None:
+    """retrieve's plain search keeps the pooled grade and its floor, and asks
+    for no statement; recall's evidence, on the same index, does."""
+    recording = Recording(world.store, world.gate)
+    on = world.index(
+        Pair(query=Stub(lambda text: E0)), store=recording, statement_vectors=True
+    )
+    off = _ranked_by_statements(world, on=False)
+    _pooled_facts(world, on, 0.9, 0.8)
+    (below,) = _pooled_facts(world, on, 0.5)
+    _statement_rows(world, on, below, E0)
+    found = off.search("orbital", 10, (key(),), **_CURRENT)
+    assert on.search("orbital", 10, (key(),), **_CURRENT) == found
+    assert len(found) == 2 and below not in found
+    sent = [sql for sql, _ in recording.bound]
+    assert any("fact_state" in sql for sql in sent)
+    assert not any("fact_question" in sql for sql in sent)
+    assert _pooled_grades(on)[below] == pytest.approx(0.75)
+    assert _bound_facts(recording)
 
 
 def test_a_damaged_body_is_owed_once_and_hides_no_other_fact(world: World) -> None:

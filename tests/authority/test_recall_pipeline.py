@@ -32,6 +32,12 @@ from cairn.authority.recall_pipeline import (
     Predecessor,
     VectorEvidence,
 )
+from cairn.projection.semantic_evidence import (
+    STATEMENT_DEPTH,
+    STATEMENT_RAISE_DENOMINATOR,
+    STATEMENT_RAISE_NUMERATOR,
+    raised_grade,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 ALICE = UUID(int=0xA)
@@ -295,16 +301,16 @@ def test_bm25_matches_a_hand_computation() -> None:
     )
     # N 3, average length 8/3; df alpha 1, beta 2.
     idf_alpha, idf_beta = math.log(8 / 3), math.log(1.6)
-    norm_one = 1.2 * (0.25 + 0.75 * 3 / (8 / 3))  # 1.3125
-    norm_two = 1.2 * (0.25 + 0.75 * 4 / (8 / 3))  # 1.65
+    norm_one = 1.2 * (0.6 + 0.4 * 3 / (8 / 3))  # 1.26
+    norm_two = 1.2 * (0.6 + 0.4 * 4 / (8 / 3))  # 1.44
     assert scores.keys() == {one, two}
     assert scores[one] == pytest.approx(
         idf_alpha * 2 * 2.2 / (2 + norm_one) + idf_beta * 2.2 / (1 + norm_one),
         abs=1e-12,
     )
-    assert scores[one] == pytest.approx(1.7499759352, abs=1e-9)
+    assert scores[one] == pytest.approx(1.7813442805, abs=1e-9)
     assert scores[two] == pytest.approx(idf_beta * 2.2 / (1 + norm_two), abs=1e-12)
-    assert scores[two] == pytest.approx(0.3901916922, abs=1e-9)
+    assert scores[two] == pytest.approx(0.4237737641, abs=1e-9)
 
 
 def test_bm25_of_an_empty_population_or_query_is_empty() -> None:
@@ -675,14 +681,15 @@ def test_a_decisive_first_in_one_list_is_not_buried_by_middling_ranks() -> None:
     # Fact 1 is far ahead on vectors and shares no query word; fact 99 is
     # far ahead on body words and last on vectors; facts 2 to 21 are
     # middling on both. Under RRF k 60 a first in one of two lists scores
-    # as about rank 62 in both; here the two decisive firsts lead.
+    # as about rank 62 in both; here the two decisive firsts lead. Fact 99
+    # repeats the word because its lead must not rest on its short length.
     facts = [fact(1, "unrelated wording", age=0)]
     grades = {1: 0.95}
     for n in range(2, 22):
         facts.append(fact(n, f"kettle filler{n} " + "pad " * (n + 60), age=n))
         grades[n] = 0.50 - n / 1000
     grades[99] = 0.40
-    facts.append(fact(99, "kettle kettle kettle", age=99))
+    facts.append(fact(99, "kettle " * 8, age=99))
     result = rp.rank("kettle", facts, vectors=_pooled(grades))
     assert set(order(result)[:2]) == {1, 99}
 
@@ -691,9 +698,9 @@ def test_a_decisive_first_in_one_list_is_not_buried_by_middling_ranks() -> None:
     ("grades", "expected", "gap"),
     [
         # The vectors agree with the words.
-        ({1: 0.80, 2: 0.62, 3: 0.61, 4: 0.64, 5: 0.60}, [1, 2, 4, 3, 5], 0.5),
+        ({1: 0.80, 2: 0.62, 3: 0.61, 4: 0.64, 5: 0.60}, [1, 4, 2, 3, 5], 0.5),
         # Every weak hit has a higher cosine than the strong one.
-        ({1: 0.70, 2: 0.72, 3: 0.71, 4: 0.74, 5: 0.73}, [1, 2, 4, 5, 3], 0.4),
+        ({1: 0.70, 2: 0.72, 3: 0.71, 4: 0.74, 5: 0.73}, [1, 4, 2, 5, 3], 0.4),
     ],
     ids=["vectors-agree", "weak-hits-have-the-higher-cosine"],
 )
@@ -753,6 +760,83 @@ def test_a_bad_pooled_grade_is_refused() -> None:
         rp.rank("a", [fact(1, "a")], vectors=_pooled({1: 1.5}))
 
 
+def test_a_pooled_grade_rises_half_way_to_a_better_statement() -> None:
+    assert (STATEMENT_RAISE_NUMERATOR, STATEMENT_RAISE_DENOMINATOR) == (1, 2)
+    assert STATEMENT_DEPTH == 512 == 2 * rp.LIST_DEPTH
+    assert raised_grade(0.5, 0.75) == 0.625
+    assert raised_grade(0.0, 1.0) == 0.5
+    for statement in (None, 0.0, 0.25, 0.5):
+        assert raised_grade(0.5, statement) == 0.5
+    # It stays between the two grades, so within [0, 1].
+    for pooled, statement in ((0.1, 0.3), (0.9999999, 1.0), (0.6, 0.6000001)):
+        assert pooled <= raised_grade(pooled, statement) <= statement
+
+
+@pytest.mark.parametrize("pooled", [0.0, 0.4, 0.8])
+def test_the_most_a_statement_adds_is_the_vector_weight(pooled: float) -> None:
+    """The bound ``raised_grade`` states. Fact 2 shares no query word and is
+    last on vectors, so it scores 0. The best statement possible takes it to
+    400,000 of 1,000,000 units at most, below the 600,000 fact 1 has for
+    being best on words."""
+    facts = [fact(1, "kettle"), fact(2, "unrelated", age=0), fact(3, "filler")]
+    plain = {1: pooled, 2: pooled, 3: pooled + 0.05}
+    raised = {**plain, 2: raised_grade(pooled, 1.0)}
+
+    def scores(grades: dict[int, float]) -> dict[int, int]:
+        vectors = replace(_pooled(grades), raised=True)
+        result = rp.rank("kettle", facts, vectors=vectors)
+        return {hit.fact_id.int: hit.fused for hit in result.hits}
+
+    vector_share = rp.UNIT_SCALE * rp.W_VECTORS // (rp.W_WORDS + rp.W_VECTORS)
+    assert vector_share == 400_000
+    assert scores(plain) == {1: 600_000, 2: 0, 3: vector_share}
+    lifted = scores(raised)
+    assert lifted[2] == vector_share and lifted[1] == 600_000
+    # In grades: at most half the distance to 1.
+    assert raised[2] - pooled == pytest.approx((1 - pooled) / 2)
+
+
+def test_the_policy_says_when_statements_raise_the_grades() -> None:
+    """The scores are the pooled grades' as given: ranking raises nothing
+    itself, so only the string differs. The flag needs the fused/v2 path."""
+    facts = [fact(1, "kettle #7"), fact(2, "spout")]
+    plain = _pooled({1: 0.8, 2: 0.6})
+    without = rp.rank("kettle", facts, vectors=plain)
+    raised = rp.rank("kettle", facts, vectors=replace(plain, raised=True))
+    assert raised.hits == without.hits
+    assert raised.policy == (
+        "fused/v2: body words (BM25 k1 1.2 b 0.4, scope statistics), body "
+        "vectors (pooled cosine, the best 512 raised half-way to their best "
+        "statement, depth 256); convex fusion of scores over each list's best, weights "
+        "identifiers 0 words 3 vectors 2; ties newest then id; "
+        "relevant_only: word, identifier or semantic-member match"
+    )
+    assert raised.policy in rp.fused_policies()
+    assert rp.named_lists(raised.policy) == rp.named_lists(without.policy)
+    for vectors in (
+        replace(MEMBERS_ONLY, raised=True),
+        replace(NO_VECTORS, raised=True),
+        replace(plain, raised=cast(Any, 1)),
+    ):
+        with pytest.raises(ValueError, match="invalid_rank_input"):
+            rp.rank("kettle", facts, vectors=vectors)
+    with pytest.raises(ValueError, match="invalid_rank_input"):
+        rp.policy(
+            (BODY_VECTORS,), words_count=False, lookup_tier=False,
+            relevant_only=True, degraded=False, raised=True,
+        )  # fmt: skip
+
+
+def test_no_earlier_server_wrote_a_raised_policy() -> None:
+    known, earlier = rp.fused_policies(), rp.earlier_fused_policies()
+    raised = {text for text in known if "raised" in text}
+    # One raised string for each other fused/v2 string, and nothing else.
+    assert {text.replace(", the best 512 raised half-way to their best statement", "") for text in (
+        raised
+    )} == {t for t in known - raised if t.startswith("fused/v2: ")}  # fmt: skip
+    assert earlier and not any("raised" in text for text in earlier)
+
+
 def test_without_graded_evidence_the_order_is_fused_v1() -> None:
     facts = [
         fact(1, "kettle #7", age=1),
@@ -792,7 +876,7 @@ def test_descriptors_join_the_words_document_of_their_fact() -> None:
     assert result.hits[0].relevant is True
     assert result.lists == (BODY_WORDS, DESCRIPTOR_WORDS, BODY_VECTORS)
     assert (
-        "fused/v2: body words (BM25 k1 1.2 b 0.75 over body and descriptors, "
+        "fused/v2: body words (BM25 k1 1.2 b 0.4 over body and descriptors, "
         "scope statistics), descriptor words (relevance only), body vectors"
     ) in result.policy
     # The weights are unchanged: no list of its own scores descriptors.
@@ -1223,10 +1307,13 @@ def test_descriptor_policies_are_enumerated() -> None:
     ]
     for query in ("kettle #7", "kettle", "zzz", "#7"):
         for relevant_only in (True, False):
-            result = rp.rank(
-                query, facts, vectors=_pooled({1: 0.5}), relevant_only=relevant_only
-            )
-            assert result.policy in known
+            for raised in (False, True):
+                vectors = _pooled({1: 0.5}, raised=raised)
+                result = rp.rank(
+                    query, facts, vectors=vectors, relevant_only=relevant_only
+                )
+                assert result.policy in known
+                assert ("raised" in result.policy) is raised
 
 
 # ---------------------------------------------------------------- set selection
@@ -1384,14 +1471,14 @@ def test_policy_strings_are_the_fused_family_and_enumerated() -> None:
         assert case.policy in known
     assert cases[1].policy.endswith("; semantic-unavailable")
     assert graded[0].policy == (
-        "fused/v2: identifiers, body words (BM25 k1 1.2 b 0.75, scope statistics), "
+        "fused/v2: identifiers, body words (BM25 k1 1.2 b 0.4, scope statistics), "
         "body vectors (pooled cosine, depth 256); convex fusion of scores over "
         "each list's best, weights identifiers 0 words 3 vectors 2; identifier "
         "tier first, in the upper half of scores; ties newest then id; "
         "relevant_only: word, identifier or semantic-member match"
     )
     assert cases[3].policy == (
-        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope statistics), "
+        "fused/v1: body words (BM25 k1 1.2 b 0.4, scope statistics), "
         "body vectors (grade rank, depth 256); RRF k 60; ties newest then id; "
         "relevant_only: word, identifier or semantic-member match"
     )
@@ -1632,12 +1719,14 @@ def test_a_fact_in_no_list_keeps_every_list_membership_under_bm25(
 
 def test_under_bm25_a_fact_in_no_list_can_reorder_the_others() -> None:
     """By design N and the average length move every term."""
+    # Fact 1 holds the rarer word but is long for its scope, so it trails
+    # until the much longer stranger raises the average length.
     facts = [
-        fact(1, "alpha " + " ".join(f"pad{n}" for n in range(7))),
-        fact(2, "beta"),
+        fact(1, "alpha " + " ".join(f"pad{n}" for n in range(60))),
+        fact(2, "beta beta"),
         fact(3, "beta zzz", age=0),
     ]
-    stranger = fact(99, "gamma " + " ".join(f"x{n}" for n in range(30)))
+    stranger = fact(99, "gamma " + " ".join(f"x{n}" for n in range(300)))
     before = rp.rank("alpha beta", facts, vectors=NO_VECTORS)
     after = rp.rank("alpha beta", [*facts, stranger], vectors=NO_VECTORS)
     assert order(before)[:2] == [2, 1]

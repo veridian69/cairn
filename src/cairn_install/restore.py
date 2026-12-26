@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import re
 import shlex
+import stat
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +36,9 @@ _FIELDS = {
     "audit_boundary",
     "members",
 }
+ARCHIVE = "catalogue.pgdump"
+# No file is at the path: nothing, a directory, or a symlink, which no bundle has.
+GONE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP})
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TIMESTAMP = "%Y-%m-%dT%H:%M:%S.%fZ"
 _INSTANCE_LABEL = "io.cairn.install.instance"
@@ -110,19 +116,19 @@ def _valid(manifest: dict[str, Any]) -> bool:
         and isinstance(members, list)
         and len(members) == 1
         and _entry(members[0], {"name", "bytes", "sha256"})
-        and members[0]["name"] == "catalogue.pgdump"
+        and members[0]["name"] == ARCHIVE
         and type(members[0]["bytes"]) is int
         and members[0]["bytes"] >= 0
         and _digest(members[0]["sha256"])
     )
 
 
-def installer_command(verb: str, name: str, state_root: Path) -> str:
+def installer_command(
+    verb: str, name: str, state_root: Path, *, program: str = "cairn-install"
+) -> str:
     """A printed installer command, always naming its state root: the same
     name can be recorded under two state roots."""
-    return shlex.join(
-        ["cairn-install", verb, "--name", name, "--state-root", str(state_root)]
-    )
+    return shlex.join([program, verb, "--name", name, "--state-root", str(state_root)])
 
 
 def refuse_bundle_in_state_root(bundle: Path, state_roots: list[Path]) -> None:
@@ -198,6 +204,31 @@ def read_bundle(bundle: Path) -> tuple[dict[str, Any], list[str]]:
         }
     )
     return record, realms
+
+
+def archive_matches(bundle: Path, manifest: bytes) -> bool:
+    """Whether the bundle's archive has the size and digest of a valid manifest.
+
+    Restore asks the same of the copy it loads (pg_restore._copy_member); the
+    installer runs without the runtime, so it cannot call that. An OSError means
+    that it cannot be read, which says nothing about the bundle."""
+    member = json.loads(manifest)["members"][0]
+    try:
+        descriptor = os.open(
+            bundle / member["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+        with os.fdopen(descriptor, "rb") as archive:
+            info = os.fstat(archive.fileno())
+            return (
+                stat.S_ISREG(info.st_mode)
+                and info.st_size == member["bytes"]
+                and hashlib.file_digest(archive, "sha256").hexdigest()
+                == member["sha256"]
+            )
+    except OSError as error:
+        if error.errno in GONE:
+            return False
+        raise
 
 
 def select_realm(realms: list[str], requested: str | None) -> str:

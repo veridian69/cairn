@@ -129,6 +129,9 @@ class DiagnoseBody(WireModel):
 
 
 class RememberFactBody(FactBody):
+    body: str = Field(
+        description="One fact in one or two sentences, understandable alone."
+    )
     valid_to: str | None = Field(
         default=None,
         description=(

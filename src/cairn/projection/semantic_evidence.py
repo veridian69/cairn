@@ -25,6 +25,20 @@ PG_RECALL_SEARCH_POLICY = "cairn.pg-recall-search/v1"
 INVALID_EVIDENCE_CODE = "semantic_evidence_invalid"
 GRADE_LIMIT = 256
 PARTITION_LIMIT = 17
+# With statement vectors on, a pooled grade rises this far towards the best
+# grade of the fact's statements (``raised_grade``). Half-way: measured in
+# December 2026 on real recall queries against a store copy, graded blind, the
+# rule fixed first. On 132 fresh queries the right fact came first for 86
+# against 83 and nDCG@10 rose by 0.025 (95 % interval 0.014 to 0.037). The
+# full maximum, and statements read as words, did worse.
+STATEMENT_RAISE_NUMERATOR, STATEMENT_RAISE_DENOMINATOR = 1, 2
+# Only a request's best 512 facts by plain pooled grade are raised, shared
+# equally among its partitions that have any. The cost is that of the statement
+# vectors read, so the number must not grow with the partitions. In one
+# partition, on 132 queries, the right fact came first for 89, as when every
+# fact was raised (88 at 256), and a recall compares about 1,600 statement
+# vectors instead of 8,600.
+STATEMENT_DEPTH = 2 * GRADE_LIMIT
 
 
 class SemanticEvidenceError(Exception):
@@ -60,6 +74,44 @@ class SemanticEvidence:
     # PostgreSQL recall only: the pooled whole-body grade of each bound
     # pooled hit among ``candidate_ids``, which orders the vector side.
     pooled: tuple[FactGrade, ...] = ()
+    # Whether the best pooled grades were raised towards their facts' best
+    # statements, so that the policy string can name the rule.
+    raised: bool = False
+
+
+def raised_grade(pooled: float, statement: float | None) -> float:
+    """A fact's pooled grade raised part-way
+    (``STATEMENT_RAISE_NUMERATOR`` over ``STATEMENT_RAISE_DENOMINATOR``) to
+    its best statement grade, both on the scale ``(1 + cosine) / 2``; the
+    pooled grade itself when no statement grade is higher or there is none.
+    The one place the rule is computed: the index applies it, to the
+    best facts of each partition by plain pooled grade, ``STATEMENT_DEPTH`` in
+    a request (``PostgresIndex.statement_evidence`` shares them out), before
+    its cut at ``GRADE_LIMIT``, and everything after quantises the result. A
+    fact outside those is never raised, whatever its statements say, so no
+    statement can bring it into the cut.
+
+    A statement is written by a model and never shown, so one unrelated to
+    its fact could lift that fact for queries it does not answer. Beside that
+    depth, two things bound it. The grade rises by at most half the distance
+    to 1, so a statement passes a plain grade ``g`` only at
+    ``2 * g - pooled`` or more. And only the vector side of recall's ranking
+    (``recall_pipeline``) moves: at most ``W_VECTORS`` parts of
+    ``W_WORDS + W_VECTORS`` of the fused score, 400,000 of its 1,000,000
+    units, whenever some fact scores on words. The fact best on words has at
+    least 600,000, so no statement lifts a fact that scores nothing on words
+    above it. When no fact scores on words the vectors alone decide, and
+    only the depth and the first bound hold. Those bound what the raised
+    fact gains, not what others lose: the vector side is scaled between
+    the lowest and the best grade of the list, so raising one fact's
+    grade can lower other facts' vector scores, and a fact raised into the
+    cut pushes the last one out."""
+    if statement is None or statement <= pooled:
+        return pooled
+    return (
+        pooled
+        + (statement - pooled) * STATEMENT_RAISE_NUMERATOR / STATEMENT_RAISE_DENOMINATOR
+    )
 
 
 class SemanticEvidenceSource(Protocol):
@@ -102,6 +154,24 @@ class StagedEvidenceSource(Protocol):
         admitted: frozenset[UUID],
         recorded: Mapping[UUID, datetime] | None = None,
     ) -> SemanticEvidence: ...
+
+
+@runtime_checkable
+class StatementEvidenceSource(Protocol):
+    """A staged source with a step between scoring and the cut, which reads
+    more for the best admitted facts. ``connection`` is the one
+    ``scored_evidence`` had, still in its transaction, so in its snapshot. It
+    returns what ``admitted_evidence`` then takes. On any failure it raises
+    ``SemanticEvidenceError``, and the transaction may be failed: the caller
+    must ask nothing more on it."""
+
+    def statement_evidence(
+        self,
+        connection: object,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None = None,
+    ) -> object: ...
 
 
 def local_representation_recipe() -> dict[str, str | int]:
@@ -181,6 +251,9 @@ def local_representation_sha256(recipe: EmbeddingRecipe | None = None) -> str:
 
 
 QUESTION_SOURCE_AUTHOR = "author"
+# A derived recipe's rows carry its name: the statements of a long fact,
+# embedded by the same recipe as questions.
+QUESTION_SOURCE_STATEMENTS = "statements/v1"
 
 
 def question_representation_sha256(

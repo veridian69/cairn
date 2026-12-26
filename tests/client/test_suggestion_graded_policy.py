@@ -84,11 +84,57 @@ def anyio_backend() -> str:
         ("unknown", False, False),
         # The literal fused strings this server's suggest produces.
         (
+            "fused/v1: body words (BM25 k1 1.2 b 0.4, scope statistics), "
+            "body vectors (grade rank, depth 256); RRF k 60; ties newest then id; "
+            "relevant_only: word, identifier or semantic-member match",
+            False,
+            True,
+        ),
+        # The same string as a server before v3.6 wrote it (v3.5.0, literal):
+        # a client upgraded first must still read that server's suggest.
+        (
             "fused/v1: body words (BM25 k1 1.2 b 0.75, scope statistics), "
             "body vectors (grade rank, depth 256); RRF k 60; ties newest then id; "
             "relevant_only: word, identifier or semantic-member match",
             False,
             True,
+        ),
+        (
+            "fused/v2: body words (BM25 k1 1.2 b 0.75 over body and descriptors, "
+            "scope statistics), descriptor words (relevance only), body vectors "
+            "(pooled cosine, depth 256); convex fusion of scores over each list's "
+            "best, weights identifiers 0 words 3 vectors 2; ties newest then id; "
+            "relevant_only: word, identifier or semantic-member match",
+            False,
+            True,
+        ),
+        # A server with statement vectors on (literal).
+        (
+            "fused/v2: body words (BM25 k1 1.2 b 0.4, scope statistics), body "
+            "vectors (pooled cosine, the best 512 raised half-way to their best "
+            "statement, depth 256); convex fusion of scores over each list's best, weights "
+            "identifiers 0 words 3 vectors 2; ties newest then id; "
+            "relevant_only: word, identifier or semantic-member match",
+            False,
+            True,
+        ),
+        # No server before v3.6 raised a grade by statements.
+        (
+            "fused/v2: body words (BM25 k1 1.2 b 0.75, scope statistics), body "
+            "vectors (pooled cosine, the best 512 raised half-way to their best "
+            "statement, depth 256); convex fusion of scores over each list's best, weights "
+            "identifiers 0 words 3 vectors 2; ties newest then id; "
+            "relevant_only: word, identifier or semantic-member match",
+            False,
+            False,
+        ),
+        # A length normalisation no server ever wrote stays refused.
+        (
+            "fused/v1: body words (BM25 k1 1.2 b 0.5, scope statistics), "
+            "body vectors (grade rank, depth 256); RRF k 60; ties newest then id; "
+            "relevant_only: word, identifier or semantic-member match",
+            False,
+            False,
         ),
         (
             "fused/v1: body words (content-token count); RRF k 60; ties newest "

@@ -438,6 +438,9 @@ class CairnMemoryPages:
                     source_principals=command.source_principals,
                     connection=connection,
                 )
+                if found is None:
+                    held.failed = True
+                    continue
                 # The relevance key is recall's fused order: the eligible set
                 # is the fused hits, each with its displayed score.
                 scores = {hit.fact_id: hit.relevance_score for hit in found.ranked.hits}

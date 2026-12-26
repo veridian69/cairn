@@ -46,6 +46,8 @@ def validate(
         or type(value.partitions) is not tuple
         or type(value.pooled) is not tuple
         or (value.pooled and not postgres_recall)
+        or type(value.raised) is not bool
+        or (value.raised and not postgres_recall)
         or len(value.pooled) > len(partitions) * evidence.GRADE_LIMIT
         # A partition gives at most GRADE_LIMIT pooled hits and as many graded
         # facts, so no source binds more candidates than twice that.

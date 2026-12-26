@@ -352,7 +352,9 @@ recorded-at as immutable ingest time); and an optional invalidation link (what
 superseded it, and why). A fact may also have **descriptors**: a subject,
 questions it answers and identifiers it names, supplied by its writer or,
 later, derived by an authorised pass. Descriptors and derived descriptors are
-search keys with their lineage, not claims, and never alter the body.
+search keys with their lineage, not claims, and never alter the body. The
+same pass may store **statements** (`statements/v1`): a long body rewritten
+as short sentences, kept beside it, equally not claims, and not search keys.
 
 ### 6.4 API surface (v0.1, versioned)
 
@@ -736,8 +738,13 @@ The digest itself lives in the stored result, which the `custody_digest` of
 the ingest's event covers. An ingest from before v3.3.0 has none, so there a
 writer able to rewrite a fact's row and its own ingest's stored result
 consistently is not detected. It requires every
-`fact_derived_descriptors` row to name a known recipe, hold a legal
-descriptor and be bound by exactly one `derive-descriptors` event of its
+`fact_derived_descriptors` row to name a known recipe, hold bytes legal
+under that recipe (`descriptors/v1`: a descriptor within the bounds above;
+`statements/v1`: a `statements` array of 1 to 16 strings of 8 to 400 UTF-8
+bytes, each with a letter or digit that is not a Hangul filler (U+115F,
+U+1160, U+3164, U+FFA0), distinct after casefolding, with no
+control character or direction override, 8,192 bytes in all; canonical JSON either way) and be bound by
+exactly one `derive-descriptors` event of its
 fact's realm, at the realm's root scope and the row's `recorded_at`,
 naming the row's principal, whose digest covers the fact, recipe,
 principal and descriptor bytes. `history` lists, in `descriptors`, the
@@ -1017,7 +1024,8 @@ evidence is present, otherwise a count of shared content tokens); and body
 vectors, active when semantic evidence is present. A fact's descriptors
 take part in ranking on the `fused/v2` path, read only for the facts the
 caller may read and that pass `trust_filters`: author and derived
-descriptors alike, their
+descriptors alike (derived rows of `statements/v1` are not descriptors in
+this sense: ranking reads no text of them), their
 identifiers join the fact's identifier keys, and their subjects and
 questions join the fact's body-words document, so BM25 there reads body
 and descriptors as one text, with statistics over every such fact,
@@ -1046,7 +1054,15 @@ quantised to millionths, then newest, then identity: a fact's vector score
 is its pooled grade less the lowest retained grade, over the best less that
 lowest grade. With fewer than 256 pooled grades the lowest retained one is
 the floor and scores 0; when every retained grade is equal, each scores in
-full. `fused/v1` fuses by
+full. With `semantic.statement_vectors` on, the pooled grade p of each of the
+request's best 512 facts by plain pooled grade, shared equally among its
+partitions, is first raised to p + (s - p) / 2 where the best vector of the
+fact's stored statements grades s above p, and the string says so; no other fact's grade is
+raised. The partitions that share are the n scopes searched that hold at least
+one such fact with a current vector; each gives its best 512 / n, rounded down,
+in that same order, and what one leaves goes to no other. With it off, no
+statement vector is read.
+`fused/v1` fuses by
 reciprocal rank (k 60, equal weights). Ties go to the newer fact, then
 the lower identity. The string names the lists active for the request (a
 list can be active and hold no hit) and the identifier tier when it

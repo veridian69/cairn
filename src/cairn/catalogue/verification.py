@@ -2753,8 +2753,9 @@ def _verify_derived_descriptors(
 ) -> None:
     """``fact_derived_descriptors``, paged by key, each length checked before
     its bytes are fetched. A row must name a known recipe and an ingested
-    fact, hold the canonical bytes of a legal descriptor
-    (``custody_value_invalid`` otherwise), and be bound by exactly one
+    fact, hold bytes that are legal by its recipe's own rule
+    (``descriptor_rules.derived_shape_ok``; ``custody_value_invalid``
+    otherwise), and be bound by exactly one
     derivation event in the fact's realm chain, at the row's own time, for
     that fact, naming the row's principal, whose digest
     (``descriptor_rules.derived_binding``) covers the fact, the recipe, the
@@ -2770,11 +2771,7 @@ def _verify_derived_descriptors(
     ):
         for fact_id, recipe, principal_id, recorded_at, length in page:
             if (
-                type(length) is not int
-                or not descriptor_rules.MIN_DESCRIPTOR_BYTES
-                <= length
-                <= descriptor_rules.MAX_DESCRIPTOR_BYTES
-                or recipe not in descriptor_rules.DERIVED_RECIPES
+                not descriptor_rules.derived_length_ok(recipe, length)
                 or type(principal_id) is not str
                 or type(recorded_at) is not str
             ):
@@ -2793,7 +2790,7 @@ def _verify_derived_descriptors(
             descriptor = fetched[0][0] if len(fetched) == 1 else None
             if isinstance(descriptor, memoryview):
                 descriptor = bytes(descriptor)
-            if descriptor_rules.parse_stored(descriptor) is None:
+            if not descriptor_rules.derived_shape_ok(recipe, descriptor):
                 raise VerificationError("custody_value_invalid")
             key = (
                 stored.realm_id,

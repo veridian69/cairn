@@ -4039,7 +4039,7 @@ def _every_other_row(
         transactions,
         realm="local",
         principal=_CUSTODY_AGENT_ID,
-        recipe=derive_descriptors.DESCRIPTORS_V1.name,
+        recipe=derive_descriptors.DESCRIPTORS_V1,
         fact_id=facts["ingested"],
         descriptor=b'{"subject":"derived"}',
         correlation=uuid4(),

@@ -43,9 +43,12 @@ _SEMANTIC_PROVIDER_FIELDS = frozenset(
         "tls_ca_file",
     }
 )
-# Serialised only when supplied: the provider fields and question_vectors,
-# which needs no provider and so is not one of them.
-_SEMANTIC_OPTIONAL_FIELDS = _SEMANTIC_PROVIDER_FIELDS | {"question_vectors"}
+# Serialised only when supplied: the provider fields, question_vectors and
+# statement_vectors, which need no provider and so are not among them.
+_SEMANTIC_OPTIONAL_FIELDS = _SEMANTIC_PROVIDER_FIELDS | {
+    "question_vectors",
+    "statement_vectors",
+}
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "::1", "0.0.0.0"})
 _SAFE_ERROR_FIELDS = frozenset(
     {
@@ -64,6 +67,7 @@ _SAFE_ERROR_FIELDS = frozenset(
         "semantic",
         "semantic.enabled",
         "semantic.question_vectors",
+        "semantic.statement_vectors",
         "mcp",
         "mcp.instructions_realm",
         "store",
@@ -228,6 +232,9 @@ class SemanticConfig(BaseModel):
     # Off by default; part of no identity, so switching it never
     # re-embeds a body, and switching it off keeps the rows for later.
     question_vectors: bool = False
+    # Embed each long fact's derived statements (recipe statements/v1)
+    # beside its body, on the same terms and apart from question_vectors.
+    statement_vectors: bool = False
 
     @model_serializer(mode="wrap")
     def serialise_supplied_fields(

@@ -773,28 +773,29 @@ def test_semantic_loads_beside_a_store(tmp_path: Path, enabled: str) -> None:
     assert not load_text(tmp_path, store_config("semantic: null\n")).semantic_enabled
 
 
+@pytest.mark.parametrize("setting", ["question_vectors", "statement_vectors"])
 @pytest.mark.parametrize("value", ["true", "false"])
-def test_question_vectors_are_off_unless_set_and_kept_as_given(
-    tmp_path: Path, value: str
+def test_question_and_statement_vectors_are_off_unless_set_and_kept_as_given(
+    tmp_path: Path, value: str, setting: str
 ) -> None:
     plain = load_text(tmp_path, store_config("semantic:\n  enabled: true\n"))
-    assert plain.semantic is not None and plain.semantic.question_vectors is False
+    assert plain.semantic is not None and getattr(plain.semantic, setting) is False
     config = load_text(
         tmp_path,
-        store_config(f"semantic:\n  enabled: true\n  question_vectors: {value}\n"),
+        store_config(f"semantic:\n  enabled: true\n  {setting}: {value}\n"),
     )
     assert config.semantic is not None
-    assert config.semantic.question_vectors is (value == "true")
+    assert getattr(config.semantic, setting) is (value == "true")
     assert config.model_dump()["semantic"] == {
         "enabled": True,
-        "question_vectors": value == "true",
+        setting: value == "true",
     }
     with pytest.raises(ConfigError) as refused:
         load_text(
             tmp_path,
-            store_config('semantic:\n  enabled: true\n  question_vectors: "yes"\n'),
+            store_config(f'semantic:\n  enabled: true\n  {setting}: "yes"\n'),
         )
-    assert refused.value.field == "semantic.question_vectors"
+    assert refused.value.field == f"semantic.{setting}"
 
 
 def _compatible_config(omit: str | None = None, /, **overrides: object) -> str:

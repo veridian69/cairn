@@ -611,6 +611,21 @@ def test_pooled_grades_are_refused_twice_or_outside_postgres_recall() -> None:
         ranking.validate(local, QUERY, PARTITIONS)
 
 
+def test_only_postgres_recall_says_its_grades_are_raised() -> None:
+    api = required_module("cairn.projection.semantic_evidence")
+    ranking = required_module("cairn.authority.semantic_ranking")
+    document, _ = _with_pooled(api)
+    raised = replace(document, raised=True)
+    assert ranking.validate(raised, QUERY, PARTITIONS, postgres_recall=True) is raised
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(
+            replace(document, raised=1), QUERY, PARTITIONS, postgres_recall=True
+        )
+    local = replace(raised, search_policy=api.SEARCH_POLICY, pooled=())
+    with pytest.raises(api.SemanticEvidenceError):
+        ranking.validate(local, QUERY, PARTITIONS)
+
+
 def test_a_blank_query_carries_no_pooled_grade() -> None:
     api = required_module("cairn.projection.semantic_evidence")
     ranking = required_module("cairn.authority.semantic_ranking")
@@ -1498,12 +1513,12 @@ def test_the_policy_strings_used_here_are_pinned_literally() -> None:
     """The expected policies above come from the production formatter;
     these literals make a change to its text fail here too."""
     assert _GRADED_UNFILTERED == (
-        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
+        "fused/v1: body words (BM25 k1 1.2 b 0.4, scope "
         "statistics), body vectors (grade rank, depth 256); RRF k "
         "60; ties newest then id; no cutoff or reinforcement"
     )
     assert _LEGACY_INDEX_POLICY == (
-        "fused/v1: body words (BM25 k1 1.2 b 0.75, scope "
+        "fused/v1: body words (BM25 k1 1.2 b 0.4, scope "
         "statistics), body vectors (grade rank, depth 256); RRF k "
         "60; ties newest then id; relevant_only: word, identifier or "
         "semantic-member match"

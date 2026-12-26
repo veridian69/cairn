@@ -773,8 +773,8 @@ earlier checks pass.
 Follow this when the release you are moving to has a later
 [schema version](#schema-versions) than the one that serves now. v3.0.x and
 v3.1.x are at version 1, v3.2.0 is at version 2, and v3.3.0 is the first
-release at version 4, which v3.4.0 and v3.5.0 keep; one run applies every step in
-between. From v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
+release at version 4, which v3.4.0, v3.5.0 and v3.6.0 keep; one run applies
+every step in between. From v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
 instead. A [guided installation](#a-guided-installation) takes another route,
 below.
 
@@ -1172,7 +1172,7 @@ above:
 
 From v3.5.0 a restore refuses a store that has lost rows, such as the record of a
 revocation. Earlier releases give no warning, so find out while the old
-installation still exists. The new release's image restores the bundle into a
+installation still exists. The new release's `rehearse-restore` restores the bundle into a
 spare database on the old installation's own PostgreSQL server. No Cairn serves
 that database, so no credential works on it. Do not try
 `install --restore-from` beside the old installation instead: it is refused with
@@ -1185,15 +1185,198 @@ with any recent bundle, while Cairn serves; repeat it with the bundle you will
 install from.
 
 The old installation's PostgreSQL container must be running. Its server does the
-work, so expect load on it for as long as a restore of your store takes. Use one
-Bash shell for all the blocks, and set the first four lines of this one, with
-absolute paths:
+work, so expect load on it for as long as a restore of your store takes. The
+restore runs the bundle's SQL as `cairn_owner` on the server that holds your real
+database: use only a bundle you took and kept yourself
+([Never restore a bundle from an unknown source](backup-restore.md#never-restore-a-bundle-from-an-unknown-source)).
+Run this from the **new** release's checkout, v3.6.0 or later, as the user who
+installed, with the absolute path of the bundle:
+
+```sh
+./cairn-install rehearse-restore --name notes \
+  --bundle /backups/cairn-backup-INSTANCE-TIME --attest-trusted-source
+```
+
+With `--attest-trusted-source` you state that the bundle is this instance's own
+backup and stayed in your custody. If you installed with `--state-root`, add it. If step 2 left damaged texts that you
+accept, add `--accept-unreadable-texts`. The bundle is accepted only if you see
+`Status: accepted`; the exit status is then 0.
+
+The command first checks that the bundle's manifest can be read and is of this
+instance, and that the running PostgreSQL container is the one the installation's
+record describes. It asks that again before each step on that server. It shows the
+bundle's realms, the sizes and the free space, and refuses with `insufficient_space`
+unless PostgreSQL has free:
+
+- three times the larger of two sizes, today's database and five times the bundle's
+  archive: for a second copy of the data and for the log PostgreSQL writes while it loads
+  it. The archive is compressed, and the bundle does not say how large its database was,
+  so five times the archive is an estimate. A bundle from a much larger store than
+  today's can still need more: then see to ample space yourself;
+- twice the archive, for the copy that restore checks and loads;
+- 1 GiB for the new image, about 500 MB, and what its build adds to Docker's cache.
+
+For a database of 250 MiB and an archive of 500 MiB, the larger size is 2,500 MiB, and
+the sum is 3 × 2,500 + 2 × 500 + 1,024 = 9,524 MiB.
+
+It asks for the sum because Docker's storage, the installation's directory and
+PostgreSQL's data may share one filesystem, which the command cannot tell, and a full
+disk would stop the old installation too. Twice the archive must also be free where
+the installation's directory is. After the build it checks again, without the 1 GiB: in
+the example, for 8,500 MiB.
+
+The restore's container gets a memory limit: what the host has available, less 512 MiB
+for PostgreSQL and the rest. If that leaves less than 1 GiB, the command refuses with
+`insufficient_memory`. If the restore needs more than its limit, it is ended rather than
+the installation, and the bundle was not judged. The command then answers
+`out_of_memory`, or, if Docker no longer has the event that shows it, `rehearsal_failed`
+with memory as the likely cause. On a host where Docker cannot limit memory, there is no
+such protection: the command says so before the build and goes on. Then rehearse only
+with ample memory free.
+
+It also compares the archive with the size and digest in the manifest: before the build,
+after it, and once more at the very end, when all is removed. If somebody has replaced
+the bundle by then, it answers `bundle_changed`, because its verdict, for or against, is
+about the bundle as it was. The answer names the bundle by the SHA-256 of its manifest;
+compare that with `sha256sum manifest.json` before you install from it.
+
+The release that it shows is the one it builds. If the checkout changes while the image
+is built, it refuses with `source_changed`. It runs the image by its ID, which the
+answer gives beside the name.
+
+The command then builds the new release's image, creates a database `cairn_rehearsal_`
+with 16 random hexadecimal digits, restores into it, and removes it again, also after a
+refusal or an interrupt. Like `install --restore-from`, it gives the restore one hour.
+It changes nothing of the installation or its record, so the old checkout still operates
+it. In the installation's directory it only adds lines to `commands.log`, and keeps a
+directory `rehearsal-` with the same digits until it ends. PostgreSQL gets two minutes
+to create the database, and refuses to begin later. If the command is interrupted while
+that runs, or gets no answer, it waits until the server has finished with it and that
+time is over, about two minutes, before it removes everything. If that is not settled
+after five minutes, it gives up with `cleanup_failed`, within seven even if Docker or
+the server does not answer. A database that the server confirmed is dropped without that
+wait; if the server stops answering there, the command gives up after ten minutes,
+eleven at most, also with `cleanup_failed`. This goes by the server's clock: do not set
+it back meanwhile. If Docker still makes a container for a command that was cut off,
+that is never started, and the next run names it. The command holds the installation's
+lock: other `cairn-install` commands for that name, `status` too, are refused until it
+ends.
+Ignore the refusal's advice in
+[When restore refuses](backup-restore.md#when-restore-refuses) to drop nothing: that
+is for a database that is to serve. The image stays, for the check below. Remove it
+when you no longer need it, with `docker image rm` and the name the command shows.
+
+If the command was killed, or answers `cleanup_failed`, something of the rehearsal can
+still be there. The next one then refuses with `rehearsal_leftovers` and names it, a
+database with the time it was made. This removes it and starts no new rehearsal:
+
+```sh
+./cairn-install rehearse-restore --name notes --remove-leftovers
+```
+
+It removes the directories `rehearsal-` of killed runs, and a database or container only
+if such a directory records that the command made it: names prove nothing. If you
+dropped such a database and made another of the same name, that stays: the command
+compares the number the server gave its own. For a run that was cut off before it got
+that number, it goes by the time instead, and takes a database made within the two and a
+half minutes around that request for its own. One made at another time is not dropped,
+and its directory stays: a slow or restarted server can cause that, so nobody can show
+whose it is. The command names it with the `DROP DATABASE` for it. If nobody needs it,
+drop it as shown below and repeat. A directory is the command's only if it holds its
+record, the file `run` with the same digits, and in it the command deletes only its own
+files. One that holds others too stays with those, and is named; so is a directory of
+such a name without that record, unless it is empty. Move or delete those yourself. A
+restore still at work in such a container is ended. While a Docker client of a killed
+run is still running, which could yet make a container, the command says so and keeps
+the directory: repeat it when that client has ended. After a run that was killed while
+it created its database, this too can wait for some minutes. If something cannot be
+removed, the command goes on with the rest and then names what is left; repeat it. If
+PostgreSQL is stopped, it removes nothing and names what it knows. What it cannot
+examine, such as a record it may not read, it never takes for gone: it keeps that
+directory, names the database and the container that may belong to it, and answers
+`cleanup_failed`. Correct the permissions or the disk and repeat. If a record is
+damaged, nothing can correct it: remove the named database and container by hand, if
+they are there, and then the directory itself, with the `rm -r` and the path that the
+command shows. If somebody deleted such a directory or a record in it while the command
+ran, it names both too, with the commands to remove them by hand.
+
+A database `cairn_rehearsal_` or a container `cairn-install-notes-rehearsal-` that no
+directory records is named and never removed, but a new rehearsal refuses while it is
+there. It can be from a rehearsal by hand, such as one with the commands of the v3.5.0
+guide. If it is yours, and nobody still uses it, remove the container with the command
+shown, or drop the database, with the name shown in the first line here. The server
+refuses while somebody is connected to it:
+
+```bash
+spare=cairn_rehearsal_DIGITS
+postgres="$(docker ps --quiet \
+  --filter label=com.docker.compose.project=cairn-install-notes \
+  --filter label=com.docker.compose.service=postgres)"
+docker exec "$postgres" sh -c \
+  'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -U postgres -c "$1"' \
+  sh "DROP DATABASE $spare;"
+```
+
+**If you do not see `Status: accepted`**, do not blitz. The code in brackets after
+`error` says where to look. These are verdicts on the bundle:
+
+- `digest_mismatch`, `archive_invalid`, `manifest_invalid`: the bundle itself is
+  damaged or incomplete, and no release restores it. Take a new backup and rehearse
+  with that one.
+- `bundle_incompatible`: this release does not know the bundle's schema or PostgreSQL
+  version, as when the bundle is from a later release. Rehearse with a release that is
+  no older than the one that took it.
+- `instance_mismatch`, `restore_realm_empty`, `bundle_unsupported`: the bundle is not of
+  this instance, holds no realm, or is a SQLite backup. Check that you named the right
+  one.
+- `stored_text_unreadable`: damaged texts; see step 2.
+- `verification_failed`: the store has lost or changed something, and the bundle
+  has it too. Go on below. The old release still serves the store. If only rows
+  are lost, it can also still restore this bundle.
+- `audit_boundary_mismatch`, `catalogue_definition_mismatch`,
+  `catalogue_history_mismatch`, `catalogue_identity_mismatch`: the archive does not hold
+  what its manifest says, or its tables are not those of its schema version. Take a new
+  backup and rehearse with that one. If it is refused too, stay on the old release.
+
+With the codes below there is **no verdict** on the bundle, and nothing is known against
+it. Correct the cause and repeat the command with the same bundle:
+
+- `bundle_unreadable`: the manifest or the archive is there but cannot be read. Correct
+  its permissions, or the disk or network storage it is on.
+- `bundle_changed`: the bundle was replaced or removed meanwhile. Put the one you
+  checked back. If the message says that the release accepted it, or refused it and with
+  which code, that holds for the bundle that was there at the start, and not for what is
+  there now.
+- `source_changed`: leave the new release's checkout alone while the command runs.
+- `insufficient_space`, `insufficient_memory`, `out_of_memory`: make room on this
+  host, or add to it.
+- `credentials_unavailable`: a password file in the installation's
+  `instance/postgres/secrets` is missing or cannot be read.
+- `stage_failed`: the copy of the archive could not be written. Check the free space and
+  the permissions of the installation's directory.
+- `data_unavailable`, `internal_error`, `load_failed`, `load_outcome_unknown`,
+  `post_load_failed`, `tool_failed`, `tool_timeout`: PostgreSQL, or a tool that works
+  with it, stopped. Look at PostgreSQL's log, and at the disk and the memory. These
+  alone can also come from the bundle, which restore cannot tell: if one comes again and
+  all of that is in order, this release may be unable to restore it. Keep the
+  installation on the old release, take a new backup and rehearse with that one.
+- `postgres_not_running`, `rehearsal_leftovers`, `rehearsal_failed`, `interrupted` and
+  other refusals of the installer: do what the message says.
+- `cleanup_failed`: the message begins with the verdict, if there was one, and names
+  what is left.
+- Any other: [When restore refuses](backup-restore.md#when-restore-refuses) lists it.
+
+After `verification_failed`, find the reason. If both releases have the same
+[schema version](#schema-versions), the new release's `verify` names it, on the
+old installation's own database and with Cairn stopped; it changes nothing there
+but Cairn's note of who last held the store. With an older schema it only answers
+`catalogue_schema_behind`. Use one Bash shell for this block and the ones after it,
+and set the first three lines, with the image the refusal named:
 
 ```sh
 NAME=notes
 state_root="$HOME/.local/state/cairn-install"
-new_release=/srv/cairn/v3.5.0
-bundle="$HOME/cairn-backups/$NAME/cairn-backup-INSTANCE-TIME"
+image=cairn-rehearsal:FINGERPRINT
 
 INSTANCE="$state_root/$NAME/instance"
 installation() {
@@ -1207,12 +1390,6 @@ admin_psql() {
     'PGPASSWORD="$(cat /run/secrets/postgres_password)" exec psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$1"' \
     sh "$1"
 }
-new_cairn() {
-  same_installation && docker run --rm --network "cairn-install-${NAME}_default" --user "$(id -u):$(id -g)" \
-    --mount "type=bind,source=$INSTANCE/postgres/secrets/ca.crt,target=/var/run/secrets/cairn-store/ca.crt,readonly" \
-    --mount "type=bind,source=$INSTANCE/postgres/secrets/cairn_app,target=/var/run/secrets/cairn-store/cairn_app,readonly" \
-    "$@"
-}
 # The running project must be the one this directory's record describes.
 same_installation() {
   recorded="$(python3 -c 'import json, sys
@@ -1224,137 +1401,22 @@ print(state["instance_id"], state["run_id"])' "$state_root/$NAME/state.json")" &
     [ "$recorded" = "$running" ] ||
     { echo "Stop: $INSTANCE is not the running installation" >&2; false; }
 }
-run="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 ready=
-if [ -n "${created:-}" ]; then
-  echo "Stop: first remove $created from $created_in: set its name above, run" \
-    "this block again, then the removal block" >&2; false
-elif [[ $run =~ ^[0-9a-f]{16}$ && $bundle == /* ]] && [ -f "$new_release/Dockerfile" ] &&
-  grep -qx '  database: cairn' "$INSTANCE/config.yaml" && same_installation &&
-  { python3 -c 'import json, sys
-heads = json.load(open(sys.argv[1]))["audit_boundary"]
-print("Realms:", *sorted(h["chain_identity"] for h in heads if h["chain_kind"] == "realm"))' \
-      "$bundle/manifest.json" 2>/dev/null ||
-    { echo "The bundle has no readable manifest: see manifest_invalid below" >&2; false; }; } &&
-  admin_psql cairn <<'SQL' &&
-SELECT pg_catalog.pg_size_pretty(pg_catalog.pg_database_size('cairn')) AS database_size;
-SQL
-  installation exec -T postgres sh -c 'df -h "$PGDATA"' </dev/null
-then
-  ready=yes; database="cairn_rehearsal_$run"; image="cairn-rehearsal:$run"
-  echo "Ready: $NAME, $database"
+if grep -qx '  database: cairn' "$INSTANCE/config.yaml" && same_installation; then
+  ready=yes; echo "Ready: $NAME"
 else
-  echo "Stop: correct the name and the paths, or start PostgreSQL" >&2; false
+  echo "Stop: correct the name and the path, or start PostgreSQL" >&2; false
 fi
 ```
 
-Go on only if you see `Ready`. The rehearsal needs room for a second copy of the
-database and for the log PostgreSQL writes while it loads it: go on only if at
-least three times the size shown is free. A full disk would stop the old
-installation too. The new image needs about 500 MB of Docker's storage.
-
-The next block runs the bundle's SQL as `cairn_owner` on the server that holds
-your real database: use only a bundle you took and kept yourself
-([Never restore a bundle from an unknown source](backup-restore.md#never-restore-a-bundle-from-an-unknown-source)).
-If step 2 left damaged texts that you accept, add `--accept-unreadable-texts` at
-the end:
-
-```sh
-[ "${ready:-}" = yes ] &&
-  docker build --pull=false --tag "$image" "$new_release" &&
-  admin_psql postgres <<SQL &&
-CREATE DATABASE $database TEMPLATE template0 ENCODING 'UTF8'
-    LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C';
-SQL
-  created="$database" created_in="$INSTANCE" &&
-  admin_psql "$database" <<SQL &&
-BEGIN;
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-CREATE EXTENSION vector WITH SCHEMA public VERSION '0.8.7';
-GRANT USAGE ON SCHEMA public TO cairn_owner, cairn_app, cairn_backup;
-REVOKE ALL ON DATABASE $database FROM PUBLIC;
-GRANT CONNECT, CREATE ON DATABASE $database TO cairn_owner;
-GRANT CONNECT ON DATABASE $database TO cairn_app, cairn_backup;
-COMMIT;
-SQL
-  sed "s/^  database: cairn\$/  database: $database/" \
-    "$INSTANCE/config.yaml" > "$HOME/$database.yaml" &&
-  grep -qx "  database: $database" "$HOME/$database.yaml" &&
-  chmod 0644 "$HOME/$database.yaml" &&
-  new_cairn \
-    --mount "type=bind,source=$HOME/$database.yaml,target=/etc/cairn/config.yaml,readonly" \
-    --mount "type=bind,source=$INSTANCE/postgres/secrets/cairn_owner,target=/run/cairn-owner-password,readonly" \
-    --mount "type=bind,source=$bundle,target=/backup/bundle,readonly" \
-    "$image" restore --config /etc/cairn/config.yaml --bundle /backup/bundle \
-    --owner-password-file /run/cairn-owner-password --attest-trusted-source
-```
-
-The bundle is accepted only if the last line has `"status": "ok"`.
-
-Remove the spare database **every time, also after a refusal**. The block removes
-only what this shell created:
-
-```sh
-if [[ ! ${created:-} =~ ^cairn_rehearsal_[0-9a-f]{16}$ ]]; then
-  echo "Nothing to remove: this shell knows of no spare database"
-elif [ "$created_in" != "$INSTANCE" ]; then
-  echo "Stop: $created is in $created_in: set its name in the first block" >&2; false
-else
-  admin_psql postgres <<SQL &&
-DROP DATABASE IF EXISTS $created;
-SQL
-    rm -f "$HOME/$created.yaml" && echo "Removed: $created" && created=
-fi
-```
-
-If it says that the database is being accessed by other users, a restore is still
-running: wait for it, then repeat the block. Once none is running, remove the
-spare database whatever the refusal's `recovery` says: the advice in
-[When restore refuses](backup-restore.md#when-restore-refuses) to drop nothing is
-for a database that is to serve.
-
-If you interrupted the restore block, list what is left. If you lost the shell,
-run the first block again in a new one before that:
-
-```sh
-admin_psql postgres <<'SQL'
-SELECT d.datname, s.modification AS created, count(a.pid) AS sessions
-  FROM pg_catalog.pg_database d
-  CROSS JOIN LATERAL pg_catalog.pg_stat_file('base/' || d.oid || '/PG_VERSION') s
-  LEFT JOIN pg_catalog.pg_stat_activity a ON a.datid = d.oid
- WHERE d.datname ~ '^cairn_rehearsal_[0-9a-f]{16}$' GROUP BY 1, 2;
-SQL
-ls "$HOME"/cairn_rehearsal_*.yaml
-docker image ls cairn-rehearsal
-```
-
-Compare the time and the file with your own rehearsal. Only if they are yours, and
-nobody else is rehearsing, set `created=` to that one name and
-`created_in="$INSTANCE"`, and run the removal block. Remove the image when you no
-longer need it: `docker image rm "$image"`, or the name the list shows.
-
-**If the bundle is refused**, do not blitz. The code says where to look:
-
-- `digest_mismatch`, `bundle_unreadable`, `archive_invalid`, `manifest_invalid`:
-  the bundle itself is damaged or incomplete, and no release restores it. Take a
-  new backup and rehearse with that one.
-- `stored_text_unreadable`: damaged texts; see step 2.
-- `verification_failed`: the store has lost or changed something, and the bundle
-  has it too. Go on below. The old release still serves the store. If only rows
-  are lost, it can also still restore this bundle.
-- Any other: [When restore refuses](backup-restore.md#when-restore-refuses).
-
-After `verification_failed`, find the reason. If both releases have the same
-[schema version](#schema-versions), the new release's `verify` names it, on the
-old installation's own database and with Cairn stopped; it changes nothing there
-but Cairn's note of who last held the store. With an older schema it only answers
-`catalogue_schema_behind`. If the image is missing, because you ran the first block
-again, repeat the `docker build` line above first:
+Only if you see `Ready`:
 
 ```sh
 [ "${ready:-}" = yes ] && docker image inspect "$image" >/dev/null &&
-  same_installation && installation stop cairn &&
-  new_cairn \
+  same_installation && installation stop cairn && same_installation &&
+  docker run --rm --network "cairn-install-${NAME}_default" --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets/ca.crt,target=/var/run/secrets/cairn-store/ca.crt,readonly" \
+    --mount "type=bind,source=$INSTANCE/postgres/secrets/cairn_app,target=/var/run/secrets/cairn-store/cairn_app,readonly" \
     --mount "type=bind,source=$INSTANCE/config.yaml,target=/etc/cairn/config.yaml,readonly" \
     "$image" verify --config /etc/cairn/config.yaml
 ```
@@ -1700,6 +1762,10 @@ start-up refuses it until `cairn store migrate` has run. Before running
 
 ## Semantic search: question vectors
 
+This section is about the questions a writer gave. The statements derived
+from long facts follow the same rules under a setting of their own:
+[Statement vectors](#statement-vectors).
+
 ```yaml
 semantic:
   enabled: true
@@ -1747,8 +1813,10 @@ changes no recall answer.
   way makes them owed, and the start-up repair (within the cap) or
   `repair-index` replaces them; the body vectors stay.
 - Question vectors of a fact without questions, which only damage or a
-  stored descriptor that `cairn verify` reports as unreadable can leave,
-  are deleted at its next projection, with no request.
+  stored descriptor that does not parse can leave, are deleted at its next
+  projection, with no request. A descriptor that does not parse is damage to
+  the store all the same: `cairn verify` and the next start refuse the store
+  with `custody_value_invalid`.
 - `rebuild-index` deletes every question vector with the body vectors and
   queues every fact. Delivery embeds the bodies again, and the questions
   only while `question_vectors` is on. A fact whose rebuild row is still
@@ -1766,6 +1834,45 @@ A PostgreSQL database made on an earlier baseline, without
 `cairn_index.fact_question`, is refused with `catalogue_definition_mismatch`
 as described under "Upgrading a store made before these tables" above, and
 is recreated the same way.
+
+### Statement vectors
+
+```yaml
+semantic:
+  enabled: true
+  statement_vectors: false      # the default
+```
+
+With `statement_vectors: true`, delivery also embeds the statements that
+`cairn derive-descriptors --recipe statements/v1` stored for a long fact (at
+most 16 of 400 bytes), each as a document on its own, and stores one vector
+per statement in the same table, `cairn_index.fact_question`, under the
+source `statements/v1`. Recall reads those of the request's best 512 facts by
+plain vector grade, shared equally among its partitions (the scopes searched
+that hold any), whose grade rises half-way to their best statement's; no other
+fact's does
+([Graded memory recall](semantic-fact-search.md#graded-memory-recall)). The
+setting is independent of `question_vectors`, and everything else above holds
+for it, read with statements for questions. In particular:
+
+- Statements are embedded after the body and after any questions, in a
+  request of their own. If it fails, the body and question vectors stay and
+  the retry embeds the statements alone.
+- `cairn derive-descriptors` queues nothing. Statements stored for facts
+  already indexed make those facts owed to the index, and the start-up repair
+  queues them only within `delivery.repair_cap`. After a run over many facts,
+  use `cairn repair-index` with `statement_vectors` on, then start Cairn. The
+  whole sequence is in
+  [Semantic fact search](semantic-fact-search.md#derived-descriptors-cairn-derive-descriptors).
+- Switched off, stored statement vectors stay as they are and are neither
+  read, written nor audited: ranking uses the plain vector grade again. `rebuild-index` deletes them, and delivery embeds the
+  statements again only while the setting is on.
+- A projection that meets a stored statements row that does not parse treats
+  it as no statements and still embeds the fact's body. That covers only a
+  row damaged while the server runs. Every start verifies the store first,
+  and such a row makes it refuse to start with `custody_value_invalid`, as
+  `cairn verify` does, whether or not `statement_vectors` is on. The database
+  is then damaged: restore a backup from before the damage.
 
 ## The environment
 

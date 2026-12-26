@@ -15,7 +15,7 @@
     "instance_mismatch",
     "internal_error"
   ],
-  "instructions": "Always pass scope {\"realm\": \"<realm>\", \"segments\": []}.\nUse classification \"internal\" on tools that take one.\nNever send secrets. Name them by a safe label.\nUse a fresh UUIDv4 idempotency_key per new write. After an uncertain result, retry with the same key and identical arguments, never a new key.\nCall recall before answering about something the user may have told you. Use a statement-shaped query. Set intent to lookup for IDs or history for replaced facts. A miss proves nothing.\nCall remember when asked to save: only facts the user stated, one self-contained fact per item. To replace one you read, put supersedes (its ID) and supersede_reason inside the new fact, keep still-valid details and add only what the user stated. An old end does not carry over: set valid_to only if the user stated it.",
+  "instructions": "Always pass scope {\"realm\": \"<realm>\", \"segments\": []}.\nUse classification \"internal\" on tools that take one.\nNever send secrets. Name them by a safe label.\nUse a fresh UUIDv4 idempotency_key per new write. After an uncertain result, retry with the same key and identical arguments, never a new key.\nCall recall before answering about something the user may have told you. Use a statement-shaped query. Set intent to lookup for IDs or history for replaced facts. A miss proves nothing.\nCall remember when asked to save: only facts the user stated, one fact per item. Write each for a reader who has seen nothing else: one or two sentences on one subject, the subject named in full (\"invoice 4711\", not \"the invoice\"), dates written out (not \"today\"), in the words a later question would use. Text that needs more is several facts. To replace one you read, put supersedes (its ID) and supersede_reason inside the new fact (inside one item only, if you split it), keep still-valid details and add only what the user stated. An old end does not carry over: set valid_to only if the user stated it.",
   "protocolVersion": "2025-11-25",
   "tools": [
     {
@@ -872,13 +872,14 @@
       }
     },
     {
-      "description": "Save candidate claims, one self-contained fact per item. Save only facts the user stated. Supply real source excerpts for conversation saves. Omit evidence_payload when exact evidence (Attic) is disabled. Never invent evidence. Never send secrets in any wording; name them by a safe label. A committed or replayed outcome confirms custody only. fact_ids[i] was saved from facts[fact_indexes[i]]. A null index means identical facts: report it as unverified. To replace a fact, keep still-valid details and add only what the user stated; an old end does not carry over. Put supersedes, with IDs of live facts read at this scope, and supersede_reason inside the new fact, to save and correct atomically under correct's rules.",
+      "description": "Save candidate claims, one fact per item: one or two sentences on one subject that a reader with no other context understands, with the subject named in full, dates written out and the words a later question would use. Split longer text into several items. Save only facts the user stated. Supply real source excerpts for conversation saves. Omit evidence_payload when exact evidence (Attic) is disabled. Never invent evidence. Never send secrets in any wording; name them by a safe label. A committed or replayed outcome confirms custody only. fact_ids[i] was saved from facts[fact_indexes[i]]. A null index means identical facts: report it as unverified. To replace a fact, keep still-valid details and add only what the user stated; an old end does not carry over. Put supersedes, with IDs of live facts read at this scope, and supersede_reason inside the new fact, to save and correct atomically under correct's rules. If the replacement is several items, name each old ID in one of them only.",
       "inputSchema": {
         "$defs": {
           "RememberFactBody": {
             "additionalProperties": false,
             "properties": {
               "body": {
+                "description": "One fact in one or two sentences, understandable alone.",
                 "title": "Body",
                 "type": "string"
               },

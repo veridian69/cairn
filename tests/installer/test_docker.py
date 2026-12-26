@@ -104,8 +104,9 @@ class FakeContext:
         private: bool = False,
         stdout_path: Path | None = None,
         allowed: tuple[int, ...] = (0,),
+        pass_fds: tuple[int, ...] = (),
     ) -> str:
-        del timeout, private, stdout_path, allowed
+        del timeout, private, stdout_path, allowed, pass_fds
         command = list(argv)
         self.commands.append((command, cwd, env))
         if command[-1:] == ["down"]:

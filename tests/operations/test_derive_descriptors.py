@@ -58,6 +58,7 @@ GRANT_ID = UUID("eeeeeeee-1111-4eee-8eee-eeeeeeeeeeee")
 STRANGER_ID = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 SECRET = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0" * 3
 RECIPE = derive.DESCRIPTORS_V1
+STATEMENTS = derive.STATEMENTS_V1
 
 pytestmark = pytest.mark.postgres
 
@@ -693,7 +694,188 @@ def test_a_store_without_the_grant_is_refused_naming_store_migrate(
     assert stub.sent == []
 
 
+# --- statements/v1 ----------------------------------------------------------------
+
+
+def _long(text: str, size: int = descriptor_rules.MIN_STATEMENT_BODY_BYTES) -> str:
+    """``text`` padded to ``size`` UTF-8 bytes."""
+    return text + " " + "x" * (size - len(text.encode("utf-8")) - 1)
+
+
+def _statements(*statements: str) -> derive.Answer:
+    return derive.Answer(content=json.dumps({"statements": list(statements)}))
+
+
+def _invalidate(data: Path, fact: str) -> None:
+    authority = CairnAuthority(
+        catalogue_store(data),
+        _transactions(data),
+        lambda: NOW,
+        uuid4,
+        exact_evidence_enabled=False,
+        screen=SecretScreen(),
+    )
+    outcome = authority.invalidate(
+        Actor(principal_id=PRINCIPAL_ID, credential_id=CREDENTIAL_ID),
+        InvalidateFacts(fact_ids=(UUID(fact),), reason="moved", superseded_by=None),
+        idempotency_key=uuid4(),
+        correlation_id=uuid4(),
+    )
+    assert isinstance(outcome, Committed)
+
+
+def test_statements_are_stored_beside_the_fact_with_their_event(data: Path) -> None:
+    body = _long("The kiln is in hall-B and runs firmware v2.0.10.")
+    fact = _ingest(data, body)
+    kept = ("The kiln is in hall-B.", "The kiln runs firmware v2.0.10.")
+    report = _run(
+        data,
+        Stub(_statements(*kept, "The kiln runs firmware v2.0.1.")),
+        recipe=STATEMENTS,
+    )
+    assert (report.described, dict(report.refused)) == (1, {})
+    assert (report.trimmed_statements, report.trimmed_identifiers) == (1, 0)
+    assert report.payload(False)["trimmed_statements"] == 1
+    ((stored, recipe, principal, raw, _),) = _derived(data)
+    assert (stored, recipe, principal) == (fact, "statements/v1", str(PRINCIPAL_ID))
+    assert descriptor_rules.parse_statements(bytes(raw)) == kept
+    assert _events(data) == 1
+    ((unchanged,),) = catalogue_rows.rows(data, "SELECT body FROM facts")
+    assert (
+        unchanged if isinstance(unchanged, str) else bytes(unchanged).decode()
+    ) == body
+    _verify(data)
+
+
+def test_statements_take_long_facts_described_or_not(data: Path) -> None:
+    """The bound is in bytes and inclusive; an author's descriptor does not
+    exclude a fact here, and still does for ``descriptors/v1``."""
+    limit = descriptor_rules.MIN_STATEMENT_BODY_BYTES
+    short = _ingest(data, _long("One byte short.", limit - 1))
+    exact = _ingest(data, _long("Exactly long enough.", limit))
+    # Under 400 characters, 400 bytes.
+    wide = _ingest(data, _long("\u00e9" * 100, limit))
+    described = _ingest(
+        data, _long("Described by its author."), descriptor=Descriptors(subject="kiln")
+    )
+    gone = _ingest(data, _long("No longer true."))
+    _invalidate(data, gone)
+    answers = [_statements("The kiln is hot.") for _ in range(3)]
+    report = _run(data, Stub(*answers), recipe=STATEMENTS)
+    assert (report.candidates, report.described) == (3, 3)
+    assert [row[0] for row in _derived(data)] == sorted([exact, wide, described])
+    again = _run(data, Stub(), recipe=STATEMENTS)
+    assert (again.candidates, again.requests) == (0, 0)
+    # A statements row does not make a fact described for the other recipe.
+    other = _run(data, Stub())
+    assert (other.candidates, other.described) == (3, 3)
+    assert sorted(row[0] for row in _derived(data) if row[1] == RECIPE.name) == sorted(
+        [short, exact, wide]
+    )
+    _verify(data)
+
+
+@pytest.mark.parametrize("recipe", [RECIPE, STATEMENTS], ids=lambda r: r.name)
+def test_a_fact_described_during_the_request_is_judged_by_the_recipe(
+    data: Path, recipe: derive.Recipe
+) -> None:
+    """The write asks again what selection asked: an author descriptor that
+    arrived since stops ``descriptors/v1`` alone."""
+    described = _ingest(
+        data, _long("The kiln is in hall-B."), descriptor=Descriptors(subject="kiln")
+    )
+    written = derive._write(
+        _transactions(data),
+        realm=REALM,
+        principal=PRINCIPAL_ID,
+        recipe=recipe,
+        fact_id=described,
+        descriptor=(
+            descriptor_rules.statements_bytes(["The kiln is hot."])
+            if recipe is STATEMENTS
+            else descriptor_rules.canonical_bytes({"subject": "the kiln"})
+        ),
+        correlation=uuid4(),
+    )
+    assert written is (recipe is STATEMENTS)
+    assert len(_derived(data)) == _events(data) == int(written)
+    _verify(data)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "stored"),
+    [
+        (STATEMENTS, {"subject": "the kiln"}),
+        (RECIPE, {"statements": ["The kiln is hot."]}),
+        (STATEMENTS, {"statements": ["The kiln is hot.", "the kiln is HOT."]}),
+        # Past a descriptor's length bound, within a statements row's.
+        (RECIPE, {"statements": [f"{n} " + "x" * 390 for n in range(6)]}),
+    ],
+)
+def test_the_verifier_holds_a_row_to_its_own_recipe(
+    data: Path, recipe: derive.Recipe, stored: dict[str, object]
+) -> None:
+    """Each row is written with its true event, so only its bytes are at
+    fault."""
+    fact = _ingest(data, _long("The kiln is in hall-B."))
+    assert derive._write(
+        _transactions(data),
+        realm=REALM,
+        principal=PRINCIPAL_ID,
+        recipe=recipe,
+        fact_id=fact,
+        descriptor=descriptor_rules.canonical_bytes(stored),
+        correlation=uuid4(),
+    )
+    with pytest.raises(VerificationError) as caught:
+        _verify(data)
+    assert caught.value.code == "custody_value_invalid"
+
+
+def test_the_largest_statements_row_verifies(data: Path) -> None:
+    fact = _ingest(data, _long("The kiln is in hall-B."))
+    quoted = [f"{n:02d}" + '"' * 398 for n in range(16)]
+    report = _run(data, Stub(_statements(*quoted)), recipe=STATEMENTS)
+    assert report.described == 1
+    ((stored, _, _, raw, _),) = _derived(data)
+    assert stored == fact
+    assert len(bytes(raw)) > descriptor_rules.MAX_DESCRIPTOR_BYTES
+    _verify(data)
+
+
 # --- the command ----------------------------------------------------------------
+
+
+def test_the_command_requires_the_recipe_by_name(
+    data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ingest(data, _long("The kiln is in hall-B."))
+    _ingest(data, "A short kiln fact.")
+    path = _config_file(data)
+    bare = _command("--dry-run")
+    at = bare.index("--recipe")
+    del bare[at : at + 2]
+    assert _exit_code([*bare, "--config", path]) == 2
+    capsys.readouterr()
+    for recipe, candidates, tokens in (
+        ("statements/v1", 1, 8192),
+        ("descriptors/v1", 2, 2 * 4096),
+    ):
+        arguments = _command("--dry-run", "--recipe", recipe)
+        assert main([*arguments, "--config", path]) == 0
+        printed = json.loads(capsys.readouterr().out)
+        assert (
+            printed["recipe"],
+            printed["candidates"],
+            printed["max_output_tokens"],
+        ) == (recipe, candidates, tokens)
+
+
+def _exit_code(arguments: list[str]) -> int:
+    try:
+        return main(arguments)
+    except SystemExit as stopped:
+        return int(stopped.code or 0)
 
 
 def _config_file(data: Path, **update: Any) -> str:
@@ -713,6 +895,7 @@ def _command(*arguments: str) -> list[str]:
         REALM,
         "--principal",
         str(PRINCIPAL_ID),
+        *(() if "--recipe" in arguments else ("--recipe", RECIPE.name)),
         *arguments,
     ]
 

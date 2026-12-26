@@ -8,7 +8,12 @@ scoring statement (plan revision 5, ruling 10; design note 1, decisions 1
 and 10). With ``semantic.question_vectors`` on, a fact's descriptor
 questions are embedded too, one row each in ``cairn_index.fact_question``,
 under an identity of their own, so that turning them on or off, or a new
-question recipe, never re-embeds a body; nothing reads them yet. The
+question recipe, never re-embeds a body; nothing reads them yet. With
+``semantic.statement_vectors`` on, so are the statements the recipe
+``statements/v1`` derived from a long fact, in the same table under that
+source, by the same code; graded recall then raises the best pooled grades
+part-way to their facts' best statements (``statement_evidence``), and with the
+setting off reads none of them. The
 embedding drift check's references and its record of confirmed drift live
 beside them, in ``cairn_index.embedding_reference`` and
 ``cairn_index.embedding_drift``, read at a start and cleared with the
@@ -68,14 +73,15 @@ import time
 from array import array
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+from itertools import chain, islice
 from typing import Any, Literal, Protocol, cast, get_args
 from uuid import UUID
 
 from cairn.catalogue.audit import Classification, TrustClass
-from cairn.catalogue.descriptors import parse_stored
+from cairn.catalogue.descriptors import parse_statements, parse_stored
 from cairn.catalogue.store import (
     StoreCommitUnknown,
     StoreConnection,
@@ -135,6 +141,8 @@ from cairn.projection.semantic_evidence import (
     PARTITION_LIMIT,
     PG_RECALL_SEARCH_POLICY,
     QUESTION_SOURCE_AUTHOR,
+    QUESTION_SOURCE_STATEMENTS,
+    STATEMENT_DEPTH,
     FactGrade,
     PartitionGrades,
     SemanticEvidence,
@@ -146,6 +154,7 @@ from cairn.projection.semantic_evidence import (
     question_fingerprint,
     question_identity,
     question_representation_sha256,
+    raised_grade,
 )
 from cairn.runtime.logging import record_query_embedding_wait
 
@@ -206,6 +215,10 @@ _QUERY_EMBEDDING_CODES = _PROVIDER_EMBEDDING_CODES | {
     "vector_invalid",
 }
 _QUERY_MAX_BYTES = 8192
+# Fact ids bound in one statement-vector read. Mirrors the authority loaders'
+# ``retrieval._SELECT_CHUNK``, which is not imported: loading the index must
+# not load recall. A test holds the two equal.
+_STATEMENT_CHUNK = 400
 _FLOAT32_MAX = 3.4028234663852886e38
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
@@ -239,6 +252,8 @@ class _Scored:
     prepared: _Prepared
     rows: tuple[Sequence[object], ...]
     pooled_rows: tuple[Sequence[object], ...]
+    # Whether ``statement_evidence`` raised the pooled rows' grades.
+    raised: bool = False
 
 
 DriftOutcome = Literal[
@@ -485,22 +500,35 @@ def _drift_rows(rows: Sequence[Sequence[object]]) -> dict[str, _DriftRow]:
 @dataclass(frozen=True, slots=True)
 class _Held:
     """What the reuse check found for one fact: whether its body rows are
-    whole, and the author questions still owed. ``owed`` is ``None`` when
-    nothing is (question vectors off, or the rows whole), and empty when
-    the fact has no questions but author rows to delete."""
+    whole, and the question sources still owed, author first, each with its
+    texts. A source is absent when nothing of it is owed (its setting off,
+    or its rows whole), and its texts are empty when the fact has none but
+    rows of that source to delete."""
 
     body: bool
-    owed: tuple[str, ...] | None = None
+    owed: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def _author_questions(value: object) -> tuple[str, ...]:
     """A stored descriptor's questions. None for no descriptor, and none
     for one that does not parse: such a row is the verifier's finding, not
-    a defect of the index."""
+    a defect of the index. Only a projection or an audit that meets the row
+    goes on so: ``cairn verify`` and the next server start refuse the store
+    (``custody_value_invalid``)."""
     if isinstance(value, memoryview):
         value = bytes(value)
     parsed = parse_stored(value)
     return () if parsed is None else parsed[1]
+
+
+def _statements(value: object) -> tuple[str, ...]:
+    """A stored ``statements/v1`` row's statements, none for no row or for
+    one that does not parse. As for ``_author_questions``, that lets a
+    projection or an audit go on; it does not let a server start, which
+    refuses the store."""
+    if isinstance(value, memoryview):
+        value = bytes(value)
+    return parse_statements(value) or ()
 
 
 def _slot_count(body: str) -> int:
@@ -593,14 +621,30 @@ _MICROSECOND = timedelta(microseconds=1)
 
 
 def _ranking_order(
-    hit: tuple[float, str, str], recorded: Mapping[UUID, datetime]
+    hit: tuple[float, str, str], recorded: Mapping[UUID, datetime] | None
 ) -> tuple[int, int, int]:
     """A pooled hit's place in recall ranking's order: the grade quantised to
-    millionths as ``recall_pipeline`` quantises it, then newest, then id."""
+    millionths as ``recall_pipeline`` quantises it, then newest, then id.
+    Without recorded times (tools) the id decides among equal grades."""
     score, fact_id, _ = hit
     identity = UUID(fact_id)
-    age = (recorded[identity] - _EPOCH) // _MICROSECOND
+    age = 0 if recorded is None else (recorded[identity] - _EPOCH) // _MICROSECOND
     return (-math.floor(score * 1_000_000 + 0.5), -age, identity.int)
+
+
+def _bound(
+    hits: Iterable[tuple[float, str, str]], bodies: Mapping[Any, Any], recipe: str
+) -> Iterator[tuple[float, str, str]]:
+    """The pooled hits whose fingerprint is that of the fact's body as read
+    (``bodies``, octets by fact id). Lazy, so that a caller which stops at
+    its limit hashes no body past it."""
+    for hit in hits:
+        try:
+            expected = body_fingerprint(bodies[hit[1]].decode("utf-8"), recipe)
+        except (SemanticEvidenceError, UnicodeDecodeError):
+            continue
+        if hit[2] == expected:
+            yield hit
 
 
 class _Guarded:
@@ -635,6 +679,7 @@ class PostgresIndex:
         query_wait: float = QUERY_SECONDS,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         question_vectors: bool = False,
+        statement_vectors: bool = False,
     ) -> None:
         # Either wrong pairing would give one embedder's rows the other's
         # identity, to be reused and audited as sound (security review r1).
@@ -749,10 +794,13 @@ class PostgresIndex:
             ).encode("utf-8")
         ).hexdigest()
         # Question vectors: their own recipe and identity, part of neither
-        # the body's identity nor the setting's. Only projection and the
-        # audit consult the setting; the stored rows are judged by the
-        # identity and fingerprint alone.
+        # the body's identity nor the setting's. Projection and the audit
+        # consult the settings, and graded recall that of the statements; the
+        # stored rows are judged by the identity and, where they are written
+        # or audited, the fingerprint. Statements are embedded by the
+        # same recipe, so they share both; the fingerprint names the source.
         self.question_vectors = question_vectors
+        self.statement_vectors = statement_vectors
         self.question_representation_sha256 = question_representation_sha256(
             configured, self._projection.metadata()["sha256"]
         )
@@ -1323,25 +1371,29 @@ class PostgresIndex:
                 return ProjectionFailed(error.code)
             if refused is not None:
                 return ProjectionFailed(refused)
-        if held.owed is None:
-            return FactProjected()
-        return self._project_questions(fact_id, held.owed)
+        for source, questions in held.owed:
+            result = self._project_questions(fact_id, source, questions)
+            if isinstance(result, ProjectionFailed):
+                return result
+        return FactProjected()
 
     def _project_questions(
-        self, fact_id: str, questions: tuple[str, ...]
+        self, fact_id: str, source: str, questions: tuple[str, ...]
     ) -> FactProjected | ProjectionFailed:
-        """The fact's author questions, once its body rows are whole (so
-        that a fact with question rows always has a state row). With none
-        owed, its stale author rows go. Otherwise one provider request (as
+        """The fact's questions of one source (the author's, or its derived
+        statements), once its body rows are whole (so that a fact with
+        question rows always has a state row). With none owed, its stale
+        rows of that source go. Otherwise one provider request (as
         the batch limits allow) on the guarded projection client, then, if
         nothing refused or closed meanwhile, one transaction that replaces
-        the fact's author rows. Every question write, the delete included,
-        is admitted inside the writer gate (``_refused``). A failure leaves
-        the body rows committed and returns a closed code, so delivery keeps
-        the outbox row and the retry, which reuses the body, embeds the
-        questions alone."""
+        the fact's rows of that source. Every question write, the delete
+        included, is admitted inside the writer gate (``_refused``). A
+        failure leaves the body rows, and those of a source already
+        written, committed and returns a closed code, so delivery keeps
+        the outbox row and the retry, which reuses them, embeds what is
+        still owed alone."""
         if not questions:
-            refused = self._replace_questions(fact_id, "", ())
+            refused = self._replace_questions(fact_id, source, "", ())
             return FactProjected() if refused is None else ProjectionFailed(refused)
         if self.refusal is not None:
             return ProjectionFailed(self.refusal)
@@ -1379,15 +1431,15 @@ class PostgresIndex:
         except (PostgresIndexError, FactVectorError):
             return ProjectionFailed("vector_invalid")
         fingerprint = question_fingerprint(
-            self.question_representation_sha256, QUESTION_SOURCE_AUTHOR, questions
+            self.question_representation_sha256, source, questions
         )
-        refused = self._replace_questions(fact_id, fingerprint, embeddings)
+        refused = self._replace_questions(fact_id, source, fingerprint, embeddings)
         return FactProjected() if refused is None else ProjectionFailed(refused)
 
     async def _embed_questions(self, questions: tuple[str, ...]) -> list[list[float]]:
         """Each question as stored, LF as a space, one input each and never
-        chunked: a question is at most 200 bytes, and the configured input
-        limit at least 512."""
+        chunked: a question is at most 200 bytes and a statement 400, and
+        the configured input limit at least 512 beside the prefix."""
         texts = [question.replace("\n", " ") for question in questions]
         return [vector async for vector in self._projection.embed_chunks(texts)]
 
@@ -1395,11 +1447,13 @@ class PostgresIndex:
         """The reuse check, all reads in one snapshot: a state row of this
         space, identity, fingerprint and slot count, and exactly ordinals 0 to
         ``slots - 1`` (the key and the CHECK make count and maximum enough).
-        With question vectors on, also the fact's descriptor and its
-        question rows grouped by source and stamp (``_questions_whole``).
+        With question vectors on, also the fact's descriptor; with statement
+        vectors on, its derived statements; with either, its question rows
+        grouped by source and stamp (``_owed``).
         One primary-key read per fact at write time, never per query."""
         failed = False
         described: list[Sequence[object]] = []
+        derived: list[Sequence[object]] = []
         groups: list[Sequence[object]] = []
         try:
             with self._transactions.store.read() as connection:
@@ -1418,12 +1472,19 @@ class PostgresIndex:
                         "SELECT descriptor FROM fact_descriptors WHERE fact_id = ?",
                         (fact_id,),
                     ).fetchall()
+                if self.question_vectors or self.statement_vectors:
                     groups = connection.execute(
                         "SELECT source, space, identity, fingerprint, count(*), "
                         "max(ordinal), min(vector_dims(embedding)), "
                         "max(vector_dims(embedding)) FROM fact_question "
                         "WHERE fact_id = ? GROUP BY source, space, identity, fingerprint",
                         (fact_id,),
+                    ).fetchall()
+                if self.statement_vectors:
+                    derived = connection.execute(
+                        "SELECT descriptor FROM fact_derived_descriptors "
+                        "WHERE fact_id = ? AND recipe = ?",
+                        (fact_id, QUESTION_SOURCE_STATEMENTS),
                     ).fetchall()
         except _SEAM_FAILURES:
             failed = True
@@ -1434,33 +1495,56 @@ class PostgresIndex:
         ] and [tuple(row) for row in chunks] == [
             (slots, slots - 1, self.dimension, self.dimension)
         ]
-        if not self.question_vectors:
-            return _Held(body)
-        questions = _author_questions(described[0][0] if described else None)
-        if self._questions_whole(questions, groups):
-            return _Held(body)
-        return _Held(body, questions)
+        return _Held(
+            body,
+            self._owed(
+                described[0][0] if described else None,
+                derived[0][0] if derived else None,
+                groups,
+            ),
+        )
+
+    def _owed(
+        self, described: object, derived: object, groups: Iterable[Sequence[object]]
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """The sources whose setting is on and whose rows are not whole
+        (``_questions_whole``), each with its texts, author first: what a
+        projection writes and the audit reports. ``described`` and
+        ``derived`` are the stored descriptor and ``statements/v1`` row, or
+        ``None``. A source whose setting is off is never judged."""
+        needed: list[tuple[str, tuple[str, ...]]] = []
+        if self.question_vectors:
+            needed.append((QUESTION_SOURCE_AUTHOR, _author_questions(described)))
+        if self.statement_vectors:
+            needed.append((QUESTION_SOURCE_STATEMENTS, _statements(derived)))
+        rows = tuple(groups)
+        return tuple(
+            (source, questions)
+            for source, questions in needed
+            if not self._questions_whole(source, questions, rows)
+        )
 
     def _questions_whole(
-        self, questions: tuple[str, ...], groups: Iterable[Sequence[object]]
+        self,
+        source: str,
+        questions: tuple[str, ...],
+        groups: Iterable[Sequence[object]],
     ) -> bool:
-        """Whether a fact's author rows are exactly what its questions need:
+        """Whether a fact's rows of one source are exactly what it needs:
         none for no questions; else one group of this space, question
         identity and fingerprint, with ``len(questions)`` rows at ordinals 0
         to ``len(questions) - 1`` (the key and the CHECK make count and
         maximum enough), each of the configured width. ``groups`` are the
         fact's rows grouped by source, space, identity and fingerprint, the
         source first; another source's rows are not judged here."""
-        authored = [
-            tuple(row[1:]) for row in groups if row[0] == QUESTION_SOURCE_AUTHOR
-        ]
+        stored = [tuple(row[1:]) for row in groups if row[0] == source]
         if not questions:
-            return not authored
+            return not stored
         count = len(questions)
         expected = question_fingerprint(
-            self.question_representation_sha256, QUESTION_SOURCE_AUTHOR, questions
+            self.question_representation_sha256, source, questions
         )
-        return authored == [
+        return stored == [
             (
                 self.space,
                 self.question_identity,
@@ -1473,10 +1557,10 @@ class PostgresIndex:
         ]
 
     def _replace_questions(
-        self, fact_id: str, fingerprint: str, embeddings: Sequence[str]
+        self, fact_id: str, source: str, fingerprint: str, embeddings: Sequence[str]
     ) -> str | None:
-        """One transaction under the shared writer gate: the fact's author
-        rows out, then one row per question in. With no embeddings it only
+        """One transaction under the shared writer gate: the fact's rows of
+        ``source`` out, then one row per question in. With no embeddings it only
         deletes. Nothing is written, and the refusal's code returned, when
         ``_refused`` finds drift or shutdown once the gate is held. As for
         ``_replace``, a lost commit acknowledgement leaves either the
@@ -1489,7 +1573,7 @@ class PostgresIndex:
                 return refused
             tx.execute(
                 "DELETE FROM fact_question WHERE fact_id = ? AND source = ?",
-                (fact_id, QUESTION_SOURCE_AUTHOR),
+                (fact_id, source),
             )
             for ordinal, embedding in enumerate(embeddings):
                 tx.execute(
@@ -1498,7 +1582,7 @@ class PostgresIndex:
                     "VALUES (?, ?, ?, ?, ?, ?, ?::text::vector)",
                     (
                         fact_id,
-                        QUESTION_SOURCE_AUTHOR,
+                        source,
                         ordinal,
                         self.space,
                         self.question_identity,
@@ -1599,14 +1683,17 @@ class PostgresIndex:
         configured width (``defective``). While question vectors are on, a
         fact with a state row is also defective when its author question
         rows are not whole (``_questions_whole``): its questions lack them,
-        or it has author rows and no questions. While they are off,
-        question rows are neither read nor judged. A fact with a state row
+        or it has author rows and no questions. While statement vectors are
+        on, the same holds of its derived statements and their rows. A
+        source whose setting is off is not judged, and with both off no
+        question row is read. A fact with a state row
         whose body is not valid UTF-8 is defective: nothing can confirm its
         rows. The one outbox row repair writes for it waits, unprojected,
         until the body is repaired."""
         realm, (segments,) = _split((partition_key,))
         failed = False
         described: list[Sequence[object]] = []
+        derived: list[Sequence[object]] = []
         groups: list[Sequence[object]] = []
         try:
             with self._transactions.store.read() as connection:
@@ -1632,6 +1719,7 @@ class PostgresIndex:
                         "WHERE f.realm_id = ? AND f.scope_segments = ?",
                         (realm, segments),
                     ).fetchall()
+                if self.question_vectors or self.statement_vectors:
                     groups = connection.execute(
                         "SELECT q.fact_id, q.source, q.space, q.identity, "
                         "q.fingerprint, count(*), max(q.ordinal), "
@@ -1642,12 +1730,22 @@ class PostgresIndex:
                         "q.fingerprint",
                         (realm, segments),
                     ).fetchall()
+                if self.statement_vectors:
+                    derived = connection.execute(
+                        "SELECT d.fact_id, d.descriptor "
+                        "FROM fact_derived_descriptors d "
+                        "JOIN facts f ON f.fact_id = d.fact_id "
+                        "WHERE d.recipe = ? AND f.realm_id = ? "
+                        "AND f.scope_segments = ?",
+                        (QUESTION_SOURCE_STATEMENTS, realm, segments),
+                    ).fetchall()
         except _SEAM_FAILURES:
             failed = True
         if failed:
             raise PostgresIndexError("index_store_failed")
         held = {row[0]: tuple(row[1:]) for row in chunks}
         descriptors = {row[0]: row[1] for row in described}
+        statements = {row[0]: row[1] for row in derived}
         grouped: dict[object, list[Sequence[object]]] = {}
         for row in groups:
             grouped.setdefault(row[0], []).append(tuple(row[1:]))
@@ -1676,9 +1774,10 @@ class PostgresIndex:
                 UnicodeDecodeError,
             ):
                 whole = False
-            if whole and self.question_vectors:
-                whole = self._questions_whole(
-                    _author_questions(descriptors.get(fact_id)),
+            if whole:
+                whole = not self._owed(
+                    descriptors.get(fact_id),
+                    statements.get(fact_id),
                     grouped.get(fact_id, ()),
                 )
             if not whole:
@@ -1786,7 +1885,7 @@ class PostgresIndex:
         partition_keys: tuple[str, ...],
         admitted: frozenset[UUID] | None = None,
     ) -> SemanticEvidence:
-        """The three steps below in one call, scoring in a read of this
+        """The steps below in one call, scoring in a read of this
         index's own: for tools and tests, never for disclosure, whose
         snapshot is another read's. It scores the facts current by this
         index's clock, of any classification and trust. Without
@@ -1803,6 +1902,9 @@ class PostgresIndex:
                         classifications=frozenset(Classification),
                         trust=frozenset(TrustClass),
                         at=self._clock(),
+                    )
+                    scored = self.statement_evidence(
+                        connection, scored, cast(frozenset[UUID], admitted)
                     )
             return self.admitted_evidence(scored, cast(frozenset[UUID], admitted))
         except Exception:
@@ -1884,6 +1986,88 @@ class PostgresIndex:
             pass
         raise SemanticEvidenceError()
 
+    def statement_evidence(
+        self,
+        connection: object,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None = None,
+    ) -> object:
+        """Between steps two and three, with statement vectors on (else
+        ``scored`` as it is, with nothing read): the request's best
+        ``STATEMENT_DEPTH`` admitted facts by plain pooled grade, chosen in
+        ranking's own order and with a current body fingerprint, as
+        ``admitted_evidence`` cuts, get their grade
+        raised part-way to their best statement's (``raised_grade``). Any
+        other keeps its plain grade, so a statement cannot bring it into the
+        cut at ``GRADE_LIMIT``.
+
+        ``STATEMENT_DEPTH`` is the budget of the whole request, since the
+        statement vectors read are the cost. The partitions with at least one
+        such fact share it equally: each raises its best
+        ``STATEMENT_DEPTH // n``, all of it when it is the only one. What a
+        partition with fewer facts leaves, and the remainder of the division,
+        go to no other: simple and bounded beats optimal.
+
+        ``connection`` is ``scored_evidence``'s, in the same transaction and
+        so in its snapshot. A failure raises ``SemanticEvidenceError``; the caller's
+        transaction may then be failed and must be ended."""
+        if not self.statement_vectors:
+            return scored
+        try:
+            return self._raised(
+                cast(StoreConnection, connection), scored, admitted, recorded
+            )
+        except Exception:
+            pass
+        raise SemanticEvidenceError()
+
+    def _raised(
+        self,
+        connection: StoreConnection,
+        scored: object,
+        admitted: frozenset[UUID],
+        recorded: Mapping[UUID, datetime] | None,
+    ) -> _Scored:
+        if type(scored) is not _Scored or type(admitted) is not frozenset:
+            raise PostgresIndexError("invalid_partitions")
+        if scored.prepared.vector is None:
+            return replace(scored, raised=True)
+        readable = {str(identity) for identity in admitted}
+        pooled = _eligible(
+            (row[:4] for row in scored.pooled_rows if row[0] in readable),
+            scored.prepared.tags,
+        )
+        bodies: dict[Any, Any] = {row[0]: row[4] for row in scored.pooled_rows}
+        ranked: list[Iterator[tuple[float, str, str]]] = []
+        for hits in pooled.values():
+            hits.sort(key=lambda hit: _ranking_order(hit, recorded))
+            # A stale hit, which the cut at GRADE_LIMIT drops, takes no place,
+            # and a partition with no other hit no share. Only the first is
+            # looked for here: bodies are hashed no further than the share.
+            current = _bound(hits, bodies, self.representation_sha256)
+            ranked.extend(chain((first,), current) for first in islice(current, 1))
+        plain: dict[str, float] = {}
+        for current in ranked:
+            share = STATEMENT_DEPTH // len(ranked)
+            plain.update(
+                (fact_id, score) for score, fact_id, _ in islice(current, share)
+            )
+        best = self._best_statements(connection, scored.prepared, tuple(plain))
+        if self.refusal is not None:
+            # Refused while reading, as in ``scored_evidence``.
+            raise PostgresIndexError(self.refusal)
+        return replace(
+            scored,
+            pooled_rows=tuple(
+                (*row[:3], raised_grade(plain[row[0]], best[row[0]]), *row[4:])
+                if row[0] in best
+                else row
+                for row in cast(tuple[Sequence[Any], ...], scored.pooled_rows)
+            ),
+            raised=True,
+        )
+
     def admitted_evidence(
         self,
         scored: object,
@@ -1896,13 +2080,16 @@ class PostgresIndex:
         place. Bound pooled hits, also of admitted facts only,
         come first in candidate order, and their pooled grades are carried
         as ``pooled``. Anything but a frozenset of UUIDs
-        fails closed.
+        fails closed. The grades ``statement_evidence`` raised are ordered,
+        cut and carried raised.
 
         Pooled hits are bound per partition in ranking's own order: grade
         quantised to millionths, then newest by ``recorded`` (each admitted
         fact's recorded time), then identity, so that the cut at
         ``GRADE_LIMIT`` keeps what ranking would keep. Without ``recorded``
-        (tools) recency is not known and the cut falls to identity."""
+        (tools) recency is not known and the cut falls to identity: among
+        equal quantised grades when they were raised, else among equal
+        unquantised ones, as before there were raised grades."""
         try:
             return self._admitted_evidence(scored, admitted, recorded)
         except Exception:
@@ -1932,7 +2119,12 @@ class PostgresIndex:
         recipe = self.representation_sha256
         if prepared.vector is None:
             return SemanticEvidence(
-                prepared.query_hash, recipe, PG_RECALL_SEARCH_POLICY, (), ()
+                prepared.query_hash,
+                recipe,
+                PG_RECALL_SEARCH_POLICY,
+                (),
+                (),
+                raised=scored.raised,
             )
         partition_keys, tags = prepared.partition_keys, prepared.tags
         readable = {str(identity) for identity in admitted}
@@ -1951,22 +2143,12 @@ class PostgresIndex:
         candidates: dict[UUID, None] = {}
         pooled_grades: list[FactGrade] = []
         for key in partition_keys:
-            bound = 0
-            if recorded is not None:
+            if recorded is not None or scored.raised:
                 pooled[key].sort(key=lambda hit: _ranking_order(hit, recorded))
-            for score, fact_id, fingerprint in pooled[key]:
-                try:
-                    body = bodies[fact_id].decode("utf-8")
-                    expected = body_fingerprint(body, recipe)
-                except (SemanticEvidenceError, UnicodeDecodeError):
-                    continue
-                if fingerprint != expected:
-                    continue
+            current = _bound(pooled[key], bodies, recipe)
+            for score, fact_id, fingerprint in islice(current, GRADE_LIMIT):
                 candidates.setdefault(UUID(fact_id))
                 pooled_grades.append(FactGrade(UUID(fact_id), key, fingerprint, score))
-                bound += 1
-                if bound == GRADE_LIMIT:
-                    break
         candidates.update(
             dict.fromkeys(grade.fact_id for p in envelopes for grade in p.grades)
         )
@@ -1977,6 +2159,7 @@ class PostgresIndex:
             tuple(candidates),
             tuple(envelopes),
             tuple(pooled_grades),
+            raised=scored.raised,
         )
 
     def _graded(
@@ -2042,6 +2225,53 @@ class PostgresIndex:
             bound,
         ).fetchall()
         return rows, pooled_rows
+
+    def _best_statements(
+        self, connection: StoreConnection, prepared: _Prepared, chosen: Sequence[str]
+    ) -> dict[str, float]:
+        """The best statement grade of each fact in ``chosen`` that has a
+        usable one, read by fact id alone, in chunks of the shared loaders'
+        size: the caller admitted them. The primary key leads to their rows
+        of this one source, so no author question and no other fact's
+        statement costs a distance. Rows of another space or question identity
+        are left out and the width is checked before each distance.
+
+        PostgreSQL returns one row per fact. A statement of another width has
+        a NULL distance, which min ignores, and a zero vector's NaN sorts
+        above every number, so min returns the least usable distance. With
+        none the grade is NULL or NaN, skipped as ``_eligible`` skips one, as
+        is one out of range. (A distance outside [0, 2] would hide its fact's
+        others, but pgvector clamps the cosine to [-1, 1].)
+
+        The rows' fingerprint is not compared here. It covers the recipe, the
+        source and the texts. The recipe is part of the identity; the stored
+        statements are one insert-only row per fact and recipe, and rows are
+        replaced for a whole source in one transaction, so rows of this
+        identity can only be that row's. The reuse check and the audit
+        compare it, for damage."""
+        best: dict[str, float] = {}
+        for start in range(0, len(chosen), _STATEMENT_CHUNK):
+            chunk = chosen[start : start + _STATEMENT_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            for fact_id, score in connection.execute(
+                "SELECT q.fact_id, "
+                "(2 - min(CASE WHEN vector_dims(q.embedding)::bigint = ? "
+                "THEN cosine_distance(q.embedding, ?::text::vector) END)) / 2 "
+                "FROM fact_question q WHERE q.source = ? AND q.space = ? "
+                f"AND q.identity = ? AND q.fact_id IN ({placeholders}) "
+                "GROUP BY q.fact_id",
+                (
+                    self.dimension,
+                    prepared.vector,
+                    QUESTION_SOURCE_STATEMENTS,
+                    self.space,
+                    self.question_identity,
+                    *chunk,
+                ),
+            ).fetchall():
+                if type(score) is float and 0.0 <= score <= 1.0:
+                    best[cast(str, fact_id)] = score
+        return best
 
     def _requested(
         self, partition_keys: tuple[str, ...]
@@ -2340,11 +2570,12 @@ def offline_index(
     *,
     recipe: EmbeddingRecipe | None = None,
     question_vectors: bool = False,
+    statement_vectors: bool = False,
 ) -> PostgresIndex:
     """A ``PostgresIndex`` for the offline commands and ``cairn verify``,
     which reads no key and calls no provider. ``mode`` selects the space its
-    audit judges rows by, as the server would, and ``question_vectors``
-    whether it judges question rows; ``clear(None)`` deletes every row of
+    audit judges rows by, as the server would, and ``question_vectors`` and
+    ``statement_vectors`` whether it judges the rows of each; ``clear(None)`` deletes every row of
     the vector tables and every drift reference and record, whatever their
     space. A projection that needs an
     embedding fails ``embedding_unavailable``, and a search that needs one
@@ -2356,6 +2587,7 @@ def offline_index(
         space=space if recipe is None else recipe.space,
         recipe=recipe,
         question_vectors=question_vectors,
+        statement_vectors=statement_vectors,
     )
 
 

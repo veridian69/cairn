@@ -32,6 +32,7 @@ COMMANDS = {
     "garden-remove": ["--yes"],
     "garden-upgrade": ["--source", "/unused", "--yes"],
     "garden-backup": ["--yes"],
+    "rehearse-restore": ["--remove-leftovers"],
 }
 # Read by status, so by every command.
 STATUS_DAMAGE: list[tuple[str, Any]] = [

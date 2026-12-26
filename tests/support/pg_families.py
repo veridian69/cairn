@@ -376,6 +376,7 @@ EXEMPT: dict[str, str] = {
         )
         for ordinal in (1, 2)
     },
+    "src/cairn/projection/pg_index.py::PostgresIndex._best_statements#1": _SLOTS,
     "src/cairn/projection/repair.py::rows_remain.<locals>.work#1": _SLOTS,
 }
 

@@ -74,6 +74,7 @@ from cairn.catalogue.verification import VerificationError, verify_store
 from cairn.client import ConnectionStatus, DiagnosticEmbeddingDrift, MemoryClient
 from cairn.evidence.delivery import deliver_evidence_outbox
 from cairn.evidence.pg_attic import PostgresAttic
+from cairn.operations import derive_descriptors
 from cairn.operations.metrics import Metrics
 from cairn.projection import semantic_evidence
 from cairn.projection.adapter import FactProjected, ProjectedFactState, ProjectionFailed
@@ -89,6 +90,7 @@ from cairn.runtime import cli, delivery, ownership
 from cairn.runtime.config import (
     CairnConfig,
     DeliveryConfig,
+    DescriptorProviderConfig,
     HttpConfig,
     PathConfig,
     SemanticConfig,
@@ -3613,6 +3615,101 @@ async def test_question_vectors_switched_on_over_the_repair_cap_need_repair_inde
 
 @pytest.mark.postgres
 @pytest.mark.anyio
+async def test_the_operator_sequence_embeds_the_statements_of_stored_facts(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    stub: _Stub,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As the operations guide gives it: ``derive-descriptors --recipe
+    statements/v1`` with the server stopped queues nothing; with
+    ``semantic.statement_vectors`` on, ``repair-index`` queues the long fact
+    alone and the next start embeds its statements in one request.
+    ``rebuild-index`` clears them and the start after it embeds them again."""
+    plain = _semantic_config(tmp_path, database.app, repair_cap=0).model_copy(
+        update={
+            "descriptor_provider": DescriptorProviderConfig(
+                base_url="http://127.0.0.1:9/v1", model="small"
+            )
+        }
+    )
+    token = _bootstrap(plain, database)
+    application = await _serving(plain, database)
+    async with LifespanManager(application), _client(application) as client:
+        long = "The sky is blue at noon and red at dusk. " + "It is wide. " * 40
+        (sky, sun) = await _remember(client, token, "rest", long, "colour sun")
+        await _soon(lambda: _indexed(admin) == {sky, sun})
+        await _soon(lambda: _rows(admin) == [])
+    said = ["The sky is blue at noon.", "The sky is red at dusk."]
+
+    class Provider:
+        def complete(self, payload: dict[str, object]) -> derive_descriptors.Answer:
+            return derive_descriptors.Answer(content=json.dumps({"statements": said}))
+
+    monkeypatch.setattr(
+        derive_descriptors, "ChatCompletionsProvider", lambda *_: Provider()
+    )
+    ((principal,),) = admin.execute(
+        "SELECT principal_id FROM cairn.principals LIMIT 1"
+    ).fetchall()
+    switched = plain.model_copy(
+        update={"semantic": SemanticConfig(enabled=True, statement_vectors=True)}
+    )
+    path = _config_file(switched, tmp_path)
+
+    async def command(*arguments: str) -> dict[str, Any]:
+        capsys.readouterr()
+        await anyio.to_thread.run_sync(lease_free, database)
+        assert cli.main([*arguments, "--config", path]) == 0
+        printed: dict[str, Any] = json.loads(capsys.readouterr().out)
+        return printed
+
+    derived = await command(
+        "derive-descriptors", "--recipe", "statements/v1", "--realm",
+        REALM, "--principal", str(principal), "--send-to",
+        "127.0.0.1", "--max-requests", "5",
+    )  # fmt: skip
+    assert (derived["described"], _rows(admin)) == (1, [])
+    batches = stub.batches
+    assert (await command("repair-index"))["queued"] == 1
+    assert [row[0] for row in _rows(admin)] == [sky]
+    for spent in (1, 1 + 2 + 2 + 1):  # then two bodies of two requests as well
+        application = await _serving(switched, database)
+        async with LifespanManager(application), _client(application):
+            await _soon(lambda: _rows(admin) == [])
+        assert _questions(admin) == {(sky, 0), (sky, 1)}
+        assert stub.batches == batches + spent
+        if spent == 1:
+            assert (await command("rebuild-index"))["queued"] == 2
+            assert _questions(admin) == set()
+    await anyio.to_thread.run_sync(lease_free, database)
+
+    # Served with the setting on, recall-family answers rank by the
+    # statements; suggest's full policy says so.
+    application = await _serving(switched, database)
+    async with LifespanManager(application), _client(application) as client:
+        for operation in ("recall", "recall-page"):
+            answer = await _call(client, token, "rest", operation, _recall("colour"))
+            assert answer["semantic_degraded"] is False and answer["hits"]
+            assert answer["policy"] == "fused/v2: body words, body vectors"
+        suggested = await _call(
+            client, token, "rest", "suggest",
+            {
+                "scope": MEMORY_SCOPE,
+                "expected_instance_id": str(INSTANCE),
+                "observation": "colour",
+            },
+        )  # fmt: skip
+        assert suggested["semantic_degraded"] is False
+        assert "the best 512 raised half-way to their best" in suggested["policy"]
+        assert suggested["policy"] in recall_pipeline.fused_policies()
+    await anyio.to_thread.run_sync(lease_free, database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
 async def test_local_representation_change_repairs_at_startup(
     tmp_path: Path,
     database: PostgresDatabase,
@@ -6206,7 +6303,7 @@ def test_the_full_policy_string_used_here_is_pinned_literally() -> None:
     """The expected full policy above comes from the production formatter;
     this literal makes a change to its text fail here too."""
     assert _GRADED_POLICY == (
-        "fused/v2: body words (BM25 k1 1.2 b 0.75, scope "
+        "fused/v2: body words (BM25 k1 1.2 b 0.4, scope "
         "statistics), body vectors (pooled cosine, depth 256); convex fusion "
         "of scores over each list's best, weights identifiers 0 words 3 "
         "vectors 2; ties newest then id; relevant_only: word, identifier or "
