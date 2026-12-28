@@ -71,7 +71,7 @@ authenticated `POST /memory/v2/diagnose` returns `contract_identity`
 Take and verify a [PostgreSQL backup bundle](operations/backup-restore.md)
 with v2.0.6 before upgrading. The PostgreSQL schema is the same in v2.0.6,
 v3.0.x and v3.1.x. v3.2.0 has a later one, and v3.3.0 a later one again, which
-v3.4.0 and v3.6.0 keep; each of the two
+v3.4.0 to v3.7.0 keep; each of the two
 refuses an older catalogue until `cairn store migrate` has run with Cairn stopped (see
 [Upgrading across a schema version](operations/postgres-store.md#upgrading-across-a-schema-version));
 earlier releases refuse a migrated catalogue. Once v3 writes a

@@ -1209,13 +1209,13 @@ def _copy_member(path: Path, member: BundleMember, archive: FileIO) -> None:
     try:
         source = _open_regular(path)
     except OSError:
-        raise PgRestoreError("digest_mismatch") from None
+        raise PgRestoreError("bundle_unreadable") from None
     with source:
         while remaining >= 0:
             try:
                 chunk = source.read(min(_CHUNK_SIZE, remaining + 1))
             except OSError:
-                raise PgRestoreError("digest_mismatch") from None
+                raise PgRestoreError("bundle_unreadable") from None
             if not chunk:
                 break
             _write_all(archive, chunk)

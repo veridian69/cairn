@@ -160,6 +160,13 @@ INVENTORY: dict[Site, tuple[str, str, str]] = {
         "the DENY",
         "ecf16cd68f170aeb",
     ),
+    Site("cairn/operations/derive_descriptors.py", "_body", 1): (
+        "row_decode",
+        "only store_value_unreadable, raised while the fetched body is "
+        "decoded, makes the fact unreadable to the pass, outside the read "
+        "block; other store failures propagate",
+        "0ce1243c87c88f60",
+    ),
     Site("cairn/projection/pg_index.py", "PostgresIndex.search", 1): (
         "propagates",
         "an outage is re-raised as itself; the search's read has closed",
@@ -737,7 +744,7 @@ def test_every_handler_in_src_is_in_the_reviewed_inventory() -> None:
         for classification, reason, _ in INVENTORY.values()
     )
     counts = Counter(classification for classification, _, _ in INVENTORY.values())
-    assert counts == {"attempt": 3, "leaves": 15, "propagates": 44, "row_decode": 2}
+    assert counts == {"attempt": 3, "leaves": 15, "propagates": 44, "row_decode": 3}
     assert _unmet(_trees()) == []
     assert _unpinned(_trees(), _sources()) == []
 

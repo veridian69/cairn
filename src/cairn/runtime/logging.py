@@ -150,6 +150,12 @@ class LogEvent(StrEnum):
     # server's) inside its expiry warning, and one that could not be read.
     STORE_CERTIFICATE_EXPIRING = "store_certificate_expiring"
     STORE_CERTIFICATE_UNCHECKED = "store_certificate_unchecked"
+    # The nightly report of what could be tidied (runtime/dreaming.py).
+    DREAMING_REPORT_COMPLETED = "dreaming_report_completed"
+    DREAMING_REPORT_FAILED = "dreaming_report_failed"
+    # Statements for new long facts (runtime/dreaming_statements.py).
+    DREAMING_STATEMENTS_COMPLETED = "dreaming_statements_completed"
+    DREAMING_STATEMENTS_FAILED = "dreaming_statements_failed"
 
 
 class Operation(StrEnum):
@@ -321,6 +327,7 @@ class _LogPayload:
     realm: str | None
     covered_writes: int | None
     covered_rows: int | None
+    figures: dict[str, int] | None
 
 
 # The events that may carry ``similarity`` and ``canary``: a cosine of two
@@ -350,6 +357,15 @@ class _SafeJsonFormatter(logging.Formatter):
             "%Y-%m-%dT%H:%M:%S.%fZ"
         )
         return json.dumps(payload, sort_keys=True)
+
+
+_FIGURE_EVENTS = frozenset(
+    {
+        LogEvent.DREAMING_REPORT_COMPLETED,
+        LogEvent.DREAMING_STATEMENTS_COMPLETED,
+        LogEvent.DREAMING_STATEMENTS_FAILED,
+    }
+)
 
 
 class SafeLogger:
@@ -393,6 +409,7 @@ class SafeLogger:
         realm: str | None = None,
         covered_writes: int | None = None,
         covered_rows: int | None = None,
+        figures: dict[str, int] | None = None,
     ) -> None:
         if type(event) is not LogEvent:
             raise TypeError("event must be a LogEvent")
@@ -504,6 +521,14 @@ class SafeLogger:
             _validate_optional_count(covered_rows, "covered_rows")
         elif checkpoint != (None, None, None):
             raise TypeError("realm and its counts are for the checkpoint only")
+        if figures is not None:
+            if event not in _FIGURE_EVENTS:
+                raise TypeError("figures are for the dreaming events only")
+            for name, value in figures.items():
+                if type(name) is not str or not _ADAPTER_CODE.fullmatch(name):
+                    raise TypeError("a figure needs a safe name")
+                if type(value) is not int or value < 0:
+                    raise TypeError("a figure must be a non-negative integer")
 
         self._logger.log(
             level,
@@ -548,6 +573,7 @@ class SafeLogger:
                 realm=realm,
                 covered_writes=covered_writes,
                 covered_rows=covered_rows,
+                figures=dict(figures) if figures is not None else None,
             ),
         )
 

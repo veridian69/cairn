@@ -1086,6 +1086,23 @@ def test_an_archive_that_does_not_match_the_confirmed_manifest_is_bundle_changed
     assert error.value.code == "bundle_changed"
 
 
+def test_a_bundle_that_restore_cannot_read_asks_for_no_other_backup(
+    tmp_path: Path, sim: RestoreSim
+) -> None:
+    sim.refuse = ("bundle_unreadable", "fix_and_retry")
+    with pytest.raises(
+        InstallError,
+        match="could not read the bundle .*manifest.*without your other groups",
+    ) as error:
+        _provision(tmp_path, sim)
+    assert error.value.code == "bundle_unreadable"
+    assert "storage is healthy" in str(error.value)
+    assert "backup" not in str(error.value)
+    sim.refuse = None
+    _provision(tmp_path, sim)
+    assert sim.restores == 2 and sim.activated
+
+
 def test_restore_refusal_lines_are_read_only_when_closed() -> None:
     line = {
         "status": "error",

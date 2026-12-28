@@ -3153,9 +3153,45 @@ def test_pg_restore_refuses_bad_member_before_running_the_tools(
             os.mkfifo(member)
         elif damage == "directory":
             member.mkdir()
+    unopenable = damage in {"link", "fifo", "directory", "absent"}
+    assert _restore_code(partial(_restore_action, config, bundle, password)) == (
+        "bundle_unreadable" if unopenable else "digest_mismatch"
+    )
+    assert pg_restore_target.events == ["vector", "close:cairn_owner"]
+    assert (
+        pg_restore_target.stage_directory is not None
+        and not pg_restore_target.stage_directory.exists()
+    )
+
+
+@pytest.mark.parametrize("failing", ["open", "read"])
+def test_pg_restore_does_not_call_an_unreadable_archive_damaged(
+    tmp_path: Path,
+    pg_restore_target: _RestoreTarget,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    config, password = _restore_config(tmp_path)
+    bundle = tmp_path / "bundle"
+    _restore_bundle_fixture(bundle)
+
+    class FailingFile(FileIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            raise OSError(errno.EIO, "Input/output error")
+
+    original = pg_restore._open_regular
+
+    def fail(path: Path) -> FileIO:
+        if path.name != pg_backup.ARCHIVE_NAME:
+            return original(path)
+        if failing == "open":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return FailingFile(path, "r")
+
+    monkeypatch.setattr(pg_restore, "_open_regular", fail)
     assert (
         _restore_code(partial(_restore_action, config, bundle, password))
-        == "digest_mismatch"
+        == "bundle_unreadable"
     )
     assert pg_restore_target.events == ["vector", "close:cairn_owner"]
     assert (

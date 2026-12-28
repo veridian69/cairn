@@ -1273,8 +1273,8 @@ def _stopped(
             f"correct what it shows, and {same}.",
             "rehearsal_failed",
         )
-    if code == "digest_mismatch":
-        # The archive matched just before. Restore says this of one it cannot read, too.
+    if code in {"bundle_unreadable", "digest_mismatch"}:
+        # The archive matched just before, so ask the host again what is there now.
         bundle = Path(recorded["bundle"])
         try:
             if not _archive_matches(bundle, manifest):
@@ -1282,9 +1282,12 @@ def _stopped(
         except InstallError as unreadable:
             return unreadable
         return InstallError(
-            f"Restore could not read the archive of {bundle} in its container, or read "
+            f"Restore could not read the archive of {bundle} in its container, or the "
+            "copy of its manifest that the installer hands to restore, or it read "
             "something else than the installer did before and after. The bundle was "
-            f"not judged. Check its storage, and {same}.",
+            "not judged. Restore runs there as your user and "
+            "main group, without your other groups: check that the bundle's files "
+            f"can be read that way and that their storage is healthy, and {same}.",
             "bundle_unreadable",
         )
     detail = f", {refusal['detail']}" if "detail" in refusal else ""

@@ -378,6 +378,20 @@ def test_a_refused_answer_is_counted_never_stored_never_retried(
     _verify(data)
 
 
+def test_a_body_that_is_not_utf8_is_counted_and_the_pass_goes_on(data: Path) -> None:
+    broken, whole = sorted(_ingest(data, f"The kiln {n}.") for n in range(2))
+    with _superuser(data) as connection:
+        connection.execute("SET session_replication_role = replica")
+        connection.execute(
+            "UPDATE cairn.facts SET body = %s WHERE fact_id = %s",
+            (b"kiln \xff", broken),
+        )
+    stub = Stub()
+    report = _run(data, stub)
+    assert (report.refused, report.described) == ({"body_unreadable": 1}, 1)
+    assert len(stub.sent) == 1 and [row[0] for row in _derived(data)] == [whole]
+
+
 def test_a_fatal_provider_failure_stops_the_run(data: Path) -> None:
     for n in range(3):
         _ingest(data, f"Fact {n} about kilns.")

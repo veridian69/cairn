@@ -1081,6 +1081,13 @@ an answer it cannot read changes nothing.
 - `bundle_changed`: the bundle's `manifest.json` no longer has the
   confirmed digest, or the archive does not match it. Put the confirmed
   bundle back and resume.
+- `bundle_unreadable`: restore could not read the bundle: its archive, or
+  the copy of its manifest that the installer hands to restore. It does not
+  say which. The database is untouched. Restore runs in a container as the
+  user and main group that run the installer, without that user's other
+  groups. Check that the bundle's files can be read that way and that their
+  storage is healthy, or put a copy of the confirmed bundle back at the same
+  path, then resume.
 - `restore_refused`: restore refused before loading, or loaded and was
   rolled back (`load_failed`); the database is untouched. Fix the cause
   and resume. `bundle_incompatible` is one such refusal: the bundle's

@@ -186,8 +186,11 @@ Most facts are written without `questions`, `subject` or `identifiers`.
 `cairn derive-descriptors` is an offline operator pass that asks a
 text-generation model to write them for facts that have none, and stores the
 result as derived descriptors (`cairn.fact_derived_descriptors`), kept apart
-from what authors wrote. It never runs in the write path. It is the one
-place Cairn sends memory text to a model for generation.
+from what authors wrote. It never runs in the write path. This pass is the one
+way Cairn sends memory text to a model for generation. Besides the command, a
+server whose configuration has a `dreaming.statements` block runs it for
+`statements/v1` once a night: see
+[Statements for new facts, written at night](dreaming-statements.md).
 
 `--recipe` says what a run derives. It is required and has no default,
 because a run's rows are permanent:
