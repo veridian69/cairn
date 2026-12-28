@@ -11,7 +11,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -37,6 +37,7 @@ from cairn.catalogue.custody_checkpoint import (
 )
 from cairn.catalogue.errors import CatalogueStorageError
 from cairn.catalogue.pg_migration import Secret
+from cairn.catalogue.pg_privileges import session_may_insert
 from cairn.catalogue.store import (
     CatalogueStore,
     StoreCommitUnknown,
@@ -53,6 +54,11 @@ from cairn.catalogue.verification import (
     verify_store,
 )
 from cairn.evidence.pg_attic import PostgresAttic
+from cairn.operations.derive_descriptors import TABLE as DERIVED_TABLE
+from cairn.operations.derive_descriptors import (
+    ChatCompletionsProvider,
+    forbidden_credentials,
+)
 from cairn.operations.metrics import DriftCheckOutcome, Metrics, OutboxQueue
 from cairn.projection.adapter import IndexAdapter
 from cairn.projection.embedding import (
@@ -74,8 +80,13 @@ from cairn.projection.pg_index import (
 )
 from cairn.projection.repair import coverage_auditor
 from cairn.runtime.config import OPENAI_API_KEY_FILE as OPENAI_API_KEY_FILE
-from cairn.runtime.config import CairnConfig
+from cairn.runtime.config import CairnConfig, DreamingConfig
 from cairn.runtime.delivery import IndexCheck, IndexStartup, run_delivery_loop
+from cairn.runtime.dreaming import run_dreaming_loop, write_report
+from cairn.runtime.dreaming_statements import (
+    TIMEOUT_SECONDS as STATEMENTS_TIMEOUT_SECONDS,
+)
+from cairn.runtime.dreaming_statements import write_statements
 from cairn.runtime.lease import LeaseError, shown_detail
 from cairn.runtime.logging import (
     Dependency,
@@ -635,6 +646,8 @@ def build_application(
 
     runs: list[bool] = []
     shutdown_pending = [True]
+    # Ends a dreaming report between two batches.
+    stopping = threading.Event()
 
     def begin_shutdown() -> None:
         """Ruling 7 (design note 2b, decision 1): once exit is asked for,
@@ -651,6 +664,7 @@ def build_application(
             shutdown_pending.pop()
         except IndexError:
             return
+        stopping.set()
         if isinstance(owned_index, PostgresIndex):
             owned_index.request_close()
 
@@ -715,9 +729,9 @@ def build_application(
         inside a store transaction finishes under the database's fence
         rules. The heartbeat narrows nothing the fence guarantees: it makes
         a fenced process stop promptly. On a lost lease it closes the
-        handle, marks the runtime stopping, cancels the delivery worker
-        alone, logs ``lease_lost`` and asks the process to exit; it raises
-        nothing here.
+        handle, marks the runtime stopping, cancels the delivery and
+        dreaming workers alone, logs ``lease_lost`` and asks the process to
+        exit; it raises nothing here.
 
         Shutdown, each step shielded from cancellation and none skipped by
         a failure of an earlier one: ``begin_shutdown``, the heartbeat
@@ -1010,6 +1024,9 @@ def build_application(
             # to completion, so the confirming transaction is never torn
             # mid-flight (I-25).
             delivery_scope = anyio.CancelScope()
+            # The dreaming task's own: a scope belongs to one task. It is
+            # cancelled wherever delivery's is.
+            dreaming_scope = anyio.CancelScope()
             delivery_released = anyio.Event()
 
             async def deliver() -> None:
@@ -1031,6 +1048,64 @@ def build_application(
                         held=held,
                     )
 
+            async def dream(settings: DreamingConfig) -> None:
+                with dreaming_scope:
+                    await delivery_released.wait()
+                    steps: list[tuple[Callable[[date], None], LogEvent]] = []
+                    if settings.report:
+                        steps.append(
+                            (
+                                lambda day: write_report(
+                                    store,
+                                    day,
+                                    data=config.paths.data,
+                                    clock=clock,
+                                    stopping=stopping,
+                                    logger=logger,
+                                ),
+                                LogEvent.DREAMING_REPORT_FAILED,
+                            )
+                        )
+                    asked = config.descriptor_provider
+                    if settings.statements is not None and asked is not None:
+                        statements = settings.statements
+                        steps.append(
+                            (
+                                lambda day: write_statements(
+                                    transactions,
+                                    settings=statements,
+                                    model=asked.model,
+                                    # The store password as the login loaded
+                                    # it, as the offline command refuses it.
+                                    provider=lambda: ChatCompletionsProvider(
+                                        asked,
+                                        config.paths.credentials,
+                                        STATEMENTS_TIMEOUT_SECONDS,
+                                        Forbidden(
+                                            config.paths.credentials,
+                                            forbidden_credentials(config),
+                                            (
+                                                owner.login.password.reveal().encode(
+                                                    "utf-8"
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    data=config.paths.data,
+                                    clock=clock,
+                                    stopping=stopping,
+                                    may_insert=lambda: session_may_insert(
+                                        owner.login, DERIVED_TABLE
+                                    ),
+                                    check_lease=owned.check,
+                                    uuid_factory=uuid_factory,
+                                    logger=logger,
+                                ),
+                                LogEvent.DREAMING_STATEMENTS_FAILED,
+                            )
+                        )
+                    await run_dreaming_loop(settings, steps, clock=clock, logger=logger)
+
             async def lease_lost() -> None:
                 handle.close()
                 await status.mark_stopping()
@@ -1039,6 +1114,7 @@ def build_application(
                 # delivery task waits for it before it ends.
                 begin_shutdown()
                 delivery_scope.cancel()
+                dreaming_scope.cancel()
                 logger.emit(
                     LogEvent.LEASE_LOST,
                     level=logging.ERROR,
@@ -1065,6 +1141,10 @@ def build_application(
             probe_failure: LeaseError | None = None
             async with anyio.create_task_group() as delivery_group:
                 delivery_group.start_soon(deliver)
+                if config.dreaming is not None and (
+                    config.dreaming.report or config.dreaming.statements is not None
+                ):
+                    delivery_group.start_soon(dream, config.dreaming)
                 try:
                     # The MCP session managers' own task groups, held open
                     # for the serving lifetime. Inside the delivery group
@@ -1137,6 +1217,7 @@ def build_application(
                     # ``begin_shutdown``, here for a start that never served.
                     begin_shutdown()
                     delivery_scope.cancel()
+                    dreaming_scope.cancel()
             if probe_failure is not None:
                 raise probe_failure
         except Exception as error:

@@ -404,6 +404,16 @@ def _restore_stopped(stderr: str) -> InstallError:
             "bundle back and resume.",
             "bundle_changed",
         )
+    if code == "bundle_unreadable":
+        return InstallError(
+            "cairn restore could not read the bundle (bundle_unreadable): its archive, "
+            "or the copy of its manifest that the installer hands to restore. The new "
+            "database is untouched. Restore runs in a container as your user and main "
+            "group, without your other groups: check that the bundle's files can be "
+            "read that way and that their storage is healthy, or put a copy of the "
+            "confirmed bundle back at the same path. Then resume.",
+            "bundle_unreadable",
+        )
     recovery = refusal.get("recovery") if code else None
     error_code, message = _RESTORE_ERRORS.get(
         recovery, _RESTORE_ERRORS["owner_check_required"]

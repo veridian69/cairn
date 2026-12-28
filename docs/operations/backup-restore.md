@@ -592,6 +592,14 @@ The `recovery` values:
 | `data_unavailable`, `load_outcome_unknown`, `activation_outcome_unknown` | 3 | `owner_check_required` |
 | `restore_interrupted`, `internal_error` | 3 | `owner_check_required`, or `fix_and_retry` when the interrupt or failure came before restore started |
 
+`bundle_unreadable` means that restore could not open or read the manifest
+or the archive: a file is missing, is not a regular file (a symbolic link
+counts as one that is not), is not readable by the user that Cairn runs as,
+or its storage returned an error. It says nothing against the bundle. Check
+those, and run the same command again with the same bundle.
+`digest_mismatch` means that the archive was read and does not have the size
+or digest in its manifest.
+
 `target_not_empty` usually means the configuration names a database that
 already holds a Cairn catalogue. With `detail`, it means the database has
 the event triggers named there. Restore never loads into such a database:

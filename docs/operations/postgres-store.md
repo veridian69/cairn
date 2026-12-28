@@ -773,7 +773,7 @@ earlier checks pass.
 Follow this when the release you are moving to has a later
 [schema version](#schema-versions) than the one that serves now. v3.0.x and
 v3.1.x are at version 1, v3.2.0 is at version 2, and v3.3.0 is the first
-release at version 4, which v3.4.0, v3.5.0 and v3.6.0 keep; one run applies
+release at version 4, which v3.4.0 to v3.7.0 keep; one run applies
 every step in between. From v2.0.x, follow the [v2 upgrade guide](../install.md#upgrade-from-cairn-v2)
 instead. A [guided installation](#a-guided-installation) takes another route,
 below.

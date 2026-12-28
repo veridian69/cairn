@@ -30,7 +30,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, redirect_stderr
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,7 +78,7 @@ from cairn.operations import derive_descriptors
 from cairn.operations.metrics import Metrics
 from cairn.projection import semantic_evidence
 from cairn.projection.adapter import FactProjected, ProjectedFactState, ProjectionFailed
-from cairn.projection.embedding import EMBEDDING_CANARIES, EmbeddingError
+from cairn.projection.embedding import EMBEDDING_CANARIES, EmbeddingError, Forbidden
 from cairn.projection.memory import MemoryIndex
 from cairn.projection.models import resolve_embedding_recipe
 from cairn.projection.pg_index import (
@@ -86,11 +86,13 @@ from cairn.projection.pg_index import (
     PostgresIndex,
     deterministic_vector,
 )
-from cairn.runtime import cli, delivery, ownership
+from cairn.runtime import cli, delivery, dreaming, dreaming_statements, ownership
 from cairn.runtime.config import (
     CairnConfig,
     DeliveryConfig,
     DescriptorProviderConfig,
+    DreamingConfig,
+    DreamingStatementsConfig,
     HttpConfig,
     PathConfig,
     SemanticConfig,
@@ -6309,3 +6311,192 @@ def test_the_full_policy_string_used_here_is_pinned_literally() -> None:
         "vectors 2; ties newest then id; relevant_only: word, identifier or "
         "semantic-member match"
     )
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+@pytest.mark.parametrize("report", [True, False])
+async def test_the_dreaming_report_runs_in_the_server_only_when_it_is_on(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+    report: bool,
+) -> None:
+    """Due at once and then in a day: the server writes one report on its
+    own store while it serves, stops cleanly, and frees the lease. With the
+    block present and the report off, nothing runs and no file appears."""
+    asked: list[datetime] = []
+
+    def due(after: datetime, at: str) -> datetime:
+        asked.append(after)
+        return after if len(asked) == 1 else after + timedelta(days=1)
+
+    monkeypatch.setattr(dreaming, "next_run", due)
+    config = _config(tmp_path, database.app).model_copy(
+        update={"dreaming": DreamingConfig(report=report)}
+    )
+    token = _bootstrap(config, database)
+    application = composition.build_application(config)
+    async with LifespanManager(application), _client(application) as client:
+        written = await _ingest(client, token)
+        assert written.status_code == 200, written.text
+        if report:
+            with anyio.fail_after(15):
+                while len(asked) < 2:  # noqa: ASYNC110
+                    await anyio.sleep(0.01)
+        assert (await client.get("/health/ready")).status_code == 200
+    assert recorded.named("dreaming_report_failed") == []
+    completed = recorded.named("dreaming_report_completed")
+    files = [path.name for path in config.paths.data.rglob("*.json")]
+    assert (len(completed), len(files)) == ((1, 1) if report else (0, 0))
+    assert recorded.delivery == ["started", "cancelled"]
+    _free(database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_a_lost_lease_ends_a_dreaming_report_and_its_loop(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    recorded: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report in hand is told to stop and the loop is cancelled while
+    the process is still up, before any shutdown."""
+    monkeypatch.setattr(composition, "HEARTBEAT_INTERVAL_S", 0.05)
+    running = threading.Event()
+    life: list[str] = []
+    loop = dreaming.run_dreaming_loop
+
+    def report(
+        store: object, day: object, *, stopping: threading.Event, **_: Any
+    ) -> None:
+        running.set()
+        life.append("stopped" if stopping.wait(15) else "never stopped")
+        raise dreaming.DreamingStopped
+
+    async def watched(*arguments: Any, **options: Any) -> None:
+        try:
+            await loop(*arguments, **options)
+        except anyio.get_cancelled_exc_class():
+            life.append("cancelled")
+            raise
+
+    asked: list[datetime] = []
+
+    def due(after: datetime, at: str) -> datetime:
+        asked.append(after)
+        return after if len(asked) == 1 else after + timedelta(days=1)
+
+    monkeypatch.setattr(dreaming, "next_run", due)
+    monkeypatch.setattr(composition, "write_report", report)
+    monkeypatch.setattr(composition, "run_dreaming_loop", watched)
+    config = _config(tmp_path, database.app).model_copy(
+        update={"dreaming": DreamingConfig(report=True)}
+    )
+    _bootstrap(config, database)
+    exit_asked = anyio.Event()
+    application = composition.build_application(config, request_exit=exit_asked.set)
+    async with LifespanManager(application):
+        assert await anyio.to_thread.run_sync(running.wait, 15)
+        admin.execute("SELECT pg_terminate_backend(%s)", (_lease_backend(admin),))
+        with anyio.fail_after(15):
+            await exit_asked.wait()
+            while len(life) < 2:  # noqa: ASYNC110
+                await anyio.sleep(0.01)
+        assert life == ["stopped", "cancelled"]
+    _free(database)
+
+
+@pytest.mark.postgres
+@pytest.mark.anyio
+async def test_the_server_writes_statements_at_night_and_delivery_embeds_them(
+    tmp_path: Path,
+    database: PostgresDatabase,
+    admin: psycopg.Connection[Any],
+    stub: _Stub,
+    logged: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long fact remembered in one run of the server has, after a night of
+    the next, its statements row, written through the configured provider
+    alone, and their vectors: no command and no restart in between."""
+    plain = _semantic_config(tmp_path, database.app, repair_cap=0).model_copy(
+        update={
+            "semantic": SemanticConfig(enabled=True, statement_vectors=True),
+            "descriptor_provider": DescriptorProviderConfig(
+                base_url="http://127.0.0.1:9/v1", model="small"
+            ),
+        }
+    )
+    token = _bootstrap(plain, database)
+    application = await _serving(plain, database)
+    async with LifespanManager(application), _client(application) as client:
+        long = "The sky is blue at noon and red at dusk. " + "It is wide. " * 40
+        (sky, sun) = await _remember(client, token, "rest", long, "colour sun")
+        await _soon(lambda: _indexed(admin) == {sky, sun})
+        await _soon(lambda: _rows(admin) == [])
+    assert _questions(admin) == set()
+    said = ["The sky is blue at noon.", "The sky is red at dusk."]
+    opened: list[tuple[Any, ...]] = []
+    sent: list[dict[str, object]] = []
+
+    class Provider:
+        def complete(self, payload: dict[str, object]) -> derive_descriptors.Answer:
+            sent.append(payload)
+            return derive_descriptors.Answer(content=json.dumps({"statements": said}))
+
+    def provider(*arguments: Any) -> Provider:
+        opened.append(arguments)
+        return Provider()
+
+    monkeypatch.setattr(composition, "ChatCompletionsProvider", provider)
+    monkeypatch.setattr(dreaming_statements, "SETTLE_SECONDS", 0)
+    asked: list[datetime] = []
+
+    def due(after: datetime, at: str) -> datetime:
+        asked.append(after)
+        return after if len(asked) == 1 else after + timedelta(days=1)
+
+    monkeypatch.setattr(dreaming, "next_run", due)
+    ((principal,),) = admin.execute(
+        "SELECT principal_id FROM cairn.principals LIMIT 1"
+    ).fetchall()
+    nightly = plain.model_copy(
+        update={
+            "dreaming": DreamingConfig(
+                statements=DreamingStatementsConfig(
+                    realm=REALM,
+                    principal=str(principal),
+                    send_to="127.0.0.1",
+                    monthly_requests=10,
+                )
+            )
+        }
+    )
+    application = await _serving(nightly, database)
+    async with LifespanManager(application), _client(application):
+        await _soon(lambda: _questions(admin) == {(sky, 0), (sky, 1)})
+        await _soon(lambda: _rows(admin) == [])
+    assert [message["messages"][1]["content"] for message in sent] == [long]  # type: ignore[index]
+    ((provider_config, credentials, timeout, forbidden),) = opened
+    assert (provider_config, timeout) == (plain.descriptor_provider, 30.0)
+    assert credentials == plain.paths.credentials
+    assert isinstance(forbidden, Forbidden)
+    assert admin.execute(
+        "SELECT fact_id, recipe, principal_id FROM cairn.fact_derived_descriptors"
+    ).fetchall() == [(sky, "statements/v1", str(principal))]
+    (completed,) = [
+        line for line in logged.events() if line["event"].startswith("dreaming_")
+    ]
+    assert (completed["event"], completed["figures"]["described"]) == (
+        "dreaming_statements_completed",
+        1,
+    )
+    # The report was not asked for.
+    assert [p.name for p in (nightly.paths.data / "dreaming").iterdir()] == [
+        "statements-state.json"
+    ]
+    await anyio.to_thread.run_sync(lease_free, database)

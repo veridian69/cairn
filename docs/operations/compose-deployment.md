@@ -62,7 +62,7 @@ install -d -m 0700 "$HOME/cairn"
 cat > "$HOME/cairn/helpers.sh" <<'END_OF_HELPERS'
 # Load in every new Bash shell: . ~/cairn/helpers.sh && use_instance NAME
 cairn_home="$HOME/cairn"
-release=v3.6.0
+release=v3.7.0
 checkout="$cairn_home/release-$release"
 
 # Choose the instance that the other functions act on. One name is one Compose
@@ -144,7 +144,7 @@ Whenever you open a new shell, load that file and choose the instance again:
   git -C "$checkout" log -1 --format='%H %D'
 ```
 
-You should see a commit and `tag: v3.6.0`. Cairn publishes no image of its own,
+You should see a commit and `tag: v3.7.0`. Cairn publishes no image of its own,
 so build it from this release. PostgreSQL's image is published, and its exact
 version is fixed in `deploy/images.lock`.
 
@@ -153,7 +153,7 @@ docker build --pull=false --tag "$(cairn_image)" "$checkout" &&
   docker image inspect --format '{{.RepoTags}}' "$(cairn_image)"
 ```
 
-You should see the image's name, `[cairn:v3.6.0]`. If the build fails while
+You should see the image's name, `[cairn:v3.7.0]`. If the build fails while
 fetching packages, run it again; finished parts are kept.
 
 ## Step 3: Create the instance
@@ -618,6 +618,8 @@ In a new shell, first load the helpers and choose the instance:
 | stop for good, and keep the data | `compose down` |
 | start | `compose up -d --wait --wait-timeout 300` |
 | see the log | `compose logs --no-log-prefix --tail 50 cairn` |
+| have the store looked over every night | see [The nightly dreaming report](dreaming-report.md) |
+| have new long facts get statements without stopping Cairn | see [Statements for new facts, written at night](dreaming-statements.md) |
 | check the certificate | see [Reading the expiry dates](postgres-store.md#reading-the-expiry-dates) |
 | replace an expiring, expired, lost or leaked CA | see [Replace the certificate authority](#replace-the-certificate-authority) |
 

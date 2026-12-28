@@ -2806,20 +2806,30 @@ def test_an_input_error_of_the_archive_is_not_called_damage(
         pytest.param(_unreadable_archive, "bundle_unreadable", marks=NOT_ROOT),
     ],
 )
+@pytest.mark.parametrize("refusal", ["bundle_unreadable", "digest_mismatch"])
 def test_restores_digest_mismatch_is_no_verdict_after_the_installers_check(
     rig: SimpleNamespace,
     capsys: pytest.CaptureFixture[str],
     act: Callable[[SimpleNamespace], None],
     code: str,
+    refusal: str,
 ) -> None:
     def restore() -> str:
         act(rig)
-        raise _refusal("digest_mismatch", "fix_and_retry")
+        raise _refusal(refusal, "fix_and_retry")
 
     rig.sim.restore = restore
     assert rig.rehearse() == 2
     err = capsys.readouterr().err
     assert f"[{code}]" in err and "was not judged" in err and "refuses" not in err
+    if act is _unreadable_archive:
+        # The host's own error, not a guess about the container.
+        assert "Permission denied" in err
+    elif code == "bundle_unreadable":
+        # Restore names no file, and may have failed on its copy of the manifest,
+        # which is not the file in the operator's bundle.
+        assert "the copy of its manifest that the installer hands to restore" in err
+        assert "without your other groups" in err
 
 
 # Every code of restore is in one of these, so that a new one must be sorted.

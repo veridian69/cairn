@@ -262,7 +262,10 @@ Rules:
   A local operator command with the same access (`cairn derive-descriptors`)
   may write derived descriptors: its authority is that access, the principal
   it names is attribution, and each row's audit event carries no credential
-  or grant.
+  or grant. The serving process may write them too, when the operator's
+  configuration names the provider and a ceiling for it
+  (`dreaming.statements`); its authority is that configuration, with the same
+  attribution and audit event.
 - Every request is associated with an authenticated principal. Server-side
   grants constrain that principal's operations, scope roots and permitted
   classifications; a caller-supplied scope is a request, not authority.

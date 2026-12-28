@@ -83,6 +83,15 @@ _SAFE_ERROR_FIELDS = frozenset(
         "descriptor_provider.model",
         "descriptor_provider.credential_file",
         "descriptor_provider.tls_ca_file",
+        "dreaming",
+        "dreaming.report",
+        "dreaming.at",
+        "dreaming.statements",
+        "dreaming.statements.realm",
+        "dreaming.statements.principal",
+        "dreaming.statements.send_to",
+        "dreaming.statements.nightly_requests",
+        "dreaming.statements.monthly_requests",
     }
 ) | frozenset(f"semantic.{field}" for field in _SEMANTIC_PROVIDER_FIELDS)
 _ABSOLUTE_PATH_FIELDS = frozenset(
@@ -116,6 +125,9 @@ _BLOCK_REFUSALS = frozenset(
         "descriptor_provider_file_invalid",
         "descriptor_provider_http_forbids_credentials",
         "descriptor_provider_http_forbids_ca",
+        "dreaming_statements_require_provider",
+        "dreaming_statements_provider_not_acknowledged",
+        "dreaming_statements_require_statement_vectors",
     }
 )
 
@@ -411,6 +423,46 @@ class DeliveryConfig(BaseModel):
     repair_cap: int = Field(default=50, ge=0, le=10000)
 
 
+class DreamingStatementsConfig(BaseModel):
+    """Statements for new long facts, written while the server runs
+    (``runtime.dreaming_statements``). The block is the operator's approval
+    to send fact text to ``descriptor_provider``: it names that provider's
+    host, as ``cairn derive-descriptors --send-to`` does, and the most
+    requests a night and a calendar month (UTC) may send. There is no
+    default for the month: an approval has a figure."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    # The realm whose facts are described, and the principal the rows and
+    # their audit events are attributed to; neither is defaulted.
+    realm: str = Field(pattern=r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    principal: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+    send_to: str = Field(min_length=1, max_length=253)
+    nightly_requests: int = Field(default=24, ge=1, le=1000)
+    monthly_requests: int = Field(ge=1, le=100000)
+
+
+class DreamingConfig(BaseModel):
+    """What the server does once a night at ``at`` (``runtime.dreaming``):
+    the report of what could be tidied in the store, if ``report`` is true,
+    and statements for new long facts, if ``statements`` is there. Nothing
+    runs otherwise."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    report: bool = False
+    # A 24-hour time in UTC. Quote it in YAML, which reads some bare times as
+    # numbers.
+    at: str = Field(default="03:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    statements: DreamingStatementsConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+def _dreaming_refusal(code: str, field: str) -> PydanticCustomError:
+    return PydanticCustomError(code, code, {"field": f"dreaming.{field}"})
+
+
 class McpConfig(BaseModel):
     """The realm the memory MCP instructions name. Guidance text only;
     the server never defaults a call's scope from it. Unset sends no
@@ -605,6 +657,9 @@ class CairnConfig(BaseModel):
     attic: AtticConfig = Field(default=AtticConfig(enabled=False))
     delivery: DeliveryConfig = Field(default=DeliveryConfig())
     mcp: McpConfig = Field(default=McpConfig())
+    dreaming: DreamingConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     store: StoreConfig
     semantic: SemanticConfig | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -631,6 +686,31 @@ class CairnConfig(BaseModel):
                     {"field": "store"},
                 )
         return data
+
+    @model_validator(mode="after")
+    def validate_dreaming_statements(self) -> "CairnConfig":
+        """Statements written by the server need a provider to ask, whose
+        host the block names, and an index that embeds them."""
+        settings = self.dreaming.statements if self.dreaming is not None else None
+        if settings is None:
+            return self
+        provider = self.descriptor_provider
+        if provider is None:
+            raise _dreaming_refusal(
+                "dreaming_statements_require_provider", "statements"
+            )
+        if settings.send_to.lower() != urlsplit(provider.base_url).hostname:
+            raise _dreaming_refusal(
+                "dreaming_statements_provider_not_acknowledged", "statements.send_to"
+            )
+        if not (
+            self.semantic_enabled
+            and cast(SemanticConfig, self.semantic).statement_vectors
+        ):
+            raise _dreaming_refusal(
+                "dreaming_statements_require_statement_vectors", "statements"
+            )
+        return self
 
     @property
     def semantic_enabled(self) -> bool:

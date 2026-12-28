@@ -4,10 +4,15 @@ recipe of its own, short statements of each long fact.
 
 Never in the write path. An operator runs it with the server stopped: it
 takes the store's ownership lease as ``repair-index`` does, so it refuses
-to run beside a serving instance. It is the one place Cairn sends memory
-text to a model, so it sends a body only when the operator names the
-provider's host (``--send-to``), never a ``restricted`` fact unless a second
-flag allows it, and never logs a body, a descriptor or the credential.
+to run beside a serving instance. This pass is the one way Cairn sends
+memory text to a model for generation, so it sends a body only when the
+operator names the provider's host (``--send-to``), never a ``restricted``
+fact unless a second flag allows it, and never logs a body, a descriptor or
+the credential. One other caller runs the pass (``derive``): a serving
+process whose configuration has a ``dreaming.statements`` block, for
+``statements/v1`` alone (``runtime.dreaming_statements``). There the block
+names the host, and what follows about the command's flags, lease and
+authority is the command's.
 
 For each selected fact (in ``realm``, with no derived row of the recipe and
 no invalidation, in ``fact_id`` order; ``descriptors/v1`` also skips a fact
@@ -64,7 +69,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -87,6 +92,7 @@ from cairn.catalogue.audit import (
     Outcome,
     Scope,
 )
+from cairn.catalogue.store import StoreError
 from cairn.catalogue.timestamps import canonical_timestamp
 from cairn.catalogue.transactions import CatalogueTransactions, CompoundTransaction
 from cairn.projection.embedding import (
@@ -460,6 +466,12 @@ class Provider(Protocol):
     def complete(self, payload: dict[str, object]) -> Answer: ...
 
 
+class Stop(Protocol):
+    """What ends a pass before its next fact: ``threading.Event`` is one."""
+
+    def is_set(self) -> bool: ...
+
+
 class _DeadlineTransport(httpx2.HTTPTransport):
     """``httpx2.HTTPTransport`` (no environment proxy or trust, HTTP/1.1,
     one connection) on ``_DeadlineBackend``. The pool is httpx2's own
@@ -679,6 +691,9 @@ class Report:
     refused: Counter[str] = field(default_factory=Counter)
     stopped: str | None = None
     unattempted: int = 0
+    # How many of the planned facts, from the first, have their outcome: a
+    # row, or a refusal that the run does not repeat.
+    settled: int = 0
     estimated_input_tokens: int = 0
     max_output_tokens: int = 0
 
@@ -762,10 +777,18 @@ def _check_attribution(
 
 
 def _body(transactions: CatalogueTransactions, fact_id: str) -> str | None:
-    with transactions.store.read() as connection:
-        rows = connection.execute(
-            "SELECT f.body FROM facts f WHERE f.fact_id = ?", (fact_id,)
-        ).fetchall()
+    """The fact's text, or None if it is not there or cannot be read as
+    text. The store refuses to give a body that is not valid UTF-8, and that
+    refusal is about this fact alone: it must not end the pass."""
+    try:
+        with transactions.store.read() as connection:
+            rows = connection.execute(
+                "SELECT f.body FROM facts f WHERE f.fact_id = ?", (fact_id,)
+            ).fetchall()
+    except StoreError as error:
+        if error.args != ("store_value_unreadable",):
+            raise
+        return None
     if len(rows) != 1:
         return None
     raw = rows[0][0]
@@ -820,10 +843,16 @@ def _write(
     fact_id: str,
     descriptor: bytes,
     correlation: UUID,
+    project: tuple[str, Callable[[], UUID]] | None = None,
 ) -> bool:
     """One fact's write: whether it was written. Nothing is written when
     the fact gained, since it was selected, a row of the recipe, an
-    invalidation, or an author descriptor if the recipe skips those."""
+    invalidation, or an author descriptor if the recipe skips those.
+    ``project`` is the fact's ``recorded_at`` and a source of work IDs: with
+    it the same transaction queues the fact for the index with the row
+    ``repair-index`` would write. It does so even when the fact has a row
+    there: delivery may have read the fact for that row before this write,
+    and would then confirm it without the statements."""
 
     def work(tx: CompoundTransaction) -> bool:
         if (
@@ -864,6 +893,14 @@ def _write(
                 canonical_timestamp(receipt.recorded_at),
             ),
         )
+        if project is not None:
+            recorded_at, work_id = project
+            tx.execute(
+                "INSERT INTO projection_outbox "
+                "(work_id, kind, fact_id, mutation_id, created_at, attempts) "
+                "VALUES (?, 'fact-rebuild', ?, NULL, ?, 0)",
+                (str(work_id()), fact_id, recorded_at),
+            )
         return True
 
     return transactions.execute_compound(work)
@@ -883,8 +920,12 @@ def derive(
     dry_run: bool,
     uuid_factory: Callable[[], UUID] = uuid4,
     may_insert: Callable[[], bool],
-    interrupted: threading.Event | None = None,
+    interrupted: Stop | None = None,
     check_lease: Callable[[], None] = lambda: None,
+    candidates: Sequence[tuple[str, str, int]] | None = None,
+    project: Mapping[str, str] | None = None,
+    live: Callable[[str], bool] | None = None,
+    report: Report | None = None,
 ) -> Report:
     """The pass itself, on a store whose lease the caller holds.
     ``may_insert`` asks whether the store's role holds INSERT on the
@@ -892,12 +933,25 @@ def derive(
     ``check_lease`` (``Owned.check``) raises ``LeaseError`` once the lease
     is lost; it is called before each request and before each write, so a
     lease lost during a long provider call stops the run before the next
-    body is sent or the answer in hand is written."""
+    body is sent or the answer in hand is written.
+
+    A serving process (``runtime.dreaming_statements``) passes its own
+    ``candidates``, as ``_select`` gives them, in place of the selection,
+    and in ``project`` the ``recorded_at`` of each: a fact written then is
+    queued for the index in the same transaction, because nothing else
+    would embed its statements before the next ``repair-index``. Beside a
+    server's writers a candidate can stop being live before its turn, so
+    ``live`` is asked about each fact just before its body is sent; a fact
+    it denies is counted as ``no_longer_live`` and not sent. ``report`` is
+    the caller's own, filled as the pass goes: it holds what was done up to
+    an exception."""
     if not may_insert():
         raise DeriveError("derived_descriptor_insert_denied", PRIVILEGE_HINT)
     _check_attribution(transactions, principal, realm)
-    report = Report()
-    selected = _select(transactions, realm, recipe)
+    report = report if report is not None else Report()
+    selected = (
+        _select(transactions, realm, recipe) if candidates is None else list(candidates)
+    )
     report.candidates = len(selected)
     eligible = [
         (fact_id, size)
@@ -923,6 +977,7 @@ def derive(
     assert provider is not None
     correlation = uuid_factory()
     for position, (fact_id, _) in enumerate(planned):
+        report.settled = position
         if interrupted is not None and interrupted.is_set():
             report.stopped = "interrupted"
             report.unattempted += len(planned) - position
@@ -932,6 +987,15 @@ def derive(
             report.refused["body_unreadable"] += 1
             continue
         check_lease()
+        if live is not None and not live(fact_id):
+            report.refused["no_longer_live"] += 1
+            continue
+        # Asked again here, with nothing left between it and the send: the
+        # reads and checks above can take as long as the store does.
+        if interrupted is not None and interrupted.is_set():
+            report.stopped = "interrupted"
+            report.unattempted += len(planned) - position
+            break
         report.calls += 1
         answer = provider.complete(request_payload(recipe, model, body))
         if answer.sent:
@@ -959,6 +1023,7 @@ def derive(
             fact_id=fact_id,
             descriptor=stored,
             correlation=correlation,
+            project=(project[fact_id], uuid_factory) if project is not None else None,
         )
         if written:
             report.described += 1
@@ -968,6 +1033,8 @@ def derive(
                 report.trimmed_identifiers += dropped
         else:
             report.refused["described_meanwhile"] += 1
+    if report.stopped is None:
+        report.settled = len(planned)
     return report
 
 
